@@ -117,12 +117,16 @@ describe("Store", () => {
     const next = store.recent({ name: "a", before: T0 + 4, limit: 2 });
     expect(next.map((e) => e.props?.i)).toEqual([3, 2]);
 
-    expect(store.purgeRaw(T0 + 3, 1)).toBe(1);
-    expect(store.purgeRaw(T0 + 3, 100)).toBe(1);
-    expect(store.purgeRaw(T0 + 3, 100)).toBe(0);
+    // Keep raw events one day, so at T0 + 1 day + 3 ms the first two are past it.
+    const keep = { raw: 1, "5m": null, "1h": null, "1d": null };
+    expect(store.purge(keep, T0 + DAY + 3, 1)).toEqual({ more: true, nextExpiry: T0 + 2 + DAY });
+    expect(store.purge(keep, T0 + DAY + 3, 100)).toEqual({ more: false, nextExpiry: T0 + 3 + DAY });
     expect(store.recent({ name: null, before: null, limit: 10 })).toHaveLength(3);
-    // Hourly counts are unaffected by purging.
+    // Counts are unaffected by purging raw events.
     expect(store.names({ from: T0, to: T0 + HOUR, limit: 10 })[0]!.total).toBe(5);
+    // A raw setting of 0 clears what is left.
+    store.purge({ ...keep, raw: 0 }, T0 + DAY + 3, 100);
+    expect(store.hasRawEvents()).toBe(false);
   });
 
   it("stores no raw events when keepRaw is off", () => {
@@ -190,6 +194,107 @@ describe("Store", () => {
     expect(old.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "a")!.total).toBe(3);
     // Opening it again applies nothing twice.
     expect(new Store(memorySql(db), (fn) => fn()).isReady()).toBe(true);
+  });
+
+  it("writes 5-minute, hourly and daily counts at once, late events included", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    store.insert([ev("a", T0 + 10 * MIN, { ok: true, reason: "x" }), ev("a", T0 + 70 * MIN, { ok: false, reason: "x" })], T0, false);
+    // An event from the day before arrives late.
+    store.insert([ev("a", T0 - 2 * HOUR, { value: 4 })], T0 + 2 * HOUR, false);
+
+    // Drop every 5-minute and hourly count: the daily counts still hold all three events.
+    const daily = { raw: 0, "5m": 1, "1h": 1, "1d": null };
+    store.purge(daily, T0 + 30 * DAY, 100);
+    const s = store.series({ name: "a", from: T0 - DAY, to: T0 + DAY, interval: "1h", offsetMinutes: 0 });
+    expect(s.resolution).toBe("1d");
+    expect(s.interval).toBe("1d");
+    expect(s.points.map((p) => [p.start, p.total, p.ok, p.fail, p.valueSum])).toEqual([
+      ["2026-12-08T00:00:00.000Z", 1, 0, 0, 4],
+      ["2026-12-09T00:00:00.000Z", 2, 1, 1, 0],
+    ]);
+    expect(store.reasons({ name: "a", from: T0 - DAY, to: T0 + DAY, limit: 10 })).toMatchObject([{ key: "x", total: 2 }]);
+    expect(store.names({ from: T0 - DAY, to: T0 + DAY, limit: 10 })).toMatchObject([{ name: "a", total: 3 }]);
+    expect(store.lastSeen()).toBe("2026-12-09T00:00:00.000Z");
+  });
+
+  it("reads the finest tier that still covers the range", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const now = T0 + 10 * DAY;
+    store.insert([ev("a", T0 + 10 * MIN), ev("a", T0 + 20 * MIN), ev("a", now - HOUR + 5 * MIN)], T0, false);
+    store.purge({ raw: 0, "5m": 2, "1h": 30, "1d": null }, now, 100);
+
+    // The last day is still in 5-minute counts.
+    const recent = store.series({ name: "a", from: now - DAY, to: now, interval: "15m", offsetMinutes: 0 });
+    expect(recent).toMatchObject({ resolution: "5m", interval: "15m" });
+    expect(recent.summary.total).toBe(1);
+
+    // Ten days back only hourly counts remain, so 15-minute points become hourly ones.
+    const older = store.series({ name: "a", from: T0, to: now, interval: "15m", offsetMinutes: 0 });
+    expect(older).toMatchObject({ resolution: "1h", interval: "1h" });
+    expect(older.points[0]).toMatchObject({ start: "2026-12-09T00:00:00.000Z", total: 2 });
+    expect(older.summary.total).toBe(3);
+  });
+
+  it("carries a gauge reading forward from a coarser tier", () => {
+    const store = readyStore();
+    const g = (ts: number, value: number) => ev("users", ts, { type: "gauge", value });
+    store.insert([g(T0 + 5 * 60_000, 10), g(T0 + 50 * 60_000, 12)], T0, false);
+    const now = T0 + 10 * DAY;
+    store.purge({ raw: 0, "5m": 1, "1h": 400, "1d": null }, now, 100);
+    // The range starts after the 5-minute counts were dropped; the hourly tier answers.
+    const s = store.series({ name: "users", from: T0 + 2 * DAY, to: T0 + 2 * DAY + 2 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(s.resolution).toBe("1h");
+    expect(s.summary.lastValue).toBe(12);
+    expect(store.names({ from: now - HOUR, to: now, limit: 10 })).toEqual([]);
+  });
+
+  it("wakes when the oldest row of a limited tier runs out", () => {
+    const store = readyStore();
+    store.insert([ev("a", T0 + 1)], T0, false);
+    const r = store.purge({ raw: 0, "5m": 30, "1h": 400, "1d": null }, T0 + 1, 100);
+    expect(r).toEqual({ more: false, nextExpiry: T0 + 5 * 60_000 + 30 * DAY });
+    expect(store.purge({ raw: null, "5m": null, "1h": null, "1d": null }, T0 + 1, 100)).toEqual({ more: false, nextExpiry: null });
+  });
+
+  it("fills the hourly and daily counts from the 5-minute ones on upgrade", () => {
+    const db = new DatabaseSync(":memory:");
+    const MIN = 60_000;
+    // A bucket from before the hourly and daily tiers: three migrations applied.
+    for (const sql of [
+      `CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+      `INSERT INTO meta VALUES ('schema', '3')`,
+      `CREATE TABLE rollups (name TEXT NOT NULL, slot INTEGER NOT NULL, total INTEGER NOT NULL, ok INTEGER NOT NULL,
+        fail INTEGER NOT NULL, value_sum REAL NOT NULL, value_count INTEGER NOT NULL, value_last REAL, value_last_ts INTEGER,
+        PRIMARY KEY (name, slot)) WITHOUT ROWID`,
+      `CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, received_at INTEGER NOT NULL, name TEXT NOT NULL,
+        ok INTEGER, reason TEXT, value REAL, distinct_id TEXT, props TEXT)`,
+      `CREATE TABLE reason_rollups (name TEXT NOT NULL, slot INTEGER NOT NULL, reason TEXT NOT NULL, total INTEGER NOT NULL,
+        PRIMARY KEY (name, slot, reason)) WITHOUT ROWID`,
+      `CREATE TABLE event_types (name TEXT PRIMARY KEY, type TEXT NOT NULL) WITHOUT ROWID`,
+      `INSERT INTO event_types VALUES ('users', 'gauge')`,
+      // A later reading in an earlier slot can't happen; the second slot's reading is the latest.
+      `INSERT INTO rollups VALUES ('users', ${T0}, 1, 0, 0, 5, 1, 5, ${T0 + MIN}), ('users', ${T0 + 30 * MIN}, 1, 0, 0, 8, 1, 8, ${T0 + 31 * MIN})`,
+      `INSERT INTO rollups VALUES ('a', ${T0}, 2, 1, 1, 0, 0, NULL, NULL), ('a', ${T0 + 2 * HOUR}, 3, 0, 0, 0, 0, NULL, NULL)`,
+      `INSERT INTO reason_rollups VALUES ('a', ${T0}, 'x', 1), ('a', ${T0 + 2 * HOUR}, 'x', 2)`,
+    ]) db.exec(sql);
+    const store = new Store(memorySql(db), (fn) => fn());
+    expect(store.isReady()).toBe(true);
+
+    // Drop the 5-minute counts so reads must use the new tiers.
+    store.purge({ raw: 0, "5m": 1, "1h": 400, "1d": null }, T0 + 5 * DAY, 100);
+    const hourly = store.series({ name: "a", from: T0, to: T0 + 3 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(hourly.resolution).toBe("1h");
+    expect(hourly.points.map((p) => [p.total, p.ok, p.fail])).toEqual([[2, 1, 1], [0, 0, 0], [3, 0, 0]]);
+    expect(store.reasons({ name: "a", from: T0, to: T0 + DAY, limit: 10 })).toMatchObject([{ key: "x", total: 3 }]);
+    const users = store.series({ name: "users", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(users.summary).toMatchObject({ total: 2, valueSum: 13, lastValue: 8 });
+
+    store.purge({ raw: 0, "5m": 1, "1h": 1, "1d": null }, T0 + 5 * DAY, 100);
+    expect(store.series({ name: "a", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).points).toMatchObject([
+      { total: 5, ok: 1, fail: 1 },
+    ]);
   });
 
   it("stores API keys by hash and records use at most once a minute", () => {

@@ -2,11 +2,14 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { safeEqual } from "./keys";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
-import { DAY, HOUR, Store, type Interval, type SqlLike } from "./store";
+import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
+import { HOUR, Store, type Interval, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 
 const PURGE_BATCH = 10_000;
 const PURGE_EVERY = 6 * HOUR;
+/** How soon a changed retention setting is applied. */
+const APPLY_SOON = 5_000;
 const LIVE_TAG = "live";
 
 /**
@@ -90,17 +93,47 @@ export class Bucket extends DurableObject<Env> {
   async ingest(keyHash: string, events: NormalizedEvent[]): Promise<"ok" | "unauthorized"> {
     const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
     if (!stored || !safeEqual(stored, keyHash)) return "unauthorized";
-    const days = retentionDays(this.env);
-    this.store.insert(events, Date.now(), days > 0);
+    const retention = this.retention();
+    this.store.insert(events, Date.now(), retention.raw !== 0);
     if (this.ctx.getWebSockets(LIVE_TAG).length) {
       this.live.add(events);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
     }
-    if (days > 0 && !this.alarmSet) {
+    if (hasLimit(retention) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
     return "ok";
+  }
+
+  /**
+   * What this bucket keeps: the setting the worker last pushed, worked out from the global,
+   * project and bucket settings, or the built-in defaults until one was pushed.
+   */
+  private retention(): Retention {
+    const saved = this.store.getMeta("retention");
+    if (saved) {
+      try {
+        const r = JSON.parse(saved) as Partial<Retention>;
+        if (TIERS.every((t) => r[t] === null || typeof r[t] === "number")) return clampRetention(r as Retention);
+      } catch {
+        // fall back to the defaults
+      }
+    }
+    return defaultRetention(retentionDays(this.env));
+  }
+
+  /** Stores the bucket's effective retention and applies it shortly. False when the bucket does not exist. */
+  async setRetention(retention: Retention): Promise<boolean> {
+    if (!this.store.isReady()) return false;
+    const next = JSON.stringify(clampRetention(retention));
+    if (this.store.getMeta("retention") === next) return true;
+    this.store.setMeta("retention", next);
+    // Purge soon either way: a raw setting of 0 still has to clear the raw events kept so far.
+    const at = await this.ctx.storage.getAlarm();
+    if (at === null || at > Date.now() + APPLY_SOON) await this.ctx.storage.setAlarm(Date.now() + APPLY_SOON);
+    this.alarmSet = true;
+    return true;
   }
 
   /** Null when the bucket does not exist or already has `max` keys. */
@@ -125,7 +158,8 @@ export class Bucket extends DurableObject<Env> {
     if (!this.store.isReady()) return null;
     return {
       createdAt: new Date(Number(this.store.getMeta("created_at"))).toISOString(),
-      rawRetentionDays: retentionDays(this.env),
+      rawRetentionDays: this.retention().raw,
+      retention: this.retention(),
       lastEventAt: this.store.lastSeen(),
     };
   }
@@ -161,19 +195,21 @@ export class Bucket extends DurableObject<Env> {
     return true;
   }
 
-  /** Removes raw events past the retention period. */
+  /** Removes raw events and counts past their retention, then wakes again when more run out. */
   async alarm(): Promise<void> {
     this.alarmSet = false;
     if (!this.store.isReady()) return;
-    const days = retentionDays(this.env);
-    const cutoff = days > 0 ? Date.now() - days * DAY : Number.MAX_SAFE_INTEGER;
-    const deleted = this.store.purgeRaw(cutoff, PURGE_BATCH);
-    if (deleted === PURGE_BATCH) {
-      await this.ctx.storage.setAlarm(Date.now() + 1000);
-      this.alarmSet = true;
-    } else if (this.store.hasRawEvents()) {
-      await this.ctx.storage.setAlarm(Date.now() + PURGE_EVERY);
+    const now = Date.now();
+    const { more, nextExpiry } = this.store.purge(this.retention(), now, PURGE_BATCH);
+    const next = more ? now + 1000 : nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    if (next !== null) {
+      await this.ctx.storage.setAlarm(next);
       this.alarmSet = true;
     }
   }
+}
+
+/** Whether any tier is kept for a limited time, so the bucket needs to purge. */
+function hasLimit(r: Retention): boolean {
+  return (r.raw !== null && r.raw > 0) || ROLLUP_TIERS.some((t) => r[t] !== null);
 }

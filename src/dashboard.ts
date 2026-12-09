@@ -79,6 +79,21 @@ tbody tr.on{background:var(--soft);font-weight:600}
 .live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-left:auto}
 .live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--muted)}
 .live.on::before{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
+.note{color:var(--muted);font-size:12px;margin:-8px 0 14px}
+details.ret{margin-top:28px;border-top:1px solid var(--line);padding-top:12px}
+details.ret summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--muted)}
+.retform{max-width:640px}
+.retform p{color:var(--muted);font-size:13px;margin:8px 0 0}
+.retform table{margin-top:12px}
+.retform tbody tr{cursor:default}
+.retform tbody tr:hover{background:none}
+.retform td{white-space:normal}
+.retform select,.retform input{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 8px}
+.retform input{width:80px;margin-left:6px}
+.retform .eff{color:var(--muted)}
+.retform .row{display:flex;gap:10px;align-items:center;margin-top:12px}
+.retform .msg{font-size:13px;color:var(--muted)}
+.retform .msg.bad{color:var(--bad)}
 @media (max-width:760px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}main{padding:16px}.grid{grid-template-columns:1fr}}
 </style>
 </head>
@@ -129,8 +144,10 @@ function svg(tag, attrs) {
 }
 
 class Unauthorized extends Error {}
-async function api(path) {
-  const res = await fetch(path, { headers: { authorization: "Bearer " + token } });
+async function api(path, method, data) {
+  const init = { headers: { authorization: "Bearer " + token } };
+  if (method) { init.method = method; init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
+  const res = await fetch(path, init);
   if (res.status === 401) throw new Unauthorized();
   const body = await res.json().catch(() => null);
   if (!res.ok) throw new Error((body && body.error && body.error.message) || "Request failed (" + res.status + ")");
@@ -321,6 +338,7 @@ async function start() {
 }
 
 function parseHash() {
+  if (location.hash === "#settings") return { kind: "settings", name: "retention" };
   const m = /^#(p|b)\\/(.+)$/.exec(location.hash);
   if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]) };
   if (side.projects.length) return { kind: "project", name: side.projects[0].name };
@@ -343,14 +361,92 @@ function route() {
     side.projects.length ? side.projects.map((p) => link("project", p.name, el("small", { text: String(p.buckets.length) })))
       : el("div", { class: "none", text: "No projects yet" }),
     el("h2", { text: "Buckets" }),
-    side.buckets.length ? side.buckets.map((b) => link("bucket", b.name)) : el("div", { class: "none", text: "No buckets yet" }));
+    side.buckets.length ? side.buckets.map((b) => link("bucket", b.name)) : el("div", { class: "none", text: "No buckets yet" }),
+    el("h2", { text: "Settings" }),
+    el("a", { href: "#settings", class: view && view.kind === "settings" ? "on" : null }, el("span", { text: "Data retention" })));
   const main = el("main", {});
   app.replaceChildren(el("div", { class: "layout" }, aside, main));
   if (!view) { main.append(el("p", { class: "empty", text: "Create a bucket to see its counts here." })); return; }
+  if (view.kind === "settings") {
+    stopLive();
+    loadSeq++;
+    main.append(el("div", { class: "title" }, el("h1", { text: "Data retention" })),
+      retentionForm("/v1/settings/retention", "global"));
+    return;
+  }
   load(main);
 }
 
 const STEP_MS = { "15m": 900000, "1h": 3600000, "1d": 86400000 };
+
+const TIER_ROWS = [
+  ["raw", "Raw events", "Each event as sent, for the recent-events list."],
+  ["5m", "5-minute counts", "Charts at 15-minute detail."],
+  ["1h", "Hourly counts", "Charts at hourly detail."],
+  ["1d", "Daily counts", "Charts at daily detail."],
+];
+const TIER_NAMES = { "5m": "5-minute", "1h": "hourly", "1d": "daily" };
+function days(v) { return v === null ? "forever" : v === 0 ? "not kept" : v + (v === 1 ? " day" : " days"); }
+
+/**
+ * Edits one level of retention settings. A tier left on "Inherit" takes the value from the level
+ * above (built-in default, then global, then project, then bucket).
+ */
+function retentionForm(url, level) {
+  const box = el("div", { class: "retform" }, el("p", { text: "Loading…" }));
+  const above = { global: "built-in default", project: "global setting", bucket: "projects or global setting" }[level];
+  const show = (data) => {
+    const inputs = {};
+    const rows = TIER_ROWS.map(([tier, name, hint]) => {
+      const saved = data.retention[tier];
+      const mode = saved === undefined ? "inherit" : saved === null ? "forever" : "days";
+      const n = el("input", { type: "number", min: tier === "raw" ? "0" : "1", max: "3650", step: "1", value: mode === "days" ? String(saved) : String(data.inherited[tier] ?? 365), hidden: mode !== "days" });
+      const sel = el("select", { onchange: () => { n.hidden = sel.value !== "days"; } },
+        el("option", { value: "inherit", selected: mode === "inherit", text: "Inherit (" + days(data.inherited[tier]) + ")" }),
+        el("option", { value: "days", selected: mode === "days", text: "Days" }),
+        el("option", { value: "forever", selected: mode === "forever", text: "Forever" }));
+      inputs[tier] = { sel, n };
+      return el("tr", {},
+        el("td", {}, el("div", { text: name }), el("div", { class: "eff", text: hint })),
+        el("td", {}, sel, n),
+        el("td", { class: "eff", text: days(data.effective[tier]) }));
+    });
+    const msg = el("span", { class: "msg" });
+    const save = el("button", { class: "btn primary", type: "submit", text: "Save" });
+    const form = el("form", { onsubmit: async (e) => {
+      e.preventDefault();
+      const body = {};
+      for (const [tier, { sel, n }] of Object.entries(inputs)) {
+        if (sel.value === "forever") body[tier] = null;
+        else if (sel.value === "days") body[tier] = Number(n.value);
+      }
+      save.disabled = true;
+      msg.className = "msg";
+      msg.textContent = "Saving…";
+      try {
+        show(await api(url, "PUT", body));
+      } catch (x) {
+        if (fail(x)) return;
+        save.disabled = false;
+        msg.className = "msg bad";
+        msg.textContent = x.message;
+      }
+    } },
+      el("div", { class: "tablewrap" }, el("table", {},
+        el("thead", {}, el("tr", {}, el("th", { text: "Data" }), el("th", { text: "Keep" }), el("th", { text: "In effect" }))),
+        el("tbody", {}, rows))),
+      el("div", { class: "row" }, save, msg));
+    const notes = [
+      el("p", { text: "Inherit takes the " + above + ". A coarser tier is never kept shorter than a finer one; charts of older ranges use the finest tier still kept." }),
+    ];
+    if (level === "bucket" && data.projects && data.projects.length > 1) {
+      notes.push(el("p", { text: "This bucket is in " + data.projects.length + " projects (" + data.projects.join(", ") + "); it inherits the longest setting of each tier." }));
+    }
+    box.replaceChildren(...notes, form);
+  };
+  api(url).then(show, (x) => { if (!fail(x)) box.replaceChildren(el("p", { class: "err", text: x.message })); });
+  return box;
+}
 
 /** Adds (sign 1) or removes (sign -1) counts and works the rates out again. */
 function mix(p, it, sign) {
@@ -469,8 +565,9 @@ async function load(main, quiet, keepLive) {
   }
   if (seq !== loadSeq) return;
   const d = { series, names: names.names, perEvent };
-  const daily = RANGES[prefs.range] === "1d";
-  const step = STEP_MS[RANGES[prefs.range]];
+  // Older ranges may come back coarser than asked when finer counts are no longer kept.
+  const daily = series.interval === "1d";
+  const step = STEP_MS[series.interval] || STEP_MS[RANGES[prefs.range]];
 
   const select = (value, options, onchange) => el("select", { onchange: (e) => onchange(e.target.value) },
     Object.entries(options).map(([k, text]) => el("option", { value: k, selected: k === value, text })));
@@ -491,7 +588,14 @@ async function load(main, quiet, keepLive) {
       el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); })),
       status),
   ];
+  if (series.interval !== RANGES[prefs.range]) {
+    header.push(el("p", { class: "note", text: "Shown in " + TIER_NAMES[series.resolution] + " points: finer counts for this range are no longer kept." }));
+  }
   const box = el("div", {});
+  // Kept on the view so a live refresh does not close the form or drop edits in progress.
+  const ret = v.ret || (v.ret = el("details", { class: "ret", ontoggle: () => {
+    if (ret.open && ret.children.length === 1) ret.append(retentionForm(root + "/retention", v.kind));
+  } }, el("summary", { text: "Data retention" })));
 
   const render = () => {
     const what = v.event || "All events";
@@ -537,7 +641,7 @@ async function load(main, quiet, keepLive) {
     if (box.isConnected) flushNums();
   };
   render();
-  main.replaceChildren(...header, box);
+  main.replaceChildren(...header, box, ret);
   flushNums();
 
   // Live: counts pushed by each bucket go into the data above and the charts redraw.

@@ -53,6 +53,44 @@ describe("RegistryStore", () => {
   });
 });
 
+describe("RegistryStore retention", () => {
+  const defaults = { raw: 30, "5m": 30, "1h": 400, "1d": null };
+
+  it("resolves bucket over project over global, and the longest of shared projects", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("web", T0);
+    reg.addBucket("ios", T0);
+    reg.addBucket("api", T0);
+    reg.putProject("shop", ["web", "ios"], T0);
+    reg.putProject("mobile", ["ios"], T0);
+
+    expect(reg.bucketRetention(defaults).web!.effective).toEqual(defaults);
+
+    reg.setGlobalRetention({ raw: 7 });
+    expect(reg.globalRetention(defaults)).toEqual({ ...defaults, raw: 7 });
+    expect(reg.setRetention("projects", "shop", { "1h": 90 })).toBe(true);
+    expect(reg.setRetention("projects", "mobile", { raw: 14, "1h": 60 })).toBe(true);
+    expect(reg.setRetention("buckets", "nope", { raw: 1 })).toBe(false);
+
+    const all = reg.bucketRetention(defaults);
+    expect(all.api!.effective).toEqual({ ...defaults, raw: 7 });
+    expect(all.web!.effective).toEqual({ raw: 7, "5m": 30, "1h": 90, "1d": null });
+    // ios is in both projects: the longest of each tier.
+    expect(all.ios!.inherited).toEqual({ raw: 14, "5m": 30, "1h": 90, "1d": null });
+
+    reg.setRetention("buckets", "ios", { "5m": 3 });
+    expect(reg.bucketRetention(defaults, ["ios"])).toEqual({
+      ios: { inherited: { raw: 14, "5m": 30, "1h": 90, "1d": null }, effective: { raw: 14, "5m": 14, "1h": 90, "1d": null } },
+    });
+    expect(reg.getRetention("buckets", "ios")).toEqual({ "5m": 3 });
+
+    // An empty override inherits everything again.
+    reg.setRetention("buckets", "ios", {});
+    expect(reg.getRetention("buckets", "ios")).toEqual({});
+    expect(reg.projectRetention("nope", defaults)).toBeNull();
+  });
+});
+
 describe("merge", () => {
   const web = bucket([
     ev("export", T0 + 1, { ok: true, value: 100 }),

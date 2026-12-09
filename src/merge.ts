@@ -1,3 +1,4 @@
+import { ROLLUP_TIERS } from "./retention";
 import { counts, type BreakdownRow, type Counts, type NameSummary, type SeriesResult } from "./store";
 
 /**
@@ -21,12 +22,17 @@ export function sumCounts(list: Counts[]): Counts {
 }
 
 /** Series from the same from, to, interval and offset, so their points line up one for one. */
-export function mergeSeries(list: SeriesResult[], fallback: Omit<SeriesResult, "type" | "points" | "summary">): SeriesResult {
+export function mergeSeries(
+  list: SeriesResult[],
+  fallback: Omit<SeriesResult, "type" | "points" | "summary" | "resolution">,
+): SeriesResult {
   const first = list[0];
-  if (!first) return { ...fallback, type: "counter", points: [], summary: sumCounts([]) };
+  if (!first) return { ...fallback, type: "counter", resolution: "5m", points: [], summary: sumCounts([]) };
   return {
     type: list.some((s) => s.type === "gauge") ? "gauge" : "counter",
     interval: first.interval,
+    // The coarsest any bucket had to use.
+    resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
     from: first.from,
     to: first.to,
     points: first.points.map((p, i) => ({ start: p.start, ...sumCounts(list.map((s) => s.points[i] ?? p)) })),

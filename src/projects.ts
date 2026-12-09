@@ -1,3 +1,4 @@
+import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
 import { apiKey, type ApiKey, type ApiKeyRow, type SqlLike } from "./store";
 
 /** A named group of buckets whose counts are read together, e.g. one product's web, iOS and API buckets. */
@@ -35,7 +36,26 @@ const SCHEMA = [
     last_used_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS project_keys_project ON project_keys (project)`,
+  // Settings for every bucket, such as the global retention.
+  `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
 ];
+
+/** Columns added after the first release: [table, column, definition]. */
+const COLUMNS: [string, string, string][] = [
+  // Retention overrides, as JSON; null inherits every tier.
+  ["projects", "retention", "TEXT"],
+  ["buckets", "retention", "TEXT"],
+];
+
+function parseOverride(v: string | null | undefined): RetentionOverride {
+  if (!v) return {};
+  try {
+    const o = JSON.parse(v) as unknown;
+    return o && typeof o === "object" && !Array.isArray(o) ? (o as RetentionOverride) : {};
+  } catch {
+    return {};
+  }
+}
 
 interface ProjectRow {
   name: string;
@@ -59,6 +79,67 @@ const KEY_COLUMNS = "id, prefix, label, origins, created_at, last_used_at";
 export class RegistryStore {
   constructor(private readonly sql: SqlLike) {
     for (const statement of SCHEMA) sql.exec(statement);
+    for (const [table, column, type] of COLUMNS) {
+      const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
+      if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+  }
+
+  getGlobalRetention(): RetentionOverride {
+    const row = this.sql.exec<{ v: string }>(`SELECT v FROM settings WHERE k = 'retention'`).toArray()[0];
+    return parseOverride(row?.v);
+  }
+
+  setGlobalRetention(o: RetentionOverride): void {
+    this.sql.exec(
+      `INSERT INTO settings (k, v) VALUES ('retention', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
+      JSON.stringify(o),
+    );
+  }
+
+  /** Null when there is no such project or bucket. */
+  getRetention(kind: "projects" | "buckets", name: string): RetentionOverride | null {
+    const row = this.sql.exec<{ retention: string | null }>(`SELECT retention FROM ${kind} WHERE name = ?`, name).toArray()[0];
+    return row ? parseOverride(row.retention) : null;
+  }
+
+  /** False when there is no such project or bucket. An empty override inherits every tier. */
+  setRetention(kind: "projects" | "buckets", name: string, o: RetentionOverride): boolean {
+    if (this.getRetention(kind, name) === null) return false;
+    this.sql.exec(`UPDATE ${kind} SET retention = ? WHERE name = ?`, Object.keys(o).length ? JSON.stringify(o) : null, name);
+    return true;
+  }
+
+  /** The global setting over the built-in defaults. */
+  globalRetention(defaults: Retention): Retention {
+    return applyRetention(defaults, this.getGlobalRetention());
+  }
+
+  /** A project's setting over the global one. Null when there is no such project. */
+  projectRetention(name: string, defaults: Retention): Retention | null {
+    const o = this.getRetention("projects", name);
+    return o === null ? null : applyRetention(this.globalRetention(defaults), o);
+  }
+
+  /**
+   * What each bucket keeps: its own setting over the longest of its projects' settings, or over
+   * the global one when no project lists it. `names` defaults to every bucket.
+   */
+  bucketRetention(defaults: Retention, names?: string[]): Record<string, { inherited: Retention; effective: Retention }> {
+    const global = this.globalRetention(defaults);
+    const rows = this.sql.exec<{ name: string; retention: string | null }>(`SELECT name, retention FROM buckets`).toArray();
+    const wanted = names ? new Set(names) : null;
+    const projects = this.sql
+      .exec<{ buckets: string; retention: string | null }>(`SELECT buckets, retention FROM projects`)
+      .toArray()
+      .map((p) => ({ buckets: JSON.parse(p.buckets) as string[], retention: applyRetention(global, parseOverride(p.retention)) }));
+    const out: Record<string, { inherited: Retention; effective: Retention }> = {};
+    for (const row of rows) {
+      if (wanted && !wanted.has(row.name)) continue;
+      const inherited = longestRetention(projects.filter((p) => p.buckets.includes(row.name)).map((p) => p.retention)) ?? global;
+      out[row.name] = { inherited, effective: applyRetention(inherited, parseOverride(row.retention)) };
+    }
+    return out;
   }
 
   addBucket(name: string, now: number): void {

@@ -5,9 +5,10 @@ account. One Worker, one Durable Object (with SQLite) per bucket.
 
 - **Buckets** separate data: one per app or environment (`myapp`, `myapp-staging`). Each bucket has its own ingest key
   and its own storage.
-- **Raw events** are kept for `RAW_RETENTION_DAYS` (default 30) and can be listed and broken down by property.
-- **Counts per 5 minutes** (total, ok, fail, value sum/count, failure reasons) are kept forever, so series at
-  5m / 15m / 30m / 1h / 1d keep working after raw events expire.
+- **Raw events** can be listed and broken down by property; they are kept 30 days by default.
+- **Counts** (total, ok, fail, value sum/count, failure reasons) are kept per 5 minutes, per hour and per day, so
+  series keep working after raw events expire. By default the 5-minute counts last 30 days, the hourly ones 400 days
+  and the daily ones forever; see [Data retention](#data-retention).
 
 ## Deploy
 
@@ -73,7 +74,7 @@ Some numbers are a reading rather than a count: total users, queue depth, disk u
 
 Once an event name has been sent as a gauge, it is a gauge for good. Readings are not added up: each series point holds
 the latest reading up to the end of its interval (carried forward until the next one), and `lastValue` in the summary
-and in `names` is the latest reading. A project adds up its buckets' latest readings. The 5-minute counts keep the
+and in `names` is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the
 latest reading per slot, so gauge history lasts as long as the counts.
 
 | Limit | Value |
@@ -97,7 +98,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b` | Bucket info |
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the 5-minute counts, any range) |
+| `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>` | Counts per property value (raw events, retention period only) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
@@ -110,6 +111,9 @@ counts back from `to`.
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
   `valueSum`, `valueAvg`. The response's `type` is `gauge` or `counter`; for a gauge, `lastValue` is its reading.
+- `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
+  removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
+  back hourly or daily).
 
 ```bash
 curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%2B08:00" \
@@ -173,6 +177,44 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
 
+## Data retention
+
+Each bucket keeps four tiers of data, each for a number of days or forever:
+
+| Tier | Default | Used for |
+| --- | --- | --- |
+| `raw` | `RAW_RETENTION_DAYS` (30) | Listing events and property breakdowns; `0` keeps none |
+| `5m` | 30 days | Series at `5m` to `1d` |
+| `1h` | 400 days | Series at `1h` and `1d` |
+| `1d` | forever | Series at `1d` |
+
+Every batch of events is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than
+a finer one; a shorter value is raised to match. Old data is removed every few hours.
+
+Settings apply in layers, each overriding only the tiers it sets: the defaults above, then the global setting, then
+the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.
+
+| Endpoint | |
+| --- | --- |
+| `GET`/`PUT /v1/settings/retention` | Global setting |
+| `GET`/`PUT /v1/projects/:project/retention` | A project's setting |
+| `GET`/`PUT /v1/buckets/:b/retention` | A bucket's setting |
+
+`PUT` takes the tiers to set, in days or `null` for forever, and replaces that level's setting; tiers left out are
+inherited, and `{}` inherits everything. Each `GET` and `PUT` returns `retention` (what this level sets), `inherited`
+(what it would get without it) and `effective`. All of them need the admin token.
+
+```bash
+curl -X PUT https://<worker>/v1/projects/shop/retention -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"raw": 90, "1h": null}'
+```
+
+The dashboard edits the same settings under **Settings → Data retention** and in each project and bucket.
+
+**Upgrading** from a version that kept 5-minute counts forever: the bucket fills its hourly and daily counts from the
+5-minute ones the first time it is opened, then removes 5-minute counts older than 30 days, unless a setting keeps
+them longer. Set the `5m` tier to `null` first to keep them all.
+
 ## Dashboard
 
 `/dashboard` charts every project and bucket in the browser. It asks for the admin token once and keeps it in that
@@ -212,7 +254,7 @@ open.
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
-| `RAW_RETENTION_DAYS` | var | `30` | Days to keep raw events; `0` keeps none. Counts are kept regardless |
+| `RAW_RETENTION_DAYS` | var | `30` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 
 ## Development
 

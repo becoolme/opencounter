@@ -382,4 +382,45 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/livebucket", { method: "DELETE" })).status).toBe(200);
     expect(await closed).toBe(1000);
   });
+  it("resolves retention from global, project and bucket settings and pushes it to buckets", async () => {
+    const put = (path: string, body: unknown) => admin(path, { method: "PUT", body: JSON.stringify(body) });
+    const read = async (path: string) => (await (await admin(path)).json()) as Record<string, unknown>;
+    await admin("/v1/buckets/keep-a", { method: "PUT" });
+    await admin("/v1/buckets/keep-b", { method: "PUT" });
+    await put("/v1/projects/keep", { buckets: ["keep-a", "keep-b"] });
+
+    expect((await fetch(`${base}/v1/settings/retention`)).status).toBe(401);
+    const defaults = { raw: 30, "5m": 30, "1h": 400, "1d": null };
+    expect(await read("/v1/settings/retention")).toEqual({ retention: {}, inherited: defaults, effective: defaults });
+    expect((await read("/v1/buckets/keep-a")).retention).toEqual(defaults);
+
+    const bad = await put("/v1/settings/retention", { "5m": 60, "1h": 7 });
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: { code: string } }).error.code).toBe("invalid_retention");
+
+    expect((await put("/v1/settings/retention", { raw: 7 })).status).toBe(200);
+    expect((await put("/v1/projects/keep/retention", { "1h": 90 })).status).toBe(200);
+    const bucket = await put("/v1/buckets/keep-a/retention", { "5m": 14 });
+    expect(await bucket.json()).toEqual({
+      bucket: "keep-a",
+      retention: { "5m": 14 },
+      inherited: { raw: 7, "5m": 30, "1h": 90, "1d": null },
+      effective: { raw: 7, "5m": 14, "1h": 90, "1d": null },
+      projects: ["keep"],
+    });
+    // Each bucket's Durable Object holds its own effective settings.
+    expect((await read("/v1/buckets/keep-a")).retention).toEqual({ raw: 7, "5m": 14, "1h": 90, "1d": null });
+    expect(await read("/v1/buckets/keep-b")).toMatchObject({ rawRetentionDays: 7, retention: { raw: 7, "5m": 30, "1h": 90, "1d": null } });
+    expect(await read("/v1/projects/keep/retention")).toMatchObject({ retention: { "1h": 90 }, effective: { raw: 7, "5m": 30, "1h": 90, "1d": null } });
+
+    // Leaving the project brings the global setting back.
+    await put("/v1/projects/keep", { buckets: ["keep-a"] });
+    expect((await read("/v1/buckets/keep-b")).retention).toEqual({ ...defaults, raw: 7 });
+    expect((await admin("/v1/projects/nope/retention")).status).toBe(404);
+
+    expect((await put("/v1/settings/retention", {})).status).toBe(200);
+    expect((await read("/v1/buckets/keep-b")).retention).toEqual(defaults);
+    const series = await read("/v1/buckets/keep-b/series?name=x&range=24h");
+    expect(series).toMatchObject({ interval: "1h", resolution: "5m" });
+  });
 });

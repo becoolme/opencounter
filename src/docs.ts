@@ -19,6 +19,7 @@ export function renderDocs(origin: string): string {
     ["keys", "API keys"],
     ["embed", "Embedded charts"],
     ["projects", "Projects"],
+    ["retention", "Data retention"],
     ["errors", "Errors"],
   ];
 
@@ -74,8 +75,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <p class="lead">Count product events — sign-ups, operations that succeed or fail, how long they take — and read them back as series, breakdowns and embeddable charts.</p>
 <ul>
 <li><strong>Buckets</strong> keep data apart: one per app or environment, each with its own keys and storage.</li>
-<li><strong>Counts per 5 minutes</strong> (total, ok, fail, value sum, failure reasons) are kept forever, so series work over any range.</li>
-<li><strong>Raw events</strong> are kept for the retention period (<code>RAW_RETENTION_DAYS</code>, default 30) for listing and property breakdowns.</li>
+<li><strong>Counts</strong> (total, ok, fail, value sum, failure reasons) are kept per 5 minutes, per hour and per day: by default for 30 days, 400 days and forever. See <a href="#retention">Data retention</a>.</li>
+<li><strong>Raw events</strong> are kept for listing and property breakdowns, 30 days by default.</li>
 </ul>
 <p>Base URL: <code>${o}</code>. Bodies and responses are JSON. Times are ISO 8601 strings or milliseconds since the epoch.</p>
 
@@ -138,7 +139,7 @@ counter.gauge("users_total", 12873);
 await counter.shutdown();</code></pre>
 
 <h3 id="gauges">Gauges</h3>
-<p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. The latest reading per 5 minutes is kept with the counts, so gauge history lasts as long as they do.</p>
+<p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the latest reading per slot, so gauge history lasts as long as they do.</p>
 
 <h2 id="query">Query</h2>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
@@ -152,7 +153,7 @@ await counter.shutdown();</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/breakdown<span class="who">admin or API key</span></div>
 <p><code>name</code> plus <code>by</code>:</p>
 <ul>
-<li><code>by=reason</code> (default): failure reasons, from the 5-minute counts, any range.</li>
+<li><code>by=reason</code> (default): failure reasons, from the counts, any range.</li>
 <li><code>by=prop:&lt;key&gt;</code>: counts per property value, from raw events, so within the retention period only.</li>
 </ul>
 <pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=user_signed_up&amp;by=prop:plan&amp;range=7d" \\
@@ -236,6 +237,30 @@ await counter.shutdown();</code></pre>
 <p>Issues a project key, <code>ocp_&lt;project&gt;_…</code>. Same body and limits as <a href="#keys">API keys</a>. <code>GET</code> lists them, <code>DELETE /v1/projects/:project/keys/:id</code> revokes one.</p>
 <div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=ocp_…<span class="who">project key</span></div>
 <p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
+
+<h2 id="retention">Data retention</h2>
+<p>Each bucket keeps four tiers, each for a number of days or forever. Every batch is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than a finer one; a shorter value is raised to match. Old data is removed every few hours.</p>
+<table>
+<tr><th>Tier</th><th>Default</th><th>Used for</th></tr>
+<tr><td><code>raw</code></td><td><code>RAW_RETENTION_DAYS</code> (30)</td><td>Listing events and property breakdowns; <code>0</code> keeps none</td></tr>
+<tr><td><code>5m</code></td><td>30 days</td><td>Series at <code>5m</code> to <code>1d</code></td></tr>
+<tr><td><code>1h</code></td><td>400 days</td><td>Series at <code>1h</code> and <code>1d</code></td></tr>
+<tr><td><code>1d</code></td><td>forever</td><td>Series at <code>1d</code></td></tr>
+</table>
+<p>Series read the finest tier that still covers the range and say which in <code>resolution</code>; when that tier is coarser than the requested <code>interval</code>, <code>interval</code> is raised to match.</p>
+<p>Settings apply in layers, each overriding only the tiers it sets: the defaults, then the global setting, then the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/settings/retention<span class="who">admin</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/retention<span class="who">admin</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/retention<span class="who">admin</span></div>
+<p>Returns <code>retention</code> (the tiers this level sets), <code>inherited</code> (what it gets from the levels above) and <code>effective</code>. A bucket also lists its <code>projects</code>.</p>
+<div class="ep"><span class="m PUT">PUT</span>/v1/settings/retention<span class="who">admin</span></div>
+<div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/retention<span class="who">admin</span></div>
+<div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/retention<span class="who">admin</span></div>
+<p>Replaces this level's setting. Give days (<code>raw</code> 0–3650, the others 1–3650) or <code>null</code> for forever; tiers left out are inherited, and <code>{}</code> inherits everything. Tiers given must not get shorter from finer to coarser, otherwise <code>400 invalid_retention</code>. Buckets apply a change within seconds.</p>
+<pre><code>curl -X PUT ${o}/v1/projects/shop/retention -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"raw": 90, "1h": null}'
+{"project":"shop","retention":{"raw":90,"1h":null},"inherited":{"raw":30,"5m":30,"1h":400,"1d":null},
+ "effective":{"raw":90,"5m":90,"1h":null,"1d":null}}</code></pre>
 
 <h2 id="live">Live updates</h2>
 <p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>

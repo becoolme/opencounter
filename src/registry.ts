@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Env } from "./env";
+import { retentionDays, type Env } from "./env";
 import { RegistryStore } from "./projects";
+import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
 import type { SqlLike } from "./store";
 
 /**
@@ -15,8 +16,19 @@ export class Registry extends DurableObject<Env> {
     this.store = new RegistryStore(ctx.storage.sql as unknown as SqlLike);
   }
 
+  private defaults(): Retention {
+    return defaultRetention(retentionDays(this.env));
+  }
+
+  /** What each named bucket keeps now, for the worker to pass on to the buckets. */
+  private push(names?: string[]): Record<string, Retention> {
+    return Object.fromEntries(Object.entries(this.store.bucketRetention(this.defaults(), names)).map(([b, r]) => [b, r.effective]));
+  }
+
+  /** Records a new bucket and returns what it keeps. */
   async add(name: string) {
     this.store.addBucket(name, Date.now());
+    return this.push([name]);
   }
 
   async remove(name: string) {
@@ -27,8 +39,11 @@ export class Registry extends DurableObject<Env> {
     return this.store.listBuckets();
   }
 
+  /** Also returns what the buckets it adds or drops keep now. */
   async putProject(name: string, buckets: string[]) {
-    return this.store.putProject(name, buckets, Date.now());
+    const before = this.store.getProject(name)?.buckets ?? [];
+    const result = this.store.putProject(name, buckets, Date.now());
+    return { ...result, push: "unknownBuckets" in result ? {} : this.push([...new Set([...before, ...buckets])]) };
   }
 
   async getProject(name: string) {
@@ -39,8 +54,46 @@ export class Registry extends DurableObject<Env> {
     return this.store.listProjects();
   }
 
+  /** Null when there was no such project; otherwise what its buckets keep now. */
   async deleteProject(name: string) {
-    return this.store.deleteProject(name);
+    const p = this.store.getProject(name);
+    if (!p || !this.store.deleteProject(name)) return null;
+    return { push: this.push(p.buckets) };
+  }
+
+  async getGlobalRetention() {
+    const defaults = this.defaults();
+    return { retention: this.store.getGlobalRetention(), inherited: defaults, effective: this.store.globalRetention(defaults) };
+  }
+
+  async setGlobalRetention(o: RetentionOverride) {
+    this.store.setGlobalRetention(o);
+    return { ...(await this.getGlobalRetention()), push: this.push() };
+  }
+
+  async getProjectRetention(name: string) {
+    const retention = this.store.getRetention("projects", name);
+    if (retention === null) return null;
+    const defaults = this.defaults();
+    return { retention, inherited: this.store.globalRetention(defaults), effective: this.store.projectRetention(name, defaults)! };
+  }
+
+  async setProjectRetention(name: string, o: RetentionOverride) {
+    if (!this.store.setRetention("projects", name, o)) return null;
+    return { ...(await this.getProjectRetention(name))!, push: this.push(this.store.getProject(name)!.buckets) };
+  }
+
+  async getBucketRetention(name: string) {
+    const retention = this.store.getRetention("buckets", name);
+    if (retention === null) return null;
+    const r = this.store.bucketRetention(this.defaults(), [name])[name]!;
+    const projects = this.store.listProjects().filter((p) => p.buckets.includes(name)).map((p) => p.name);
+    return { retention, ...r, projects };
+  }
+
+  async setBucketRetention(name: string, o: RetentionOverride) {
+    if (!this.store.setRetention("buckets", name, o)) return null;
+    return { ...(await this.getBucketRetention(name))!, push: this.push([name]) };
   }
 
   async createProjectKey(k: { project: string; id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; max: number }) {

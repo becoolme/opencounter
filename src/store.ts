@@ -1,3 +1,4 @@
+import { ROLLUP_TIERS, type Retention, type RollupTier } from "./retention";
 import type { EventType, NormalizedEvent, PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
@@ -52,6 +53,11 @@ export interface SeriesResult {
   /** The event's type; `counter` when the series covers every event name. */
   type: EventType;
   interval: Interval;
+  /**
+   * The stored counts the series was read from: `5m`, or `1h`/`1d` when finer counts for the
+   * range were already removed. `interval` is never finer than this.
+   */
+  resolution: RollupTier;
   from: string;
   to: string;
   points: SeriesPoint[];
@@ -97,6 +103,56 @@ export interface CountRow {
   value_count: number | null;
 }
 
+/** Each tier of counts: its slot length and tables. The 5-minute tables keep their first names. */
+const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string }> = {
+  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups" },
+  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h" },
+  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d" },
+};
+
+function rollupTable(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+    name TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    fail INTEGER NOT NULL,
+    value_sum REAL NOT NULL,
+    value_count INTEGER NOT NULL,
+    value_last REAL,
+    value_last_ts INTEGER,
+    PRIMARY KEY (name, slot)
+  ) WITHOUT ROWID`;
+}
+
+function reasonTable(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+    name TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    PRIMARY KEY (name, slot, reason)
+  ) WITHOUT ROWID`;
+}
+
+/** Hourly and daily tables filled from the 5-minute counts a bucket already has. */
+function coarserTier(tier: "1h" | "1d"): string[] {
+  const t = TIER_TABLES[tier];
+  return [
+    rollupTable(t.rollups),
+    `CREATE INDEX IF NOT EXISTS ${t.rollups}_slot ON ${t.rollups} (slot)`,
+    reasonTable(t.reasons),
+    `CREATE INDEX IF NOT EXISTS ${t.reasons}_slot ON ${t.reasons} (slot)`,
+    // With MAX(), SQLite takes the bare value_last from the row holding the latest reading.
+    `INSERT INTO ${t.rollups} (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
+     SELECT name, slot - slot % ${t.size} AS s, SUM(total), SUM(ok), SUM(fail), SUM(value_sum), SUM(value_count),
+       value_last, MAX(value_last_ts)
+     FROM rollups GROUP BY name, s`,
+    `INSERT INTO ${t.reasons} (name, slot, reason, total)
+     SELECT name, slot - slot % ${t.size} AS s, reason, SUM(total) FROM reason_rollups GROUP BY name, s, reason`,
+  ];
+}
+
 /** Columns and tables added after the first release, applied to every bucket when it is opened. */
 const MIGRATIONS = [
   // The latest `value` per slot and when it was reported, which is what a gauge shows.
@@ -104,6 +160,10 @@ const MIGRATIONS = [
   `ALTER TABLE rollups ADD COLUMN value_last_ts INTEGER`,
   // Event names that were reported as gauges.
   `CREATE TABLE IF NOT EXISTS event_types (name TEXT PRIMARY KEY, type TEXT NOT NULL) WITHOUT ROWID`,
+  // Hourly and daily counts, so 5-minute counts can be removed without losing history.
+  `CREATE INDEX IF NOT EXISTS reason_rollups_slot ON reason_rollups (slot)`,
+  ...coarserTier("1h"),
+  ...coarserTier("1d"),
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -134,7 +194,7 @@ const SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS events_name_ts ON events (name, ts)`,
   `CREATE INDEX IF NOT EXISTS events_ts ON events (ts)`,
-  // Counts per event name and 5-minute slot, kept forever. `slot` is the slot start in ms (UTC).
+  // Counts per event name and 5-minute slot. `slot` is the slot start in ms (UTC).
   `CREATE TABLE IF NOT EXISTS rollups (
     name TEXT NOT NULL,
     slot INTEGER NOT NULL,
@@ -266,16 +326,40 @@ export class Store {
       : "counter";
   }
 
-  /** The latest reading of an event before `before`, from the 5-minute counts. */
+  /**
+   * The latest reading of an event before `before`. A 5-minute slot counts when it starts before
+   * `before`; an hourly or daily one when its latest reading does, since it may run past `before`.
+   */
   private latestBefore(name: string, before: number): number | null {
-    const row = this.sql
-      .exec<{ value_last: number | null }>(
-        `SELECT value_last FROM rollups WHERE name = ? AND slot < ? AND value_last_ts IS NOT NULL ORDER BY slot DESC LIMIT 1`,
-        name,
-        before,
-      )
-      .toArray()[0];
-    return row && row.value_last !== null ? Number(row.value_last) : null;
+    let best: { v: number; ts: number } | null = null;
+    for (const tier of ROLLUP_TIERS) {
+      const table = TIER_TABLES[tier].rollups;
+      const row = this.sql
+        .exec<{ value_last: number | null; value_last_ts: number }>(
+          `SELECT value_last, value_last_ts FROM ${table}
+           WHERE name = ? AND slot < ? AND value_last_ts IS NOT NULL${tier === "5m" ? "" : " AND value_last_ts < ?"}
+           ORDER BY slot DESC LIMIT 1`,
+          ...(tier === "5m" ? [name, before] : [name, before, before]),
+        )
+        .toArray()[0];
+      if (row && row.value_last !== null && (!best || Number(row.value_last_ts) > best.ts)) {
+        best = { v: Number(row.value_last), ts: Number(row.value_last_ts) };
+      }
+    }
+    return best ? best.v : null;
+  }
+
+  /** Below this time a tier's counts may already be removed; 0 when nothing was removed. */
+  private purgedBefore(tier: RollupTier): number {
+    return Number(this.getMeta(`purged_${tier}`) ?? 0);
+  }
+
+  /** The finest tier that still holds every count from `from` on, or the daily one when none does. */
+  tierFor(from: number): RollupTier {
+    for (const tier of ROLLUP_TIERS) {
+      if (floorTo(from, TIER_TABLES[tier].size) >= this.purgedBefore(tier)) return tier;
+    }
+    return "1d";
   }
 
   getMeta(key: string): string | null {
@@ -329,41 +413,44 @@ export class Store {
     return apiKey(row);
   }
 
-  /** Adds events to the 5-minute counts, and to the raw table when `keepRaw` is set. */
+  /** Adds events to the 5-minute, hourly and daily counts, and to the raw table when `keepRaw` is set. */
   insert(events: NormalizedEvent[], receivedAt: number, keepRaw: boolean): void {
-    // Aggregate the batch first so each (name, slot) is written once.
-    const rollups = new Map<
-      string,
-      { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>
-    >();
+    type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
+    // Aggregate the batch first so each (name, slot) is written once per tier.
+    const tiers = ROLLUP_TIERS.map((tier) => ({
+      ...TIER_TABLES[tier],
+      rows: new Map<string, Rollup>(),
+      reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
+    }));
     const gauges = new Set<string>();
-    const reasons = new Map<string, { name: string; slot: number; reason: string; total: number }>();
     for (const e of events) {
-      const slot = floorTo(e.ts, SLOT);
-      const key = `${slot}\u0000${e.name}`;
-      let r = rollups.get(key);
-      if (!r) {
-        r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
-        rollups.set(key, r);
-      }
-      r.total += 1;
-      if (e.ok === true) r.ok += 1;
-      if (e.ok === false) r.fail += 1;
-      if (e.value !== null) {
-        r.value_sum += e.value;
-        r.value_count += 1;
-        // Later in the batch wins a tie, as it would across batches.
-        if (r.lastTs === null || e.ts >= r.lastTs) {
-          r.last = e.value;
-          r.lastTs = e.ts;
-        }
-      }
       if (e.type === "gauge") gauges.add(e.name);
-      if (e.reason !== null) {
-        const rk = `${key}\u0000${e.reason}`;
-        const rr = reasons.get(rk);
-        if (rr) rr.total += 1;
-        else reasons.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
+      for (const t of tiers) {
+        const slot = floorTo(e.ts, t.size);
+        const key = `${slot}\u0000${e.name}`;
+        let r = t.rows.get(key);
+        if (!r) {
+          r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
+          t.rows.set(key, r);
+        }
+        r.total += 1;
+        if (e.ok === true) r.ok += 1;
+        if (e.ok === false) r.fail += 1;
+        if (e.value !== null) {
+          r.value_sum += e.value;
+          r.value_count += 1;
+          // Later in the batch wins a tie, as it would across batches.
+          if (r.lastTs === null || e.ts >= r.lastTs) {
+            r.last = e.value;
+            r.lastTs = e.ts;
+          }
+        }
+        if (e.reason !== null) {
+          const rk = `${key}\u0000${e.reason}`;
+          const rr = t.reasonRows.get(rk);
+          if (rr) rr.total += 1;
+          else t.reasonRows.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
+        }
       }
     }
 
@@ -386,55 +473,64 @@ export class Store {
       for (const name of gauges) {
         this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'gauge') ON CONFLICT (name) DO NOTHING`, name);
       }
-      for (const r of rollups.values()) {
-        this.sql.exec(
-          `INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (name, slot) DO UPDATE SET
-             total = total + excluded.total,
-             ok = ok + excluded.ok,
-             fail = fail + excluded.fail,
-             value_sum = value_sum + excluded.value_sum,
-             value_count = value_count + excluded.value_count,
-             value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
-               THEN excluded.value_last ELSE value_last END,
-             value_last_ts = MAX(COALESCE(value_last_ts, excluded.value_last_ts), COALESCE(excluded.value_last_ts, value_last_ts))`,
-          r.name,
-          r.slot,
-          r.total,
-          r.ok,
-          r.fail,
-          r.value_sum,
-          r.value_count,
-          r.last,
-          r.lastTs,
-        );
-      }
-      for (const r of reasons.values()) {
-        this.sql.exec(
-          `INSERT INTO reason_rollups (name, slot, reason, total) VALUES (?, ?, ?, ?)
-           ON CONFLICT (name, slot, reason) DO UPDATE SET total = total + excluded.total`,
-          r.name,
-          r.slot,
-          r.reason,
-          r.total,
-        );
+      for (const t of tiers) {
+        for (const r of t.rows.values()) {
+          this.sql.exec(
+            `INSERT INTO ${t.rollups} (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (name, slot) DO UPDATE SET
+               total = total + excluded.total,
+               ok = ok + excluded.ok,
+               fail = fail + excluded.fail,
+               value_sum = value_sum + excluded.value_sum,
+               value_count = value_count + excluded.value_count,
+               value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
+                 THEN excluded.value_last ELSE value_last END,
+               value_last_ts = MAX(COALESCE(value_last_ts, excluded.value_last_ts), COALESCE(excluded.value_last_ts, value_last_ts))`,
+            r.name,
+            r.slot,
+            r.total,
+            r.ok,
+            r.fail,
+            r.value_sum,
+            r.value_count,
+            r.last,
+            r.lastTs,
+          );
+        }
+        for (const r of t.reasonRows.values()) {
+          this.sql.exec(
+            `INSERT INTO ${t.reasons} (name, slot, reason, total) VALUES (?, ?, ?, ?)
+             ON CONFLICT (name, slot, reason) DO UPDATE SET total = total + excluded.total`,
+            r.name,
+            r.slot,
+            r.reason,
+            r.total,
+          );
+        }
       }
     });
   }
 
+  /** The start of the newest slot with an event, from the finest tier that has one. */
   lastSeen(): string | null {
-    const row = this.sql.exec<{ slot: number | null }>(`SELECT MAX(slot) AS slot FROM rollups`).toArray()[0];
-    return row && row.slot !== null ? iso(Number(row.slot)) : null;
+    for (const tier of ROLLUP_TIERS) {
+      const row = this.sql
+        .exec<{ slot: number | null }>(`SELECT MAX(slot) AS slot FROM ${TIER_TABLES[tier].rollups}`)
+        .toArray()[0];
+      if (row && row.slot !== null) return iso(Number(row.slot));
+    }
+    return null;
   }
 
   /** Event names seen in [from, to), most frequent first. */
   names(q: { from: number; to: number; limit: number }): NameSummary[] {
+    const t = TIER_TABLES[this.tierFor(q.from)];
     const rows = this.sql
       .exec<CountRow & { name: string; last_seen: number }>(
-        `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM rollups
+        `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${t.rollups}
          WHERE slot >= ? AND slot < ? GROUP BY name ORDER BY total DESC, name LIMIT ?`,
-        floorTo(q.from, SLOT),
+        floorTo(q.from, t.size),
         q.to,
         q.limit,
       )
@@ -453,11 +549,15 @@ export class Store {
 
   /**
    * Counts per interval over [from, to), with empty buckets filled in. Hours and days start at
-   * the boundary in the given UTC offset, a multiple of 5 minutes.
+   * the boundary in the given UTC offset, a multiple of 5 minutes. Read from the finest tier that
+   * still covers `from`; when that is coarser than `interval`, the interval grows to match.
    */
   series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }): SeriesResult {
+    const resolution = this.tierFor(q.from);
+    const t = TIER_TABLES[resolution];
+    const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
     const where = ["slot >= ?", "slot < ?"];
-    const bindings: unknown[] = [floorTo(q.from, SLOT), q.to];
+    const bindings: unknown[] = [floorTo(q.from, t.size), q.to];
     if (q.name) {
       where.push("name = ?");
       bindings.push(q.name);
@@ -466,18 +566,18 @@ export class Store {
     const rows = this.sql
       .exec<CountRow & { slot: number; value_last: number | null; value_last_ts: number | null }>(
         `SELECT slot, ${COUNT_COLUMNS}, ${gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts"}
-         FROM rollups WHERE ${where.join(" AND ")} GROUP BY slot ORDER BY slot`,
+         FROM ${t.rollups} WHERE ${where.join(" AND ")} GROUP BY slot ORDER BY slot`,
         ...bindings,
       )
       .toArray();
 
-    const size = INTERVALS[q.interval];
+    const size = INTERVALS[interval];
     const offset = q.offsetMinutes * 60_000;
-    const bucketOf = (t: number) => floorTo(t + offset, size) - offset;
+    const bucketOf = (at: number) => floorTo(at + offset, size) - offset;
 
     const raw = new Map<number, Record<keyof CountRow, number> & { last: number | null }>();
-    for (let t = bucketOf(q.from); t < q.to; t += size) {
-      raw.set(t, { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null });
+    for (let at = bucketOf(q.from); at < q.to; at += size) {
+      raw.set(at, { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null });
     }
     const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
     for (const row of rows) {
@@ -493,7 +593,7 @@ export class Store {
     }
 
     // A gauge keeps its reading until the next one, starting from the one before the range.
-    let carried = gauge ? this.latestBefore(q.name!, floorTo(q.from, SLOT)) : null;
+    let carried = gauge ? this.latestBefore(q.name!, floorTo(q.from, t.size)) : null;
     for (const point of raw.values()) {
       if (point.last !== null) carried = point.last;
       point.last = carried;
@@ -501,22 +601,24 @@ export class Store {
 
     return {
       type: gauge ? "gauge" : "counter",
-      interval: q.interval,
+      interval,
+      resolution,
       from: iso(q.from),
       to: iso(q.to),
-      points: [...raw.entries()].map(([t, c]) => ({ start: iso(t), ...counts(c, c.last) })),
+      points: [...raw.entries()].map(([at, c]) => ({ start: iso(at), ...counts(c, c.last) })),
       summary: counts(sum, carried),
     };
   }
 
-  /** Failure reasons (any event with a `reason`) for one event name, from the 5-minute counts. */
+  /** Failure reasons (any event with a `reason`) for one event name, from the stored counts. */
   reasons(q: { name: string; from: number; to: number; limit: number }): BreakdownRow[] {
+    const t = TIER_TABLES[this.tierFor(q.from)];
     return this.sql
       .exec<{ reason: string; total: number }>(
-        `SELECT reason, SUM(total) AS total FROM reason_rollups
+        `SELECT reason, SUM(total) AS total FROM ${t.reasons}
          WHERE name = ? AND slot >= ? AND slot < ? GROUP BY reason ORDER BY total DESC, reason LIMIT ?`,
         q.name,
-        floorTo(q.from, SLOT),
+        floorTo(q.from, t.size),
         q.to,
         q.limit,
       )
@@ -587,16 +689,57 @@ export class Store {
     }));
   }
 
-  /** Deletes up to `limit` raw events older than `cutoff`. Returns how many were deleted. */
-  purgeRaw(cutoff: number, limit: number): number {
-    const row = this.sql
-      .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT id FROM events WHERE ts < ? LIMIT ?)`, cutoff, limit)
-      .toArray()[0];
-    const n = Number(row?.n ?? 0);
-    if (n > 0) {
-      this.sql.exec(`DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ts < ? LIMIT ?)`, cutoff, limit);
-    }
-    return n;
+  /**
+   * Removes up to `limit` rows per table that are past their tier's retention. Returns whether a
+   * table had more to remove, and when the oldest row left in a tier with a limit runs out.
+   */
+  purge(retention: Retention, now: number, limit: number): { more: boolean; nextExpiry: number | null } {
+    let more = false;
+    let nextExpiry: number | null = null;
+    const soonest = (t: number) => {
+      nextExpiry = nextExpiry === null ? t : Math.min(nextExpiry, t);
+    };
+    const deleteSome = (table: string, key: string, column: string, cutoff: number) => {
+      const n = Number(
+        this.sql
+          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${table} WHERE ${column} < ? LIMIT ?)`, cutoff, limit)
+          .toArray()[0]?.n ?? 0,
+      );
+      if (n > 0) {
+        this.sql.exec(
+          `DELETE FROM ${table} WHERE (${key}) IN (SELECT ${key} FROM ${table} WHERE ${column} < ? LIMIT ?)`,
+          cutoff,
+          limit,
+        );
+      }
+      if (n === limit) more = true;
+    };
+    const oldest = (table: string, column: string): number | null => {
+      const row = this.sql.exec<{ t: number | null }>(`SELECT MIN(${column}) AS t FROM ${table}`).toArray()[0];
+      return row && row.t !== null ? Number(row.t) : null;
+    };
+
+    this.transaction(() => {
+      const raw = retention.raw;
+      if (raw !== null) {
+        deleteSome("events", "id", "ts", raw > 0 ? now - raw * DAY : Number.MAX_SAFE_INTEGER);
+        const first = raw > 0 ? oldest("events", "ts") : null;
+        if (first !== null) soonest(first + raw * DAY);
+      }
+      for (const tier of ROLLUP_TIERS) {
+        const days = retention[tier];
+        if (days === null) continue;
+        const t = TIER_TABLES[tier];
+        const cutoff = floorTo(now - days * DAY, t.size);
+        // Record the gap before opening it, so reads never trust a tier that lost rows.
+        if (cutoff > this.purgedBefore(tier)) this.setMeta(`purged_${tier}`, String(cutoff));
+        deleteSome(t.rollups, "name, slot", "slot", cutoff);
+        deleteSome(t.reasons, "name, slot, reason", "slot", cutoff);
+        const first = oldest(t.rollups, "slot");
+        if (first !== null) soonest(first + t.size + days * DAY);
+      }
+    });
+    return { more, nextExpiry };
   }
 
   hasRawEvents(): boolean {

@@ -18,6 +18,7 @@ import {
 import { mergeBreakdown, mergeNames, mergeSeries } from "./merge";
 import { signTicket, verifyTicket } from "./live";
 import { Registry } from "./registry";
+import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, type Interval, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
@@ -158,6 +159,17 @@ async function route(req: Request, env: Env): Promise<Response> {
 
   if (path === "/v1/projects" || path.startsWith("/v1/projects/")) return projects(req, env, url, path);
 
+  if (path === "/v1/settings/retention") {
+    const denied = await checkAdmin(bearer(req), env);
+    if (denied) return denied;
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    if (req.method === "GET") return json(200, await registry.getGlobalRetention());
+    if (req.method !== "PUT") return error(405, "method_not_allowed", "Use GET or PUT");
+    const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req));
+    await pushRetention(env, push);
+    return json(200, saved);
+  }
+
   if (path !== "/v1/buckets" && !path.startsWith("/v1/buckets/")) return error(404, "not_found", "No such route");
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: READ_CORS });
 
@@ -196,6 +208,18 @@ async function route(req: Request, env: Env): Promise<Response> {
   return bucketAction(req, stub, registry, bucket, action, url);
 }
 
+/** A retention settings body: tiers to set, `null` for forever; tiers left out inherit. */
+async function retentionBody(req: Request) {
+  const parsed = parseRetention(await readJson(req));
+  if (typeof parsed === "string") throw new HttpError(400, "invalid_retention", parsed);
+  return parsed;
+}
+
+/** Tells each bucket what it keeps now. */
+async function pushRetention(env: Env, push: Record<string, Retention>): Promise<void> {
+  await Promise.all(Object.entries(push).map(([b, r]) => env.BUCKET.get(env.BUCKET.idFromName(b)).setRetention(r)));
+}
+
 type BucketStub = DurableObjectStub<Bucket>;
 type RegistryStub = DurableObjectStub<Registry>;
 
@@ -222,7 +246,8 @@ async function bucketAction(
       if (!(await stub.create(await sha256Hex(key)))) {
         return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
       }
-      await registry.add(bucket);
+      const push = await registry.add(bucket);
+      if (push[bucket]) await stub.setRetention(push[bucket]);
       return json(201, { bucket, ingestKey: key });
     }
     case "GET /": {
@@ -233,6 +258,17 @@ async function bucketAction(
       if (!(await stub.destroy())) return missing();
       await registry.remove(bucket);
       return json(200, { deleted: bucket });
+    }
+    case "GET /retention": {
+      const r = await registry.getBucketRetention(bucket);
+      return r ? json(200, { bucket, ...r }) : missing();
+    }
+    case "PUT /retention": {
+      const result = await registry.setBucketRetention(bucket, await retentionBody(req));
+      if (!result) return missing();
+      const { push, ...saved } = result;
+      if (push[bucket]) await stub.setRetention(push[bucket]);
+      return json(200, { bucket, ...saved });
     }
     case "POST /rotate-key": {
       const key = generateIngestKey(bucket);
@@ -365,14 +401,30 @@ async function projectAction(
       if ("unknownBuckets" in result) {
         return error(400, "unknown_buckets", "Some buckets do not exist", { buckets: result.unknownBuckets });
       }
+      await pushRetention(env, result.push);
       return json(result.created ? 201 : 200, result.project);
     }
     case "GET /": {
       const p = await registry.getProject(project);
       return p ? json(200, p) : missing();
     }
-    case "DELETE /":
-      return (await registry.deleteProject(project)) ? json(200, { deleted: project }) : missing();
+    case "DELETE /": {
+      const result = await registry.deleteProject(project);
+      if (!result) return missing();
+      await pushRetention(env, result.push);
+      return json(200, { deleted: project });
+    }
+    case "GET /retention": {
+      const r = await registry.getProjectRetention(project);
+      return r ? json(200, { project, ...r }) : missing();
+    }
+    case "PUT /retention": {
+      const result = await registry.setProjectRetention(project, await retentionBody(req));
+      if (!result) return missing();
+      const { push, ...saved } = result;
+      await pushRetention(env, push);
+      return json(200, { project, ...saved });
+    }
     case "GET /keys": {
       const keys = await registry.listProjectKeys(project);
       return keys ? json(200, { keys }) : missing();
@@ -417,11 +469,7 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
       const by = q.get("by");
       if (by !== null && by !== "bucket") throw bad('by must be "bucket" or left out');
       const params = seriesParams(q, now, false);
-      const results = await Promise.all(stubs.map((s) => s.series(params)));
-      const series = mergeSeries(
-        results.filter((r): r is SeriesResult => r !== null),
-        { interval: params.interval, from: iso(params.from), to: iso(params.to) },
-      );
+      const { results, series } = await projectSeries(stubs, params);
       if (by !== "bucket") return json(200, { ...series, buckets });
       const perBucket = buckets.flatMap((bucket, i) => {
         const r = results[i];
@@ -446,6 +494,24 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
     default:
       return error(404, "not_found", "No such route");
   }
+}
+
+/**
+ * One series over several buckets. A bucket whose finer counts are gone answers at a coarser
+ * interval; then every bucket is asked again at that interval so the points line up.
+ */
+async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seriesParams>) {
+  let results = await Promise.all(stubs.map((s) => s.series(params)));
+  const coarsest = results.reduce<Interval>(
+    (acc, r) => (r && INTERVALS[r.interval] > INTERVALS[acc] ? r.interval : acc),
+    params.interval,
+  );
+  if (coarsest !== params.interval) results = await Promise.all(stubs.map((s) => s.series({ ...params, interval: coarsest })));
+  const series = mergeSeries(
+    results.filter((r): r is SeriesResult => r !== null),
+    { interval: coarsest, from: iso(params.from), to: iso(params.to) },
+  );
+  return { results, series };
 }
 
 /**
@@ -650,13 +716,8 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     const use = await registry.useProjectKey(target.project, await sha256Hex(key));
     if (!use) return fail(401, "This chart's project key was revoked or does not exist.");
     origins = use.key.origins;
-    load = async (params) => {
-      const results = await Promise.all(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)).series(params)));
-      return mergeSeries(
-        results.filter((r): r is SeriesResult => r !== null),
-        { interval: params.interval, from: iso(params.from), to: iso(params.to) },
-      );
-    };
+    load = async (params) =>
+      (await projectSeries(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;
   }
 
   let opts: Omit<EmbedOptions, "series">;
