@@ -1,0 +1,176 @@
+/**
+ * OpenCounter client. No dependencies; runs in Node, Workers, Deno, Bun and browsers.
+ *
+ *   const counter = createClient({ endpoint: "https://counter.example.com", key: "oc_myapp_..." });
+ *   counter.track("user_signed_up", { props: { plan: "free" } });
+ *   counter.failure("export_run", "timeout");
+ *   await counter.flush();
+ *
+ * In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` per request.
+ */
+
+export type PropValue = string | number | boolean | null;
+
+export interface TrackOptions {
+  /** true for success, false for failure; leave out for plain counts. */
+  ok?: boolean;
+  /** Why it failed. Keep the set small ("timeout", "invalid_url"), it is counted per value. */
+  reason?: string;
+  /** A number to sum and average: a duration, an amount. */
+  value?: number;
+  /** A user or tenant id. */
+  distinctId?: string;
+  props?: Record<string, PropValue>;
+  /** When it happened. Defaults to now. */
+  ts?: number | string | Date;
+}
+
+export interface ClientOptions {
+  /** Base URL of the OpenCounter worker. */
+  endpoint: string;
+  /** Ingest key of the bucket: `oc_<bucket>_<secret>`. */
+  key: string;
+  /** Send once this many events are queued. Default 50. */
+  flushAt?: number;
+  /** Send queued events after this long. Default 5000; 0 turns the timer off. */
+  flushIntervalMs?: number;
+  /** Events beyond this many are dropped while the server is unreachable. Default 10000. */
+  maxQueueSize?: number;
+  /** Tries per event before it is dropped. Default 3. */
+  maxAttempts?: number;
+  /** Turns the client into a no-op, for tests and local development. */
+  disabled?: boolean;
+  /** Called when events are dropped. Default: console.warn. */
+  onError?: (error: Error, dropped: number) => void;
+  fetch?: typeof fetch;
+}
+
+interface WireEvent {
+  name: string;
+  ts: number;
+  ok?: boolean;
+  reason?: string;
+  value?: number;
+  distinctId?: string;
+  props?: Record<string, PropValue>;
+}
+
+interface Queued {
+  event: WireEvent;
+  attempts: number;
+}
+
+/** Matches the server's per-request limit. */
+const MAX_BATCH = 500;
+
+export function createClient(options: ClientOptions): OpenCounter {
+  return new OpenCounter(options);
+}
+
+export class OpenCounter {
+  private queue: Queued[] = [];
+  private chain: Promise<void> = Promise.resolve();
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly url: string;
+  private readonly flushAt: number;
+  private readonly flushIntervalMs: number;
+  private readonly maxQueueSize: number;
+  private readonly maxAttempts: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly onError: (error: Error, dropped: number) => void;
+
+  constructor(private readonly options: ClientOptions) {
+    this.url = `${options.endpoint.replace(/\/+$/, "")}/v1/events`;
+    this.flushAt = Math.min(Math.max(options.flushAt ?? 50, 1), MAX_BATCH);
+    this.flushIntervalMs = options.flushIntervalMs ?? 5000;
+    this.maxQueueSize = options.maxQueueSize ?? 10_000;
+    this.maxAttempts = options.maxAttempts ?? 3;
+    this.fetchImpl = options.fetch ?? ((...args) => fetch(...args));
+    this.onError = options.onError ?? ((err, n) => console.warn(`[opencounter] dropped ${n} event(s): ${err.message}`));
+  }
+
+  track(name: string, options: TrackOptions = {}): void {
+    if (this.options.disabled) return;
+    if (this.queue.length >= this.maxQueueSize) {
+      this.onError(new Error("queue is full"), 1);
+      return;
+    }
+    const { ts, ...rest } = options;
+    const time = ts === undefined ? Date.now() : ts instanceof Date ? ts.getTime() : typeof ts === "string" ? Date.parse(ts) : ts;
+    this.queue.push({ event: { name, ts: time, ...rest }, attempts: 0 });
+
+    if (this.queue.length >= this.flushAt) void this.flush();
+    else this.schedule();
+  }
+
+  success(name: string, options: Omit<TrackOptions, "ok"> = {}): void {
+    this.track(name, { ...options, ok: true });
+  }
+
+  failure(name: string, reason?: string, options: Omit<TrackOptions, "ok" | "reason"> = {}): void {
+    this.track(name, { ...options, ok: false, ...(reason ? { reason } : {}) });
+  }
+
+  result(name: string, ok: boolean, options: Omit<TrackOptions, "ok"> = {}): void {
+    this.track(name, { ...options, ok });
+  }
+
+  /** Sends everything queued. Never rejects; failures go to `onError`. */
+  flush(): Promise<void> {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.chain = this.chain.then(() => this.drain());
+    return this.chain;
+  }
+
+  /** Flushes and stops the timer. Call before the process exits. */
+  async shutdown(): Promise<void> {
+    await this.flush();
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private schedule(): void {
+    if (this.timer || this.flushIntervalMs <= 0) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.flush();
+    }, this.flushIntervalMs);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  private async drain(): Promise<void> {
+    while (this.queue.length > 0) {
+      const batch = this.queue.splice(0, MAX_BATCH);
+      const outcome = await this.send(batch);
+      if (outcome === "retry") {
+        const keep = batch.filter((q) => ++q.attempts < this.maxAttempts);
+        if (keep.length < batch.length) this.onError(new Error("server unreachable"), batch.length - keep.length);
+        this.queue.unshift(...keep);
+        if (keep.length) this.schedule();
+        return;
+      }
+    }
+  }
+
+  private async send(batch: Queued[]): Promise<"done" | "retry"> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.options.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ events: batch.map((q) => q.event) }),
+      });
+    } catch {
+      return "retry";
+    }
+    if (res.ok) return "done";
+    if (res.status === 429 || res.status >= 500) return "retry";
+    // A 4xx will not succeed on retry: wrong key or invalid events.
+    const detail = await res.text().catch(() => "");
+    this.onError(new Error(`HTTP ${res.status} ${detail}`.trim()), batch.length);
+    return "done";
+  }
+}

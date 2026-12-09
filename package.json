@@ -1,0 +1,23 @@
+{
+  "name": "opencounter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Count events and success rates on Cloudflare Workers, one Durable Object per bucket.",
+  "type": "module",
+  "exports": {
+    "./sdk": "./sdk/index.ts"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261006.1",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^5.0.3",
+    "wrangler": "^4.149.0"
+  }
+}

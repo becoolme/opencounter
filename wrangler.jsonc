@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "opencounter",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [
+      // One instance per bucket, addressed by the bucket name.
+      { "name": "BUCKET", "class_name": "Bucket" },
+      // A single instance that lists the buckets.
+      { "name": "REGISTRY", "class_name": "Registry" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Bucket", "Registry"] }],
+  "vars": {
+    // Days to keep raw events. Hourly counts are kept forever. 0 stores no raw events.
+    "RAW_RETENTION_DAYS": "30"
+  }
+  // Secret: ADMIN_TOKEN (wrangler secret put ADMIN_TOKEN; .dev.vars for local dev)
+}

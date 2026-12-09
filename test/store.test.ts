@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import { DAY, HOUR } from "../src/store";
+import type { NormalizedEvent } from "../src/validate";
+import { memoryStore } from "./memory-store";
+
+const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
+
+function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
+  return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
+}
+
+function readyStore() {
+  const store = memoryStore();
+  expect(store.isReady()).toBe(false);
+  expect(store.initialize("hash", T0)).toBe(true);
+  expect(store.initialize("other", T0)).toBe(false);
+  expect(store.getMeta("key_hash")).toBe("hash");
+  return store;
+}
+
+describe("Store", () => {
+  it("counts per hour with success rate and value average", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("export", T0 + 5 * 60_000, { ok: true, value: 100 }),
+        ev("export", T0 + 50 * 60_000, { ok: false, reason: "timeout", value: 300 }),
+        ev("export", T0 + HOUR + 1, { ok: true }),
+        ev("signup", T0 + 1),
+      ],
+      T0,
+      true,
+    );
+    // A second batch adds to the same hour.
+    store.insert([ev("export", T0 + 10 * 60_000, { ok: false, reason: "timeout" })], T0, true);
+
+    const s = store.series({ name: "export", from: T0, to: T0 + 3 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(s.points.map((p) => [p.start, p.total, p.ok, p.fail])).toEqual([
+      ["2026-12-09T00:00:00.000Z", 3, 1, 2],
+      ["2026-12-09T01:00:00.000Z", 1, 1, 0],
+      ["2026-12-09T02:00:00.000Z", 0, 0, 0],
+    ]);
+    expect(s.points[0]!.valueAvg).toBe(200);
+    expect(s.points[2]!.successRate).toBeNull();
+    expect(s.summary).toMatchObject({ total: 4, ok: 2, fail: 2, successRate: 0.5, valueSum: 400 });
+
+    const all = store.series({ name: null, from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(all.summary.total).toBe(4);
+  });
+
+  it("answers 5, 15 and 30 minute intervals from the same counts", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    store.insert([1, 4, 6, 14, 16, 29, 31].map((m) => ev("a", T0 + m * MIN, { ok: m % 2 === 0 })), T0, false);
+
+    const at = (interval: "5m" | "15m" | "30m" | "1h") =>
+      store.series({ name: "a", from: T0, to: T0 + HOUR, interval, offsetMinutes: 0 }).points.map((p) => p.total);
+    expect(at("5m")).toEqual([2, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0]);
+    expect(at("15m")).toEqual([4, 2, 1, 0]);
+    expect(at("30m")).toEqual([6, 1]);
+    expect(at("1h")).toEqual([7]);
+
+    const fifteen = store.series({ name: "a", from: T0, to: T0 + 15 * MIN, interval: "15m", offsetMinutes: 0 });
+    expect(fifteen.points[0]).toMatchObject({ start: "2026-12-09T00:00:00.000Z", total: 4, ok: 3, fail: 1 });
+  });
+
+  it("groups days by the requested UTC offset", () => {
+    const store = readyStore();
+    // 17:00 UTC on Dec 9 is already Dec 10 in UTC+8.
+    store.insert([ev("a", T0 + 10 * HOUR), ev("a", T0 + 17 * HOUR), ev("a", T0 + DAY + 2 * HOUR)], T0, false);
+
+    const utc = store.series({ name: "a", from: T0, to: T0 + 2 * DAY, interval: "1d", offsetMinutes: 0 });
+    expect(utc.points.map((p) => p.total)).toEqual([2, 1]);
+
+    const shanghai = store.series({ name: "a", from: T0 - 8 * HOUR, to: T0 + 2 * DAY - 8 * HOUR, interval: "1d", offsetMinutes: 480 });
+    expect(shanghai.points.map((p) => [p.start, p.total])).toEqual([
+      ["2026-12-08T16:00:00.000Z", 1],
+      ["2026-12-09T16:00:00.000Z", 2],
+    ]);
+  });
+
+  it("lists names, reasons and property breakdowns", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("export", T0 + 1, { ok: false, reason: "timeout", props: { format: "pdf" } }),
+        ev("export", T0 + 2, { ok: false, reason: "timeout", props: { format: "png" } }),
+        ev("export", T0 + 3, { ok: false, reason: "quota", props: { format: "pdf" } }),
+        ev("export", T0 + 4, { ok: true, props: { format: "pdf" } }),
+        ev("signup", T0 + 5),
+      ],
+      T0,
+      true,
+    );
+
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 }).map((n) => [n.name, n.total])).toEqual([
+      ["export", 4],
+      ["signup", 1],
+    ]);
+    expect(store.reasons({ name: "export", from: T0, to: T0 + DAY, limit: 10 }).map((r) => [r.key, r.total])).toEqual([
+      ["timeout", 2],
+      ["quota", 1],
+    ]);
+    expect(store.byProp({ name: "export", key: "format", from: T0, to: T0 + DAY, limit: 10 })).toEqual([
+      { key: "pdf", total: 3, ok: 1, fail: 2, successRate: 1 / 3 },
+      { key: "png", total: 1, ok: 0, fail: 1, successRate: 0 },
+    ]);
+  });
+
+  it("pages raw events and purges old ones", () => {
+    const store = readyStore();
+    store.insert([1, 2, 3, 4, 5].map((i) => ev("a", T0 + i, { props: { i } })), T0, true);
+
+    const first = store.recent({ name: "a", before: null, limit: 2 });
+    expect(first.map((e) => e.props?.i)).toEqual([5, 4]);
+    const next = store.recent({ name: "a", before: T0 + 4, limit: 2 });
+    expect(next.map((e) => e.props?.i)).toEqual([3, 2]);
+
+    expect(store.purgeRaw(T0 + 3, 1)).toBe(1);
+    expect(store.purgeRaw(T0 + 3, 100)).toBe(1);
+    expect(store.purgeRaw(T0 + 3, 100)).toBe(0);
+    expect(store.recent({ name: null, before: null, limit: 10 })).toHaveLength(3);
+    // Hourly counts are unaffected by purging.
+    expect(store.names({ from: T0, to: T0 + HOUR, limit: 10 })[0]!.total).toBe(5);
+  });
+
+  it("stores no raw events when keepRaw is off", () => {
+    const store = readyStore();
+    store.insert([ev("a", T0)], T0, false);
+    expect(store.hasRawEvents()).toBe(false);
+    expect(store.lastSeen()).toBe("2026-12-09T00:00:00.000Z");
+  });
+});

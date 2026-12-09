@@ -1,0 +1,140 @@
+export const LIMITS = {
+  maxBatch: 500,
+  maxBodyBytes: 256 * 1024,
+  maxReasonLength: 200,
+  maxDistinctIdLength: 200,
+  maxProps: 25,
+  maxPropStringLength: 500,
+  /** Events may arrive up to this late (queued SDKs, offline clients). */
+  maxPastMs: 7 * 86_400_000,
+  /** Small allowance for client clock skew. */
+  maxFutureMs: 5 * 60_000,
+} as const;
+
+/** Event names: `user_signed_up`, `export.run`, `billing:charge`. */
+export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}$/;
+/** Property keys stay simple so they can be used in a JSON path safely. */
+export const PROP_KEY_RE = /^[A-Za-z0-9_-]{1,50}$/;
+/** Bucket names: lowercase, digits and dashes. No underscores, which separate the parts of a key. */
+export const BUCKET_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+export type PropValue = string | number | boolean | null;
+
+export interface NormalizedEvent {
+  name: string;
+  ts: number;
+  ok: boolean | null;
+  reason: string | null;
+  value: number | null;
+  distinctId: string | null;
+  props: Record<string, PropValue> | null;
+}
+
+export interface ValidationError {
+  /** Position in the batch, or -1 for an error about the batch itself. */
+  index: number;
+  message: string;
+}
+
+export type BatchResult = { ok: true; events: NormalizedEvent[] } | { ok: false; errors: ValidationError[] };
+
+const FIELDS = new Set(["name", "ts", "ok", "reason", "value", "distinctId", "props"]);
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Accepts one event, an array of events, or `{ "events": [...] }`. */
+export function parseBatch(body: unknown, now: number): BatchResult {
+  let list: unknown[];
+  if (Array.isArray(body)) list = body;
+  else if (isObject(body) && Array.isArray(body.events)) list = body.events;
+  else if (isObject(body) && "name" in body) list = [body];
+  else return fail('Send an event, an array of events, or {"events": [...]}');
+
+  if (list.length === 0) return fail("The batch is empty");
+  if (list.length > LIMITS.maxBatch) return fail(`At most ${LIMITS.maxBatch} events per request`);
+
+  const events: NormalizedEvent[] = [];
+  const errors: ValidationError[] = [];
+  list.forEach((raw, index) => {
+    const result = normalizeEvent(raw, now);
+    if (typeof result === "string") errors.push({ index, message: result });
+    else events.push(result);
+  });
+  return errors.length ? { ok: false, errors: errors.slice(0, 20) } : { ok: true, events };
+}
+
+function fail(message: string): BatchResult {
+  return { ok: false, errors: [{ index: -1, message }] };
+}
+
+/** Returns the event, or a message saying what is wrong with it. */
+export function normalizeEvent(raw: unknown, now: number): NormalizedEvent | string {
+  if (!isObject(raw)) return "An event must be an object";
+  for (const key of Object.keys(raw)) {
+    if (!FIELDS.has(key)) return `Unknown field "${key}"`;
+  }
+
+  const { name, ts, ok, reason, value, distinctId, props } = raw;
+  if (typeof name !== "string" || !NAME_RE.test(name)) {
+    return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit";
+  }
+
+  let time = now;
+  if (ts !== undefined && ts !== null) {
+    if (typeof ts === "number") time = ts;
+    else if (typeof ts === "string") time = Date.parse(ts);
+    else return "ts must be milliseconds since the epoch or an ISO 8601 string";
+    if (!Number.isFinite(time)) return "ts is not a valid time";
+    if (time < now - LIMITS.maxPastMs) return "ts is more than 7 days in the past";
+    if (time > now + LIMITS.maxFutureMs) return "ts is in the future";
+    time = Math.floor(time);
+  }
+
+  if (ok !== undefined && ok !== null && typeof ok !== "boolean") return "ok must be true or false";
+  if (reason !== undefined && reason !== null) {
+    if (typeof reason !== "string" || reason.length === 0 || reason.length > LIMITS.maxReasonLength) {
+      return `reason must be a string of 1-${LIMITS.maxReasonLength} characters`;
+    }
+  }
+  if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+    return "value must be a finite number";
+  }
+  if (distinctId !== undefined && distinctId !== null) {
+    if (typeof distinctId !== "string" || distinctId.length === 0 || distinctId.length > LIMITS.maxDistinctIdLength) {
+      return `distinctId must be a string of 1-${LIMITS.maxDistinctIdLength} characters`;
+    }
+  }
+
+  let cleanProps: Record<string, PropValue> | null = null;
+  if (props !== undefined && props !== null) {
+    if (!isObject(props)) return "props must be an object";
+    const entries = Object.entries(props);
+    if (entries.length > LIMITS.maxProps) return `props may have at most ${LIMITS.maxProps} keys`;
+    if (entries.length > 0) {
+      cleanProps = {};
+      for (const [key, v] of entries) {
+        if (!PROP_KEY_RE.test(key)) return `props key "${key}" must be 1-50 letters, digits, _ or -`;
+        if (typeof v === "string") {
+          if (v.length > LIMITS.maxPropStringLength) return `props.${key} is longer than ${LIMITS.maxPropStringLength} characters`;
+        } else if (typeof v === "number") {
+          if (!Number.isFinite(v)) return `props.${key} must be a finite number`;
+        } else if (typeof v !== "boolean" && v !== null) {
+          return `props.${key} must be a string, number, boolean or null`;
+        }
+        cleanProps[key] = v as PropValue;
+      }
+    }
+  }
+
+  return {
+    name,
+    ts: time,
+    ok: typeof ok === "boolean" ? ok : null,
+    reason: typeof reason === "string" ? reason : null,
+    value: typeof value === "number" ? value : null,
+    distinctId: typeof distinctId === "string" ? distinctId : null,
+    props: cleanProps,
+  };
+}
