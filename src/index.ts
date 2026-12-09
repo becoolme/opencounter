@@ -2,6 +2,7 @@ import { Bucket } from "./bucket";
 import type { Env } from "./env";
 import { renderDashboard } from "./dashboard";
 import { renderDocs } from "./docs";
+import { NUMBER_FLOW_JS } from "./vendor/number-flow";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
   generateApiKey,
@@ -95,6 +96,17 @@ async function route(req: Request, env: Env): Promise<Response> {
         "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  // The animated-number component the dashboard loads. The URL carries the version, so it caches for good.
+  if (path === "/dashboard/number-flow.js" && (req.method === "GET" || req.method === "HEAD")) {
+    return new Response(NUMBER_FLOW_JS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "x-content-type-options": "nosniff",
+        "cache-control": "public, max-age=31536000, immutable",
       },
     });
   }

@@ -46,6 +46,15 @@ describe("worker", () => {
     expect(html).not.toContain(ADMIN);
     const again = await fetch(`${base}/dashboard`);
     expect(again.headers.get("content-security-policy")).not.toBe(csp);
+
+    // The animated-number component comes from this worker, under the same nonce.
+    const src = new RegExp(`<script nonce="${nonce}" src="(/dashboard/number-flow\\.js\\?v=[^"]+)">`).exec(html)?.[1];
+    expect(src).toBeDefined();
+    const js = await fetch(`${base}${src}`);
+    expect(js.status).toBe(200);
+    expect(js.headers.get("content-type")).toContain("text/javascript");
+    expect(js.headers.get("cache-control")).toContain("immutable");
+    expect(await js.text()).toContain("number-flow");
   });
 
   it("serves the API docs at the root and health as JSON", async () => {

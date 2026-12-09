@@ -3,6 +3,8 @@
  * localStorage, and draws charts from the same JSON API that scripts use. Nothing on the
  * server knows about the page: every request it makes carries the token like any other client.
  */
+import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
+
 export function renderDashboard(nonce: string): string {
   return `<!doctype html>
 <html lang="en">
@@ -82,6 +84,7 @@ tbody tr.on{background:var(--soft);font-weight:600}
 <body>
 <header><span class="brand">opencounter</span><span class="sp"></span><a href="/">API docs</a><button class="btn" id="signout" hidden>Sign out</button></header>
 <div id="app"></div>
+<script nonce="${nonce}" src="/dashboard/number-flow.js?v=${NUMBER_FLOW_VERSION}"></script>
 <script nonce="${nonce}">
 "use strict";
 const STORE = "opencounter.adminToken";
@@ -137,12 +140,44 @@ function tz() {
   return (m < 0 ? "-" : "+") + String(Math.floor(a / 60)).padStart(2, "0") + ":" + String(a % 60).padStart(2, "0");
 }
 
+/** How one metric is written; shared by plain text and the animated numbers. */
+function numOpts(v, metric) {
+  if (metric === "successRate") return { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 };
+  return Math.abs(v) >= 1e4 ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: 1 };
+}
 function fmt(v, metric) {
   if (v === null || v === undefined) return "—";
-  if (metric === "successRate") return (v * 100).toFixed(1) + "%";
-  if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(1).replace(/\\.0$/, "") + "M";
-  if (Math.abs(v) >= 1e4) return (v / 1e3).toFixed(1).replace(/\\.0$/, "") + "k";
-  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+  return new Intl.NumberFormat("en", numOpts(v, metric)).format(v);
+}
+
+/**
+ * Numbers that roll to their new value when live counts arrive. Redraws rebuild the cards and the
+ * table, so each number keeps one element per key and is moved into the new markup, then updated.
+ */
+let nums = new Map();
+let numQueue = [];
+function num(key, v, metric) {
+  let n = nums.get(key);
+  if (!n) {
+    n = { wrap: el("span", { class: "num" }), flow: document.createElement("number-flow") };
+    n.flow.locales = "en";
+    nums.set(key, n);
+  }
+  if (v === null || v === undefined) n.wrap.replaceChildren("—");
+  else {
+    if (n.flow.parentNode !== n.wrap) n.wrap.replaceChildren(n.flow);
+    numQueue.push([n.flow, v, metric]);
+  }
+  return n.wrap;
+}
+/** Sets the queued values once the elements are in the page, so the change can animate. */
+function flushNums() {
+  for (const [f, v, metric] of numQueue) {
+    if (typeof f.update !== "function") { f.textContent = fmt(v, metric); continue; }
+    f.format = numOpts(v, metric);
+    f.update(v);
+  }
+  numQueue = [];
 }
 
 function niceMax(v, metric) {
@@ -222,14 +257,14 @@ function plot(points, metric, daily, W, H) {
   return s;
 }
 
-function card(title, series, metric, daily, height) {
+function card(key, title, series, metric, daily, height) {
   const sum = series.summary;
   const parts = [sum.total + " events"];
   if (sum.ok + sum.fail) parts.push(fmt(sum.successRate, "successRate") + " ok");
   if (sum.valueCount) parts.push("avg value " + fmt(sum.valueAvg, "valueAvg"));
   return el("div", { class: "card" },
     el("h3", { text: title }),
-    el("div", { class: "big", text: fmt(sum[metric], metric) }),
+    el("div", { class: "big" }, num(key, sum[metric], metric)),
     el("div", { class: "sub", text: parts.join(" · ") }),
     chart(series.points, metric, daily, height || 140));
 }
@@ -394,7 +429,7 @@ async function load(main, quiet) {
   const base = v.kind === "project" ? "/v1/projects/" : "/v1/buckets/";
   const root = base + encodeURIComponent(v.name);
   const meta = v.kind === "project" ? side.projects.find((p) => p.name === v.name) : null;
-  if (!quiet) { stopLive(); main.replaceChildren(el("p", { class: "empty", text: "Loading…" })); }
+  if (!quiet) { stopLive(); nums = new Map(); main.replaceChildren(el("p", { class: "empty", text: "Loading…" })); }
   const q = new URLSearchParams({ range: prefs.range, interval: RANGES[prefs.range], tz: tz() });
   if (v.event) q.set("name", v.event);
   if (v.kind === "project") q.set("by", "bucket");
@@ -444,12 +479,12 @@ async function load(main, quiet) {
 
   const render = () => {
     const what = v.event || "All events";
-    const body = [card(v.kind === "project" ? what + " · all buckets" : what, d.series, prefs.metric, daily, 220)];
+    const body = [card("main", v.kind === "project" ? what + " · all buckets" : what, d.series, prefs.metric, daily, 220)];
     if (d.perEvent.length) {
       const more = d.names.length - d.perEvent.length;
       body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + d.perEvent.length + " of " + d.names.length : "") }));
       body.push(el("div", { class: "grid" }, d.perEvent.map((e) => {
-        const c = card(e.name, e.series, prefs.metric, daily);
+        const c = card("ev:" + e.name, e.name, e.series, prefs.metric, daily);
         c.classList.add("pick");
         c.title = "Show only " + e.name;
         c.addEventListener("click", () => { v.event = e.name; load(main); });
@@ -458,15 +493,15 @@ async function load(main, quiet) {
     }
     if (d.series.byBucket && d.series.byBucket.length > 1) {
       body.push(el("h2", { class: "section", text: "By bucket" + (v.event ? " · " + v.event : "") }));
-      body.push(el("div", { class: "grid" }, d.series.byBucket.map((b) => card(b.bucket, b, prefs.metric, daily))));
+      body.push(el("div", { class: "grid" }, d.series.byBucket.map((b) => card("bk:" + b.bucket, b.bucket, b, prefs.metric, daily))));
     }
     const rows = d.names.map((n) => el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
       el("td", { text: n.name }),
-      el("td", { class: "n", text: String(n.total) }),
-      el("td", { class: "n", text: String(n.ok) }),
-      el("td", { class: "n", text: String(n.fail) }),
-      el("td", { class: "n", text: fmt(n.successRate, "successRate") }),
-      el("td", { class: "n", text: n.valueCount ? fmt(n.valueAvg, "valueAvg") : "—" }),
+      el("td", { class: "n" }, num("r:" + n.name + ":total", n.total, "total")),
+      el("td", { class: "n" }, num("r:" + n.name + ":ok", n.ok, "ok")),
+      el("td", { class: "n" }, num("r:" + n.name + ":fail", n.fail, "fail")),
+      el("td", { class: "n" }, num("r:" + n.name + ":rate", n.successRate, "successRate")),
+      el("td", { class: "n" }, num("r:" + n.name + ":avg", n.valueCount ? n.valueAvg : null, "valueAvg")),
       el("td", { text: new Date(n.lastSeen).toLocaleString() })));
     body.push(rows.length
       ? el("div", { class: "tablewrap" }, el("table", {},
@@ -474,9 +509,11 @@ async function load(main, quiet) {
           el("tbody", {}, rows)))
       : el("p", { class: "empty", text: "No events in this range." }));
     box.replaceChildren(...body);
+    if (box.isConnected) flushNums();
   };
   render();
   main.replaceChildren(...header, box);
+  flushNums();
 
   // Live: counts pushed by each bucket go into the data above and the charts redraw.
   let frame = 0;
