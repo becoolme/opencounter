@@ -19,6 +19,8 @@ pnpm deploy
 
 Locally: copy `.dev.vars.example` to `.dev.vars`, then `pnpm dev`.
 
+The Worker serves this API reference at `/`, with examples that use its own URL. `GET /health` returns JSON.
+
 ## Create a bucket
 
 ```bash

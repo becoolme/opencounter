@@ -1,0 +1,225 @@
+import { METRICS, escapeHtml } from "./embed";
+import { INTERVALS } from "./store";
+import { LIMITS } from "./validate";
+
+/** The API reference served at `/`. Examples use the origin the page was requested from. */
+export function renderDocs(origin: string): string {
+  const o = escapeHtml(origin);
+  const intervals = Object.keys(INTERVALS).map((i) => `<code>${i}</code>`).join(", ");
+  const metrics = METRICS.map((m) => `<code>${m}</code>`).join(", ");
+  const kb = LIMITS.maxBodyBytes / 1024;
+
+  const sections: [id: string, title: string][] = [
+    ["overview", "Overview"],
+    ["auth", "Authentication"],
+    ["buckets", "Buckets"],
+    ["ingest", "Send events"],
+    ["query", "Query"],
+    ["series", "Series"],
+    ["keys", "API keys"],
+    ["embed", "Embedded charts"],
+    ["errors", "Errors"],
+  ];
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opencounter API</title>
+<style>
+:root{--bg:#fff;--fg:#1a1d21;--muted:#5f6670;--line:#e4e7eb;--code:#f4f5f7;--accent:#2563eb;--get:#15803d;--post:#b45309;--del:#b91c1c;--put:#7c3aed}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e6e8eb;--muted:#9aa1ab;--line:#262a31;--code:#181b21;--accent:#60a5fa;--get:#4ade80;--post:#fbbf24;--del:#f87171;--put:#c4b5fd}}
+*{box-sizing:border-box}
+html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{display:grid;grid-template-columns:200px minmax(0,1fr);gap:48px;max-width:1060px;margin:0 auto;padding:40px 24px 80px}
+nav{position:sticky;top:40px;align-self:start;font-size:14px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 0}
+nav a:hover{color:var(--fg)}
+nav .brand{color:var(--fg);font-weight:600;font-size:16px;margin-bottom:12px}
+main{min-width:0}
+h1{font-size:28px;margin:0 0 8px}
+h2{font-size:20px;margin:48px 0 12px;padding-top:16px;border-top:1px solid var(--line)}
+h3{font-size:15px;margin:24px 0 8px}
+p,ul{margin:0 0 12px}
+ul{padding-left:20px}
+a{color:var(--accent)}
+.lead{color:var(--muted);font-size:16px;margin-bottom:24px}
+code{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:1px 5px;border-radius:4px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;margin:0 0 16px}
+pre code{background:none;padding:0}
+table{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:14px;display:block;overflow-x:auto}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;white-space:nowrap}
+td:first-child{white-space:nowrap}
+.ep{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;margin:20px 0 8px;font:14px ui-monospace,SFMono-Regular,Menlo,monospace}
+.m{font-weight:700;font-size:12px;letter-spacing:.03em}
+.GET{color:var(--get)}.POST{color:var(--post)}.DELETE{color:var(--del)}.PUT{color:var(--put)}
+.who{font:12px ui-sans-serif,system-ui,sans-serif;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
+@media (max-width:760px){.wrap{grid-template-columns:1fr;gap:0;padding:24px 16px 64px}nav{position:static;display:flex;flex-wrap:wrap;gap:4px 14px;margin-bottom:24px}nav .brand{width:100%;margin:0}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+<div class="brand">opencounter</div>
+${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
+</nav>
+<main>
+
+<h1 id="overview">opencounter API</h1>
+<p class="lead">Count product events — sign-ups, operations that succeed or fail, how long they take — and read them back as series, breakdowns and embeddable charts.</p>
+<ul>
+<li><strong>Buckets</strong> keep data apart: one per app or environment, each with its own keys and storage.</li>
+<li><strong>Counts per 5 minutes</strong> (total, ok, fail, value sum, failure reasons) are kept forever, so series work over any range.</li>
+<li><strong>Raw events</strong> are kept for the retention period (<code>RAW_RETENTION_DAYS</code>, default 30) for listing and property breakdowns.</li>
+</ul>
+<p>Base URL: <code>${o}</code>. Bodies and responses are JSON. Times are ISO 8601 strings or milliseconds since the epoch.</p>
+
+<h2 id="auth">Authentication</h2>
+<p>Send a key as <code>Authorization: Bearer &lt;key&gt;</code>. There are three kinds:</p>
+<table>
+<tr><th>Key</th><th>Format</th><th>Can</th></tr>
+<tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
+<tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket. One per bucket; rotating replaces it</td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code> of its bucket, and render embedded charts</td></tr>
+</table>
+<p>Keys are shown once when created and stored only as a hash.</p>
+
+<h2 id="buckets">Buckets</h2>
+<p>Bucket names are 1–63 lowercase letters, digits or <code>-</code>. All bucket endpoints need the admin token.</p>
+
+<div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket<span class="who">admin</span></div>
+<p>Creates a bucket. Returns <code>201</code> with the ingest key, or <code>409</code> if it exists.</p>
+<pre><code>curl -X PUT ${o}/v1/buckets/myapp -H "authorization: Bearer $ADMIN_TOKEN"
+{"bucket":"myapp","ingestKey":"oc_myapp_…"}</code></pre>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets<span class="who">admin</span></div>
+<p>Lists buckets.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket<span class="who">admin</span></div>
+<p>Bucket info: creation time, last event, retention.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/rotate-key<span class="who">admin</span></div>
+<p>Issues a new ingest key. The old one stops working immediately.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket<span class="who">admin</span></div>
+<p>Deletes the bucket with all its events, counts and keys. Cannot be undone.</p>
+
+<h2 id="ingest">Send events</h2>
+<div class="ep"><span class="m POST">POST</span>/v1/events<span class="who">ingest key</span></div>
+<p>The key can also go in <code>?key=</code> for <code>navigator.sendBeacon</code>, which cannot set headers. CORS is open, so browsers can send directly.</p>
+<p>The body is one event, an array of events, or <code>{"events": [...]}</code>:</p>
+<pre><code>curl -X POST ${o}/v1/events -H "authorization: Bearer $INGEST_KEY" -d '[
+  {"name": "user_signed_up", "distinctId": "u_123", "props": {"plan": "free"}},
+  {"name": "export_run", "ok": false, "reason": "timeout", "value": 1240}
+]'
+{"accepted":2}</code></pre>
+<table>
+<tr><th>Field</th><th>Type</th><th></th></tr>
+<tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit</td></tr>
+<tr><td><code>ok</code></td><td>boolean</td><td>Outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code></td></tr>
+<tr><td><code>reason</code></td><td>string</td><td>Why it failed, up to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
+<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
+<tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events</td></tr>
+<tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
+<tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time</td></tr>
+</table>
+<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code>. Returns <code>202 {"accepted": n}</code>.</p>
+<p>The JavaScript SDK batches, retries on network errors, 429 and 5xx, and flushes on shutdown:</p>
+<pre><code>import { createClient } from "opencounter/sdk";
+const counter = createClient({ endpoint: "${o}", key: INGEST_KEY });
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
+counter.success("export_run", { value: 1240 });
+counter.failure("export_run", "timeout");
+await counter.shutdown();</code></pre>
+
+<h2 id="query">Query</h2>
+<p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/names<span class="who">admin or API key</span></div>
+<p>Event names with total, ok, fail and last seen time, most frequent first. Default range: last 7 days. <code>limit</code> up to 1000.</p>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/series<span class="who">admin or API key</span></div>
+<p>Counts per interval. See <a href="#series">Series</a>.</p>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/breakdown<span class="who">admin or API key</span></div>
+<p><code>name</code> plus <code>by</code>:</p>
+<ul>
+<li><code>by=reason</code> (default): failure reasons, from the 5-minute counts, any range.</li>
+<li><code>by=prop:&lt;key&gt;</code>: counts per property value, from raw events, so within the retention period only.</li>
+</ul>
+<pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=user_signed_up&amp;by=prop:plan&amp;range=7d" \\
+  -H "authorization: Bearer $KEY"
+{"rows":[{"key":"free","total":120,"ok":0,"fail":0,"successRate":null}, …]}</code></pre>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/events<span class="who">admin</span></div>
+<p>Raw events, newest first. Filter with <code>name</code>; <code>limit</code> up to 500 (default 50). Pass the last event's <code>ts</code> as <code>before</code> for the next page.</p>
+
+<h2 id="series">Series</h2>
+<table>
+<tr><th>Parameter</th><th>Default</th><th></th></tr>
+<tr><td><code>name</code></td><td>all events</td><td>Event name</td></tr>
+<tr><td><code>interval</code></td><td><code>1h</code></td><td>${intervals} (<code>hour</code> and <code>day</code> also work)</td></tr>
+<tr><td><code>range</code> / <code>from</code> / <code>to</code></td><td>last 24 h</td><td>Last 30 days when <code>interval=1d</code></td></tr>
+<tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for interval boundaries, e.g. <code>+08:00</code>, <code>-05:00</code>, <code>+05:30</code> (a multiple of 5 minutes)</td></tr>
+</table>
+<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>.</p>
+<pre><code>curl "${o}/v1/buckets/myapp/series?name=export_run&amp;interval=15m&amp;range=6h&amp;tz=%2B08:00" \\
+  -H "authorization: Bearer $KEY"
+{"interval":"15m","from":"…","to":"…","points":[{"start":"…","total":12,"ok":11,"fail":1,"successRate":0.9167,…}, …],
+ "summary":{"total":340,"ok":322,"fail":18,…}}</code></pre>
+
+<h2 id="keys">API keys</h2>
+<p>Read-only keys for one bucket, for dashboards, scripts in the browser and embedded charts. They cannot read raw events or bucket info, or manage anything. Up to 100 per bucket.</p>
+
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/keys<span class="who">admin</span></div>
+<p>Body (all optional): <code>label</code> (up to 100 characters) and <code>origins</code>, up to 10 sites allowed to embed this key's charts, like <code>https://example.com</code> or <code>https://*.example.com</code>. Without <code>origins</code> any site may embed them.</p>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label": "Status page", "origins": ["https://example.com"]}'
+{"id":"key_…","key":"ocr_myapp_…","label":"Status page","prefix":"ocr_myapp_1a2b3c","origins":["https://example.com"],…}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/keys<span class="who">admin</span></div>
+<p>Lists keys with label, prefix, origins, creation and last use. The secret is not returned.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/keys/:id<span class="who">admin</span></div>
+<p>Revokes a key. Charts using it stop rendering.</p>
+
+<h2 id="embed">Embedded charts</h2>
+<div class="ep"><span class="m GET">GET</span>/embed/:bucket?key=ocr_…<span class="who">API key</span></div>
+<p>An HTML page with a chart, made for an <code>&lt;iframe&gt;</code>. It is rendered on the server as SVG, has no JavaScript, and fills the frame.</p>
+<pre><code>&lt;iframe src="${o}/embed/myapp?key=ocr_myapp_…&amp;name=export_run&amp;range=7d&amp;title=Exports"
+        width="600" height="240" style="border:0" loading="lazy"&gt;&lt;/iframe&gt;</code></pre>
+<table>
+<tr><th>Parameter</th><th>Default</th><th></th></tr>
+<tr><td><code>name</code></td><td>all events</td><td>Event name</td></tr>
+<tr><td><code>metric</code></td><td><code>total</code></td><td>${metrics}</td></tr>
+<tr><td><code>range</code></td><td><code>24h</code></td><td>Or <code>from</code> / <code>to</code></td></tr>
+<tr><td><code>interval</code></td><td>from the range</td><td>The smallest giving at most 200 points</td></tr>
+<tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for labels and boundaries</td></tr>
+<tr><td><code>type</code></td><td><code>line</code></td><td><code>line</code> or <code>bar</code></td></tr>
+<tr><td><code>theme</code></td><td><code>auto</code></td><td><code>auto</code> follows the viewer; <code>light</code>, <code>dark</code>. <code>transparent=1</code> drops the background</td></tr>
+<tr><td><code>title</code></td><td>event name</td><td>Up to 100 characters</td></tr>
+<tr><td><code>color</code></td><td>blue</td><td>6 hex digits without <code>#</code></td></tr>
+<tr><td><code>refresh</code></td><td><code>0</code></td><td>Reload every N seconds, 30 or more</td></tr>
+<tr><td><code>summary</code></td><td><code>1</code></td><td><code>0</code> hides the headline number</td></tr>
+</table>
+<p>Anyone who can see the page can see the key, and with it the counts of its bucket. Give each site its own key so it can be revoked alone.</p>
+
+<h2 id="errors">Errors</h2>
+<p>Errors are JSON with a stable code:</p>
+<pre><code>{"error": {"code": "invalid_events", "message": "Some events are invalid; nothing was stored",
+           "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
+<table>
+<tr><th>Status</th><th>Codes</th></tr>
+<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code></td></tr>
+<tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
+<tr><td>403</td><td><code>forbidden</code>: an API key used outside what it can read</td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>key_not_found</code></td></tr>
+<tr><td>405</td><td><code>method_not_allowed</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code></td></tr>
+<tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
+</table>
+<p>Health check: <code>GET /health</code> returns <code>{"ok": true}</code>.</p>
+
+</main>
+</div>
+</body>
+</html>`;
+}

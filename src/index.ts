@@ -1,5 +1,6 @@
 import { Bucket } from "./bucket";
 import type { Env } from "./env";
+import { renderDocs } from "./docs";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import { generateApiKey, generateIngestKey, parseApiKey, parseIngestKey, randomHex, safeEqual, sha256Hex } from "./keys";
 import { Registry } from "./registry";
@@ -72,7 +73,17 @@ async function route(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
-  if (path === "/" || path === "/health") return json(200, { ok: true, service: "opencounter" });
+  if (path === "/health") return json(200, { ok: true, service: "opencounter" });
+  if (path === "/" && (req.method === "GET" || req.method === "HEAD")) {
+    return new Response(renderDocs(url.origin), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "x-content-type-options": "nosniff",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
 
   if (path === "/v1/events") {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: INGEST_CORS });

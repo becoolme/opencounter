@@ -31,6 +31,16 @@ const admin = (path: string, init: RequestInit = {}) =>
   fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${ADMIN}`, ...init.headers } });
 
 describe("worker", () => {
+  it("serves the API docs at the root and health as JSON", async () => {
+    const docs = await fetch(`${base}/`);
+    expect(docs.status).toBe(200);
+    expect(docs.headers.get("content-type")).toContain("text/html");
+    const html = await docs.text();
+    expect(html).toContain(`${base}/v1/events`);
+    expect(html).toContain("/embed/:bucket");
+    expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, service: "opencounter" });
+  });
+
   it("creates a bucket, ingests through the SDK and answers queries", async () => {
     expect((await fetch(`${base}/v1/buckets`)).status).toBe(401);
 
