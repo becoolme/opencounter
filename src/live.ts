@@ -1,0 +1,107 @@
+/**
+ * Live updates: the dashboard opens a WebSocket to each bucket it shows, and the bucket's Durable
+ * Object pushes what it has just stored, added up per event name and 5-minute slot.
+ *
+ * Browsers cannot set headers on a WebSocket, and the admin token must not go into a URL, so the
+ * page first trades the token for a ticket: a signed, short-lived pass for a list of buckets.
+ * Tickets are signed with the admin token, so changing the token voids every ticket not yet used.
+ */
+import { safeEqual } from "./keys";
+import { SLOT } from "./store";
+import type { NormalizedEvent } from "./validate";
+
+export const TICKET_TTL_MS = 60_000;
+/** Open live sockets one bucket accepts. */
+export const MAX_LIVE_SOCKETS = 50;
+/** How long a bucket gathers new events before pushing them. */
+export const LIVE_FLUSH_MS = 1000;
+
+const TICKET_RE = /^olt_([A-Za-z0-9_-]+)\.([0-9a-f]{64})$/;
+
+export async function signTicket(secret: string, buckets: string[], now: number): Promise<{ ticket: string; expiresAt: number }> {
+  const expiresAt = now + TICKET_TTL_MS;
+  const payload = base64url(JSON.stringify({ b: buckets, e: expiresAt }));
+  return { ticket: `olt_${payload}.${await hmacHex(secret, payload)}`, expiresAt };
+}
+
+/** The buckets a ticket opens, or null when it is malformed, forged or expired. */
+export async function verifyTicket(secret: string, ticket: string, now: number): Promise<string[] | null> {
+  const m = TICKET_RE.exec(ticket);
+  if (!m) return null;
+  const expected = await hmacHex(secret, m[1]!);
+  if (!safeEqual(expected, m[2]!)) return null;
+  try {
+    const body = JSON.parse(fromBase64url(m[1]!)) as { b?: unknown; e?: unknown };
+    if (typeof body.e !== "number" || body.e < now) return null;
+    if (!Array.isArray(body.b) || !body.b.every((x) => typeof x === "string")) return null;
+    return body.b as string[];
+  } catch {
+    return null;
+  }
+}
+
+/** What one push carries for one event name in one 5-minute slot. */
+export interface LiveItem {
+  name: string;
+  /** Start of the 5-minute slot, ms since the epoch. */
+  slot: number;
+  total: number;
+  ok: number;
+  fail: number;
+  valueSum: number;
+  valueCount: number;
+  /** Latest event time in this slot, ms since the epoch. */
+  last: number;
+}
+
+/** Adds events up per name and slot until they are taken. */
+export class LiveBuffer {
+  private items = new Map<string, LiveItem>();
+
+  add(events: NormalizedEvent[]): void {
+    for (const e of events) {
+      const slot = Math.floor(e.ts / SLOT) * SLOT;
+      const k = `${e.name}\u0000${slot}`;
+      let it = this.items.get(k);
+      if (!it) {
+        it = { name: e.name, slot, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: e.ts };
+        this.items.set(k, it);
+      }
+      it.total++;
+      if (e.ok === true) it.ok++;
+      else if (e.ok === false) it.fail++;
+      if (e.value !== null) {
+        it.valueSum += e.value;
+        it.valueCount++;
+      }
+      if (e.ts > it.last) it.last = e.ts;
+    }
+  }
+
+  get size(): number {
+    return this.items.size;
+  }
+
+  take(): LiveItem[] {
+    const out = [...this.items.values()];
+    this.items.clear();
+    return out;
+  }
+}
+
+async function hmacHex(secret: string, data: string): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`live-ticket:${data}`)));
+  let out = "";
+  for (const b of sig) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+function base64url(s: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64url(s: string): string {
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}

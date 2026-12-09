@@ -232,6 +232,15 @@ await counter.shutdown();</code></pre>
 <div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=ocp_…<span class="who">project key</span></div>
 <p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
 
+<h2 id="live">Live updates</h2>
+<p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/live/tickets<span class="who">admin</span></div>
+<p>Trades the admin token for a ticket that opens the listed buckets (1 to 20) for 60 seconds. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
+<pre><code>curl -X POST ${o}/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
+{"ticket":"olt_…","expiresAt":"…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/live?ticket=olt_…<span class="who">ticket</span></div>
+<p>A WebSocket. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code> and <code>last</code> (newest event time). Send <code>ping</code> to get <code>pong</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets.</p>
+
 <h2 id="errors">Errors</h2>
 <p>Errors are JSON with a stable code:</p>
 <pre><code>{"error": {"code": "invalid_events", "message": "Some events are invalid; nothing was stored",

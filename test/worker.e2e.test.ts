@@ -257,4 +257,65 @@ describe("worker", () => {
     expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/projects/shop")).status).toBe(404);
   });
+  it("pushes new counts to live WebSockets opened with a ticket", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/livebucket", { method: "PUT" })).json()) as { ingestKey: string };
+    const wsBase = base.replace(/^http/, "ws");
+    const ticketFor = async (buckets: unknown) => admin("/v1/live/tickets", { method: "POST", body: JSON.stringify({ buckets }) });
+
+    expect((await fetch(`${base}/v1/live/tickets`, { method: "POST", body: "{}" })).status).toBe(401);
+    expect((await ticketFor([])).status).toBe(400);
+    const issued = await ticketFor(["livebucket"]);
+    expect(issued.status).toBe(201);
+    const { ticket } = (await issued.json()) as { ticket: string };
+
+    // Not an upgrade, a bad ticket, or a ticket for another bucket.
+    expect((await fetch(`${base}/v1/buckets/livebucket/live?ticket=${ticket}`)).status).toBe(426);
+    const refused = async (url: string) => {
+      const ws = new WebSocket(url);
+      return new Promise<boolean>((resolve) => {
+        ws.onopen = () => { ws.close(); resolve(false); };
+        ws.onerror = () => resolve(true);
+      });
+    };
+    expect(await refused(`${wsBase}/v1/buckets/livebucket/live?ticket=olt_x.${"0".repeat(64)}`)).toBe(true);
+    expect(await refused(`${wsBase}/v1/buckets/second/live?ticket=${ticket}`)).toBe(true);
+
+    const ws = new WebSocket(`${wsBase}/v1/buckets/livebucket/live?ticket=${ticket}`);
+    const messages: string[] = [];
+    const next = (test: (m: string) => boolean) =>
+      new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no message; got ${messages.join(" | ")}`)), 10_000);
+        const check = () => {
+          const hit = messages.find(test);
+          if (hit) { clearTimeout(timer); resolve(hit); return true; }
+          return false;
+        };
+        if (!check()) ws.addEventListener("message", () => check());
+      });
+    ws.addEventListener("message", (e) => messages.push(String(e.data)));
+    expect(JSON.parse(await next((m) => m.includes('"ready"'))).type).toBe("ready");
+
+    ws.send("ping");
+    expect(await next((m) => m === "pong")).toBe("pong");
+
+    const ts = Date.UTC(2026, 11, 9, 12, 3, 0);
+    const res = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString() },
+        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString() },
+      ]),
+    });
+    expect(res.status).toBe(202);
+    const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
+    expect(pushed.items).toEqual([
+      { name: "signup", slot: Date.UTC(2026, 11, 9, 12, 0, 0), total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000 },
+    ]);
+
+    // Deleting the bucket closes its live sockets.
+    const closed = new Promise<number>((resolve) => ws.addEventListener("close", (e) => resolve(e.code)));
+    expect((await admin("/v1/buckets/livebucket", { method: "DELETE" })).status).toBe(200);
+    expect(await closed).toBe(1000);
+  });
 });

@@ -73,6 +73,9 @@ tbody tr:hover{background:var(--soft)}
 tbody tr.on{background:var(--soft);font-weight:600}
 .tablewrap{overflow-x:auto}
 .empty{color:var(--muted);padding:40px 0}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-left:auto}
+.live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.live.on::before{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
 @media (max-width:760px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}main{padding:16px}.grid{grid-template-columns:1fr}}
 </style>
 </head>
@@ -232,6 +235,7 @@ function card(title, series, metric, daily, height) {
 }
 
 function showLogin(message) {
+  stopLive();
   signout.hidden = true;
   const input = el("input", { type: "password", placeholder: "Admin token", autocomplete: "current-password", required: true });
   const err = el("div", { class: "err", text: message || "" });
@@ -303,13 +307,94 @@ function route() {
   load(main);
 }
 
-async function load(main) {
+const STEP_MS = { "15m": 900000, "1h": 3600000, "1d": 86400000 };
+
+/** Adds (sign 1) or removes (sign -1) counts and works the rates out again. */
+function mix(p, it, sign) {
+  p.total += sign * it.total; p.ok += sign * it.ok; p.fail += sign * it.fail;
+  p.valueSum += sign * it.valueSum; p.valueCount += sign * it.valueCount;
+  p.successRate = p.ok + p.fail ? p.ok / (p.ok + p.fail) : null;
+  p.valueAvg = p.valueCount ? p.valueSum / p.valueCount : null;
+}
+function emptyPoint(t) {
+  return { start: new Date(t).toISOString(), total: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
+}
+/** Puts a pushed 5-minute count into its point, sliding the window forward when time has moved on. */
+function addToSeries(series, it, step) {
+  const pts = series.points;
+  if (!pts.length || it.slot < Date.parse(pts[0].start)) return;
+  let last = Date.parse(pts[pts.length - 1].start);
+  while (it.slot >= last + step) {
+    last += step;
+    pts.push(emptyPoint(last));
+    mix(series.summary, pts.shift(), -1);
+  }
+  const i = Math.floor((it.slot - Date.parse(pts[0].start)) / step);
+  if (i < 0 || i >= pts.length) return;
+  mix(pts[i], it, 1);
+  mix(series.summary, it, 1);
+}
+
+let live = null;
+function stopLive() {
+  if (!live) return;
+  live.closed = true;
+  clearInterval(live.ping);
+  for (const s of live.sockets) { s.onclose = null; try { s.close(1000); } catch {} }
+  live = null;
+}
+/** One WebSocket per bucket. Any drop closes them all and reconnects with a fresh ticket. */
+function startLive(buckets, onItems, onStatus, onResync) {
+  stopLive();
+  const L = { closed: false, sockets: [], retry: 0, waiting: false, ping: null };
+  live = L;
+  const retry = () => {
+    if (L.closed || L.waiting) return;
+    L.waiting = true;
+    onStatus("reconnecting");
+    for (const s of L.sockets) { s.onclose = null; try { s.close(); } catch {} }
+    L.sockets = [];
+    setTimeout(() => { L.waiting = false; connect(true); }, Math.min(30000, 1000 * 2 ** L.retry++));
+  };
+  const connect = async (again) => {
+    if (L.closed) return;
+    let ticket;
+    try {
+      const res = await fetch("/v1/live/tickets", { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
+      if (res.status === 401) { stopLive(); fail(new Unauthorized()); return; }
+      if (!res.ok) throw new Error("ticket");
+      ticket = (await res.json()).ticket;
+    } catch { retry(); return; }
+    if (L.closed) return;
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    let ready = 0;
+    L.sockets = buckets.map((b) => {
+      const s = new WebSocket(proto + location.host + "/v1/buckets/" + encodeURIComponent(b) + "/live?ticket=" + encodeURIComponent(ticket));
+      s.onmessage = (e) => {
+        if (L.closed || e.data === "pong") return;
+        const m = safeJson(e.data);
+        if (m.type === "ready" && ++ready === buckets.length) {
+          L.retry = 0;
+          onStatus("live");
+          if (again) onResync();
+        } else if (m.type === "events") onItems(b, m.items || []);
+      };
+      s.onclose = () => retry();
+      return s;
+    });
+  };
+  L.ping = setInterval(() => { for (const s of L.sockets) if (s.readyState === 1) s.send("ping"); }, 30000);
+  onStatus("connecting");
+  connect(false);
+}
+
+async function load(main, quiet) {
   const seq = ++loadSeq;
   const v = view;
   const base = v.kind === "project" ? "/v1/projects/" : "/v1/buckets/";
   const root = base + encodeURIComponent(v.name);
   const meta = v.kind === "project" ? side.projects.find((p) => p.name === v.name) : null;
-  main.replaceChildren(el("p", { class: "empty", text: "Loading…" }));
+  if (!quiet) { stopLive(); main.replaceChildren(el("p", { class: "empty", text: "Loading…" })); }
   const q = new URLSearchParams({ range: prefs.range, interval: RANGES[prefs.range], tz: tz() });
   if (v.event) q.set("name", v.event);
   if (v.kind === "project") q.set("by", "bucket");
@@ -334,14 +419,17 @@ async function load(main) {
     return;
   }
   if (seq !== loadSeq) return;
+  const d = { series, names: names.names, perEvent };
   const daily = RANGES[prefs.range] === "1d";
+  const step = STEP_MS[RANGES[prefs.range]];
 
   const select = (value, options, onchange) => el("select", { onchange: (e) => onchange(e.target.value) },
     Object.entries(options).map(([k, text]) => el("option", { value: k, selected: k === value, text })));
   const events = { "": "All events" };
-  for (const n of names.names) events[n.name] = n.name;
+  for (const n of d.names) events[n.name] = n.name;
   if (v.event && !(v.event in events)) events[v.event] = v.event;
   const ranges = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days" };
+  const status = el("span", { class: "live", text: "Connecting…" });
 
   const header = [
     el("div", { class: "title" }, el("h1", { text: v.name }), el("span", { class: "kind", text: v.kind })),
@@ -349,42 +437,79 @@ async function load(main) {
     el("div", { class: "controls" },
       el("label", {}, "Event", select(v.event, events, (val) => { v.event = val; load(main); })),
       el("label", {}, "Metric", select(prefs.metric, METRICS, (val) => { prefs.metric = val; savePrefs(); load(main); })),
-      el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); }))),
+      el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); })),
+      status),
   ];
-  const what = v.event || "All events";
-  const body = [card(v.kind === "project" ? what + " · all buckets" : what, series, prefs.metric, daily, 220)];
-  if (perEvent.length) {
-    const more = names.names.length - perEvent.length;
-    body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + perEvent.length + " of " + names.names.length : "") }));
-    body.push(el("div", { class: "grid" }, perEvent.map((e) => {
-      const c = card(e.name, e.series, prefs.metric, daily);
-      c.classList.add("pick");
-      c.title = "Show only " + e.name;
-      c.addEventListener("click", () => { v.event = e.name; load(main); });
-      return c;
-    })));
-  }
-  if (series.byBucket && series.byBucket.length > 1) {
-    body.push(el("h2", { class: "section", text: "By bucket" + (v.event ? " · " + v.event : "") }));
-    body.push(el("div", { class: "grid" }, series.byBucket.map((b) => card(b.bucket, b, prefs.metric, daily))));
-  }
-  const rows = names.names.map((n) => el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
-    el("td", { text: n.name }),
-    el("td", { class: "n", text: String(n.total) }),
-    el("td", { class: "n", text: String(n.ok) }),
-    el("td", { class: "n", text: String(n.fail) }),
-    el("td", { class: "n", text: fmt(n.successRate, "successRate") }),
-    el("td", { class: "n", text: n.valueCount ? fmt(n.valueAvg, "valueAvg") : "—" }),
-    el("td", { text: new Date(n.lastSeen).toLocaleString() })));
-  body.push(rows.length
-    ? el("div", { class: "tablewrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, ["Event", "Total", "OK", "Failed", "Success", "Avg value", "Last seen"].map((h, i) => el("th", { class: i && i < 6 ? "n" : null, text: h })))),
-        el("tbody", {}, rows)))
-    : el("p", { class: "empty", text: "No events in this range." }));
-  main.replaceChildren(...header, ...body);
+  const box = el("div", {});
+
+  const render = () => {
+    const what = v.event || "All events";
+    const body = [card(v.kind === "project" ? what + " · all buckets" : what, d.series, prefs.metric, daily, 220)];
+    if (d.perEvent.length) {
+      const more = d.names.length - d.perEvent.length;
+      body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + d.perEvent.length + " of " + d.names.length : "") }));
+      body.push(el("div", { class: "grid" }, d.perEvent.map((e) => {
+        const c = card(e.name, e.series, prefs.metric, daily);
+        c.classList.add("pick");
+        c.title = "Show only " + e.name;
+        c.addEventListener("click", () => { v.event = e.name; load(main); });
+        return c;
+      })));
+    }
+    if (d.series.byBucket && d.series.byBucket.length > 1) {
+      body.push(el("h2", { class: "section", text: "By bucket" + (v.event ? " · " + v.event : "") }));
+      body.push(el("div", { class: "grid" }, d.series.byBucket.map((b) => card(b.bucket, b, prefs.metric, daily))));
+    }
+    const rows = d.names.map((n) => el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
+      el("td", { text: n.name }),
+      el("td", { class: "n", text: String(n.total) }),
+      el("td", { class: "n", text: String(n.ok) }),
+      el("td", { class: "n", text: String(n.fail) }),
+      el("td", { class: "n", text: fmt(n.successRate, "successRate") }),
+      el("td", { class: "n", text: n.valueCount ? fmt(n.valueAvg, "valueAvg") : "—" }),
+      el("td", { text: new Date(n.lastSeen).toLocaleString() })));
+    body.push(rows.length
+      ? el("div", { class: "tablewrap" }, el("table", {},
+          el("thead", {}, el("tr", {}, ["Event", "Total", "OK", "Failed", "Success", "Avg value", "Last seen"].map((h, i) => el("th", { class: i && i < 6 ? "n" : null, text: h })))),
+          el("tbody", {}, rows)))
+      : el("p", { class: "empty", text: "No events in this range." }));
+    box.replaceChildren(...body);
+  };
+  render();
+  main.replaceChildren(...header, box);
+
+  // Live: counts pushed by each bucket go into the data above and the charts redraw.
+  let frame = 0;
+  const onItems = (bucket, items) => {
+    if (seq !== loadSeq) return;
+    for (const it of items) {
+      if (!v.event || v.event === it.name) {
+        addToSeries(d.series, it, step);
+        const bb = d.series.byBucket && d.series.byBucket.find((x) => x.bucket === bucket);
+        if (bb) addToSeries(bb, it, step);
+      }
+      const pe = d.perEvent.find((e) => e.name === it.name);
+      if (pe) addToSeries(pe.series, it, step);
+      let row = d.names.find((n) => n.name === it.name);
+      if (!row) { row = Object.assign({ name: it.name, lastSeen: new Date(it.last).toISOString() }, emptyPoint(0)); delete row.start; d.names.push(row); }
+      mix(row, it, 1);
+      if (it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
+    }
+    d.names.sort((a, b) => b.total - a.total);
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (seq === loadSeq) render(); });
+  };
+  const onStatus = (st) => {
+    status.className = st === "live" ? "live on" : "live";
+    status.textContent = st === "live" ? "Live" : st === "reconnecting" ? "Reconnecting…" : "Connecting…";
+    status.title = st === "live" ? "New events appear as they arrive" : "";
+  };
+  const known = new Set(side.buckets.map((b) => b.name));
+  const buckets = (meta ? meta.buckets : [v.name]).filter((b) => known.has(b));
+  if (buckets.length) startLive(buckets, onItems, onStatus, () => load(main, true));
+  else status.remove();
 }
 
-signout.addEventListener("click", () => { write(STORE, null); token = null; side = null; view = null; showLogin(""); });
+signout.addEventListener("click", () => { stopLive(); write(STORE, null); token = null; side = null; view = null; showLogin(""); });
 addEventListener("hashchange", route);
 if (token) start(); else showLogin("");
 </script>

@@ -1,0 +1,39 @@
+import { describe, expect, it } from "vitest";
+import { LiveBuffer, TICKET_TTL_MS, signTicket, verifyTicket } from "../src/live";
+
+const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
+
+describe("live tickets", () => {
+  it("open the buckets they were signed for until they expire", async () => {
+    const { ticket, expiresAt } = await signTicket("secret", ["a", "b"], NOW);
+    expect(ticket).toMatch(/^olt_[A-Za-z0-9_-]+\.[0-9a-f]{64}$/);
+    expect(expiresAt).toBe(NOW + TICKET_TTL_MS);
+    expect(await verifyTicket("secret", ticket, NOW + 1000)).toEqual(["a", "b"]);
+    expect(await verifyTicket("secret", ticket, expiresAt + 1)).toBeNull();
+  });
+
+  it("are refused when signed with another token or altered", async () => {
+    const { ticket } = await signTicket("secret", ["a"], NOW);
+    expect(await verifyTicket("rotated", ticket, NOW)).toBeNull();
+    const [payload, sig] = ticket.slice(4).split(".");
+    const forged = btoa(JSON.stringify({ b: ["a", "other"], e: NOW + TICKET_TTL_MS })).replace(/=+$/, "");
+    expect(await verifyTicket("secret", `olt_${forged}.${sig}`, NOW)).toBeNull();
+    expect(await verifyTicket("secret", `olt_${payload}.${"0".repeat(64)}`, NOW)).toBeNull();
+    expect(await verifyTicket("secret", "nonsense", NOW)).toBeNull();
+  });
+});
+
+describe("LiveBuffer", () => {
+  it("adds events up per name and 5-minute slot", () => {
+    const buf = new LiveBuffer();
+    const ev = (name: string, ts: number, ok: boolean | null, value: number | null) =>
+      ({ name, ts, ok, value, reason: null, distinctId: null, props: null });
+    buf.add([ev("a", NOW + 10, true, 5), ev("a", NOW + 20, false, null), ev("a", NOW + 300_000, null, 1), ev("b", NOW, true, null)]);
+    expect(buf.size).toBe(3);
+    const items = buf.take();
+    expect(items).toContainEqual({ name: "a", slot: NOW, total: 2, ok: 1, fail: 1, valueSum: 5, valueCount: 1, last: NOW + 20 });
+    expect(items).toContainEqual({ name: "a", slot: NOW + 300_000, total: 1, ok: 0, fail: 0, valueSum: 1, valueCount: 1, last: NOW + 300_000 });
+    expect(items).toContainEqual({ name: "b", slot: NOW, total: 1, ok: 1, fail: 0, valueSum: 0, valueCount: 0, last: NOW });
+    expect(buf.size).toBe(0);
+  });
+});

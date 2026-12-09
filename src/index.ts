@@ -15,6 +15,7 @@ import {
   sha256Hex,
 } from "./keys";
 import { mergeBreakdown, mergeNames, mergeSeries } from "./merge";
+import { signTicket, verifyTicket } from "./live";
 import { Registry } from "./registry";
 import { DAY, INTERVALS, parseInterval, type Interval, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
@@ -100,10 +101,12 @@ async function route(req: Request, env: Env): Promise<Response> {
 
   if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) {
     const nonce = randomHex(16);
+    // 'self' covers same-host WebSockets in current browsers; name the ws(s) origin for older ones.
+    const ws = (url.protocol === "https:" ? "wss://" : "ws://") + url.host;
     return new Response(renderDashboard(nonce), {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff",
         "cache-control": "no-store",
@@ -116,6 +119,25 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST", {}, INGEST_CORS);
     return ingest(req, env, url);
   }
+
+  if (path === "/v1/live/tickets") {
+    if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST");
+    const denied = await checkAdmin(bearer(req), env);
+    if (denied) return denied;
+    const body = await readJson(req);
+    const raw = body.buckets;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PROJECT_BUCKETS) {
+      throw bad(`buckets must be a list of 1 to ${MAX_PROJECT_BUCKETS} bucket names`);
+    }
+    for (const b of raw) {
+      if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
+    }
+    const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now());
+    return json(201, { ticket: t.ticket, expiresAt: iso(t.expiresAt) }, { "cache-control": "no-store" });
+  }
+
+  const live = /^\/v1\/buckets\/([^/]+)\/live$/.exec(path);
+  if (live) return openLive(req, env, url, live[1]!);
 
   const projectEmbed = /^\/embed\/p\/([^/]+)$/.exec(path);
   if (projectEmbed) return embed(req, env, url, { project: projectEmbed[1]! });
@@ -412,6 +434,25 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
     default:
       return error(404, "not_found", "No such route");
   }
+}
+
+/**
+ * `GET /v1/buckets/:bucket/live?ticket=olt_…` with a WebSocket upgrade: hands the socket to the
+ * bucket's Durable Object, which pushes new counts as they arrive.
+ */
+async function openLive(req: Request, env: Env, url: URL, bucket: string): Promise<Response> {
+  if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
+  if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    return error(426, "upgrade_required", "Open this URL as a WebSocket");
+  }
+  if (!BUCKET_RE.test(bucket)) return error(400, "invalid_bucket", "Bucket names are 1-63 lowercase letters, digits or dashes");
+  if (!env.ADMIN_TOKEN) return error(503, "not_configured", "ADMIN_TOKEN is not set");
+  const buckets = await verifyTicket(env.ADMIN_TOKEN, url.searchParams.get("ticket") ?? "", Date.now());
+  if (!buckets) return error(401, "unauthorized", "Missing, wrong or expired ticket");
+  if (!buckets.includes(bucket)) return error(403, "forbidden", "This ticket is for other buckets");
+  const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
+  // Pass the upgrade on without the ticket in the URL.
+  return stub.fetch(new Request("https://bucket/live", { headers: req.headers }));
 }
 
 async function ingest(req: Request, env: Env, url: URL): Promise<Response> {

@@ -165,6 +165,33 @@ browser's localStorage until you sign out; it calls the same API as any other cl
 buckets added up and one chart per bucket, then choose the event, metric and range, or click an event in the table.
 Use it only on a device you trust: anyone with the browser profile can read the token.
 
+The dashboard is live: new events show up in the charts and the table about a second after they are stored. It opens
+one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed.
+
+### Live updates
+
+Any client can do the same. Trade the admin token for a ticket, which opens the buckets it names for 60 seconds, then
+open a WebSocket with it:
+
+```bash
+curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
+# {"ticket":"olt_…","expiresAt":"…"}
+```
+
+```js
+const ws = new WebSocket("wss://<worker>/v1/buckets/myapp/live?ticket=olt_…");
+ws.onmessage = (e) => console.log(e.data);
+// {"type":"ready","at":…}
+// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…}]}
+setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
+```
+
+A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
+epoch; `last` is the newest event time in it). The ticket only matters when connecting; an open socket stays open until
+either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
+live sockets. Sockets use the Durable Object WebSocket hibernation API, so an idle bucket can be evicted while they stay
+open.
+
 ## Configuration
 
 | Name | Kind | Default | |
