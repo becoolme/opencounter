@@ -266,6 +266,61 @@ describe("worker", () => {
     expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/projects/shop")).status).toBe(404);
   });
+  it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
+    const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
+      const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
+      const key = made.status === 201
+        ? ((await made.json()) as { ingestKey: string }).ingestKey
+        : ((await (await admin(`/v1/buckets/${bucket}/rotate-key`, { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+      const res = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+      expect(res.status).toBe(status);
+      return res;
+    };
+    const now = Date.now();
+    const MIN = 60_000;
+    const bad = await ingestTo("gauge-a", [{ name: "users", type: "gauge" }, { name: "users", type: "level", value: 1 }], 400);
+    expect(((await bad.json()) as { error: { details: unknown[] } }).error.details).toHaveLength(2);
+    await ingestTo("gauge-a", [{ name: "users", type: "gauge", value: 100, ts: now - 30 * MIN }, { name: "users", type: "gauge", value: 175, ts: now - MIN }]);
+    // Sent later but read earlier: it does not replace the latest reading.
+    await ingestTo("gauge-a", [{ name: "users", type: "gauge", value: 150, ts: now - 10 * MIN }, { name: "signup" }]);
+    await ingestTo("gauge-b", [{ name: "users", type: "gauge", value: 25 }]);
+
+    type Series = { type: string; summary: { total: number; lastValue: number | null }; points: { lastValue: number | null }[] };
+    const one = (await (await admin("/v1/buckets/gauge-a/series?name=users&range=6h&interval=1h")).json()) as Series;
+    expect(one.type).toBe("gauge");
+    expect(one.summary).toMatchObject({ total: 3, lastValue: 175 });
+    expect(one.points.at(-1)!.lastValue).toBe(175);
+    const counter = (await (await admin("/v1/buckets/gauge-a/series?name=signup&range=6h")).json()) as Series;
+    expect(counter).toMatchObject({ type: "counter", summary: { lastValue: null } });
+    const names = (await (await admin("/v1/buckets/gauge-a/names")).json()) as { names: { name: string; type: string; lastValue: number | null }[] };
+    expect(names.names.find((n) => n.name === "users")).toMatchObject({ type: "gauge", lastValue: 175 });
+    expect(names.names.find((n) => n.name === "signup")).toMatchObject({ type: "counter", lastValue: null });
+
+    expect((await admin("/v1/projects/gauges", { method: "PUT", body: JSON.stringify({ buckets: ["gauge-a", "gauge-b"] }) })).status).toBe(201);
+    const project = (await (await admin("/v1/projects/gauges/series?name=users&range=6h&by=bucket")).json()) as Series & {
+      byBucket: { bucket: string; type: string; summary: { lastValue: number | null } }[];
+    };
+    expect(project.type).toBe("gauge");
+    expect(project.summary.lastValue).toBe(200);
+    expect(project.byBucket.map((b) => [b.bucket, b.type, b.summary.lastValue])).toEqual([
+      ["gauge-a", "gauge", 175],
+      ["gauge-b", "gauge", 25],
+    ]);
+    const pnames = (await (await admin("/v1/projects/gauges/names")).json()) as { names: { name: string; type: string; lastValue: number | null }[] };
+    expect(pnames.names.find((n) => n.name === "users")).toMatchObject({ type: "gauge", lastValue: 200 });
+
+    // Embeds chart a gauge's latest value unless asked for another metric.
+    const key = ((await (await admin("/v1/buckets/gauge-a/keys", { method: "POST" })).json()) as { key: string }).key;
+    const embed = async (q: string) => {
+      const res = await fetch(`${base}/embed/gauge-a?key=${key}&name=${q}`);
+      expect(res.status).toBe(200);
+      return res.text();
+    };
+    expect(await embed("users")).toContain("175 latest value");
+    expect(await embed("users&metric=total")).toContain("3 events");
+    expect(await embed("signup")).toContain("1 events");
+  });
+
   it("pushes new counts to live WebSockets opened with a ticket", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/livebucket", { method: "PUT" })).json()) as { ingestKey: string };
     const wsBase = base.replace(/^http/, "ws");

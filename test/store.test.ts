@@ -154,6 +154,13 @@ describe("Store", () => {
     store.insert([g(T0 + 2 * HOUR, 125)], T0, false);
     expect(store.series({ name: "users", from: T0 + 2 * HOUR, to: T0 + 3 * HOUR, interval: "1h", offsetMinutes: 0 }).summary.lastValue).toBe(130);
 
+    // An older reading in an earlier slot fills that point in but leaves the latest one alone.
+    store.insert([g(T0 + HOUR + 1, 110)], T0, false);
+    const late = store.series({ name: "users", from: T0, to: T0 + 4 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(late.points.map((p) => p.lastValue)).toEqual([120, 110, 130, 130]);
+    expect(late.summary.lastValue).toBe(130);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 }).find((n) => n.name === "users")!.lastValue).toBe(130);
+
     const counter = store.series({ name: "signup", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
     expect(counter.type).toBe("counter");
     expect(counter.summary.lastValue).toBeNull();
