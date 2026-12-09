@@ -234,8 +234,9 @@ pre.policy .c{color:var(--faint)}
 .rt .msg{margin:0}
 @media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(3){border-left:0}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
 @media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
-@media (max-width:900px){.top .in{padding-top:10px;padding-bottom:10px;gap:10px}#bar{flex-basis:100%;gap:10px 12px}.slash,#bar>.sp{display:none}.scope{flex:1 1 120px;max-width:none}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 auto}.seg button{flex:1 1 0;min-width:0}#bar .navlink{order:4}#bar>.btn{order:5;padding:0 10px}}
-@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .h-type,.ev .h-trend,.ev .h-seen{display:none}.kpi .v{font-size:26px}}
+.acts{display:flex;align-items:center;gap:20px}
+@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none;height:36px}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
+@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .h-type,.ev .h-trend,.ev .h-seen{display:none}.kpi .v{font-size:26px}}
 </style>
 </head>
 <body>
@@ -584,7 +585,7 @@ function hashOf(kind, name, tab) {
 }
 
 function renderBar() {
-  if (!token || !side) { bar.replaceChildren(el("span", { class: "sp" }), el("a", { class: "navlink", href: "/docs", text: "Docs" })); return; }
+  if (!token || !side) { bar.replaceChildren(el("span", { class: "sp" }), el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }))); return; }
   const v = view;
   const tab = v ? v.tab : "overview";
   const cur = v && v.kind !== "global" ? v.kind[0] + "/" + v.name : "";
@@ -618,8 +619,8 @@ function renderBar() {
         if (mainEl) load(mainEl);
       } }))));
   }
-  kids.push(el("a", { class: "navlink", href: "/docs", text: "Docs" }),
-    el("button", { class: "btn", type: "button", text: "Sign out", onclick: () => { stopLive(); write(STORE, null); token = null; showLogin(""); } }));
+  kids.push(el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }),
+    el("button", { class: "btn", type: "button", text: "Sign out", onclick: () => { stopLive(); write(STORE, null); token = null; showLogin(""); } })));
   bar.replaceChildren(...kids);
 }
 

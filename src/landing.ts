@@ -193,7 +193,7 @@ export function renderLanding(origin: string): string {
 <body>
 <header class="top"><div class="wrap nav">
 <a class="brand" href="/" aria-label="OpenCounter home">${LOGO}<span>OpenCounter</span></a>
-<nav aria-label="Main"><a href="#loop">How it works</a><a href="#mcp">MCP</a><a href="#features">Metrics</a><a href="#retention">Retention</a><a href="#self-host">Self-host</a><a href="/docs">Docs</a><a href="/dashboard">Dashboard</a></nav>
+<nav aria-label="Main"><a href="#loop">How it works</a><a href="#mcp">MCP</a><a href="#features">Metrics</a><a href="#retention">Retention</a><a href="#self-host">Self-host</a><a class="keep" href="/docs">Docs</a><a class="keep" href="/dashboard">Dashboard</a></nav>
 <span class="grow"></span>
 <a class="mono gh" href="${REPO}">github.com/becoolme/opencounter</a>
 <a class="btn dark" href="#self-host">Deploy</a>
@@ -203,7 +203,7 @@ export function renderLanding(origin: string): string {
 <section class="wrap hero">
 <div class="pitch">
 <span class="label">Open source · MIT · Cloudflare Workers · Realtime · MCP</span>
-<h1>Realtime product metrics<br>for your AI agent.<br><span>Iterate on usage, not guesses.</span></h1>
+<h1>Realtime product metrics <br>for your AI agent. <br><span>Iterate on usage, not guesses.</span></h1>
 <p>See how each feature is used as it happens. Your agent reads the numbers over MCP and decides what to fix next.</p>
 <div class="cta"><a class="btn dark big" href="#self-host">Deploy your own</a><a class="btn big" href="#mcp">Connect your agent</a><code class="pill"><span>$</span>git clone github.com/becoolme/opencounter</code></div>
 </div>
@@ -391,7 +391,7 @@ h2{margin:0;font-weight:300;font-size:34px;line-height:1.2;letter-spacing:-.02em
 .ph{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 18px;border-bottom:1px solid var(--line)}
 .ph strong{font-weight:500}
 .ph .mono{font-size:12px;color:var(--ink4)}
-pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12px;line-height:1.7;white-space:pre-wrap;word-break:break-all}
+pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12px;line-height:1.7;white-space:pre;overflow-x:auto;-webkit-overflow-scrolling:touch}
 .features{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:1px solid var(--line);border-left:1px solid var(--line)}
 .features>div{padding:22px 20px 26px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
 .features .n{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--ink4)}
@@ -414,7 +414,9 @@ pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12p
 .foot span:last-child{display:flex;gap:24px}
 .foot a{color:var(--ink3);text-decoration:none}.foot a:hover{color:var(--ink)}
 @media (max-width:1100px){
-.nav nav{display:none}
+.nav nav{order:2;gap:18px}.nav nav a:not(.keep){display:none}
+.nav .grow{order:1}.nav .gh{order:3}.nav>.btn{order:4}
+.steps .panel{flex:none}
 .hero,.mcpgrid{grid-template-columns:minmax(0,1fr)}
 .head{grid-template-columns:minmax(0,1fr);gap:8px}
 .figrow{grid-template-columns:minmax(0,1fr)}
@@ -449,6 +451,26 @@ h2{font-size:26px}
 .tiers .tr>:nth-child(2){display:none}
 .tiers .tr>:nth-child(4){grid-column:1/-1}
 .tiers .th>:nth-child(2){display:none}
-.tbl .tr{grid-template-columns:minmax(0,1fr) 48px 120px}
+.nav{gap:14px}.nav nav{gap:14px}.nav>.btn{display:none}
+h1 br{display:none}h1 span{display:block;margin-top:6px}
+h1{font-size:34px}
+.pitch p{font-size:16px}
+.cta .btn.big{flex:1 1 140px;justify-content:center}
+.pill{width:100%;overflow-x:auto;white-space:nowrap;font-size:12px;scrollbar-width:none}
+.session{font-size:13px}
+.tbl{margin:8px 12px 14px;font-size:11.5px}
+.tbl .tr{grid-template-columns:minmax(0,1fr) 34px minmax(0,1.3fr);gap:8px;padding:7px 10px}
+.tbl .tr span:nth-child(3){white-space:normal;overflow:visible}
+.ask,.answer{padding-left:14px;padding-right:14px}
+.calls{padding-left:14px;padding-right:14px}
+.figrow>.code{white-space:normal;overflow-wrap:anywhere;align-items:flex-start;line-height:1.5}
+.loop .n span:last-child{display:none}
+.tools .th{display:none}
+.tools .th+.tr{border-top:0}
+.tools .tr{gap:4px;padding:12px 16px}
+.steps pre{font-size:12px}
+.ph{padding:12px 14px}
+pre{padding:14px}
+.foot{flex-direction:column}
 }
 `;
