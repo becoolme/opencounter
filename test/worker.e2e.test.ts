@@ -31,6 +31,23 @@ const admin = (path: string, init: RequestInit = {}) =>
   fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${ADMIN}`, ...init.headers } });
 
 describe("worker", () => {
+  it("serves the dashboard with a nonce-only script policy and no caching", async () => {
+    const res = await fetch(`${base}/dashboard`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const nonce = /script-src 'nonce-([0-9a-f]{32})'/.exec(csp)?.[1];
+    expect(nonce).toBeDefined();
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    const html = await res.text();
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    // The page holds no data or token of its own; it reads the API with the token the viewer enters.
+    expect(html).not.toContain(ADMIN);
+    const again = await fetch(`${base}/dashboard`);
+    expect(again.headers.get("content-security-policy")).not.toBe(csp);
+  });
+
   it("serves the API docs at the root and health as JSON", async () => {
     const docs = await fetch(`${base}/`);
     expect(docs.status).toBe(200);

@@ -66,6 +66,7 @@ td:first-child{white-space:nowrap}
 <nav>
 <div class="brand">opencounter</div>
 ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
+<a href="/dashboard">Dashboard →</a>
 </nav>
 <main>
 

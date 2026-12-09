@@ -158,6 +158,13 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
 
+## Dashboard
+
+`/dashboard` charts every project and bucket in the browser. It asks for the admin token once and keeps it in that
+browser's localStorage until you sign out; it calls the same API as any other client. Pick a project to see its
+buckets added up and one chart per bucket, then choose the event, metric and range, or click an event in the table.
+Use it only on a device you trust: anyone with the browser profile can read the token.
+
 ## Configuration
 
 | Name | Kind | Default | |

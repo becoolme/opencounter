@@ -1,0 +1,344 @@
+/**
+ * The page served at `/dashboard`. It asks for the admin token, keeps it in the browser's
+ * localStorage, and draws charts from the same JSON API that scripts use. Nothing on the
+ * server knows about the page: every request it makes carries the token like any other client.
+ */
+export function renderDashboard(nonce: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>opencounter dashboard</title>
+<style>
+:root{--bg:#fff;--panel:#fff;--fg:#1a1d21;--muted:#5f6670;--line:#e4e7eb;--soft:#f4f5f7;--accent:#2563eb;--ok:#15803d;--bad:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--panel:#14171c;--fg:#e6e8eb;--muted:#9aa1ab;--line:#262a31;--soft:#1b1f26;--accent:#60a5fa;--ok:#4ade80;--bad:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--accent)}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line)}
+header .brand{font-weight:600;font-size:15px}
+header .sp{flex:1}
+header a{font-size:13px;color:var(--muted);text-decoration:none}
+.btn{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:5px 12px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.login{max-width:380px;margin:12vh auto;padding:0 16px}
+.login h1{font-size:20px;margin:0 0 6px}
+.login p{color:var(--muted);margin:0 0 16px}
+.login input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);margin-bottom:10px}
+.err{color:var(--bad);min-height:20px;margin-top:8px}
+.layout{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:calc(100vh - 53px)}
+aside{border-right:1px solid var(--line);padding:16px 12px}
+aside h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:16px 8px 6px;font-weight:600}
+aside h2:first-child{margin-top:0}
+aside a{display:flex;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;color:var(--fg);text-decoration:none;overflow-wrap:anywhere}
+aside a:hover{background:var(--soft)}
+aside a.on{background:var(--soft);font-weight:600}
+aside a small{color:var(--muted);font-weight:400}
+aside .none{color:var(--muted);padding:5px 8px;font-size:13px}
+main{padding:20px 24px 48px;min-width:0}
+.title{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;margin-bottom:4px}
+.title h1{font-size:20px;margin:0;overflow-wrap:anywhere}
+.kind{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 16px}
+.chip{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);border-radius:4px;padding:1px 6px}
+.controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
+.controls label{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:13px}
+.controls select{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 8px;max-width:240px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px 10px;min-width:0}
+.card h3{margin:0;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.card .big{font-size:24px;font-weight:600;margin:2px 0 0;font-variant-numeric:tabular-nums}
+.card .sub{color:var(--muted);font-size:12px;margin-bottom:8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;margin-top:14px}
+svg.chart{display:block;width:100%;height:auto;overflow:visible}
+svg.chart text{fill:var(--muted);font-size:10px}
+svg.chart .gl{stroke:var(--line);stroke-width:1}
+svg.chart .ln{fill:none;stroke:var(--accent);stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round}
+svg.chart .ar{fill:var(--accent);opacity:.1}
+svg.chart .hv{fill:transparent}
+svg.chart .hv:hover{fill:var(--fg);opacity:.06}
+table{width:100%;border-collapse:collapse;margin-top:22px;font-size:13px}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--muted);font-weight:500}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:var(--soft)}
+tbody tr.on{background:var(--soft);font-weight:600}
+.tablewrap{overflow-x:auto}
+.empty{color:var(--muted);padding:40px 0}
+@media (max-width:760px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}main{padding:16px}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><span class="brand">opencounter</span><span class="sp"></span><a href="/">API docs</a><button class="btn" id="signout" hidden>Sign out</button></header>
+<div id="app"></div>
+<script nonce="${nonce}">
+"use strict";
+const STORE = "opencounter.adminToken";
+const PREFS = "opencounter.dashboard";
+const RANGES = { "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
+const METRICS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
+const app = document.getElementById("app");
+const signout = document.getElementById("signout");
+let token = read(STORE);
+let prefs = Object.assign({ range: "7d", metric: "total" }, safeJson(read(PREFS)));
+let side = null;
+let view = null;
+let loadSeq = 0;
+
+function read(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function write(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
+function safeJson(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
+function savePrefs() { write(PREFS, JSON.stringify({ range: prefs.range, metric: prefs.metric })); }
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "text") e.textContent = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined) e.append(kid);
+  return e;
+}
+const SVG = "http://www.w3.org/2000/svg";
+function svg(tag, attrs) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  return e;
+}
+
+class Unauthorized extends Error {}
+async function api(path) {
+  const res = await fetch(path, { headers: { authorization: "Bearer " + token } });
+  if (res.status === 401) throw new Unauthorized();
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((body && body.error && body.error.message) || "Request failed (" + res.status + ")");
+  return body;
+}
+
+function tz() {
+  const m = -new Date().getTimezoneOffset();
+  const a = Math.abs(m);
+  return (m < 0 ? "-" : "+") + String(Math.floor(a / 60)).padStart(2, "0") + ":" + String(a % 60).padStart(2, "0");
+}
+
+function fmt(v, metric) {
+  if (v === null || v === undefined) return "—";
+  if (metric === "successRate") return (v * 100).toFixed(1) + "%";
+  if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(1).replace(/\\.0$/, "") + "M";
+  if (Math.abs(v) >= 1e4) return (v / 1e3).toFixed(1).replace(/\\.0$/, "") + "k";
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+}
+
+function niceMax(v, metric) {
+  if (metric === "successRate") return 1;
+  if (v <= 0) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= v) return Math.max(f * p, 1);
+  return 10 * p;
+}
+
+function label(iso, daily) {
+  const d = new Date(iso);
+  const md = (d.getMonth() + 1) + "-" + String(d.getDate()).padStart(2, "0");
+  return daily ? md : md + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+
+/** A line chart of one metric; gaps where a rate or average has no data. */
+function chart(points, metric, daily) {
+  const W = 600, H = 170, L = 40, B = 20, T = 6;
+  const vals = points.map((p) => p[metric] ?? null);
+  const top = niceMax(Math.max(0, ...vals.map((v) => v ?? 0)), metric);
+  const n = points.length;
+  const x = (i) => L + (n <= 1 ? (W - L) / 2 : (i * (W - L)) / (n - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  const s = svg("svg", { viewBox: "0 0 " + W + " " + H, class: "chart", role: "img" });
+  for (const f of [0, 0.5, 1]) {
+    s.append(svg("line", { x1: L, x2: W, y1: y(top * f), y2: y(top * f), class: "gl" }));
+    const t = svg("text", { x: L - 6, y: y(top * f) + 3, "text-anchor": "end" });
+    t.textContent = fmt(top * f, metric);
+    s.append(t);
+  }
+  const ticks = Math.min(n, 5);
+  for (let k = 0; k < ticks; k++) {
+    const i = ticks === 1 ? 0 : Math.round((k * (n - 1)) / (ticks - 1));
+    const t = svg("text", { x: x(i), y: H - 4, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle" });
+    t.textContent = label(points[i].start, daily);
+    s.append(t);
+  }
+  let seg = [];
+  const flush = () => {
+    if (!seg.length) return;
+    const d = seg.map(([px, py], i) => (i ? "L" : "M") + px.toFixed(1) + " " + py.toFixed(1)).join("");
+    if (seg.length > 1) s.append(svg("path", { class: "ar", d: d + "L" + seg[seg.length - 1][0].toFixed(1) + " " + (H - B) + "L" + seg[0][0].toFixed(1) + " " + (H - B) + "Z" }));
+    s.append(svg("path", { class: "ln", d: seg.length > 1 ? d : d + "h0.01", "stroke-width": seg.length > 1 ? 1.75 : 4 }));
+    seg = [];
+  };
+  vals.forEach((v, i) => { if (v === null) flush(); else seg.push([x(i), y(v)]); });
+  flush();
+  const step = n > 1 ? (W - L) / (n - 1) : W - L;
+  points.forEach((p, i) => {
+    const r = svg("rect", { class: "hv", x: x(i) - step / 2, y: T, width: step, height: H - T - B });
+    const title = svg("title", {});
+    title.textContent = label(p.start, daily) + "\\n" + fmt(vals[i], metric) + " " + METRICS[metric].toLowerCase() +
+      " · " + p.total + " events" + (p.ok + p.fail ? ", " + p.ok + " ok, " + p.fail + " failed" : "");
+    r.append(title);
+    s.append(r);
+  });
+  return s;
+}
+
+function card(title, series, metric, daily) {
+  const sum = series.summary;
+  const parts = [sum.total + " events"];
+  if (sum.ok + sum.fail) parts.push(fmt(sum.successRate, "successRate") + " ok");
+  if (sum.valueCount) parts.push("avg value " + fmt(sum.valueAvg, "valueAvg"));
+  return el("div", { class: "card" },
+    el("h3", { text: title }),
+    el("div", { class: "big", text: fmt(sum[metric], metric) }),
+    el("div", { class: "sub", text: parts.join(" · ") }),
+    chart(series.points, metric, daily));
+}
+
+function showLogin(message) {
+  signout.hidden = true;
+  const input = el("input", { type: "password", placeholder: "Admin token", autocomplete: "current-password", required: true });
+  const err = el("div", { class: "err", text: message || "" });
+  const form = el("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    token = input.value.trim();
+    if (!token) return;
+    err.textContent = "";
+    try {
+      await api("/v1/projects");
+      write(STORE, token);
+      start();
+    } catch (x) {
+      token = null;
+      err.textContent = x instanceof Unauthorized ? "That token was not accepted." : x.message;
+    }
+  } }, input, el("button", { class: "btn primary", type: "submit", text: "Open dashboard" }), err);
+  app.replaceChildren(el("div", { class: "login" },
+    el("h1", { text: "Dashboard" }),
+    el("p", { text: "Enter the admin token. It is kept in this browser only, and sent to this server with each request." }),
+    form));
+  input.focus();
+}
+
+function fail(x) {
+  if (x instanceof Unauthorized) { write(STORE, null); token = null; showLogin("The saved token is no longer accepted."); return true; }
+  return false;
+}
+
+async function start() {
+  signout.hidden = false;
+  try {
+    const [p, b] = await Promise.all([api("/v1/projects"), api("/v1/buckets")]);
+    side = { projects: p.projects, buckets: b.buckets };
+  } catch (x) {
+    if (!fail(x)) app.replaceChildren(el("p", { class: "err", text: x.message }));
+    return;
+  }
+  route();
+}
+
+function parseHash() {
+  const m = /^#(p|b)\\/(.+)$/.exec(location.hash);
+  if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]) };
+  if (side.projects.length) return { kind: "project", name: side.projects[0].name };
+  if (side.buckets.length) return { kind: "bucket", name: side.buckets[0].name };
+  return null;
+}
+
+function route() {
+  if (!token || !side) return;
+  const target = parseHash();
+  if (!view || !target || view.kind !== target.kind || view.name !== target.name) {
+    view = target ? { ...target, event: "" } : null;
+  }
+  const link = (kind, name, extra) => el("a", {
+    href: "#" + kind[0] + "/" + encodeURIComponent(name),
+    class: view && view.kind === kind && view.name === name ? "on" : null,
+  }, el("span", { text: name }), extra);
+  const aside = el("aside", {},
+    el("h2", { text: "Projects" }),
+    side.projects.length ? side.projects.map((p) => link("project", p.name, el("small", { text: String(p.buckets.length) })))
+      : el("div", { class: "none", text: "No projects yet" }),
+    el("h2", { text: "Buckets" }),
+    side.buckets.length ? side.buckets.map((b) => link("bucket", b.name)) : el("div", { class: "none", text: "No buckets yet" }));
+  const main = el("main", {});
+  app.replaceChildren(el("div", { class: "layout" }, aside, main));
+  if (!view) { main.append(el("p", { class: "empty", text: "Create a bucket to see its counts here." })); return; }
+  load(main);
+}
+
+async function load(main) {
+  const seq = ++loadSeq;
+  const v = view;
+  const base = v.kind === "project" ? "/v1/projects/" : "/v1/buckets/";
+  const root = base + encodeURIComponent(v.name);
+  const meta = v.kind === "project" ? side.projects.find((p) => p.name === v.name) : null;
+  main.replaceChildren(el("p", { class: "empty", text: "Loading…" }));
+  const q = new URLSearchParams({ range: prefs.range, interval: RANGES[prefs.range], tz: tz() });
+  if (v.event) q.set("name", v.event);
+  if (v.kind === "project") q.set("by", "bucket");
+  const nq = new URLSearchParams({ range: prefs.range, limit: "200" });
+  let series, names;
+  try {
+    [series, names] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq)]);
+  } catch (x) {
+    if (seq !== loadSeq) return;
+    if (!fail(x)) main.replaceChildren(el("p", { class: "err", text: x.message }));
+    return;
+  }
+  if (seq !== loadSeq) return;
+  const daily = RANGES[prefs.range] === "1d";
+
+  const select = (value, options, onchange) => el("select", { onchange: (e) => onchange(e.target.value) },
+    Object.entries(options).map(([k, text]) => el("option", { value: k, selected: k === value, text })));
+  const events = { "": "All events" };
+  for (const n of names.names) events[n.name] = n.name;
+  if (v.event && !(v.event in events)) events[v.event] = v.event;
+  const ranges = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days" };
+
+  const header = [
+    el("div", { class: "title" }, el("h1", { text: v.name }), el("span", { class: "kind", text: v.kind })),
+    meta ? el("div", { class: "chips" }, meta.buckets.length ? meta.buckets.map((b) => el("a", { class: "chip", href: "#b/" + encodeURIComponent(b), text: b })) : el("span", { class: "sub", text: "This project has no buckets." })) : el("div", { class: "chips" }),
+    el("div", { class: "controls" },
+      el("label", {}, "Event", select(v.event, events, (val) => { v.event = val; load(main); })),
+      el("label", {}, "Metric", select(prefs.metric, METRICS, (val) => { prefs.metric = val; savePrefs(); load(main); })),
+      el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); }))),
+  ];
+  const what = v.event || "All events";
+  const body = [card(v.kind === "project" ? what + " · all buckets" : what, series, prefs.metric, daily)];
+  if (series.byBucket && series.byBucket.length > 1) {
+    body.push(el("div", { class: "grid" }, series.byBucket.map((b) => card(b.bucket, b, prefs.metric, daily))));
+  }
+  const rows = names.names.map((n) => el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
+    el("td", { text: n.name }),
+    el("td", { class: "n", text: String(n.total) }),
+    el("td", { class: "n", text: String(n.ok) }),
+    el("td", { class: "n", text: String(n.fail) }),
+    el("td", { class: "n", text: fmt(n.successRate, "successRate") }),
+    el("td", { class: "n", text: n.valueCount ? fmt(n.valueAvg, "valueAvg") : "—" }),
+    el("td", { text: new Date(n.lastSeen).toLocaleString() })));
+  body.push(rows.length
+    ? el("div", { class: "tablewrap" }, el("table", {},
+        el("thead", {}, el("tr", {}, ["Event", "Total", "OK", "Failed", "Success", "Avg value", "Last seen"].map((h, i) => el("th", { class: i && i < 6 ? "n" : null, text: h })))),
+        el("tbody", {}, rows)))
+    : el("p", { class: "empty", text: "No events in this range." }));
+  main.replaceChildren(...header, ...body);
+}
+
+signout.addEventListener("click", () => { write(STORE, null); token = null; side = null; view = null; showLogin(""); });
+addEventListener("hashchange", route);
+if (token) start(); else showLogin("");
+</script>
+</body>
+</html>`;
+}

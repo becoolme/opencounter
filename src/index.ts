@@ -1,5 +1,6 @@
 import { Bucket } from "./bucket";
 import type { Env } from "./env";
+import { renderDashboard } from "./dashboard";
 import { renderDocs } from "./docs";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
@@ -93,6 +94,19 @@ async function route(req: Request, env: Env): Promise<Response> {
         "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) {
+    const nonce = randomHex(16);
+    return new Response(renderDashboard(nonce), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
       },
     });
   }
