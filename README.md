@@ -140,6 +140,24 @@ key per site so you can revoke one without the others.
 
 The chart is server-rendered SVG with no JavaScript, and it stretches to the iframe's size.
 
+## Projects
+
+A project groups up to 20 buckets, such as one product's web, iOS and API buckets, so they can be read and charted
+together. Events stay in their buckets: each query asks every bucket at once and adds the answers up. Success rate and
+average value are worked out again from the sums.
+
+```bash
+curl -X PUT https://<worker>/v1/projects/shop -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"buckets": ["shop-web", "shop-ios"]}'
+curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1d&by=bucket" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+`/v1/projects/:project/names`, `/series` and `/breakdown` take the same parameters as the bucket endpoints;
+`series?by=bucket` adds each bucket's own points. Every bucket must exist when the project is saved, and deleting a
+bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
+works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
+
 ## Configuration
 
 | Name | Kind | Default | |

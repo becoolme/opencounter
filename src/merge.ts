@@ -1,0 +1,65 @@
+import { counts, type BreakdownRow, type Counts, type NameSummary, type SeriesResult } from "./store";
+
+/**
+ * Adds up the answers of several buckets queried with the same parameters. Rates and averages
+ * are worked out again from the sums, never averaged.
+ */
+
+export function sumCounts(list: Counts[]): Counts {
+  const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+  for (const c of list) {
+    sum.total += c.total;
+    sum.ok += c.ok;
+    sum.fail += c.fail;
+    sum.value_sum += c.valueSum;
+    sum.value_count += c.valueCount;
+  }
+  return counts(sum);
+}
+
+/** Series from the same from, to, interval and offset, so their points line up one for one. */
+export function mergeSeries(list: SeriesResult[], fallback: Omit<SeriesResult, "points" | "summary">): SeriesResult {
+  const first = list[0];
+  if (!first) return { ...fallback, points: [], summary: sumCounts([]) };
+  return {
+    interval: first.interval,
+    from: first.from,
+    to: first.to,
+    points: first.points.map((p, i) => ({ start: p.start, ...sumCounts(list.map((s) => s.points[i] ?? p)) })),
+    summary: sumCounts(list.map((s) => s.summary)),
+  };
+}
+
+export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] {
+  const groups = new Map<string, NameSummary[]>();
+  for (const rows of list) {
+    for (const row of rows) groups.set(row.name, [...(groups.get(row.name) ?? []), row]);
+  }
+  return [...groups.entries()]
+    .map(([name, rows]) => ({
+      name,
+      ...sumCounts(rows),
+      lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
+    }))
+    .sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .slice(0, limit);
+}
+
+export function mergeBreakdown(list: BreakdownRow[][], limit: number): BreakdownRow[] {
+  const groups = new Map<string, BreakdownRow>();
+  for (const rows of list) {
+    for (const row of rows) {
+      // JSON keeps "1", 1 and null apart.
+      const k = JSON.stringify(row.key);
+      const g = groups.get(k) ?? { key: row.key, total: 0, ok: 0, fail: 0, successRate: null };
+      g.total += row.total;
+      g.ok += row.ok;
+      g.fail += row.fail;
+      groups.set(k, g);
+    }
+  }
+  return [...groups.values()]
+    .map((g) => ({ ...g, successRate: g.ok + g.fail === 0 ? null : g.ok / (g.ok + g.fail) }))
+    .sort((a, b) => b.total - a.total || (JSON.stringify(a.key) < JSON.stringify(b.key) ? -1 : 1))
+    .slice(0, limit);
+}

@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+import { mergeBreakdown, mergeNames, mergeSeries, sumCounts } from "../src/merge";
+import { RegistryStore } from "../src/projects";
+import { DAY, HOUR } from "../src/store";
+import type { NormalizedEvent } from "../src/validate";
+import { memorySql, memoryStore } from "./memory-store";
+
+const T0 = Date.UTC(2026, 11, 9, 0, 0, 0);
+
+function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
+  return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
+}
+
+function bucket(events: NormalizedEvent[]) {
+  const store = memoryStore();
+  store.initialize("hash", T0);
+  store.insert(events, T0, true);
+  return store;
+}
+
+describe("RegistryStore", () => {
+  it("groups existing buckets into projects and drops deleted buckets from them", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("web", T0);
+    reg.addBucket("ios", T0);
+    expect(reg.putProject("shop", ["web", "nope"], T0)).toEqual({ unknownBuckets: ["nope"] });
+    expect(reg.putProject("shop", ["web", "ios"], T0)).toMatchObject({ created: true, project: { buckets: ["web", "ios"] } });
+    expect(reg.putProject("shop", ["web"], T0 + 1)).toMatchObject({ created: false, project: { buckets: ["web"] } });
+    reg.putProject("shop", ["web", "ios"], T0 + 2);
+
+    reg.removeBucket("ios", T0 + 3);
+    expect(reg.getProject("shop")?.buckets).toEqual(["web"]);
+    expect(reg.listBuckets().map((b) => b.name)).toEqual(["web"]);
+  });
+
+  it("stores project keys by hash and deletes them with the project", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("web", T0);
+    const base = { id: "key_1", hash: "h1", prefix: "ocp_shop_abcdef", label: "Site", origins: ["https://a.com"], max: 1, now: T0 };
+    expect(reg.createKey({ ...base, project: "shop" })).toBeNull();
+    reg.putProject("shop", ["web"], T0);
+    expect(reg.createKey({ ...base, project: "shop" })).toMatchObject({ id: "key_1", origins: ["https://a.com"] });
+    expect(reg.createKey({ ...base, id: "key_2", hash: "h2", project: "shop" })).toBeNull();
+
+    expect(reg.useKey("other", "h1", T0)).toBeNull();
+    expect(reg.useKey("shop", "h1", T0 + 120_000)).toMatchObject({ buckets: ["web"], key: { id: "key_1" } });
+    expect(reg.listKeys("shop")?.[0]?.lastUsedAt).toBe(new Date(T0 + 120_000).toISOString());
+
+    expect(reg.deleteProject("shop")).toBe(true);
+    reg.putProject("shop", ["web"], T0);
+    expect(reg.useKey("shop", "h1", T0)).toBeNull();
+    expect(reg.listKeys("shop")).toEqual([]);
+  });
+});
+
+describe("merge", () => {
+  const web = bucket([
+    ev("export", T0 + 1, { ok: true, value: 100 }),
+    ev("export", T0 + HOUR + 1, { ok: false, reason: "timeout", props: { format: "csv" } }),
+    ev("signup", T0 + 2),
+  ]);
+  const ios = bucket([
+    ev("export", T0 + 3, { ok: false, reason: "timeout", value: 400, props: { format: "csv" } }),
+    ev("export", T0 + 4, { ok: false, reason: "oom" }),
+    ev("export", T0 + 5, { ok: true, value: 300 }),
+  ]);
+  const both = [web, ios];
+
+  it("adds series point by point and works rates out again from the sums", () => {
+    const q = { name: "export", from: T0, to: T0 + 2 * HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const merged = mergeSeries(both.map((s) => s.series(q)), { interval: "1h", from: "", to: "" });
+    expect(merged.points.map((p) => [p.total, p.ok, p.fail])).toEqual([
+      [4, 2, 2],
+      [1, 0, 1],
+    ]);
+    // (100 + 400 + 300) / 3, not the average of each bucket's average.
+    expect(merged.summary).toMatchObject({ total: 5, ok: 2, fail: 3, successRate: 0.4, valueSum: 800, valueCount: 3 });
+    expect(merged.summary.valueAvg).toBeCloseTo(800 / 3);
+    expect(sumCounts([]).successRate).toBeNull();
+  });
+
+  it("merges names and breakdowns by key", () => {
+    const names = mergeNames(both.map((s) => s.names({ from: T0, to: T0 + DAY, limit: 10 })), 10);
+    expect(names.map((n) => [n.name, n.total])).toEqual([
+      ["export", 5],
+      ["signup", 1],
+    ]);
+    expect(mergeNames(both.map((s) => s.names({ from: T0, to: T0 + DAY, limit: 10 })), 1)).toHaveLength(1);
+
+    const reasons = mergeBreakdown(both.map((s) => s.reasons({ name: "export", from: T0, to: T0 + DAY, limit: 10 })), 10);
+    expect(reasons.map((r) => [r.key, r.total])).toEqual([
+      ["timeout", 2],
+      ["oom", 1],
+    ]);
+    const formats = mergeBreakdown(both.map((s) => s.byProp({ name: "export", key: "format", from: T0, to: T0 + DAY, limit: 10 })), 10);
+    expect(formats).toEqual([
+      { key: null, total: 3, ok: 2, fail: 1, successRate: 2 / 3 },
+      { key: "csv", total: 2, ok: 0, fail: 2, successRate: 0 },
+    ]);
+  });
+});

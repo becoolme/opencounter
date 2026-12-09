@@ -18,6 +18,7 @@ export function renderDocs(origin: string): string {
     ["series", "Series"],
     ["keys", "API keys"],
     ["embed", "Embedded charts"],
+    ["projects", "Projects"],
     ["errors", "Errors"],
   ];
 
@@ -78,12 +79,13 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <p>Base URL: <code>${o}</code>. Bodies and responses are JSON. Times are ISO 8601 strings or milliseconds since the epoch.</p>
 
 <h2 id="auth">Authentication</h2>
-<p>Send a key as <code>Authorization: Bearer &lt;key&gt;</code>. There are three kinds:</p>
+<p>Send a key as <code>Authorization: Bearer &lt;key&gt;</code>. There are four kinds:</p>
 <table>
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket. One per bucket; rotating replaces it</td></tr>
 <tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code> of its bucket, and render embedded charts</td></tr>
+<tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a></td></tr>
 </table>
 <p>Keys are shown once when created and stored only as a hash.</p>
 
@@ -202,16 +204,43 @@ await counter.shutdown();</code></pre>
 </table>
 <p>Anyone who can see the page can see the key, and with it the counts of its bucket. Give each site its own key so it can be revoked alone.</p>
 
+<h2 id="projects">Projects</h2>
+<p>A project groups up to 20 buckets, for example one product's <code>shop-web</code>, <code>shop-ios</code> and <code>shop-api</code>, so they can be read and charted as one. Events stay in their buckets; each query asks every bucket and adds the answers up. Totals, <code>ok</code>, <code>fail</code> and <code>valueSum</code> are summed; <code>successRate</code> and <code>valueAvg</code> are worked out again from the sums. Project names follow the bucket name rules and are separate from bucket names.</p>
+
+<div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project<span class="who">admin</span></div>
+<p>Creates the project (<code>201</code>) or replaces its bucket list (<code>200</code>). Every bucket must exist, otherwise <code>400 unknown_buckets</code> lists the missing ones. Deleting a bucket takes it out of its projects.</p>
+<pre><code>curl -X PUT ${o}/v1/projects/shop -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"buckets": ["shop-web", "shop-ios"]}'
+{"name":"shop","buckets":["shop-web","shop-ios"],"createdAt":"…","updatedAt":"…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/projects<span class="who">admin</span></div>
+<p>Lists projects.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project<span class="who">admin</span></div>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project<span class="who">admin</span></div>
+<p>Deletes the project and its keys. The buckets and their events stay.</p>
+
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/names<span class="who">admin · project key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/series<span class="who">admin · project key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/breakdown<span class="who">admin · project key</span></div>
+<p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
+<pre><code>curl "${o}/v1/projects/shop/series?name=checkout&amp;range=7d&amp;interval=1d&amp;by=bucket" -H "authorization: Bearer ocp_shop_…"
+{"interval":"1d","points":[…],"summary":{…},"buckets":["shop-web","shop-ios"],
+ "byBucket":[{"bucket":"shop-web","points":[…],"summary":{…}}, …]}</code></pre>
+
+<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/keys<span class="who">admin</span></div>
+<p>Issues a project key, <code>ocp_&lt;project&gt;_…</code>. Same body and limits as <a href="#keys">API keys</a>. <code>GET</code> lists them, <code>DELETE /v1/projects/:project/keys/:id</code> revokes one.</p>
+<div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=ocp_…<span class="who">project key</span></div>
+<p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
+
 <h2 id="errors">Errors</h2>
 <p>Errors are JSON with a stable code:</p>
 <pre><code>{"error": {"code": "invalid_events", "message": "Some events are invalid; nothing was stored",
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code></td></tr>
+<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: an API key used outside what it can read</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>key_not_found</code></td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
 <tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>

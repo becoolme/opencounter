@@ -176,4 +176,68 @@ describe("worker", () => {
     expect((await read("/v1/buckets/charts/names")).status).toBe(401);
     expect((await fetch(`${base}/embed/charts?key=${created.key}`)).status).toBe(401);
   });
+  it("groups buckets into a project that reads and charts them together", async () => {
+    const ingestTo = async (bucket: string, events: unknown[]) => {
+      const { ingestKey } = (await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };
+      const res = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+      expect(res.status).toBe(202);
+    };
+    await ingestTo("shop-web", [{ name: "checkout", ok: true, value: 100 }, { name: "checkout", ok: false, reason: "card_declined" }]);
+    await ingestTo("shop-ios", [{ name: "checkout", ok: false, reason: "card_declined", value: 300 }, { name: "launch" }]);
+
+    const put = (body: unknown) => admin("/v1/projects/shop", { method: "PUT", body: JSON.stringify(body) });
+    expect((await fetch(`${base}/v1/projects`)).status).toBe(401);
+    expect((await put({ buckets: [] })).status).toBe(400);
+    const unknown = await put({ buckets: ["shop-web", "nope"] });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error: { buckets: string[] } }).error.buckets).toEqual(["nope"]);
+    expect((await put({ buckets: ["shop-web"] })).status).toBe(201);
+    expect((await put({ buckets: ["shop-web", "shop-ios"] })).status).toBe(200);
+    const list = (await (await admin("/v1/projects")).json()) as { projects: { name: string; buckets: string[] }[] };
+    expect(list.projects).toEqual([expect.objectContaining({ name: "shop", buckets: ["shop-web", "shop-ios"] })]);
+
+    const series = (await (await admin("/v1/projects/shop/series?name=checkout&range=6h&by=bucket")).json()) as {
+      summary: { total: number; ok: number; fail: number; successRate: number; valueAvg: number };
+      byBucket: { bucket: string; summary: { total: number } }[];
+    };
+    expect(series.summary).toMatchObject({ total: 3, ok: 1, fail: 2, valueAvg: 200 });
+    expect(series.summary.successRate).toBeCloseTo(1 / 3);
+    expect(series.byBucket.map((b) => [b.bucket, b.summary.total])).toEqual([
+      ["shop-web", 2],
+      ["shop-ios", 1],
+    ]);
+    const names = (await (await admin("/v1/projects/shop/names")).json()) as { names: { name: string; total: number }[] };
+    expect(names.names.map((n) => [n.name, n.total])).toEqual([
+      ["checkout", 3],
+      ["launch", 1],
+    ]);
+    const reasons = (await (await admin("/v1/projects/shop/breakdown?name=checkout")).json()) as { rows: { key: string; total: number }[] };
+    expect(reasons.rows).toEqual([expect.objectContaining({ key: "card_declined", total: 2 })]);
+
+    const made = await admin("/v1/projects/shop/keys", { method: "POST", body: JSON.stringify({ label: "Dashboard" }) });
+    expect(made.status).toBe(201);
+    const key = ((await made.json()) as { id: string; key: string });
+    expect(key.key).toMatch(/^ocp_shop_[0-9a-f]{64}$/);
+    const read = (path: string) => fetch(`${base}${path}`, { headers: { authorization: `Bearer ${key.key}` } });
+    const viaKey = await read("/v1/projects/shop/series?name=checkout&range=6h");
+    expect(viaKey.status).toBe(200);
+    expect(viaKey.headers.get("access-control-allow-origin")).toBe("*");
+    expect((await read("/v1/projects/shop")).status).toBe(403);
+    expect((await read("/v1/projects")).status).toBe(403);
+    expect((await read("/v1/buckets/shop-web/names")).status).toBe(401);
+
+    const page = await fetch(`${base}/embed/p/shop?key=${key.key}&name=checkout&title=Checkout`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("<svg");
+    expect((await fetch(`${base}/embed/p/other?key=${key.key}`)).status).toBe(401);
+
+    // Deleting a bucket takes it out of the project.
+    expect((await admin("/v1/buckets/shop-ios", { method: "DELETE" })).status).toBe(200);
+    expect(((await (await admin("/v1/projects/shop")).json()) as { buckets: string[] }).buckets).toEqual(["shop-web"]);
+
+    expect((await admin(`/v1/projects/shop/keys/${key.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await read("/v1/projects/shop/names")).status).toBe(401);
+    expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
+    expect((await admin("/v1/projects/shop")).status).toBe(404);
+  });
 });

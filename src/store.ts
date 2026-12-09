@@ -27,6 +27,8 @@ export interface Counts {
   /** ok / (ok + fail); null when no event in the range carried `ok`. */
   successRate: number | null;
   valueSum: number;
+  /** Events that carried a `value`. */
+  valueCount: number;
   /** Average of `value` over the events that carried one. */
   valueAvg: number | null;
 }
@@ -79,7 +81,7 @@ export interface ApiKey {
   lastUsedAt: string | null;
 }
 
-interface CountRow {
+export interface CountRow {
   total: number | null;
   ok: number | null;
   fail: number | null;
@@ -148,7 +150,7 @@ function iso(t: number): string {
   return new Date(t).toISOString();
 }
 
-interface ApiKeyRow {
+export interface ApiKeyRow {
   id: string;
   prefix: string;
   label: string | null;
@@ -157,7 +159,7 @@ interface ApiKeyRow {
   last_used_at: number | null;
 }
 
-function apiKey(row: ApiKeyRow): ApiKey {
+export function apiKey(row: ApiKeyRow): ApiKey {
   return {
     id: row.id,
     label: row.label,
@@ -168,17 +170,17 @@ function apiKey(row: ApiKeyRow): ApiKey {
   };
 }
 
-function rate(ok: number, fail: number): number | null {
+export function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
 }
 
-function counts(row: CountRow): Counts {
+export function counts(row: CountRow): Counts {
   const total = Number(row.total ?? 0);
   const ok = Number(row.ok ?? 0);
   const fail = Number(row.fail ?? 0);
   const valueSum = Number(row.value_sum ?? 0);
   const valueCount = Number(row.value_count ?? 0);
-  return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueAvg: valueCount ? valueSum / valueCount : null };
+  return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null };
 }
 
 /**

@@ -2,9 +2,20 @@ import { Bucket } from "./bucket";
 import type { Env } from "./env";
 import { renderDocs } from "./docs";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
-import { generateApiKey, generateIngestKey, parseApiKey, parseIngestKey, randomHex, safeEqual, sha256Hex } from "./keys";
+import {
+  generateApiKey,
+  generateIngestKey,
+  generateProjectKey,
+  parseApiKey,
+  parseIngestKey,
+  parseProjectKey,
+  randomHex,
+  safeEqual,
+  sha256Hex,
+} from "./keys";
+import { mergeBreakdown, mergeNames, mergeSeries } from "./merge";
 import { Registry } from "./registry";
-import { DAY, INTERVALS, parseInterval, type Interval } from "./store";
+import { DAY, INTERVALS, parseInterval, type Interval, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -29,6 +40,7 @@ const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown"])
 
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
+const MAX_PROJECT_BUCKETS = 20;
 const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
@@ -91,8 +103,12 @@ async function route(req: Request, env: Env): Promise<Response> {
     return ingest(req, env, url);
   }
 
+  const projectEmbed = /^\/embed\/p\/([^/]+)$/.exec(path);
+  if (projectEmbed) return embed(req, env, url, { project: projectEmbed[1]! });
   const embedMatch = /^\/embed\/([^/]+)$/.exec(path);
-  if (embedMatch) return embed(req, env, url, embedMatch[1]!);
+  if (embedMatch) return embed(req, env, url, { bucket: embedMatch[1]! });
+
+  if (path === "/v1/projects" || path.startsWith("/v1/projects/")) return projects(req, env, url, path);
 
   if (path !== "/v1/buckets" && !path.startsWith("/v1/buckets/")) return error(404, "not_found", "No such route");
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: READ_CORS });
@@ -179,19 +195,8 @@ async function bucketAction(
       return keys ? json(200, { keys }) : missing();
     }
     case "POST /keys": {
-      const body = await readJson(req);
-      const label = body.label ?? null;
-      if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
-      const origins = parseOrigins(body.origins);
       const key = generateApiKey(bucket);
-      const created = await stub.createApiKey({
-        id: `key_${randomHex(8)}`,
-        hash: await sha256Hex(key),
-        prefix: key.slice(0, key.lastIndexOf("_") + 7),
-        label,
-        origins,
-        max: MAX_API_KEYS,
-      });
+      const created = await stub.createApiKey({ ...(await keyRequest(req, key)), max: MAX_API_KEYS });
       if (!created) {
         if (!(await stub.info())) return missing();
         return error(409, "too_many_keys", `A bucket can have at most ${MAX_API_KEYS} API keys`);
@@ -225,6 +230,170 @@ async function bucketAction(
       const before = q.has("before") ? timeParam(q, "before") : null;
       const events = await stub.recent({ name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
       return events ? json(200, { events }) : missing();
+    }
+    default:
+      return error(404, "not_found", "No such route");
+  }
+}
+
+/** The fields of a new read-only key, from a `POST …/keys` body. */
+async function keyRequest(req: Request, key: string) {
+  const body = await readJson(req);
+  const label = body.label ?? null;
+  if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
+  return {
+    id: `key_${randomHex(8)}`,
+    hash: await sha256Hex(key),
+    prefix: key.slice(0, key.lastIndexOf("_") + 7),
+    label: label as string | null,
+    origins: parseOrigins(body.origins),
+  };
+}
+
+/** `/v1/projects[/:project[/…]]`: admin token, or a project key for the read endpoints. */
+async function projects(req: Request, env: Env, url: URL, path: string): Promise<Response> {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: READ_CORS });
+  const parts = path.split("/").slice(3);
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const project = parts[0];
+  const token = bearer(req);
+  const projectKey = token ? parseProjectKey(token) : null;
+
+  if (!projectKey) {
+    const denied = await checkAdmin(token, env);
+    if (denied) return denied;
+  }
+  if (project === undefined) {
+    if (projectKey) return error(403, "forbidden", "Project keys can only read their own project");
+    if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
+    return json(200, { projects: await registry.listProjects() });
+  }
+  if (!BUCKET_RE.test(project)) {
+    return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
+  }
+  const action = `${req.method} /${parts.slice(1).join("/")}`;
+
+  if (projectKey) {
+    const use = projectKey.project === project ? await registry.useProjectKey(project, await sha256Hex(token)) : null;
+    if (!use) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
+    if (!API_KEY_ACTIONS.has(action)) {
+      return error(403, "forbidden", "Project keys can read names, series and breakdowns only", {}, READ_CORS);
+    }
+    const res = await projectRead(env, use.buckets, action, url);
+    for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+    return res;
+  }
+  return projectAction(req, env, registry, project, action, url);
+}
+
+async function projectAction(
+  req: Request,
+  env: Env,
+  registry: RegistryStub,
+  project: string,
+  action: string,
+  url: URL,
+): Promise<Response> {
+  const missing = () => error(404, "project_not_found", `Project "${project}" does not exist`);
+
+  const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
+  if (keyMatch) {
+    return (await registry.deleteProjectKey(project, keyMatch[1]!))
+      ? json(200, { deleted: keyMatch[1] })
+      : error(404, "key_not_found", "No such project key");
+  }
+
+  switch (action) {
+    case "PUT /": {
+      const body = await readJson(req);
+      const raw = body.buckets;
+      if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PROJECT_BUCKETS) {
+        throw bad(`buckets must be a list of 1 to ${MAX_PROJECT_BUCKETS} bucket names`);
+      }
+      for (const b of raw) {
+        if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
+      }
+      const result = await registry.putProject(project, [...new Set(raw as string[])]);
+      if ("unknownBuckets" in result) {
+        return error(400, "unknown_buckets", "Some buckets do not exist", { buckets: result.unknownBuckets });
+      }
+      return json(result.created ? 201 : 200, result.project);
+    }
+    case "GET /": {
+      const p = await registry.getProject(project);
+      return p ? json(200, p) : missing();
+    }
+    case "DELETE /":
+      return (await registry.deleteProject(project)) ? json(200, { deleted: project }) : missing();
+    case "GET /keys": {
+      const keys = await registry.listProjectKeys(project);
+      return keys ? json(200, { keys }) : missing();
+    }
+    case "POST /keys": {
+      const key = generateProjectKey(project);
+      const created = await registry.createProjectKey({ project, ...(await keyRequest(req, key)), max: MAX_API_KEYS });
+      if (!created) {
+        if (!(await registry.getProject(project))) return missing();
+        return error(409, "too_many_keys", `A project can have at most ${MAX_API_KEYS} keys`);
+      }
+      return json(201, { ...created, key });
+    }
+    case "GET /names":
+    case "GET /series":
+    case "GET /breakdown": {
+      const p = await registry.getProject(project);
+      return p ? projectRead(env, p.buckets, action, url) : missing();
+    }
+    default:
+      return error(404, "not_found", "No such route");
+  }
+}
+
+/** Asks every bucket of a project the same question at once and adds the answers up. */
+async function projectRead(env: Env, buckets: string[], action: string, url: URL): Promise<Response> {
+  const q = url.searchParams;
+  const now = Date.now();
+  const stubs = buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)));
+  const all = async <T>(ask: (stub: BucketStub) => Promise<T | null>) =>
+    (await Promise.all(stubs.map(ask))).filter((r): r is Awaited<T> => r !== null);
+
+  switch (action) {
+    case "GET /names": {
+      const { from, to } = range(q, now, 7 * DAY);
+      const limit = intParam(q, "limit", 100, 1, 1000);
+      // Ask each bucket for its full list so a name spread thin over many buckets still ranks right.
+      const names = mergeNames(await all((s) => s.names({ from, to, limit: 1000 })), limit);
+      return json(200, { from: iso(from), to: iso(to), buckets, names });
+    }
+    case "GET /series": {
+      const by = q.get("by");
+      if (by !== null && by !== "bucket") throw bad('by must be "bucket" or left out');
+      const params = seriesParams(q, now, false);
+      const results = await Promise.all(stubs.map((s) => s.series(params)));
+      const series = mergeSeries(
+        results.filter((r): r is SeriesResult => r !== null),
+        { interval: params.interval, from: iso(params.from), to: iso(params.to) },
+      );
+      if (by !== "bucket") return json(200, { ...series, buckets });
+      const perBucket = buckets.flatMap((bucket, i) => {
+        const r = results[i];
+        return r ? [{ bucket, points: r.points, summary: r.summary }] : [];
+      });
+      return json(200, { ...series, buckets, byBucket: perBucket });
+    }
+    case "GET /breakdown": {
+      const name = nameParam(q, true)!;
+      const by = q.get("by") ?? "reason";
+      const { from, to } = range(q, now, 7 * DAY);
+      const limit = intParam(q, "limit", 50, 1, 500);
+      if (by === "reason") {
+        const rows = mergeBreakdown(await all((s) => s.reasons({ name, from, to, limit: 500 })), limit);
+        return json(200, { name, by, from: iso(from), to: iso(to), buckets, rows });
+      }
+      const key = by.startsWith("prop:") ? by.slice(5) : "";
+      if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
+      const rows = mergeBreakdown(await all((s) => s.byProp({ name, key, from, to, limit: 500 })), limit);
+      return json(200, { name, by, from: iso(from), to: iso(to), source: "raw", buckets, rows });
     }
     default:
       return error(404, "not_found", "No such route");
@@ -384,8 +553,11 @@ function embedHeaders(origins: string[] | null): Record<string, string> {
   };
 }
 
-/** `GET /embed/:bucket?key=ocr_…&name=…`: a chart page made to sit in an iframe. */
-async function embed(req: Request, env: Env, url: URL, bucket: string): Promise<Response> {
+/**
+ * `GET /embed/:bucket?key=ocr_…&name=…`, or `GET /embed/p/:project?key=ocp_…` for a project's
+ * buckets added up: a chart page made to sit in an iframe.
+ */
+async function embed(req: Request, env: Env, url: URL, target: { bucket: string } | { project: string }): Promise<Response> {
   const q = url.searchParams;
   const themeRaw = q.get("theme") ?? "auto";
   const theme = (EMBED_THEMES as readonly string[]).includes(themeRaw) ? (themeRaw as EmbedOptions["theme"]) : "auto";
@@ -394,11 +566,31 @@ async function embed(req: Request, env: Env, url: URL, bucket: string): Promise<
 
   if (req.method !== "GET" && req.method !== "HEAD") return fail(405, "Use GET");
   const key = q.get("key") ?? "";
-  const parsed = parseApiKey(key);
-  if (!parsed || parsed.bucket !== bucket) return fail(401, "This chart needs a valid API key for its bucket.");
-  const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
-  const apiKey = await stub.useApiKey(await sha256Hex(key));
-  if (!apiKey) return fail(401, "This chart's API key was revoked or does not exist.");
+  let origins: string[] | null;
+  let load: (params: ReturnType<typeof seriesParams>) => Promise<SeriesResult | null>;
+  if ("bucket" in target) {
+    const parsed = parseApiKey(key);
+    if (!parsed || parsed.bucket !== target.bucket) return fail(401, "This chart needs a valid API key for its bucket.");
+    const stub = env.BUCKET.get(env.BUCKET.idFromName(target.bucket));
+    const apiKey = await stub.useApiKey(await sha256Hex(key));
+    if (!apiKey) return fail(401, "This chart's API key was revoked or does not exist.");
+    origins = apiKey.origins;
+    load = (params) => stub.series(params);
+  } else {
+    const parsed = parseProjectKey(key);
+    if (!parsed || parsed.project !== target.project) return fail(401, "This chart needs a valid key for its project.");
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    const use = await registry.useProjectKey(target.project, await sha256Hex(key));
+    if (!use) return fail(401, "This chart's project key was revoked or does not exist.");
+    origins = use.key.origins;
+    load = async (params) => {
+      const results = await Promise.all(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)).series(params)));
+      return mergeSeries(
+        results.filter((r): r is SeriesResult => r !== null),
+        { interval: params.interval, from: iso(params.from), to: iso(params.to) },
+      );
+    };
+  }
 
   let opts: Omit<EmbedOptions, "series">;
   let params: ReturnType<typeof seriesParams>;
@@ -433,7 +625,7 @@ async function embed(req: Request, env: Env, url: URL, bucket: string): Promise<
     throw err;
   }
 
-  const series = await stub.series(params);
+  const series = await load(params);
   if (!series) return fail(404, "This bucket does not exist.");
-  return new Response(renderEmbed({ ...opts, series }), { headers: embedHeaders(apiKey.origins) });
+  return new Response(renderEmbed({ ...opts, series }), { headers: embedHeaders(origins) });
 }

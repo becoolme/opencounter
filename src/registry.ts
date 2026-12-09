@@ -1,25 +1,61 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import { RegistryStore } from "./projects";
+import type { SqlLike } from "./store";
 
-/** A single instance that remembers which buckets exist, for listing them. Not on the ingest path. */
+/**
+ * A single instance that remembers which buckets exist and which projects group them.
+ * Not on the ingest path; read queries touch it only to resolve a project.
+ */
 export class Registry extends DurableObject<Env> {
+  private readonly store: RegistryStore;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`);
+    this.store = new RegistryStore(ctx.storage.sql as unknown as SqlLike);
   }
 
-  async add(name: string): Promise<void> {
-    this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO buckets (name, created_at) VALUES (?, ?)`, name, Date.now());
+  async add(name: string) {
+    this.store.addBucket(name, Date.now());
   }
 
-  async remove(name: string): Promise<void> {
-    this.ctx.storage.sql.exec(`DELETE FROM buckets WHERE name = ?`, name);
+  async remove(name: string) {
+    this.store.removeBucket(name, Date.now());
   }
 
-  async list(): Promise<{ name: string; createdAt: string }[]> {
-    return this.ctx.storage.sql
-      .exec<{ name: string; created_at: number }>(`SELECT name, created_at FROM buckets ORDER BY name`)
-      .toArray()
-      .map((r) => ({ name: r.name, createdAt: new Date(r.created_at).toISOString() }));
+  async list() {
+    return this.store.listBuckets();
+  }
+
+  async putProject(name: string, buckets: string[]) {
+    return this.store.putProject(name, buckets, Date.now());
+  }
+
+  async getProject(name: string) {
+    return this.store.getProject(name);
+  }
+
+  async listProjects() {
+    return this.store.listProjects();
+  }
+
+  async deleteProject(name: string) {
+    return this.store.deleteProject(name);
+  }
+
+  async createProjectKey(k: { project: string; id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; max: number }) {
+    return this.store.createKey({ ...k, now: Date.now() });
+  }
+
+  async listProjectKeys(project: string) {
+    return this.store.listKeys(project);
+  }
+
+  async deleteProjectKey(project: string, id: string) {
+    return this.store.deleteKey(project, id);
+  }
+
+  async useProjectKey(project: string, hash: string) {
+    return this.store.useKey(project, hash, Date.now());
   }
 }
