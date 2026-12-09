@@ -70,7 +70,9 @@ index of each bad event.
 
 ## Query
 
-All read endpoints need `Authorization: Bearer $ADMIN_TOKEN`. `from` / `to` take ISO times or epoch ms.
+Read endpoints take `Authorization: Bearer $ADMIN_TOKEN`, or an [API key](#api-keys-and-embedded-charts) for
+`names`, `series` and `breakdown`. `from` / `to` take ISO times or epoch ms; `range=24h` (or `30m`, `7d`, up to `400d`)
+counts back from `to`.
 
 | Endpoint | What it returns |
 | --- | --- |
@@ -97,11 +99,50 @@ curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
+## API keys and embedded charts
+
+API keys are read-only and belong to one bucket. They can call `names`, `series` and `breakdown` (from a browser too:
+CORS is open), and they render charts for an `<iframe>`. They cannot list raw events, read bucket info or manage keys.
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "Status page", "origins": ["https://example.com", "https://*.example.com"]}'
+# {"id":"key_…","key":"ocr_myapp_…","label":"Status page","origins":[…],…}
+```
+
+The key is shown once. `GET /v1/buckets/myapp/keys` lists keys without their secret, `DELETE /v1/buckets/myapp/keys/:id`
+revokes one. Up to 100 keys per bucket. `origins` (optional, up to 10) are the sites allowed to frame the chart; leave
+it out to allow any site.
+
+```html
+<iframe src="https://<worker>/embed/myapp?key=ocr_myapp_…&name=export_run&range=7d&title=Exports"
+        width="600" height="240" style="border:0" loading="lazy"></iframe>
+```
+
+A key in an embed is visible to anyone who can see the page; it only exposes counts for its bucket. Use a separate
+key per site so you can revoke one without the others.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `name` | all events | Event name |
+| `metric` | `total` | `total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` |
+| `range` | `24h` | Or `from` / `to` |
+| `interval` | from the range | `5m` … `1d`; by default the smallest that gives at most 200 points |
+| `tz` | `+00:00` | UTC offset for labels and boundaries |
+| `type` | `line` | `line` or `bar` |
+| `theme` | `auto` | `auto` (follows the viewer), `light`, `dark`; `transparent=1` drops the background |
+| `title` | event name | Up to 100 characters |
+| `color` | blue | 6 hex digits without `#`, e.g. `22c55e` |
+| `refresh` | `0` | Reload every N seconds (30 or more) |
+| `summary` | `1` | `0` hides the headline number |
+
+The chart is server-rendered SVG with no JavaScript, and it stretches to the iframe's size.
+
 ## Configuration
 
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
-| `ADMIN_TOKEN` | secret | — | Required for every admin and query endpoint |
+| `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
 | `RAW_RETENTION_DAYS` | var | `30` | Days to keep raw events; `0` keeps none. Counts are kept regardless |
 
 ## Development

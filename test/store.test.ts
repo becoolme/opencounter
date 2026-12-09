@@ -130,4 +130,23 @@ describe("Store", () => {
     expect(store.hasRawEvents()).toBe(false);
     expect(store.lastSeen()).toBe("2026-12-09T00:00:00.000Z");
   });
+
+  it("stores API keys by hash and records use at most once a minute", () => {
+    const store = readyStore();
+    store.createApiKey({ id: "key_1", hash: "h1", prefix: "ocr_app_abc123", label: "Dashboard", origins: ["https://example.com"], now: T0 });
+    store.createApiKey({ id: "key_2", hash: "h2", prefix: "ocr_app_def456", label: null, origins: null, now: T0 + 1 });
+    expect(store.countApiKeys()).toBe(2);
+
+    const used = store.useApiKey("h1", T0 + 10_000);
+    expect(used).toMatchObject({ id: "key_1", label: "Dashboard", origins: ["https://example.com"] });
+    expect(store.useApiKey("nope", T0)).toBeNull();
+    expect(store.listApiKeys().find((k) => k.id === "key_1")!.lastUsedAt).toBe("2026-12-09T00:00:10.000Z");
+    store.useApiKey("h1", T0 + 30_000);
+    expect(store.listApiKeys().find((k) => k.id === "key_1")!.lastUsedAt).toBe("2026-12-09T00:00:10.000Z");
+
+    expect(store.deleteApiKey("key_1")).toBe(true);
+    expect(store.deleteApiKey("key_1")).toBe(false);
+    expect(store.useApiKey("h1", T0)).toBeNull();
+    expect(store.countApiKeys()).toBe(1);
+  });
 });

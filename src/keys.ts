@@ -1,18 +1,33 @@
 /**
- * Ingest keys look like `oc_<bucket>_<64 hex chars>`. The bucket is part of the key so the
- * worker can route an event without a lookup; the bucket's Durable Object keeps only a hash
- * of the current key and compares against it.
+ * Keys carry their bucket so the worker can route a request without a lookup; the bucket's
+ * Durable Object keeps only hashes and compares against them.
+ *
+ * - Ingest keys, `oc_<bucket>_<64 hex>`: one per bucket, write only.
+ * - API keys, `ocr_<bucket>_<64 hex>`: any number per bucket, read only (charts and counts).
  */
-const KEY_RE = /^oc_([a-z0-9][a-z0-9-]{0,62})_([0-9a-f]{64})$/;
+const INGEST_RE = /^oc_([a-z0-9][a-z0-9-]{0,62})_([0-9a-f]{64})$/;
+const API_RE = /^ocr_([a-z0-9][a-z0-9-]{0,62})_([0-9a-f]{64})$/;
 
 export function generateIngestKey(bucket: string): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return `oc_${bucket}_${toHex(bytes)}`;
+  return `oc_${bucket}_${randomHex(32)}`;
 }
 
 export function parseIngestKey(key: string): { bucket: string } | null {
-  const match = KEY_RE.exec(key);
+  const match = INGEST_RE.exec(key);
   return match ? { bucket: match[1]! } : null;
+}
+
+export function generateApiKey(bucket: string): string {
+  return `ocr_${bucket}_${randomHex(32)}`;
+}
+
+export function parseApiKey(key: string): { bucket: string } | null {
+  const match = API_RE.exec(key);
+  return match ? { bucket: match[1]! } : null;
+}
+
+export function randomHex(bytes: number): string {
+  return toHex(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
 export async function sha256Hex(value: string): Promise<string> {

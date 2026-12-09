@@ -1,8 +1,9 @@
 import { Bucket } from "./bucket";
 import type { Env } from "./env";
-import { generateIngestKey, parseIngestKey, safeEqual, sha256Hex } from "./keys";
+import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
+import { generateApiKey, generateIngestKey, parseApiKey, parseIngestKey, randomHex, safeEqual, sha256Hex } from "./keys";
 import { Registry } from "./registry";
-import { DAY, INTERVALS, parseInterval } from "./store";
+import { DAY, INTERVALS, parseInterval, type Interval } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -14,7 +15,20 @@ const INGEST_CORS: Record<string, string> = {
   "access-control-max-age": "86400",
 };
 
+/** Read endpoints answer browsers too when called with an API key. */
+const READ_CORS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, OPTIONS",
+  "access-control-allow-headers": "authorization",
+  "access-control-max-age": "86400",
+};
+
+/** What an API key may call; everything else needs the admin token. */
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown"]);
+
 const MAX_POINTS = 2000;
+const MAX_API_KEYS = 100;
+const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -45,6 +59,11 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   });
 }
 
+function bearer(req: Request): string {
+  const auth = req.headers.get("authorization") ?? "";
+  return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+}
+
 function error(status: number, code: string, message: string, extra: object = {}, headers?: Record<string, string>) {
   return json(status, { error: { code, message, ...extra } }, headers);
 }
@@ -61,27 +80,66 @@ async function route(req: Request, env: Env): Promise<Response> {
     return ingest(req, env, url);
   }
 
-  if (path !== "/v1/buckets" && !path.startsWith("/v1/buckets/")) return error(404, "not_found", "No such route");
+  const embedMatch = /^\/embed\/([^/]+)$/.exec(path);
+  if (embedMatch) return embed(req, env, url, embedMatch[1]!);
 
-  const denied = await checkAdmin(req, env);
-  if (denied) return denied;
+  if (path !== "/v1/buckets" && !path.startsWith("/v1/buckets/")) return error(404, "not_found", "No such route");
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: READ_CORS });
 
   const parts = path.split("/").slice(3);
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-  if (parts.length === 0) {
+  const bucket = parts[0];
+  const token = bearer(req);
+  const apiKey = token ? parseApiKey(token) : null;
+
+  if (!apiKey) {
+    const denied = await checkAdmin(token, env);
+    if (denied) return denied;
+  }
+  if (bucket === undefined) {
+    if (apiKey) return error(403, "forbidden", "API keys can only read their own bucket");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
     return json(200, { buckets: await registry.list() });
   }
-
-  const bucket = parts[0]!;
   if (!BUCKET_RE.test(bucket)) {
     return error(400, "invalid_bucket", "Bucket names are 1-63 lowercase letters, digits or dashes");
   }
   const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
   const action = `${req.method} /${parts.slice(1).join("/")}`;
+
+  if (apiKey) {
+    if (apiKey.bucket !== bucket || !(await stub.useApiKey(await sha256Hex(token)))) {
+      return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
+    }
+    if (!API_KEY_ACTIONS.has(action)) {
+      return error(403, "forbidden", "API keys can read names, series and breakdowns only", {}, READ_CORS);
+    }
+    const res = await bucketAction(req, stub, registry, bucket, action, url);
+    for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+    return res;
+  }
+  return bucketAction(req, stub, registry, bucket, action, url);
+}
+
+type BucketStub = DurableObjectStub<Bucket>;
+type RegistryStub = DurableObjectStub<Registry>;
+
+async function bucketAction(
+  req: Request,
+  stub: BucketStub,
+  registry: RegistryStub,
+  bucket: string,
+  action: string,
+  url: URL,
+): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
   const missing = () => error(404, "bucket_not_found", `Bucket "${bucket}" does not exist`);
+
+  const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
+  if (keyMatch) {
+    return (await stub.deleteApiKey(keyMatch[1]!)) ? json(200, { deleted: keyMatch[1] }) : error(404, "key_not_found", "No such API key");
+  }
 
   switch (action) {
     case "PUT /": {
@@ -105,19 +163,37 @@ async function route(req: Request, env: Env): Promise<Response> {
       const key = generateIngestKey(bucket);
       return (await stub.rotateKey(await sha256Hex(key))) ? json(200, { bucket, ingestKey: key }) : missing();
     }
+    case "GET /keys": {
+      const keys = await stub.listApiKeys();
+      return keys ? json(200, { keys }) : missing();
+    }
+    case "POST /keys": {
+      const body = await readJson(req);
+      const label = body.label ?? null;
+      if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
+      const origins = parseOrigins(body.origins);
+      const key = generateApiKey(bucket);
+      const created = await stub.createApiKey({
+        id: `key_${randomHex(8)}`,
+        hash: await sha256Hex(key),
+        prefix: key.slice(0, key.lastIndexOf("_") + 7),
+        label,
+        origins,
+        max: MAX_API_KEYS,
+      });
+      if (!created) {
+        if (!(await stub.info())) return missing();
+        return error(409, "too_many_keys", `A bucket can have at most ${MAX_API_KEYS} API keys`);
+      }
+      return json(201, { ...created, key });
+    }
     case "GET /names": {
       const { from, to } = range(q, now, 7 * DAY);
       const names = await stub.names({ from, to, limit: intParam(q, "limit", 100, 1, 1000) });
       return names ? json(200, { from: iso(from), to: iso(to), names }) : missing();
     }
     case "GET /series": {
-      const interval = parseInterval(q.get("interval") ?? "1h");
-      if (!interval) throw bad(`interval must be one of ${Object.keys(INTERVALS).join(", ")}`);
-      const size = INTERVALS[interval];
-      // Default range: 1d for minute intervals and hours, 30d for days.
-      const { from, to } = range(q, now, interval === "1d" ? 30 * DAY : DAY);
-      if ((to - from) / size > MAX_POINTS) throw bad(`At most ${MAX_POINTS} points; narrow the range or use a larger interval`);
-      const series = await stub.series({ name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q) });
+      const series = await stub.series(seriesParams(q, now, false));
       return series ? json(200, series) : missing();
     }
     case "GET /breakdown": {
@@ -177,10 +253,8 @@ function tooLarge(): Response {
   return error(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`, {}, INGEST_CORS);
 }
 
-async function checkAdmin(req: Request, env: Env): Promise<Response | null> {
+async function checkAdmin(token: string, env: Env): Promise<Response | null> {
   if (!env.ADMIN_TOKEN) return error(503, "not_configured", "ADMIN_TOKEN is not set");
-  const auth = req.headers.get("authorization") ?? "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   const [given, expected] = await Promise.all([sha256Hex(token), sha256Hex(env.ADMIN_TOKEN)]);
   return token && safeEqual(given, expected) ? null : error(401, "unauthorized", "Missing or wrong admin token");
 }
@@ -201,10 +275,16 @@ function timeParam(q: URLSearchParams, key: string): number {
   return t;
 }
 
-/** [from, to) defaulting to the last `span` up to now. */
+/** [from, to): `from`/`to`, or `range=24h` back from `to`, defaulting to the last `span` up to now. */
 function range(q: URLSearchParams, now: number, span: number): { from: number; to: number } {
   const to = q.has("to") ? timeParam(q, "to") : now + 1;
-  const from = q.has("from") ? timeParam(q, "from") : to - span;
+  let back = span;
+  if (q.has("range")) {
+    const r = parseRange(q.get("range")!);
+    if (r === null) throw bad("range must look like 30m, 6h, 24h or 7d (at most 400d)");
+    back = r;
+  }
+  const from = q.has("from") ? timeParam(q, "from") : to - back;
   if (from >= to) throw bad("from must be before to");
   return { from, to };
 }
@@ -237,4 +317,112 @@ function tzParam(q: URLSearchParams): number {
     throw bad("tz must be a UTC offset such as +08:00, -05:00 or +05:30");
   }
   return (m[1] === "-" ? -1 : 1) * minutes;
+}
+
+/**
+ * Series parameters. The API defaults to hourly points over a day (30 days for `1d`); charts
+ * default to the last 24 hours and pick the interval from the range.
+ */
+function seriesParams(q: URLSearchParams, now: number, chart: boolean) {
+  let interval: Interval | null = null;
+  if (q.has("interval")) {
+    interval = parseInterval(q.get("interval")!);
+    if (!interval) throw bad(`interval must be one of ${Object.keys(INTERVALS).join(", ")}`);
+  }
+  const { from, to } = range(q, now, !chart && interval === "1d" ? 30 * DAY : DAY);
+  interval ??= chart ? autoInterval(to - from) : "1h";
+  if ((to - from) / INTERVALS[interval] > MAX_POINTS) {
+    throw bad(`At most ${MAX_POINTS} points; narrow the range or use a larger interval`);
+  }
+  return { name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q) };
+}
+
+async function readJson(req: Request): Promise<Record<string, unknown>> {
+  const text = await req.text();
+  if (!text.trim()) return {};
+  try {
+    const body: unknown = JSON.parse(text);
+    if (body && typeof body === "object" && !Array.isArray(body)) return body as Record<string, unknown>;
+  } catch {
+    // fall through
+  }
+  throw new HttpError(400, "invalid_json", "The body must be a JSON object");
+}
+
+/** Sites allowed to embed charts, e.g. `https://example.com` or `https://*.example.com`. */
+function parseOrigins(raw: unknown): string[] | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || raw.length > 10) throw bad("origins must be a list of at most 10 origins");
+  const origins = raw.map((o) => (typeof o === "string" ? o.trim().toLowerCase().replace(/\/+$/, "") : ""));
+  for (const o of origins) {
+    if (!ORIGIN_RE.test(o)) throw bad(`"${o}" is not an origin like https://example.com or https://*.example.com`);
+  }
+  return origins.length ? [...new Set(origins)] : null;
+}
+
+const EMBED_THEMES = ["auto", "light", "dark"] as const;
+
+function embedHeaders(origins: string[] | null): Record<string, string> {
+  return {
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors ${origins ? origins.join(" ") : "*"}`,
+    // The key is in the URL; keep it out of Referer headers.
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "cache-control": "private, max-age=30",
+  };
+}
+
+/** `GET /embed/:bucket?key=ocr_…&name=…`: a chart page made to sit in an iframe. */
+async function embed(req: Request, env: Env, url: URL, bucket: string): Promise<Response> {
+  const q = url.searchParams;
+  const themeRaw = q.get("theme") ?? "auto";
+  const theme = (EMBED_THEMES as readonly string[]).includes(themeRaw) ? (themeRaw as EmbedOptions["theme"]) : "auto";
+  const fail = (status: number, message: string) =>
+    new Response(renderEmbedError(message, theme), { status, headers: embedHeaders(null) });
+
+  if (req.method !== "GET" && req.method !== "HEAD") return fail(405, "Use GET");
+  const key = q.get("key") ?? "";
+  const parsed = parseApiKey(key);
+  if (!parsed || parsed.bucket !== bucket) return fail(401, "This chart needs a valid API key for its bucket.");
+  const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
+  const apiKey = await stub.useApiKey(await sha256Hex(key));
+  if (!apiKey) return fail(401, "This chart's API key was revoked or does not exist.");
+
+  let opts: Omit<EmbedOptions, "series">;
+  let params: ReturnType<typeof seriesParams>;
+  try {
+    params = seriesParams(q, Date.now(), true);
+    const metric = (q.get("metric") ?? "total") as Metric;
+    if (!METRICS.includes(metric)) throw bad(`metric must be one of ${METRICS.join(", ")}`);
+    const type = q.get("type") ?? "line";
+    if (type !== "line" && type !== "bar") throw bad("type must be line or bar");
+    if (!(EMBED_THEMES as readonly string[]).includes(themeRaw)) throw bad("theme must be auto, light or dark");
+    const title = q.get("title");
+    if (title !== null && title.length > 100) throw bad("title must be at most 100 characters");
+    const color = q.get("color");
+    if (color !== null && !/^[0-9a-fA-F]{6}$/.test(color)) throw bad("color must be 6 hex digits, without #");
+    const refresh = intParam(q, "refresh", 0, 0, 86_400);
+    if (refresh > 0 && refresh < 30) throw bad("refresh must be 0 or at least 30 seconds");
+    opts = {
+      name: params.name,
+      metric,
+      type,
+      theme,
+      transparent: q.get("transparent") === "1" || q.get("transparent") === "true",
+      title: title || null,
+      color,
+      refresh,
+      showSummary: q.get("summary") !== "0",
+      offsetMinutes: params.offsetMinutes,
+      rangeLabel: q.has("from") || q.has("to") ? "custom range" : `last ${q.get("range") ?? "24h"}`,
+    };
+  } catch (err) {
+    if (err instanceof HttpError) return fail(400, err.message);
+    throw err;
+  }
+
+  const series = await stub.series(params);
+  if (!series) return fail(404, "This bucket does not exist.");
+  return new Response(renderEmbed({ ...opts, series }), { headers: embedHeaders(apiKey.origins) });
 }

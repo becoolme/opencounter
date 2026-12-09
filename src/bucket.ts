@@ -43,6 +43,24 @@ export class Bucket extends DurableObject<Env> {
     return "ok";
   }
 
+  /** Null when the bucket does not exist or already has `max` keys. */
+  async createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; max: number }) {
+    if (!this.store.isReady() || this.store.countApiKeys() >= k.max) return null;
+    return this.store.createApiKey({ ...k, now: Date.now() });
+  }
+
+  async listApiKeys() {
+    return this.store.isReady() ? this.store.listApiKeys() : null;
+  }
+
+  async deleteApiKey(id: string): Promise<boolean> {
+    return this.store.isReady() && this.store.deleteApiKey(id);
+  }
+
+  async useApiKey(hash: string) {
+    return this.store.isReady() ? this.store.useApiKey(hash, Date.now()) : null;
+  }
+
   async info() {
     if (!this.store.isReady()) return null;
     return {

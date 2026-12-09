@@ -68,6 +68,17 @@ export interface StoredEvent {
   props: Record<string, PropValue> | null;
 }
 
+export interface ApiKey {
+  id: string;
+  label: string | null;
+  /** The start of the key, to tell keys apart. */
+  prefix: string;
+  /** Sites allowed to embed charts with this key; null allows any. */
+  origins: string[] | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 interface CountRow {
   total: number | null;
   ok: number | null;
@@ -76,7 +87,19 @@ interface CountRow {
   value_count: number | null;
 }
 
+// Added after the first release, so it is also created for buckets that already exist.
+const API_KEYS_TABLE = `CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    label TEXT,
+    origins TEXT,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  )`;
+
 const SCHEMA = [
+  API_KEYS_TABLE,
   `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   // Raw events, kept for the retention period.
   `CREATE TABLE IF NOT EXISTS events (
@@ -125,6 +148,26 @@ function iso(t: number): string {
   return new Date(t).toISOString();
 }
 
+interface ApiKeyRow {
+  id: string;
+  prefix: string;
+  label: string | null;
+  origins: string | null;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+function apiKey(row: ApiKeyRow): ApiKey {
+  return {
+    id: row.id,
+    label: row.label,
+    prefix: row.prefix,
+    origins: row.origins ? (JSON.parse(row.origins) as string[]) : null,
+    createdAt: iso(Number(row.created_at)),
+    lastUsedAt: row.last_used_at === null ? null : iso(Number(row.last_used_at)),
+  };
+}
+
 function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
 }
@@ -154,6 +197,7 @@ export class Store {
     if (!this.ready) {
       this.ready =
         this.sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'`).toArray().length > 0;
+      if (this.ready) this.sql.exec(API_KEYS_TABLE);
     }
     return this.ready;
   }
@@ -182,6 +226,48 @@ export class Store {
 
   setMeta(key: string, value: string): void {
     this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, key, value);
+  }
+
+  createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; now: number }): ApiKey {
+    this.sql.exec(
+      `INSERT INTO api_keys (id, hash, prefix, label, origins, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      k.id,
+      k.hash,
+      k.prefix,
+      k.label,
+      k.origins ? JSON.stringify(k.origins) : null,
+      k.now,
+    );
+    return { id: k.id, label: k.label, prefix: k.prefix, origins: k.origins, createdAt: iso(k.now), lastUsedAt: null };
+  }
+
+  countApiKeys(): number {
+    return Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM api_keys`).toArray()[0]?.n ?? 0);
+  }
+
+  listApiKeys(): ApiKey[] {
+    return this.sql
+      .exec<ApiKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM api_keys ORDER BY created_at, id`)
+      .toArray()
+      .map(apiKey);
+  }
+
+  deleteApiKey(id: string): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM api_keys WHERE id = ?`, id).toArray().length > 0;
+    if (found) this.sql.exec(`DELETE FROM api_keys WHERE id = ?`, id);
+    return found;
+  }
+
+  /** Looks a key up by its hash and records the use, at most once a minute per key. */
+  useApiKey(hash: string, now: number): ApiKey | null {
+    const row = this.sql
+      .exec<ApiKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM api_keys WHERE hash = ?`, hash)
+      .toArray()[0];
+    if (!row) return null;
+    if (row.last_used_at === null || now - Number(row.last_used_at) > 60_000) {
+      this.sql.exec(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
+    }
+    return apiKey(row);
   }
 
   /** Adds events to the 5-minute counts, and to the raw table when `keepRaw` is set. */

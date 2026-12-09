@@ -111,4 +111,59 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/second")).status).toBe(404);
     expect((await post(rotated.ingestKey, { name: "ok" })).status).toBe(401);
   });
+
+  it("issues API keys that read aggregates and render embeds", async () => {
+    await admin("/v1/buckets/charts", { method: "PUT" }).then((r) => r.json());
+    const ingest = ((await (await admin("/v1/buckets/charts/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+    await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingest}` },
+      body: JSON.stringify([{ name: "export_run", ok: true }, { name: "export_run", ok: false, reason: "timeout" }]),
+    });
+
+    const make = (body: unknown) => admin("/v1/buckets/charts/keys", { method: "POST", body: JSON.stringify(body) });
+    expect((await make({ origins: ["javascript:alert(1)"] })).status).toBe(400);
+    expect((await admin("/v1/buckets/nope/keys", { method: "POST" })).status).toBe(404);
+    const res = await make({ label: "Site", origins: ["https://Example.com/", "https://*.example.com"] });
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as { id: string; key: string; origins: string[]; label: string };
+    expect(created.key).toMatch(/^ocr_charts_[0-9a-f]{64}$/);
+    expect(created.origins).toEqual(["https://example.com", "https://*.example.com"]);
+
+    const listed = (await (await admin("/v1/buckets/charts/keys")).json()) as { keys: Record<string, unknown>[] };
+    expect(listed.keys).toHaveLength(1);
+    expect(JSON.stringify(listed)).not.toContain(created.key);
+
+    const read = (path: string, key = created.key) => fetch(`${base}${path}`, { headers: { authorization: `Bearer ${key}` } });
+    const series = await read("/v1/buckets/charts/series?name=export_run&range=6h&interval=15m");
+    expect(series.status).toBe(200);
+    expect(series.headers.get("access-control-allow-origin")).toBe("*");
+    expect(((await series.json()) as { summary: { total: number } }).summary.total).toBe(2);
+    expect((await read("/v1/buckets/charts/names")).status).toBe(200);
+    expect((await read("/v1/buckets/charts/events")).status).toBe(403);
+    expect((await read("/v1/buckets/charts")).status).toBe(403);
+    expect((await read("/v1/buckets/charts/keys")).status).toBe(403);
+    expect((await read("/v1/buckets/myapp/names")).status).toBe(401);
+    expect((await read("/v1/buckets")).status).toBe(403);
+    expect((await read("/v1/buckets/charts/names", `ocr_charts_${"0".repeat(64)}`)).status).toBe(401);
+
+    const page = await fetch(`${base}/embed/charts?key=${created.key}&name=export_run&metric=successRate&range=7d&title=%3Cb%3EExports`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("frame-ancestors https://example.com https://*.example.com");
+    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    const html = await page.text();
+    expect(html).toContain("<svg");
+    expect(html).toContain("&lt;b&gt;Exports");
+    expect(html).not.toContain("<b>Exports");
+    expect(html).not.toContain(created.key);
+
+    expect((await fetch(`${base}/embed/charts?key=${created.key}&metric=nope`)).status).toBe(400);
+    expect((await fetch(`${base}/embed/charts?key=${created.key}&refresh=5`)).status).toBe(400);
+    expect((await fetch(`${base}/embed/charts?key=nope`)).status).toBe(401);
+    expect((await fetch(`${base}/embed/myapp?key=${created.key}`)).status).toBe(401);
+
+    expect((await admin(`/v1/buckets/charts/keys/${created.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await read("/v1/buckets/charts/names")).status).toBe(401);
+    expect((await fetch(`${base}/embed/charts?key=${created.key}`)).status).toBe(401);
+  });
 });
