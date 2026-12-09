@@ -52,6 +52,9 @@ main{padding:20px 24px 48px;min-width:0}
 .card h3{margin:0;font-size:13px;font-weight:600;overflow-wrap:anywhere}
 .card .big{font-size:24px;font-weight:600;margin:2px 0 0;font-variant-numeric:tabular-nums}
 .card .sub{color:var(--muted);font-size:12px;margin-bottom:8px}
+.section{font-size:13px;font-weight:600;color:var(--muted);margin:24px 0 0}
+.card.pick{cursor:pointer}
+.card.pick:hover{border-color:var(--accent)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;margin-top:14px}
 svg.chart{display:block;width:100%;height:auto;overflow:visible}
 svg.chart text{fill:var(--muted);font-size:10px}
@@ -79,12 +82,15 @@ tbody tr.on{background:var(--soft);font-weight:600}
 "use strict";
 const STORE = "opencounter.adminToken";
 const PREFS = "opencounter.dashboard";
+const MAX_EVENT_CHARTS = 12;
 const RANGES = { "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const METRICS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
 const app = document.getElementById("app");
 const signout = document.getElementById("signout");
 let token = read(STORE);
-let prefs = Object.assign({ range: "7d", metric: "total" }, safeJson(read(PREFS)));
+let prefs = Object.assign({ range: "24h", metric: "total" }, safeJson(read(PREFS)));
+if (!(prefs.range in RANGES)) prefs.range = "24h";
+if (!(prefs.metric in METRICS)) prefs.metric = "total";
 let side = null;
 let view = null;
 let loadSeq = 0;
@@ -288,9 +294,20 @@ async function load(main) {
   if (v.event) q.set("name", v.event);
   if (v.kind === "project") q.set("by", "bucket");
   const nq = new URLSearchParams({ range: prefs.range, limit: "200" });
-  let series, names;
+  let series, names, perEvent = [];
   try {
     [series, names] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq)]);
+    // With every event selected, also chart the busiest events one by one.
+    if (!v.event && names.names.length > 1) {
+      const top = names.names.slice(0, MAX_EVENT_CHARTS);
+      const each = await Promise.all(top.map((n) => {
+        const eq = new URLSearchParams(q);
+        eq.set("name", n.name);
+        eq.delete("by");
+        return api(root + "/series?" + eq);
+      }));
+      perEvent = top.map((n, i) => ({ name: n.name, series: each[i] }));
+    }
   } catch (x) {
     if (seq !== loadSeq) return;
     if (!fail(x)) main.replaceChildren(el("p", { class: "err", text: x.message }));
@@ -316,7 +333,19 @@ async function load(main) {
   ];
   const what = v.event || "All events";
   const body = [card(v.kind === "project" ? what + " · all buckets" : what, series, prefs.metric, daily)];
+  if (perEvent.length) {
+    const more = names.names.length - perEvent.length;
+    body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + perEvent.length + " of " + names.names.length : "") }));
+    body.push(el("div", { class: "grid" }, perEvent.map((e) => {
+      const c = card(e.name, e.series, prefs.metric, daily);
+      c.classList.add("pick");
+      c.title = "Show only " + e.name;
+      c.addEventListener("click", () => { v.event = e.name; load(main); });
+      return c;
+    })));
+  }
   if (series.byBucket && series.byBucket.length > 1) {
+    body.push(el("h2", { class: "section", text: "By bucket" + (v.event ? " · " + v.event : "") }));
     body.push(el("div", { class: "grid" }, series.byBucket.map((b) => card(b.bucket, b, prefs.metric, daily))));
   }
   const rows = names.names.map((n) => el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
