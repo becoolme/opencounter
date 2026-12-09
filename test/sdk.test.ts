@@ -35,6 +35,14 @@ describe("sdk", () => {
     ]);
   });
 
+  it("reports gauges with their value", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.gauge("users_total", 12873, { ts: 1_800_000_000_000 });
+    await c.flush();
+    expect(calls[0]!.events).toEqual([{ name: "users_total", type: "gauge", value: 12873, ts: 1_800_000_000_000 }]);
+  });
+
   it("flushes on its own once flushAt events are queued", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn, flushAt: 2 });

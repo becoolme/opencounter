@@ -1,13 +1,15 @@
 import { DAY, INTERVALS, type Interval, type SeriesResult } from "./store";
 
 /** What an embedded chart plots for each point. */
-export const METRICS = ["total", "ok", "fail", "successRate", "valueAvg", "valueSum"] as const;
+/** `lastValue` is a gauge's latest reading, the default for a gauge. */
+export const METRICS = ["total", "ok", "fail", "successRate", "valueAvg", "valueSum", "lastValue"] as const;
 export type Metric = (typeof METRICS)[number];
 
 export interface EmbedOptions {
   series: SeriesResult;
   name: string | null;
-  metric: Metric;
+  /** Null picks `lastValue` for a gauge and `total` otherwise. */
+  metric: Metric | null;
   type: "line" | "bar";
   theme: "auto" | "light" | "dark";
   transparent: boolean;
@@ -28,6 +30,7 @@ const METRIC_LABEL: Record<Metric, string> = {
   successRate: "success rate",
   valueAvg: "average value",
   valueSum: "value sum",
+  lastValue: "latest value",
 };
 
 const INTERVAL_LABEL: Record<Interval, string> = { "5m": "5 min", "15m": "15 min", "30m": "30 min", "1h": "hourly", "1d": "daily" };
@@ -80,7 +83,8 @@ function offsetLabel(minutes: number): string {
 }
 
 export function renderEmbed(o: EmbedOptions): string {
-  const { series, metric } = o;
+  const { series } = o;
+  const metric: Metric = o.metric ?? (series.type === "gauge" ? "lastValue" : "total");
   const points = series.points;
   const n = points.length;
   const values = points.map((p) => pick(p, metric));

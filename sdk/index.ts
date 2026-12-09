@@ -4,6 +4,7 @@
  *   const counter = createClient({ endpoint: "https://counter.example.com", key: "oc_myapp_..." });
  *   counter.track("user_signed_up", { props: { plan: "free" } });
  *   counter.failure("export_run", "timeout");
+ *   counter.gauge("users_total", 12873);
  *   await counter.flush();
  *
  * In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` per request.
@@ -47,6 +48,7 @@ export interface ClientOptions {
 
 interface WireEvent {
   name: string;
+  type?: "gauge";
   ts: number;
   ok?: boolean;
   reason?: string;
@@ -90,14 +92,18 @@ export class OpenCounter {
   }
 
   track(name: string, options: TrackOptions = {}): void {
+    this.push({ ...options, name });
+  }
+
+  private push(e: TrackOptions & { name: string; type?: "gauge" }): void {
     if (this.options.disabled) return;
     if (this.queue.length >= this.maxQueueSize) {
       this.onError(new Error("queue is full"), 1);
       return;
     }
-    const { ts, ...rest } = options;
+    const { ts, ...rest } = e;
     const time = ts === undefined ? Date.now() : ts instanceof Date ? ts.getTime() : typeof ts === "string" ? Date.parse(ts) : ts;
-    this.queue.push({ event: { name, ts: time, ...rest }, attempts: 0 });
+    this.queue.push({ event: { ...rest, ts: time }, attempts: 0 });
 
     if (this.queue.length >= this.flushAt) void this.flush();
     else this.schedule();
@@ -109,6 +115,14 @@ export class OpenCounter {
 
   failure(name: string, reason?: string, options: Omit<TrackOptions, "ok" | "reason"> = {}): void {
     this.track(name, { ...options, ok: false, ...(reason ? { reason } : {}) });
+  }
+
+  /**
+   * Reports a reading, such as total users or queue depth. Charts show the latest reading
+   * instead of adding readings up.
+   */
+  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts"> = {}): void {
+    this.push({ ...options, name, type: "gauge", value });
   }
 
   result(name: string, ok: boolean, options: Omit<TrackOptions, "ok"> = {}): void {

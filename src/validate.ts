@@ -20,8 +20,13 @@ export const BUCKET_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export type PropValue = string | number | boolean | null;
 
+/** `counter` events are added up; a `gauge` reports a reading, and the latest one wins. */
+export type EventType = "counter" | "gauge";
+
 export interface NormalizedEvent {
   name: string;
+  /** Present only on gauges, so counter events stay as small as they were. */
+  type?: "gauge";
   ts: number;
   ok: boolean | null;
   reason: string | null;
@@ -38,7 +43,7 @@ export interface ValidationError {
 
 export type BatchResult = { ok: true; events: NormalizedEvent[] } | { ok: false; errors: ValidationError[] };
 
-const FIELDS = new Set(["name", "ts", "ok", "reason", "value", "distinctId", "props"]);
+const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props"]);
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -76,7 +81,7 @@ export function normalizeEvent(raw: unknown, now: number): NormalizedEvent | str
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, ts, ok, reason, value, distinctId, props } = raw;
+  const { name, type, ts, ok, reason, value, distinctId, props } = raw;
   if (typeof name !== "string" || !NAME_RE.test(name)) {
     return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit";
   }
@@ -101,6 +106,8 @@ export function normalizeEvent(raw: unknown, now: number): NormalizedEvent | str
   if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
     return "value must be a finite number";
   }
+  if (type !== undefined && type !== null && type !== "counter" && type !== "gauge") return 'type must be "counter" or "gauge"';
+  if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
   if (distinctId !== undefined && distinctId !== null) {
     if (typeof distinctId !== "string" || distinctId.length === 0 || distinctId.length > LIMITS.maxDistinctIdLength) {
       return `distinctId must be a string of 1-${LIMITS.maxDistinctIdLength} characters`;
@@ -130,6 +137,7 @@ export function normalizeEvent(raw: unknown, now: number): NormalizedEvent | str
 
   return {
     name,
+    ...(type === "gauge" ? { type: "gauge" as const } : {}),
     ts: time,
     ok: typeof ok === "boolean" ? ok : null,
     reason: typeof reason === "string" ? reason : null,

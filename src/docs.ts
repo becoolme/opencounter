@@ -119,6 +119,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit</td></tr>
+<tr><td><code>type</code></td><td><code>"gauge"</code></td><td>A reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. Leave out for counted events</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, up to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
@@ -133,7 +134,11 @@ const counter = createClient({ endpoint: "${o}", key: INGEST_KEY });
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
 counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
+counter.gauge("users_total", 12873);
 await counter.shutdown();</code></pre>
+
+<h3 id="gauges">Gauges</h3>
+<p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. The latest reading per 5 minutes is kept with the counts, so gauge history lasts as long as they do.</p>
 
 <h2 id="query">Query</h2>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
@@ -165,7 +170,7 @@ await counter.shutdown();</code></pre>
 <tr><td><code>range</code> / <code>from</code> / <code>to</code></td><td>last 24 h</td><td>Last 30 days when <code>interval=1d</code></td></tr>
 <tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for interval boundaries, e.g. <code>+08:00</code>, <code>-05:00</code>, <code>+05:30</code> (a multiple of 5 minutes)</td></tr>
 </table>
-<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>.</p>
+<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>. The response's <code>type</code> is <code>gauge</code> or <code>counter</code>; for a gauge, <code>lastValue</code> is its reading (null for counters).</p>
 <pre><code>curl "${o}/v1/buckets/myapp/series?name=export_run&amp;interval=15m&amp;range=6h&amp;tz=%2B08:00" \\
   -H "authorization: Bearer $KEY"
 {"interval":"15m","from":"…","to":"…","points":[{"start":"…","total":12,"ok":11,"fail":1,"successRate":0.9167,…}, …],
@@ -192,7 +197,7 @@ await counter.shutdown();</code></pre>
 <table>
 <tr><th>Parameter</th><th>Default</th><th></th></tr>
 <tr><td><code>name</code></td><td>all events</td><td>Event name</td></tr>
-<tr><td><code>metric</code></td><td><code>total</code></td><td>${metrics}</td></tr>
+<tr><td><code>metric</code></td><td><code>total</code>, or <code>lastValue</code> for a gauge</td><td>${metrics}</td></tr>
 <tr><td><code>range</code></td><td><code>24h</code></td><td>Or <code>from</code> / <code>to</code></td></tr>
 <tr><td><code>interval</code></td><td>from the range</td><td>The smallest giving at most 200 points</td></tr>
 <tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for labels and boundaries</td></tr>
@@ -239,7 +244,7 @@ await counter.shutdown();</code></pre>
 <pre><code>curl -X POST ${o}/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
 {"ticket":"olt_…","expiresAt":"…"}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/live?ticket=olt_…<span class="who">ticket</span></div>
-<p>A WebSocket. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code> and <code>last</code> (newest event time). Send <code>ping</code> to get <code>pong</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets.</p>
+<p>A WebSocket. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code>, <code>last</code> (newest event time), <code>lastValue</code> and <code>lastValueTs</code> (the newest <code>value</code> and its time), and <code>type: "gauge"</code> for gauges. Send <code>ping</code> to get <code>pong</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets.</p>
 
 <h2 id="errors">Errors</h2>
 <p>Errors are JSON with a stable code:</p>

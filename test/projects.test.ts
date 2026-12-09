@@ -79,6 +79,20 @@ describe("merge", () => {
     expect(sumCounts([]).successRate).toBeNull();
   });
 
+  it("adds up each bucket's latest gauge reading", () => {
+    const g = (ts: number, value: number) => ev("users", ts, { type: "gauge", value });
+    const a = bucket([g(T0 + 1, 10), g(T0 + HOUR + 1, 12)]);
+    const b = bucket([g(T0 + 2, 5)]);
+    const q = { name: "users", from: T0, to: T0 + 2 * HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const merged = mergeSeries([a.series(q), b.series(q)], { interval: "1h", from: "", to: "" });
+    expect(merged.type).toBe("gauge");
+    // The second hour has no reading from b, so its earlier one carries over.
+    expect(merged.points.map((p) => p.lastValue)).toEqual([15, 17]);
+    expect(merged.summary.lastValue).toBe(17);
+    const names = mergeNames([a, b].map((s) => s.names({ from: T0, to: T0 + DAY, limit: 10 })), 10);
+    expect(names).toMatchObject([{ name: "users", type: "gauge", lastValue: 17 }]);
+  });
+
   it("merges names and breakdowns by key", () => {
     const names = mergeNames(both.map((s) => s.names({ from: T0, to: T0 + DAY, limit: 10 })), 10);
     expect(names.map((n) => [n.name, n.total])).toEqual([

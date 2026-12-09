@@ -2,26 +2,30 @@ import { counts, type BreakdownRow, type Counts, type NameSummary, type SeriesRe
 
 /**
  * Adds up the answers of several buckets queried with the same parameters. Rates and averages
- * are worked out again from the sums, never averaged.
+ * are worked out again from the sums, never averaged. A gauge's latest value is the sum of each
+ * bucket's latest value, so a project shows, say, the users of all its apps together.
  */
 
 export function sumCounts(list: Counts[]): Counts {
   const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+  let last: number | null = null;
   for (const c of list) {
+    if (c.lastValue !== null) last = (last ?? 0) + c.lastValue;
     sum.total += c.total;
     sum.ok += c.ok;
     sum.fail += c.fail;
     sum.value_sum += c.valueSum;
     sum.value_count += c.valueCount;
   }
-  return counts(sum);
+  return counts(sum, last);
 }
 
 /** Series from the same from, to, interval and offset, so their points line up one for one. */
-export function mergeSeries(list: SeriesResult[], fallback: Omit<SeriesResult, "points" | "summary">): SeriesResult {
+export function mergeSeries(list: SeriesResult[], fallback: Omit<SeriesResult, "type" | "points" | "summary">): SeriesResult {
   const first = list[0];
-  if (!first) return { ...fallback, points: [], summary: sumCounts([]) };
+  if (!first) return { ...fallback, type: "counter", points: [], summary: sumCounts([]) };
   return {
+    type: list.some((s) => s.type === "gauge") ? "gauge" : "counter",
     interval: first.interval,
     from: first.from,
     to: first.to,
@@ -38,6 +42,7 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
   return [...groups.entries()]
     .map(([name, rows]) => ({
       name,
+      type: rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const),
       ...sumCounts(rows),
       lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
     }))

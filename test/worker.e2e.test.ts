@@ -319,7 +319,7 @@ describe("worker", () => {
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
-      { name: "signup", slot: Date.UTC(2026, 11, 9, 12, 0, 0), total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000 },
+      { name: "signup", slot: Date.UTC(2026, 11, 9, 12, 0, 0), total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
 
     // Deleting the bucket closes its live sockets.

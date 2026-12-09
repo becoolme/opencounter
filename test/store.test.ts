@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { DAY, HOUR } from "../src/store";
+import { DatabaseSync } from "node:sqlite";
+import { DAY, HOUR, Store } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
-import { memoryStore } from "./memory-store";
+import { memorySql, memoryStore } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
 
@@ -129,6 +130,59 @@ describe("Store", () => {
     store.insert([ev("a", T0)], T0, false);
     expect(store.hasRawEvents()).toBe(false);
     expect(store.lastSeen()).toBe("2026-12-09T00:00:00.000Z");
+  });
+
+  it("shows a gauge's latest reading per point, carried forward until the next one", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const g = (ts: number, value: number) => ev("users", ts, { type: "gauge", value });
+    // One reading the day before, then two in the first hour (the later one wins, sent out of order).
+    store.insert([g(T0 - DAY, 90), g(T0 + 40 * MIN, 120), g(T0 + 10 * MIN, 100)], T0, false);
+    store.insert([g(T0 + 2 * HOUR + 1, 130)], T0, false);
+    store.insert([ev("signup", T0, { value: 5 })], T0, false);
+
+    const s = store.series({ name: "users", from: T0, to: T0 + 4 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(s.type).toBe("gauge");
+    expect(s.points.map((p) => p.lastValue)).toEqual([120, 120, 130, 130]);
+    expect(s.summary).toMatchObject({ total: 3, lastValue: 130 });
+
+    // Before any reading in range, the one before the range carries in.
+    const before = store.series({ name: "users", from: T0 - HOUR, to: T0, interval: "1h", offsetMinutes: 0 });
+    expect(before.points.map((p) => p.lastValue)).toEqual([90]);
+
+    // The same 5-minute slot: a later batch with an older reading does not win.
+    store.insert([g(T0 + 2 * HOUR, 125)], T0, false);
+    expect(store.series({ name: "users", from: T0 + 2 * HOUR, to: T0 + 3 * HOUR, interval: "1h", offsetMinutes: 0 }).summary.lastValue).toBe(130);
+
+    const counter = store.series({ name: "signup", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(counter.type).toBe("counter");
+    expect(counter.summary.lastValue).toBeNull();
+
+    const names = store.names({ from: T0, to: T0 + DAY, limit: 10 });
+    expect(names.find((n) => n.name === "users")).toMatchObject({ type: "gauge", lastValue: 130 });
+    expect(names.find((n) => n.name === "signup")).toMatchObject({ type: "counter", lastValue: null });
+  });
+
+  it("adds the gauge columns to a bucket made before them", () => {
+    const db = new DatabaseSync(":memory:");
+    const old = new Store(memorySql(db), (fn) => fn());
+    // A bucket as the first release created it: no migrations applied yet.
+    for (const sql of [
+      `CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+      `CREATE TABLE rollups (name TEXT NOT NULL, slot INTEGER NOT NULL, total INTEGER NOT NULL, ok INTEGER NOT NULL,
+        fail INTEGER NOT NULL, value_sum REAL NOT NULL, value_count INTEGER NOT NULL, PRIMARY KEY (name, slot)) WITHOUT ROWID`,
+      `CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, received_at INTEGER NOT NULL, name TEXT NOT NULL,
+        ok INTEGER, reason TEXT, value REAL, distinct_id TEXT, props TEXT)`,
+      `CREATE TABLE reason_rollups (name TEXT NOT NULL, slot INTEGER NOT NULL, reason TEXT NOT NULL, total INTEGER NOT NULL,
+        PRIMARY KEY (name, slot, reason)) WITHOUT ROWID`,
+      `INSERT INTO rollups VALUES ('a', ${T0}, 3, 0, 0, 0, 0)`,
+    ]) db.exec(sql);
+    expect(old.isReady()).toBe(true);
+    old.insert([ev("users", T0, { type: "gauge", value: 7 })], T0, false);
+    expect(old.series({ name: "users", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.lastValue).toBe(7);
+    expect(old.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "a")!.total).toBe(3);
+    // Opening it again applies nothing twice.
+    expect(new Store(memorySql(db), (fn) => fn()).isReady()).toBe(true);
   });
 
   it("stores API keys by hash and records use at most once a minute", () => {

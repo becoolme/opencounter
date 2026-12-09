@@ -31,9 +31,17 @@ describe("LiveBuffer", () => {
     buf.add([ev("a", NOW + 10, true, 5), ev("a", NOW + 20, false, null), ev("a", NOW + 300_000, null, 1), ev("b", NOW, true, null)]);
     expect(buf.size).toBe(3);
     const items = buf.take();
-    expect(items).toContainEqual({ name: "a", slot: NOW, total: 2, ok: 1, fail: 1, valueSum: 5, valueCount: 1, last: NOW + 20 });
-    expect(items).toContainEqual({ name: "a", slot: NOW + 300_000, total: 1, ok: 0, fail: 0, valueSum: 1, valueCount: 1, last: NOW + 300_000 });
-    expect(items).toContainEqual({ name: "b", slot: NOW, total: 1, ok: 1, fail: 0, valueSum: 0, valueCount: 0, last: NOW });
+    expect(items).toContainEqual({ name: "a", slot: NOW, total: 2, ok: 1, fail: 1, valueSum: 5, valueCount: 1, last: NOW + 20, lastValue: 5, lastValueTs: NOW + 10 });
+    expect(items).toContainEqual({ name: "a", slot: NOW + 300_000, total: 1, ok: 0, fail: 0, valueSum: 1, valueCount: 1, last: NOW + 300_000, lastValue: 1, lastValueTs: NOW + 300_000 });
+    expect(items).toContainEqual({ name: "b", slot: NOW, total: 1, ok: 1, fail: 0, valueSum: 0, valueCount: 0, last: NOW, lastValue: null, lastValueTs: null });
     expect(buf.size).toBe(0);
+  });
+
+  it("marks gauges and keeps the latest reading", () => {
+    const buf = new LiveBuffer();
+    const g = (ts: number, value: number) =>
+      ({ name: "users", type: "gauge" as const, ts, ok: null, value, reason: null, distinctId: null, props: null });
+    buf.add([g(NOW + 20, 12), g(NOW + 10, 11)]);
+    expect(buf.take()).toEqual([expect.objectContaining({ name: "users", type: "gauge", lastValue: 12, lastValueTs: NOW + 20 })]);
   });
 });

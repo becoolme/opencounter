@@ -44,6 +44,7 @@ counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } }
 counter.success("export_run", { value: 1240 });          // value: e.g. duration in ms
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
+counter.gauge("users_total", 12873);                      // a reading: the latest one is shown
 
 await counter.shutdown(); // flush before a short-lived process exits
 ```
@@ -60,6 +61,20 @@ and a body of one event, an array, or `{ "events": [...] }`:
 
 Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
 index of each bad event.
+
+### Gauges
+
+Some numbers are a reading rather than a count: total users, queue depth, disk used. Send them with
+`"type": "gauge"` and a `value`, as often as you like:
+
+```json
+{ "name": "users_total", "type": "gauge", "value": 12873 }
+```
+
+Once an event name has been sent as a gauge, it is a gauge for good. Readings are not added up: each series point holds
+the latest reading up to the end of its interval (carried forward until the next one), and `lastValue` in the summary
+and in `names` is the latest reading. A project adds up its buckets' latest readings. The 5-minute counts keep the
+latest reading per slot, so gauge history lasts as long as the counts.
 
 | Limit | Value |
 | --- | --- |
@@ -94,7 +109,7 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueAvg`.
+  `valueSum`, `valueAvg`. The response's `type` is `gauge` or `counter`; for a gauge, `lastValue` is its reading.
 
 ```bash
 curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%2B08:00" \
@@ -127,7 +142,7 @@ key per site so you can revoke one without the others.
 | Parameter | Default | |
 | --- | --- | --- |
 | `name` | all events | Event name |
-| `metric` | `total` | `total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` |
+| `metric` | `total`, or `lastValue` for a gauge | `total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
 | `range` | `24h` | Or `from` / `to` |
 | `interval` | from the range | `5m` … `1d`; by default the smallest that gives at most 200 points |
 | `tz` | `+00:00` | UTC offset for labels and boundaries |
@@ -182,7 +197,7 @@ curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_T
 const ws = new WebSocket("wss://<worker>/v1/buckets/myapp/live?ticket=olt_…");
 ws.onmessage = (e) => console.log(e.data);
 // {"type":"ready","at":…}
-// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…}]}
+// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
 setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 ```
 

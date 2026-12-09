@@ -52,6 +52,11 @@ export interface LiveItem {
   valueCount: number;
   /** Latest event time in this slot, ms since the epoch. */
   last: number;
+  /** Present when an event in this push was reported as a gauge. */
+  type?: "gauge";
+  /** The latest `value` in this slot and when it was reported; null when no event carried one. */
+  lastValue: number | null;
+  lastValueTs: number | null;
 }
 
 /** Adds events up per name and slot until they are taken. */
@@ -64,7 +69,7 @@ export class LiveBuffer {
       const k = `${e.name}\u0000${slot}`;
       let it = this.items.get(k);
       if (!it) {
-        it = { name: e.name, slot, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: e.ts };
+        it = { name: e.name, slot, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: e.ts, lastValue: null, lastValueTs: null };
         this.items.set(k, it);
       }
       it.total++;
@@ -73,7 +78,12 @@ export class LiveBuffer {
       if (e.value !== null) {
         it.valueSum += e.value;
         it.valueCount++;
+        if (it.lastValueTs === null || e.ts >= it.lastValueTs) {
+          it.lastValue = e.value;
+          it.lastValueTs = e.ts;
+        }
       }
+      if (e.type === "gauge") it.type = "gauge";
       if (e.ts > it.last) it.last = e.ts;
     }
   }

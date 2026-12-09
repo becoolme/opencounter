@@ -25,6 +25,17 @@ describe("parseBatch", () => {
     });
   });
 
+  it("marks gauges, which need a value", () => {
+    expect(parseBatch({ name: "users", type: "gauge", value: 12873 }, NOW)).toEqual({
+      ok: true,
+      events: [{ name: "users", type: "gauge", ts: NOW, ok: null, reason: null, value: 12873, distinctId: null, props: null }],
+    });
+    const counter = parseBatch({ name: "a", type: "counter" }, NOW);
+    expect(counter.ok && counter.events[0]).not.toHaveProperty("type");
+    expect(parseBatch({ name: "users", type: "gauge" }, NOW)).toMatchObject({ ok: false, errors: [{ message: "a gauge needs a value" }] });
+    expect(parseBatch({ name: "a", type: "sum" }, NOW)).toMatchObject({ ok: false });
+  });
+
   it("rejects the whole batch and says which events are wrong", () => {
     const r = parseBatch([{ name: "ok" }, { name: "has space" }, { name: "x", extra: 1 }, { name: "y", ok: "yes" }], NOW);
     expect(r.ok).toBe(false);

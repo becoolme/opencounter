@@ -425,7 +425,7 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
       if (by !== "bucket") return json(200, { ...series, buckets });
       const perBucket = buckets.flatMap((bucket, i) => {
         const r = results[i];
-        return r ? [{ bucket, points: r.points, summary: r.summary }] : [];
+        return r ? [{ bucket, type: r.type, points: r.points, summary: r.summary }] : [];
       });
       return json(200, { ...series, buckets, byBucket: perBucket });
     }
@@ -663,8 +663,8 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
   let params: ReturnType<typeof seriesParams>;
   try {
     params = seriesParams(q, Date.now(), true);
-    const metric = (q.get("metric") ?? "total") as Metric;
-    if (!METRICS.includes(metric)) throw bad(`metric must be one of ${METRICS.join(", ")}`);
+    const metric = q.get("metric") as Metric | null;
+    if (metric !== null && !METRICS.includes(metric)) throw bad(`metric must be one of ${METRICS.join(", ")}`);
     const type = q.get("type") ?? "line";
     if (type !== "line" && type !== "bar") throw bad("type must be line or bar");
     if (!(EMBED_THEMES as readonly string[]).includes(themeRaw)) throw bad("theme must be auto, light or dark");

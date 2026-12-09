@@ -1,4 +1,4 @@
-import type { NormalizedEvent, PropValue } from "./validate";
+import type { EventType, NormalizedEvent, PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -31,10 +31,16 @@ export interface Counts {
   valueCount: number;
   /** Average of `value` over the events that carried one. */
   valueAvg: number | null;
+  /**
+   * Gauges only: the latest reading at or before the end of the range or point, so a chart
+   * carries a reading forward until the next one. Null for counters and before the first reading.
+   */
+  lastValue: number | null;
 }
 
 export interface NameSummary extends Counts {
   name: string;
+  type: EventType;
   lastSeen: string;
 }
 
@@ -43,6 +49,8 @@ export interface SeriesPoint extends Counts {
 }
 
 export interface SeriesResult {
+  /** The event's type; `counter` when the series covers every event name. */
+  type: EventType;
   interval: Interval;
   from: string;
   to: string;
@@ -88,6 +96,15 @@ export interface CountRow {
   value_sum: number | null;
   value_count: number | null;
 }
+
+/** Columns and tables added after the first release, applied to every bucket when it is opened. */
+const MIGRATIONS = [
+  // The latest `value` per slot and when it was reported, which is what a gauge shows.
+  `ALTER TABLE rollups ADD COLUMN value_last REAL`,
+  `ALTER TABLE rollups ADD COLUMN value_last_ts INTEGER`,
+  // Event names that were reported as gauges.
+  `CREATE TABLE IF NOT EXISTS event_types (name TEXT PRIMARY KEY, type TEXT NOT NULL) WITHOUT ROWID`,
+];
 
 // Added after the first release, so it is also created for buckets that already exist.
 const API_KEYS_TABLE = `CREATE TABLE IF NOT EXISTS api_keys (
@@ -174,13 +191,13 @@ export function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
 }
 
-export function counts(row: CountRow): Counts {
+export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const total = Number(row.total ?? 0);
   const ok = Number(row.ok ?? 0);
   const fail = Number(row.fail ?? 0);
   const valueSum = Number(row.value_sum ?? 0);
   const valueCount = Number(row.value_count ?? 0);
-  return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null };
+  return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
 }
 
 /**
@@ -199,7 +216,10 @@ export class Store {
     if (!this.ready) {
       this.ready =
         this.sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'`).toArray().length > 0;
-      if (this.ready) this.sql.exec(API_KEYS_TABLE);
+      if (this.ready) {
+        this.sql.exec(API_KEYS_TABLE);
+        this.transaction(() => this.migrate());
+      }
     }
     return this.ready;
   }
@@ -213,12 +233,49 @@ export class Store {
   initialize(keyHash: string, now: number): boolean {
     return this.transaction(() => {
       for (const statement of SCHEMA) this.sql.exec(statement);
+      this.migrate();
       this.ready = true;
       if (this.getMeta("key_hash") !== null) return false;
       this.setMeta("key_hash", keyHash);
       this.setMeta("created_at", String(now));
       return true;
     });
+  }
+
+  /**
+   * Brings a bucket's tables up to date; `meta.schema` counts the migrations applied. Call it
+   * inside a transaction.
+   */
+  private migrate(): void {
+    const done = Number(this.getMeta("schema") ?? 0);
+    if (done >= MIGRATIONS.length) return;
+    for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
+    this.setMeta("schema", String(MIGRATIONS.length));
+  }
+
+  /** Event names reported as gauges. */
+  gauges(): Set<string> {
+    return new Set(
+      this.sql.exec<{ name: string }>(`SELECT name FROM event_types WHERE type = 'gauge'`).toArray().map((r) => r.name),
+    );
+  }
+
+  typeOf(name: string): EventType {
+    return this.sql.exec(`SELECT 1 AS x FROM event_types WHERE name = ? AND type = 'gauge'`, name).toArray().length
+      ? "gauge"
+      : "counter";
+  }
+
+  /** The latest reading of an event before `before`, from the 5-minute counts. */
+  private latestBefore(name: string, before: number): number | null {
+    const row = this.sql
+      .exec<{ value_last: number | null }>(
+        `SELECT value_last FROM rollups WHERE name = ? AND slot < ? AND value_last_ts IS NOT NULL ORDER BY slot DESC LIMIT 1`,
+        name,
+        before,
+      )
+      .toArray()[0];
+    return row && row.value_last !== null ? Number(row.value_last) : null;
   }
 
   getMeta(key: string): string | null {
@@ -275,14 +332,18 @@ export class Store {
   /** Adds events to the 5-minute counts, and to the raw table when `keepRaw` is set. */
   insert(events: NormalizedEvent[], receivedAt: number, keepRaw: boolean): void {
     // Aggregate the batch first so each (name, slot) is written once.
-    const rollups = new Map<string, { name: string; slot: number } & Record<keyof CountRow, number>>();
+    const rollups = new Map<
+      string,
+      { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>
+    >();
+    const gauges = new Set<string>();
     const reasons = new Map<string, { name: string; slot: number; reason: string; total: number }>();
     for (const e of events) {
       const slot = floorTo(e.ts, SLOT);
       const key = `${slot}\u0000${e.name}`;
       let r = rollups.get(key);
       if (!r) {
-        r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+        r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
         rollups.set(key, r);
       }
       r.total += 1;
@@ -291,7 +352,13 @@ export class Store {
       if (e.value !== null) {
         r.value_sum += e.value;
         r.value_count += 1;
+        // Later in the batch wins a tie, as it would across batches.
+        if (r.lastTs === null || e.ts >= r.lastTs) {
+          r.last = e.value;
+          r.lastTs = e.ts;
+        }
       }
+      if (e.type === "gauge") gauges.add(e.name);
       if (e.reason !== null) {
         const rk = `${key}\u0000${e.reason}`;
         const rr = reasons.get(rk);
@@ -316,15 +383,22 @@ export class Store {
           );
         }
       }
+      for (const name of gauges) {
+        this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'gauge') ON CONFLICT (name) DO NOTHING`, name);
+      }
       for (const r of rollups.values()) {
         this.sql.exec(
-          `INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (name, slot) DO UPDATE SET
              total = total + excluded.total,
              ok = ok + excluded.ok,
              fail = fail + excluded.fail,
              value_sum = value_sum + excluded.value_sum,
-             value_count = value_count + excluded.value_count`,
+             value_count = value_count + excluded.value_count,
+             value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
+               THEN excluded.value_last ELSE value_last END,
+             value_last_ts = MAX(COALESCE(value_last_ts, excluded.value_last_ts), COALESCE(excluded.value_last_ts, value_last_ts))`,
           r.name,
           r.slot,
           r.total,
@@ -332,6 +406,8 @@ export class Store {
           r.fail,
           r.value_sum,
           r.value_count,
+          r.last,
+          r.lastTs,
         );
       }
       for (const r of reasons.values()) {
@@ -363,7 +439,16 @@ export class Store {
         q.limit,
       )
       .toArray();
-    return rows.map((row) => ({ name: row.name, ...counts(row), lastSeen: iso(Number(row.last_seen)) }));
+    const gauges = this.gauges();
+    return rows.map((row) => {
+      const gauge = gauges.has(row.name);
+      return {
+        name: row.name,
+        type: gauge ? "gauge" : "counter",
+        ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
+        lastSeen: iso(Number(row.last_seen)),
+      };
+    });
   }
 
   /**
@@ -377,9 +462,11 @@ export class Store {
       where.push("name = ?");
       bindings.push(q.name);
     }
+    const gauge = q.name !== null && this.typeOf(q.name) === "gauge";
     const rows = this.sql
-      .exec<CountRow & { slot: number }>(
-        `SELECT slot, ${COUNT_COLUMNS} FROM rollups WHERE ${where.join(" AND ")} GROUP BY slot`,
+      .exec<CountRow & { slot: number; value_last: number | null; value_last_ts: number | null }>(
+        `SELECT slot, ${COUNT_COLUMNS}, ${gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts"}
+         FROM rollups WHERE ${where.join(" AND ")} GROUP BY slot ORDER BY slot`,
         ...bindings,
       )
       .toArray();
@@ -388,9 +475,9 @@ export class Store {
     const offset = q.offsetMinutes * 60_000;
     const bucketOf = (t: number) => floorTo(t + offset, size) - offset;
 
-    const raw = new Map<number, Record<keyof CountRow, number>>();
+    const raw = new Map<number, Record<keyof CountRow, number> & { last: number | null }>();
     for (let t = bucketOf(q.from); t < q.to; t += size) {
-      raw.set(t, { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 });
+      raw.set(t, { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null });
     }
     const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
     for (const row of rows) {
@@ -401,14 +488,24 @@ export class Store {
         point[k] += v;
         sum[k] += v;
       }
+      // Rows come in slot order, so the last slot with a reading wins.
+      if (row.value_last_ts !== null && row.value_last !== null) point.last = Number(row.value_last);
+    }
+
+    // A gauge keeps its reading until the next one, starting from the one before the range.
+    let carried = gauge ? this.latestBefore(q.name!, floorTo(q.from, SLOT)) : null;
+    for (const point of raw.values()) {
+      if (point.last !== null) carried = point.last;
+      point.last = carried;
     }
 
     return {
+      type: gauge ? "gauge" : "counter",
       interval: q.interval,
       from: iso(q.from),
       to: iso(q.to),
-      points: [...raw.entries()].map(([t, c]) => ({ start: iso(t), ...counts(c) })),
-      summary: counts(sum),
+      points: [...raw.entries()].map(([t, c]) => ({ start: iso(t), ...counts(c, c.last) })),
+      summary: counts(sum, carried),
     };
   }
 

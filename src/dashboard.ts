@@ -47,6 +47,7 @@ main{padding:20px 24px 48px;min-width:0}
 .kind{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 16px}
 .chip{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);border-radius:4px;padding:1px 6px}
+.tag{margin-left:6px;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 4px}
 .controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
 .controls label{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:13px}
 .controls select{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 8px;max-width:240px}
@@ -92,6 +93,8 @@ const PREFS = "opencounter.dashboard";
 const MAX_EVENT_CHARTS = 12;
 const RANGES = { "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const METRICS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
+/** Gauges show their latest reading instead of a metric picked from the menu. */
+const LABELS = Object.assign({ lastValue: "Latest value" }, METRICS);
 const app = document.getElementById("app");
 const signout = document.getElementById("signout");
 let token = read(STORE);
@@ -249,19 +252,24 @@ function plot(points, metric, daily, W, H) {
   points.forEach((p, i) => {
     const r = svg("rect", { class: "hv", x: x(i) - step / 2, y: T, width: step, height: H - T - B });
     const title = svg("title", {});
-    title.textContent = label(p.start, daily) + "\\n" + fmt(vals[i], metric) + " " + METRICS[metric].toLowerCase() +
-      " · " + p.total + " events" + (p.ok + p.fail ? ", " + p.ok + " ok, " + p.fail + " failed" : "");
+    title.textContent = label(p.start, daily) + "\\n" + fmt(vals[i], metric) + " " + LABELS[metric].toLowerCase() +
+      " · " + p.total + (metric === "lastValue" ? " reports" : " events") + (p.ok + p.fail ? ", " + p.ok + " ok, " + p.fail + " failed" : "");
     r.append(title);
     s.append(r);
   });
   return s;
 }
 
-function card(key, title, series, metric, daily, height) {
+function card(key, title, series, metric, daily, height, gauge) {
   const sum = series.summary;
   const parts = [sum.total + " events"];
-  if (sum.ok + sum.fail) parts.push(fmt(sum.successRate, "successRate") + " ok");
-  if (sum.valueCount) parts.push("avg value " + fmt(sum.valueAvg, "valueAvg"));
+  if (gauge || series.type === "gauge") {
+    metric = "lastValue";
+    parts[0] = "Latest value · " + sum.total + (sum.total === 1 ? " report" : " reports") + " in range";
+  } else {
+    if (sum.ok + sum.fail) parts.push(fmt(sum.successRate, "successRate") + " ok");
+    if (sum.valueCount) parts.push("avg value " + fmt(sum.valueAvg, "valueAvg"));
+  }
   return el("div", { class: "card" },
     el("h3", { text: title }),
     el("div", { class: "big" }, num(key, sum[metric], metric)),
@@ -381,12 +389,13 @@ function stopLive() {
 /** One WebSocket per bucket. Any drop closes them all and reconnects with a fresh ticket. */
 function startLive(buckets, onItems, onStatus, onResync) {
   stopLive();
-  const L = { closed: false, sockets: [], retry: 0, waiting: false, ping: null };
+  // The handlers are swapped by a reload that keeps the sockets open.
+  const L = { closed: false, sockets: [], retry: 0, waiting: false, ping: null, key: buckets.join(","), state: "connecting", onItems, onStatus, onResync };
   live = L;
   const retry = () => {
     if (L.closed || L.waiting) return;
     L.waiting = true;
-    onStatus("reconnecting");
+    L.setStatus("reconnecting");
     for (const s of L.sockets) { s.onclose = null; try { s.close(); } catch {} }
     L.sockets = [];
     setTimeout(() => { L.waiting = false; connect(true); }, Math.min(30000, 1000 * 2 ** L.retry++));
@@ -410,20 +419,25 @@ function startLive(buckets, onItems, onStatus, onResync) {
         const m = safeJson(e.data);
         if (m.type === "ready" && ++ready === buckets.length) {
           L.retry = 0;
-          onStatus("live");
-          if (again) onResync();
-        } else if (m.type === "events") onItems(b, m.items || []);
+          L.setStatus("live");
+          if (again) L.onResync();
+        } else if (m.type === "events") L.onItems(b, m.items || []);
       };
       s.onclose = () => retry();
       return s;
     });
   };
   L.ping = setInterval(() => { for (const s of L.sockets) if (s.readyState === 1) s.send("ping"); }, 30000);
-  onStatus("connecting");
+  L.setStatus = (st) => { L.state = st; L.onStatus(st); };
+  L.setStatus("connecting");
   connect(false);
 }
 
-async function load(main, quiet) {
+/**
+ * Loads and draws the current view. A quiet load redraws in place; with keepLive it also keeps
+ * the open sockets, for a refresh that live events asked for.
+ */
+async function load(main, quiet, keepLive) {
   const seq = ++loadSeq;
   const v = view;
   const base = v.kind === "project" ? "/v1/projects/" : "/v1/buckets/";
@@ -471,7 +485,9 @@ async function load(main, quiet) {
     meta ? el("div", { class: "chips" }, meta.buckets.length ? meta.buckets.map((b) => el("a", { class: "chip", href: "#b/" + encodeURIComponent(b), text: b })) : el("span", { class: "sub", text: "This project has no buckets." })) : el("div", { class: "chips" }),
     el("div", { class: "controls" },
       el("label", {}, "Event", select(v.event, events, (val) => { v.event = val; load(main); })),
-      el("label", {}, "Metric", select(prefs.metric, METRICS, (val) => { prefs.metric = val; savePrefs(); load(main); })),
+      d.series.type === "gauge"
+        ? el("label", { title: "A gauge shows its latest value" }, "Metric", el("select", { disabled: true }, el("option", { text: LABELS.lastValue })))
+        : el("label", {}, "Metric", select(prefs.metric, METRICS, (val) => { prefs.metric = val; savePrefs(); load(main); })),
       el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); })),
       status),
   ];
@@ -480,6 +496,7 @@ async function load(main, quiet) {
   const render = () => {
     const what = v.event || "All events";
     const body = [card("main", v.kind === "project" ? what + " · all buckets" : what, d.series, prefs.metric, daily, 220)];
+    const gauge = d.series.type === "gauge";
     if (d.perEvent.length) {
       const more = d.names.length - d.perEvent.length;
       body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + d.perEvent.length + " of " + d.names.length : "") }));
@@ -493,19 +510,27 @@ async function load(main, quiet) {
     }
     if (d.series.byBucket && d.series.byBucket.length > 1) {
       body.push(el("h2", { class: "section", text: "By bucket" + (v.event ? " · " + v.event : "") }));
-      body.push(el("div", { class: "grid" }, d.series.byBucket.map((b) => card("bk:" + b.bucket, b.bucket, b, prefs.metric, daily))));
+      body.push(el("div", { class: "grid" }, d.series.byBucket.map((b) => card("bk:" + b.bucket, b.bucket, b, prefs.metric, daily, 140, gauge))));
     }
-    const rows = d.names.map((n) => el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
-      el("td", { text: n.name }),
-      el("td", { class: "n" }, num("r:" + n.name + ":total", n.total, "total")),
-      el("td", { class: "n" }, num("r:" + n.name + ":ok", n.ok, "ok")),
-      el("td", { class: "n" }, num("r:" + n.name + ":fail", n.fail, "fail")),
-      el("td", { class: "n" }, num("r:" + n.name + ":rate", n.successRate, "successRate")),
-      el("td", { class: "n" }, num("r:" + n.name + ":avg", n.valueCount ? n.valueAvg : null, "valueAvg")),
-      el("td", { text: new Date(n.lastSeen).toLocaleString() })));
+    // A gauge has one number that matters, its latest reading; counts of its reports would mislead.
+    const anyGauge = d.names.some((n) => n.type === "gauge");
+    const rows = d.names.map((n) => {
+      const g = n.type === "gauge";
+      const cell = (k, value, metric) => el("td", { class: "n" }, g ? "—" : num("r:" + n.name + ":" + k, value, metric));
+      return el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
+        el("td", {}, n.name, g ? el("span", { class: "tag", text: "gauge", title: "Shows its latest value" }) : null),
+        anyGauge ? el("td", { class: "n" }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : "—") : null,
+        cell("total", n.total, "total"),
+        cell("ok", n.ok, "ok"),
+        cell("fail", n.fail, "fail"),
+        cell("rate", n.successRate, "successRate"),
+        cell("avg", n.valueCount ? n.valueAvg : null, "valueAvg"),
+        el("td", { text: new Date(n.lastSeen).toLocaleString() }));
+    });
+    const heads = ["Event", ...(anyGauge ? ["Latest"] : []), "Total", "OK", "Failed", "Success", "Avg value", "Last seen"];
     body.push(rows.length
       ? el("div", { class: "tablewrap" }, el("table", {},
-          el("thead", {}, el("tr", {}, ["Event", "Total", "OK", "Failed", "Success", "Avg value", "Last seen"].map((h, i) => el("th", { class: i && i < 6 ? "n" : null, text: h })))),
+          el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: i && i < heads.length - 1 ? "n" : null, text: h })))),
           el("tbody", {}, rows)))
       : el("p", { class: "empty", text: "No events in this range." }));
     box.replaceChildren(...body);
@@ -517,9 +542,17 @@ async function load(main, quiet) {
 
   // Live: counts pushed by each bucket go into the data above and the charts redraw.
   let frame = 0;
+  let refresh = 0;
+  const isGauge = (it) => it.type === "gauge" || d.names.some((n) => n.name === it.name && n.type === "gauge");
   const onItems = (bucket, items) => {
     if (seq !== loadSeq) return;
     for (const it of items) {
+      // A project adds its buckets' latest readings up, which a push from one bucket cannot redo
+      // on its own; fetch again, and the numbers roll to the new values.
+      if (isGauge(it)) {
+        if (!refresh) refresh = setTimeout(() => { if (seq === loadSeq) load(main, true, true); }, 250);
+        continue;
+      }
       if (!v.event || v.event === it.name) {
         addToSeries(d.series, it, step);
         const bb = d.series.byBucket && d.series.byBucket.find((x) => x.bucket === bucket);
@@ -542,8 +575,12 @@ async function load(main, quiet) {
   };
   const known = new Set(side.buckets.map((b) => b.name));
   const buckets = (meta ? meta.buckets : [v.name]).filter((b) => known.has(b));
-  if (buckets.length) startLive(buckets, onItems, onStatus, () => load(main, true));
-  else status.remove();
+  const onResync = () => load(main, true);
+  if (!buckets.length) status.remove();
+  else if (keepLive && live && live.key === buckets.join(",")) {
+    Object.assign(live, { onItems, onStatus, onResync });
+    onStatus(live.state);
+  } else startLive(buckets, onItems, onStatus, onResync);
 }
 
 signout.addEventListener("click", () => { stopLive(); write(STORE, null); token = null; side = null; view = null; showLogin(""); });
