@@ -57,8 +57,15 @@ describe("worker", () => {
     expect(await js.text()).toContain("number-flow");
   });
 
-  it("serves the API docs at the root and health as JSON", async () => {
-    const docs = await fetch(`${base}/`);
+  it("serves the landing page at the root, the API docs at /docs and health as JSON", async () => {
+    const landing = await fetch(`${base}/`);
+    expect(landing.status).toBe(200);
+    expect(landing.headers.get("content-security-policy")).not.toContain("script-src");
+    const page = await landing.text();
+    expect(page).toContain(`${base}/mcp`);
+    expect(page).toContain('href="/docs"');
+
+    const docs = await fetch(`${base}/docs`);
     expect(docs.status).toBe(200);
     expect(docs.headers.get("content-type")).toContain("text/html");
     const html = await docs.text();
@@ -202,6 +209,78 @@ describe("worker", () => {
     expect((await read("/v1/buckets/charts/names")).status).toBe(401);
     expect((await fetch(`${base}/embed/charts?key=${created.key}`)).status).toBe(401);
   });
+  it("answers MCP tool calls with a read-only key", async () => {
+    await admin("/v1/buckets/agent", { method: "PUT" });
+    const ingest = ((await (await admin("/v1/buckets/agent/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+    await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingest}` },
+      body: JSON.stringify([
+        { name: "import_csv", ok: false, reason: "invalid_csv" },
+        { name: "import_csv", ok: false, reason: "invalid_csv" },
+        { name: "import_csv", ok: true },
+        { name: "editor_opened" },
+      ]),
+    });
+    const { key } = (await (await admin("/v1/buckets/agent/keys", { method: "POST", body: "{}" })).json()) as { key: string };
+
+    let id = 0;
+    const rpc = (method: string, params?: unknown, token = key) =>
+      fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+      });
+    const call = async (name: string, args: unknown) => {
+      const res = (await (await rpc("tools/call", { name, arguments: args })).json()) as {
+        result: { content: { text: string }[]; isError?: boolean; structuredContent?: any };
+      };
+      return res.result;
+    };
+
+    expect((await rpc("tools/list", undefined, "nope")).status).toBe(401);
+    expect((await rpc("tools/list", undefined, ADMIN)).status).toBe(401);
+    expect((await rpc("tools/list", undefined, ingest)).status).toBe(401);
+    expect((await fetch(`${base}/mcp`, { headers: { authorization: `Bearer ${key}` } })).status).toBe(405);
+
+    const init = (await (await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } })).json()) as any;
+    expect(init.result.protocolVersion).toBe("2025-06-18");
+    expect(init.result.capabilities.tools).toBeDefined();
+    const note = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(note.status).toBe(202);
+
+    const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
+    expect(tools).toEqual(["list_events", "query_series", "success_rate", "breakdown", "list_marks", "compare_ranges"]);
+
+    const events = await call("list_events", { range: "1h" });
+    expect(events.structuredContent.names.map((n: { name: string }) => n.name).sort()).toEqual(["editor_opened", "import_csv"]);
+    const rates = await call("success_rate", {});
+    expect(rates.structuredContent.events).toEqual([{ name: "import_csv", total: 3, ok: 1, fail: 2, successRate: 1 / 3 }]);
+    const reasons = await call("breakdown", { name: "import_csv", by: "reason" });
+    expect(reasons.structuredContent.rows[0]).toMatchObject({ key: "invalid_csv", total: 2 });
+    const series = await call("query_series", { name: "import_csv", range: "6h", interval: "1h" });
+    expect(series.structuredContent.summary.total).toBe(3);
+    const compared = await call("compare_ranges", { name: "import_csv", range: "1h" });
+    expect(compared.structuredContent.current.total).toBe(3);
+    expect(compared.structuredContent.previous.total).toBe(0);
+    expect(compared.structuredContent.change.total).toBe(3);
+    expect(JSON.parse(compared.content[0]!.text).current.total).toBe(3);
+
+    await admin("/v1/buckets/agent/marks", { method: "POST", body: JSON.stringify({ title: "Accept semicolons in CSV", name: "import_csv" }) });
+    const marks = await call("list_marks", { name: "import_csv" });
+    expect(marks.structuredContent.marks.map((m: { title: string }) => m.title)).toEqual(["Accept semicolons in CSV"]);
+
+    const bad = await call("breakdown", { name: "import_csv", by: "nope" });
+    expect(bad.isError).toBe(true);
+    expect((await call("breakdown", {})).isError).toBe(true);
+    const unknown = (await (await rpc("tools/call", { name: "drop_tables", arguments: {} })).json()) as any;
+    expect(unknown.error.code).toBe(-32602);
+  });
+
   it("groups buckets into a project that reads and charts them together", async () => {
     const ingestTo = async (bucket: string, events: unknown[]) => {
       const { ingestKey } = (await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };
@@ -266,6 +345,56 @@ describe("worker", () => {
     expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/projects/shop")).status).toBe(404);
   });
+  it("pins marks to a bucket or a project and lists them together", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/mark-web", { method: "PUT" })).json()) as { ingestKey: string };
+    await admin("/v1/buckets/mark-api", { method: "PUT" });
+    await admin("/v1/projects/marks", { method: "PUT", body: JSON.stringify({ buckets: ["mark-web", "mark-api"] }) });
+    const post = (path: string, body: unknown, token = ADMIN) =>
+      fetch(`${base}${path}`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+
+    // The ingest key can add marks to its own bucket, and do nothing else here.
+    const viaIngest = await post("/v1/buckets/mark-web/marks", { title: "Deploy v2", at: "2026-01-02T03:04:05Z", url: "https://example.com/r/2" }, ingestKey);
+    expect(viaIngest.status).toBe(201);
+    const deployed = (await viaIngest.json()) as { id: string; at: string; name: string | null };
+    expect(deployed).toMatchObject({ bucket: "mark-web", at: "2026-01-02T03:04:05.000Z", name: null });
+    expect((await post("/v1/buckets/mark-api/marks", { title: "x" }, ingestKey)).status).toBe(401);
+    expect((await fetch(`${base}/v1/buckets/mark-web/marks`, { headers: { authorization: `Bearer ${ingestKey}` } })).status).toBe(403);
+
+    expect((await post("/v1/buckets/mark-web/marks", { title: "" })).status).toBe(400);
+    expect((await post("/v1/buckets/mark-web/marks", { title: "x", url: "javascript:alert(1)" })).status).toBe(400);
+    expect((await post("/v1/buckets/mark-web/marks", { title: "x", at: "soon" })).status).toBe(400);
+    expect((await post("/v1/buckets/nope/marks", { title: "x" })).status).toBe(404);
+
+    expect((await post("/v1/buckets/mark-api/marks", { title: "New cache", name: "search", at: "2026-01-03T00:00:00Z" })).status).toBe(201);
+    const own = await post("/v1/projects/marks/marks", { title: "Pricing change", at: "2026-01-01T00:00:00Z", note: "Pro is now $9" });
+    expect(own.status).toBe(201);
+    const pricing = (await own.json()) as { id: string };
+
+    const span = "from=2025-12-01T00:00:00Z&to=2026-02-01T00:00:00Z";
+    const all = (await (await admin(`/v1/projects/marks/marks?${span}`)).json()) as { marks: { title: string; bucket: string | null }[] };
+    expect(all.marks.map((m) => [m.title, m.bucket])).toEqual([
+      ["Pricing change", null],
+      ["Deploy v2", "mark-web"],
+      ["New cache", "mark-api"],
+    ]);
+    const forCheckout = (await (await admin(`/v1/projects/marks/marks?${span}&name=checkout`)).json()) as { marks: { title: string }[] };
+    expect(forCheckout.marks.map((m) => m.title)).toEqual(["Pricing change", "Deploy v2"]);
+    const recent = (await (await admin("/v1/buckets/mark-web/marks")).json()) as { marks: unknown[] };
+    expect(recent.marks).toEqual([]);
+
+    // Read-only keys list marks too.
+    const { key } = (await (await admin("/v1/buckets/mark-web/keys", { method: "POST", body: "{}" })).json()) as { key: string };
+    const viaKey = await fetch(`${base}/v1/buckets/mark-web/marks?${span}`, { headers: { authorization: `Bearer ${key}` } });
+    expect(((await viaKey.json()) as { marks: unknown[] }).marks).toHaveLength(1);
+    expect((await post("/v1/buckets/mark-web/marks", { title: "x" }, key)).status).toBe(403);
+
+    expect((await admin(`/v1/buckets/mark-web/marks/${deployed.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await admin(`/v1/buckets/mark-web/marks/${deployed.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await admin(`/v1/projects/marks/marks/${pricing.id}`, { method: "DELETE" })).status).toBe(200);
+    const left = (await (await admin(`/v1/projects/marks/marks?${span}`)).json()) as { marks: { title: string }[] };
+    expect(left.marks.map((m) => m.title)).toEqual(["New cache"]);
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
@@ -422,5 +551,121 @@ describe("worker", () => {
     expect((await read("/v1/buckets/keep-b")).retention).toEqual(defaults);
     const series = await read("/v1/buckets/keep-b/series?name=x&range=24h");
     expect(series).toMatchObject({ interval: "1h", resolution: "5m" });
+  });
+
+  it("lets an MCP client sign in with OAuth and shows charts through MCP Apps", async () => {
+    await admin("/v1/buckets/oauthb", { method: "PUT" });
+    const ingest = ((await (await admin("/v1/buckets/oauthb/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+    await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingest}` }, body: JSON.stringify([{ name: "sync", ok: true }, { name: "sync", ok: false, reason: "timeout" }]) });
+    const made = (await (await admin("/v1/buckets/oauthb/keys", { method: "POST", body: "{}" })).json()) as { id: string; key: string };
+
+    // Discovery starts from the 401 on /mcp.
+    const challenge = await fetch(`${base}/mcp`, { method: "POST", body: "{}" });
+    expect(challenge.status).toBe(401);
+    const metaUrl = /resource_metadata="([^"]+)"/.exec(challenge.headers.get("www-authenticate") ?? "")?.[1];
+    expect(metaUrl).toBe(`${base}/.well-known/oauth-protected-resource/mcp`);
+    const prm = (await (await fetch(metaUrl!)).json()) as { resource: string; authorization_servers: string[] };
+    expect(prm).toMatchObject({ resource: `${base}/mcp`, authorization_servers: [base] });
+    const as = (await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json()) as Record<string, any>;
+    expect(as).toMatchObject({ issuer: base, code_challenge_methods_supported: ["S256"], registration_endpoint: `${base}/oauth/register` });
+
+    // Registration: https, loopback http and app schemes only.
+    const register = (body: unknown) => fetch(as.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect((await register({ redirect_uris: ["http://evil.example/cb"] })).status).toBe(400);
+    expect((await register({ redirect_uris: ["javascript:alert(1)"] })).status).toBe(400);
+    const reg = await register({ client_name: "Test <Agent>", redirect_uris: ["http://127.0.0.1:3000/callback"] });
+    expect(reg.status).toBe(201);
+    const { client_id } = (await reg.json()) as { client_id: string };
+
+    const verifier = "v".repeat(20) + "-verifier-for-the-test-0123456789";
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+    const challengeB64 = btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    // A loopback redirect may come back on another port.
+    const redirect = "http://127.0.0.1:51234/callback";
+    const q = new URLSearchParams({ response_type: "code", client_id, redirect_uri: redirect, code_challenge: challengeB64, code_challenge_method: "S256", state: "s1", scope: "read", resource: `${base}/mcp` });
+
+    expect((await fetch(`${as.authorization_endpoint}?${new URLSearchParams({ ...Object.fromEntries(q), redirect_uri: "https://evil.example/cb" })}`)).status).toBe(400);
+    const noPkce = await fetch(`${as.authorization_endpoint}?${new URLSearchParams({ ...Object.fromEntries(q), code_challenge_method: "plain" })}`, { redirect: "manual" });
+    expect(new URL(noPkce.headers.get("location")!).searchParams.get("error")).toBe("invalid_request");
+
+    const page = await fetch(`${as.authorization_endpoint}?${q}`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    const html = await page.text();
+    expect(html).toContain("Connect Test &#60;Agent&#62;");
+    expect(html).toContain("127.0.0.1:51234");
+
+    const submit = (extra: Record<string, string>) =>
+      fetch(as.authorization_endpoint, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ ...Object.fromEntries(q), ...extra }) });
+    expect((await submit({ decision: "allow", credential: ingest })).status).toBe(401);
+    expect((await submit({ decision: "allow", credential: "ocr_oauthb_" + "0".repeat(64) })).status).toBe(401);
+    const denied = new URL((await submit({ decision: "deny" })).headers.get("location")!);
+    expect(denied.searchParams.get("error")).toBe("access_denied");
+
+    const allowed = await submit({ decision: "allow", credential: made.key });
+    expect(allowed.status).toBe(302);
+    const back = new URL(allowed.headers.get("location")!);
+    expect(back.origin + back.pathname).toBe(redirect);
+    expect(back.searchParams.get("state")).toBe("s1");
+    const code = back.searchParams.get("code")!;
+
+    const token = (form: Record<string, string>) =>
+      fetch(as.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id, ...form }) });
+    expect((await token({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: "x".repeat(43) })).status).toBe(400);
+    const issued = await token({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: verifier });
+    expect(issued.status).toBe(200);
+    const t1 = (await issued.json()) as { access_token: string; refresh_token: string; token_type: string; expires_in: number };
+    expect(t1).toMatchObject({ token_type: "Bearer", expires_in: 3600 });
+    expect(JSON.stringify(t1)).not.toContain(made.key);
+    // Codes work once.
+    expect((await token({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: verifier })).status).toBe(400);
+
+    let id = 0;
+    const rpc = async (method: string, params: unknown, bearer: string) =>
+      fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) });
+    const init = (await (await rpc("initialize", { protocolVersion: "2025-06-18" }, t1.access_token)).json()) as any;
+    expect(init.result.instructions).toContain('bucket "oauthb"');
+    expect(init.result.capabilities.resources).toBeDefined();
+    const rates = (await (await rpc("tools/call", { name: "success_rate", arguments: {} }, t1.access_token)).json()) as any;
+    expect(rates.result.structuredContent.events).toEqual([{ name: "sync", total: 2, ok: 1, fail: 1, successRate: 0.5 }]);
+
+    // MCP Apps: chart tools point at one ui:// resource, which reads back as an app.
+    const tools = ((await (await rpc("tools/list", {}, t1.access_token)).json()) as any).result.tools as any[];
+    const uri = tools.find((t) => t.name === "query_series")._meta.ui.resourceUri;
+    expect(uri).toBe("ui://opencounter/chart.html");
+    expect(tools.find((t) => t.name === "list_marks")._meta).toBeUndefined();
+    const listed = ((await (await rpc("resources/list", {}, t1.access_token)).json()) as any).result.resources;
+    expect(listed).toEqual([expect.objectContaining({ uri, mimeType: "text/html;profile=mcp-app" })]);
+    const content = ((await (await rpc("resources/read", { uri }, t1.access_token)).json()) as any).result.contents[0];
+    expect(content.mimeType).toBe("text/html;profile=mcp-app");
+    expect(content.text).toContain("ui/notifications/tool-result");
+    expect(((await (await rpc("resources/read", { uri: "ui://nope" }, t1.access_token)).json()) as any).error.code).toBe(-32002);
+
+    // Refresh tokens rotate and work once.
+    const refreshed = await token({ grant_type: "refresh_token", refresh_token: t1.refresh_token });
+    expect(refreshed.status).toBe(200);
+    const t2 = (await refreshed.json()) as { access_token: string; refresh_token: string };
+    expect((await token({ grant_type: "refresh_token", refresh_token: t1.refresh_token })).status).toBe(400);
+    expect((await rpc("ping", {}, t2.access_token)).status).toBe(200);
+
+    // A tampered token gets nothing.
+    expect((await rpc("ping", {}, t2.access_token.slice(0, -2) + "00")).status).toBe(401);
+
+    // Deleting the key ends access granted with it.
+    expect((await admin(`/v1/buckets/oauthb/keys/${made.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await rpc("ping", {}, t2.access_token)).status).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: t2.refresh_token })).status).toBe(400);
+
+    // With the admin token, the person picks what to grant.
+    const picker = await submit({ decision: "allow", credential: ADMIN });
+    expect(picker.status).toBe(200);
+    const pickHtml = await picker.text();
+    expect(pickHtml).toContain('value="bucket:oauthb"');
+    const picked = await submit({ decision: "allow", credential: ADMIN, target: "bucket:oauthb" });
+    const code2 = new URL(picked.headers.get("location")!).searchParams.get("code")!;
+    const t3 = (await (await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier })).json()) as { access_token: string };
+    const events = (await (await rpc("tools/call", { name: "list_events", arguments: {} }, t3.access_token)).json()) as any;
+    expect(events.result.structuredContent.names.map((n: { name: string }) => n.name)).toEqual(["sync"]);
+    expect((await submit({ decision: "allow", credential: ADMIN, target: "bucket:missing" })).status).toBe(200);
   });
 });

@@ -1,3 +1,4 @@
+import { MARKS_SCHEMA } from "./marks";
 import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
 import { apiKey, type ApiKey, type ApiKeyRow, type SqlLike } from "./store";
 
@@ -38,6 +39,8 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS project_keys_project ON project_keys (project)`,
   // Settings for every bucket, such as the global retention.
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+  // Marks made for a whole project; `scope` is the project name.
+  ...MARKS_SCHEMA,
 ];
 
 /** Columns added after the first release: [table, column, definition]. */
@@ -205,6 +208,7 @@ export class RegistryStore {
   deleteProject(name: string): boolean {
     if (!this.getProject(name)) return false;
     this.sql.exec(`DELETE FROM project_keys WHERE project = ?`, name);
+    this.sql.exec(`DELETE FROM marks WHERE scope = ?`, name);
     this.sql.exec(`DELETE FROM projects WHERE name = ?`, name);
     return true;
   }

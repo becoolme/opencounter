@@ -3,6 +3,7 @@
  * localStorage, and draws charts from the same JSON API that scripts use. Nothing on the
  * server knows about the page: every request it makes carries the token like any other client.
  */
+import { LOGO } from "./landing";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
 export function renderDashboard(nonce: string): string {
@@ -12,93 +13,233 @@ export function renderDashboard(nonce: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>opencounter dashboard</title>
+<title>OpenCounter dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">
 <style>
-:root{--bg:#fff;--panel:#fff;--fg:#1a1d21;--muted:#5f6670;--line:#e4e7eb;--soft:#f4f5f7;--accent:#2563eb;--ok:#15803d;--bad:#b91c1c}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--panel:#14171c;--fg:#e6e8eb;--muted:#9aa1ab;--line:#262a31;--soft:#1b1f26;--accent:#60a5fa;--ok:#4ade80;--bad:#f87171}}
+:root{--bg:#FAFAF8;--panel:#fff;--line:#E3E6E4;--line2:#EEF0EF;--field:#D5DAD7;--ink:#111614;--ink2:#3B4541;--muted:#6E7873;--faint:#9AA39F;--faint2:#B4BBB7;--green:#12A36E;--green-ink:#0E7A53;--green-soft:#B8DCCB;--fail:#E5533D;--fail-soft:#F0A091;--fail-ink:#B23A28;--gauge:#5B7BE0;--mark:#C98E1C;--none:#DCE2DF;--sel:#F1F7F4;--track:#F0F2F1;--chip:#EEF6F2;--warn-bg:#FDF3F1;--warn-line:#F3C9C1}
+@media (prefers-color-scheme:dark){:root{--bg:#0F1211;--panel:#161A19;--line:#262C2A;--line2:#1F2423;--field:#343B38;--ink:#E6EAE8;--ink2:#C3CAC7;--muted:#8E9894;--faint:#6C7672;--faint2:#56605C;--green:#2FBF86;--green-ink:#4FD39E;--green-soft:#2A5544;--fail:#F06A55;--fail-soft:#8A4337;--fail-ink:#F28B7A;--gauge:#7D97EC;--mark:#E0A93E;--none:#39413E;--sel:#17231E;--track:#232A27;--chip:#183128;--warn-bg:#2A1916;--warn-line:#5A2E26}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-a{color:var(--accent)}
-button,select,input{font:inherit;color:inherit}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+a{color:var(--green-ink)}
+button,select,input,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
-header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line)}
-header .brand{font-weight:600;font-size:15px}
-header .sp{flex:1}
-header a{font-size:13px;color:var(--muted);text-decoration:none}
-.btn{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:5px 12px}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.mono{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+.muted{color:var(--muted)}
+.top{border-bottom:1px solid var(--line);background:var(--panel)}
+.top .in{max-width:1376px;margin:0 auto;padding:0 32px;min-height:56px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px}
+.brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-weight:500}
+#bar{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:8px 20px;align-self:stretch}
+.slash{color:var(--faint2)}
+.scope{height:32px;padding:0 8px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-family:"IBM Plex Mono",monospace;font-size:13px;max-width:240px}
+.tabs{display:flex;align-self:stretch;gap:4px}
+.tabs a{display:flex;align-items:center;padding:0 10px;color:var(--muted);text-decoration:none}
+.tabs a[aria-current]{color:var(--ink);font-weight:500;box-shadow:inset 0 -2px 0 var(--ink)}
+.sp{flex:1 1 auto}
+.seg{display:flex;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.seg button{height:32px;min-width:48px;padding:0 10px;border:0;border-left:1px solid var(--line);background:var(--panel);color:var(--muted);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.seg button:first-child{border-left:0}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.navlink{color:var(--muted);text-decoration:none;font-size:13px}
+.btn{height:32px;padding:0 14px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-weight:500}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.btn.small{height:26px;padding:0 10px;font-size:12.5px;font-weight:400}
+.btn:disabled{opacity:.5;cursor:default}
+main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-direction:column;gap:20px}
 .login{max-width:380px;margin:12vh auto;padding:0 16px}
-.login h1{font-size:20px;margin:0 0 6px}
+.login h1{font-size:22px;font-weight:400;margin:0 0 6px;letter-spacing:-.01em}
 .login p{color:var(--muted);margin:0 0 16px}
-.login input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);margin-bottom:10px}
-.err{color:var(--bad);min-height:20px;margin-top:8px}
-.layout{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:calc(100vh - 53px)}
-aside{border-right:1px solid var(--line);padding:16px 12px}
-aside h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:16px 8px 6px;font-weight:600}
-aside h2:first-child{margin-top:0}
-aside a{display:flex;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;color:var(--fg);text-decoration:none;overflow-wrap:anywhere}
-aside a:hover{background:var(--soft)}
-aside a.on{background:var(--soft);font-weight:600}
-aside a small{color:var(--muted);font-weight:400}
-aside .none{color:var(--muted);padding:5px 8px;font-size:13px}
-main{padding:20px 24px 48px;min-width:0}
-.title{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;margin-bottom:4px}
-.title h1{font-size:20px;margin:0;overflow-wrap:anywhere}
-.kind{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 16px}
-.chip{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);border-radius:4px;padding:1px 6px}
-.tag{margin-left:6px;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 4px}
-.controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
-.controls label{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:13px}
-.controls select{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 8px;max-width:240px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px 10px;min-width:0}
-.card h3{margin:0;font-size:13px;font-weight:600;overflow-wrap:anywhere}
-.card .big{font-size:24px;font-weight:600;margin:2px 0 0;font-variant-numeric:tabular-nums}
-.card .sub{color:var(--muted);font-size:12px;margin-bottom:8px}
-.section{font-size:13px;font-weight:600;color:var(--muted);margin:24px 0 0}
-.card.pick{cursor:pointer}
-.card.pick:hover{border-color:var(--accent)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;margin-top:14px}
-div.chart{width:100%;margin-top:8px}
-svg.chart{display:block;overflow:visible}
-svg.chart text{fill:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
-svg.chart .gl{stroke:var(--line);stroke-width:1}
-svg.chart .ln{fill:none;stroke:var(--accent);stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round}
-svg.chart .ar{fill:var(--accent);opacity:.1}
-svg.chart .hv{fill:transparent}
-svg.chart .hv:hover{fill:var(--fg);opacity:.06}
-table{width:100%;border-collapse:collapse;margin-top:22px;font-size:13px}
-th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
-th{color:var(--muted);font-weight:500}
-td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
-tbody tr{cursor:pointer}
-tbody tr:hover{background:var(--soft)}
-tbody tr.on{background:var(--soft);font-weight:600}
-.tablewrap{overflow-x:auto}
-.empty{color:var(--muted);padding:40px 0}
-.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-left:auto}
-.live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--muted)}
-.live.on::before{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
-.note{color:var(--muted);font-size:12px;margin:-8px 0 14px}
-details.ret{margin-top:28px;border-top:1px solid var(--line);padding-top:12px}
-details.ret summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--muted)}
-.retform{max-width:640px}
-.retform p{color:var(--muted);font-size:13px;margin:8px 0 0}
-.retform table{margin-top:12px}
-.retform tbody tr{cursor:default}
-.retform tbody tr:hover{background:none}
-.retform td{white-space:normal}
-.retform select,.retform input{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 8px}
-.retform input{width:80px;margin-left:6px}
-.retform .eff{color:var(--muted)}
-.retform .row{display:flex;gap:10px;align-items:center;margin-top:12px}
-.retform .msg{font-size:13px;color:var(--muted)}
-.retform .msg.bad{color:var(--bad)}
-@media (max-width:760px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}main{padding:16px}.grid{grid-template-columns:1fr}}
+.login input{width:100%;height:36px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel);margin-bottom:10px}
+.err{color:var(--fail-ink);min-height:20px;margin-top:8px}
+.empty{color:var(--muted);padding:24px 18px;margin:0}
+.meta{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:10px;height:30px;padding:0 10px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-family:"IBM Plex Mono",monospace;font-size:12.5px;color:var(--ink);text-decoration:none}
+.chip:hover{border-color:var(--faint2)}
+.metatext{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.note{color:var(--muted);font-size:12.5px;margin:-8px 0 0}
+.panel{border:1px solid var(--line);border-radius:4px;background:var(--panel);min-width:0}
+.phead{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px 20px;padding:12px 18px;border-bottom:1px solid var(--line)}
+.phead .t{font-weight:500}
+.phead .s{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 340px}
+.kpi{padding:16px 20px 18px;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:4px;min-width:0}
+.kpi:first-child{border-left:0}
+.kpi .l{font-size:12.5px;color:var(--muted)}
+.kpi .v{font-weight:300;font-size:32px;line-height:1.15;letter-spacing:-.02em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kpi .v.word{font-family:"IBM Plex Mono",monospace;font-size:20px;line-height:1.85;letter-spacing:0}
+.kpi .v.bad{color:var(--fail-ink)}
+.kpi .d{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.d.good{color:var(--green-ink)}
+.d.bad{color:var(--fail-ink)}
+.kpi.live{gap:8px;padding-bottom:14px}
+.kpi.live .l{display:flex;justify-content:space-between;gap:8px}
+.state{display:inline-flex;align-items:center;gap:8px}
+.state::before{content:"";width:6px;height:6px;border-radius:99px;background:var(--faint2)}
+.state.on::before{background:var(--green);box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 22%,transparent)}
+.pulse{flex:1 1 auto;min-height:44px;display:flex;align-items:flex-end;gap:2px;border-bottom:1px solid var(--line)}
+.pulse span{flex:1 1 0;background:var(--green);border-radius:1px 1px 0 0;min-height:0}
+.pulse span.z{background:var(--line2);height:2px}
+.paxis{display:flex;justify-content:space-between;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--faint)}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:20px;align-items:start}
+.stack{display:flex;flex-direction:column;gap:20px;min-width:0}
+.ctitle{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.ctitle .n{font-family:"IBM Plex Mono",monospace;font-weight:500;overflow-wrap:anywhere}
+.ctitle .s{font-size:12.5px;color:var(--muted)}
+.linkbtn{border:0;background:none;padding:0;color:var(--muted);font-size:12.5px;text-decoration:underline;text-underline-offset:2px}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;font-size:12.5px}
+.legend .i{display:inline-flex;align-items:center;gap:8px}
+.legend .sw{width:10px;height:10px;display:inline-block}
+.legend .sw.mk{width:2px;height:12px;background:repeating-linear-gradient(var(--mark) 0 3px,transparent 3px 5px)}
+.legend select{height:28px;padding:0 6px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-size:12.5px}
+.plotbox{padding:16px 18px 8px;width:100%}
+.plotbox>div{width:100%}
+svg.plot{display:block;overflow:visible}
+svg.plot text{fill:var(--faint);font:11px "IBM Plex Mono",monospace}
+svg.plot .gl{stroke:var(--line2);stroke-width:1}
+svg.plot .ax{stroke:var(--faint2);stroke-width:1}
+svg.plot .ok{fill:var(--green)}
+svg.plot .none{fill:var(--none)}
+svg.plot .fl{fill:var(--fail)}
+svg.plot .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+svg.plot .hit{fill:transparent}
+svg.plot .hit:hover{fill:var(--ink);opacity:.05}
+svg.plot .mk{stroke:var(--mark);stroke-width:1.25;stroke-dasharray:3 3}
+svg.plot .flag{fill:var(--mark)}
+svg.plot text.mkt{fill:var(--ink2)}
+svg.plot .mkhit{fill:transparent;cursor:help}
+svg.plot text.fail{fill:var(--fail-ink)}
+.ev{display:grid;grid-template-columns:minmax(0,1.5fr) 72px 96px 160px minmax(0,1fr) 76px;gap:16px;align-items:center;width:100%;min-height:44px;padding:0 18px;border:0;border-top:1px solid var(--line2);background:var(--panel);text-align:left}
+.ev.head{min-height:0;padding:10px 18px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.ev.head+.ev{border-top:0}
+button.ev:hover{background:var(--sel)}
+.ev[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 var(--green)}
+.ev .name{font-family:"IBM Plex Mono",monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev .type{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
+.ev .type.g{color:var(--gauge)}
+.ev .r{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.ev .seen{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.meter{display:flex;align-items:center;gap:10px}
+.meter .bar{flex:1 1 auto;height:4px;background:var(--track);position:relative}
+.meter .bar.f{background:var(--fail-soft)}
+.meter .bar i{position:absolute;left:0;top:0;bottom:0;background:var(--green)}
+.meter .p{flex:0 0 48px;text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.meter .p.bad{color:var(--fail-ink)}
+.spark{position:relative;height:24px;display:block}
+.spark svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.spark .dot{position:absolute;right:-3px;width:6px;height:6px;margin-top:-3px;border-radius:99px;box-shadow:0 0 0 2px var(--panel)}
+.dash{color:var(--faint)}
+.rrow{display:grid;grid-template-columns:minmax(0,1fr) 56px 44px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
+.rrow:first-of-type{border-top:0}
+.rrow .k{display:flex;flex-direction:column;gap:6px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.rrow .k span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rrow .track{height:3px;background:var(--track);position:relative}
+.rrow .track i{position:absolute;left:0;top:0;bottom:0;background:var(--fail)}
+.rrow .c{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.rrow .c.m{color:var(--muted)}
+.recent{padding:6px 0 8px;font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.5}
+.rc{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px;padding:6px 18px}
+.rc .t{color:var(--faint)}
+.rc .w{display:flex;flex-direction:column;min-width:0}
+.rc .w span+span{color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rc .o{text-align:right;color:var(--muted)}
+.rc .o.ok{color:var(--green-ink)}
+.rc .o.bad{color:var(--fail-ink)}
+.mrow{display:grid;grid-template-columns:76px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 18px;border-top:1px solid var(--line2)}
+.mrow:first-child{border-top:0}
+.mrow .t{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint);padding-top:1px}
+.mrow .w{min-width:0;display:flex;flex-direction:column;gap:2px}
+.mrow .ti{overflow-wrap:anywhere}
+.mrow .ti::before{content:"";display:inline-block;width:7px;height:7px;margin-right:8px;background:var(--mark);vertical-align:1px}
+.mrow .nt{color:var(--muted);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+.mrow .sc{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint)}
+.mrow .x{border:0;background:none;color:var(--faint);font-size:12px;padding:0}
+.mrow .x:hover{color:var(--fail-ink)}
+.mform{display:grid;gap:10px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg)}
+.mform[hidden]{display:none}
+.mform label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+.mform input,.mform textarea{width:100%;padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
+.mform textarea{min-height:56px;resize:vertical}
+.mform .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mform .chk{flex-direction:row;align-items:center;gap:8px;color:var(--ink2);font-size:12.5px}
+.mform .chk input{width:auto}
+.mform .row{display:flex;gap:10px;align-items:center}
+.msg{font-size:12.5px;color:var(--muted)}
+.msg.bad{color:var(--fail-ink)}
+.brow{display:grid;grid-template-columns:minmax(0,1fr) 72px 56px 80px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.brow:first-of-type{border-top:0}
+.brow a{color:var(--ink);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.brow a:hover{text-decoration:underline}
+.brow .r{text-align:right}
+/* Retention */
+.rt{display:grid;grid-template-columns:300px minmax(0,1fr);gap:28px;align-items:start}
+.rt aside{display:flex;flex-direction:column;gap:20px;position:sticky;top:20px}
+.crumb{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
+.rt h1{font-size:24px;font-weight:400;letter-spacing:-.01em;margin:4px 0 6px}
+.lede{color:var(--muted);margin:0;font-size:13.5px}
+.cap{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--faint);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}
+.tree{border:1px solid var(--line);border-radius:4px;background:var(--panel);overflow:hidden}
+.tree a{display:flex;align-items:center;gap:6px;padding:9px 14px;border-top:1px solid var(--line2);color:var(--ink);text-decoration:none}
+.tree a:first-child{border-top:0}
+.tree a:hover{background:var(--sel)}
+.tree a[aria-current]{background:var(--sel);box-shadow:inset 2px 0 0 var(--green);font-weight:500}
+.tree .br{font-family:"IBM Plex Mono",monospace;color:var(--faint2);white-space:pre}
+.tree .nm{font-family:"IBM Plex Mono",monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tree .kd{margin-left:auto;font-size:11.5px;color:var(--faint);font-weight:400}
+.lg{display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:var(--muted)}
+.lg span{display:inline-flex;align-items:center;gap:8px}
+.lg i{width:14px;height:6px;display:inline-block}
+.tier{display:grid;grid-template-columns:130px minmax(0,1fr) 220px 96px;gap:20px;align-items:center;padding:14px 18px;border-top:1px solid var(--line2)}
+.tier.head{padding:10px 18px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.tier.head+.tier{border-top:0}
+.tier .nm{display:flex;flex-direction:column}
+.tier .nm b{font-family:"IBM Plex Mono",monospace;font-weight:500}
+.tier .nm span{font-size:12px;color:var(--muted)}
+.scale{position:relative;height:14px;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--faint)}
+.scale span{position:absolute;top:0;line-height:14px;white-space:nowrap}
+.hz{position:relative;height:28px}
+.hz .g{position:absolute;top:0;bottom:0;width:1px;background:var(--line2)}
+.hz .b{position:absolute;left:0;top:9px;height:10px;border-radius:0 2px 2px 0}
+.hz .gh{position:absolute;left:0;top:7px;height:14px;border:1px dashed var(--faint2);border-left:0;border-radius:0 2px 2px 0}
+.hz .bl{position:absolute;top:-6px;transform:translateX(6px);font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--ink2);white-space:nowrap}
+.hz .ghl{position:absolute;bottom:-8px;transform:translateX(6px);font-family:"IBM Plex Mono",monospace;font-size:10.5px;color:var(--faint);white-space:nowrap}
+.keep{display:flex;align-items:center;gap:10px}
+.field{display:flex;align-items:center;height:32px;border:1px solid var(--line);border-radius:4px;background:var(--bg);padding:0 8px;gap:4px;width:96px}
+.field.set{border-color:var(--green);background:var(--panel)}
+.field.off{opacity:.45}
+.field input{width:100%;border:0;background:none;outline:none;font-family:"IBM Plex Mono",monospace;font-size:13px;text-align:right;padding:0}
+.field span{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
+.cb{display:inline-flex;align-items:center;gap:8px;border:0;background:none;padding:0;font-size:12.5px;color:var(--ink2)}
+.cb i{width:14px;height:14px;border:1px solid var(--faint2);border-radius:3px;display:inline-flex;align-items:center;justify-content:center;background:var(--panel)}
+.cb[aria-checked=true] i{background:var(--ink);border-color:var(--ink)}
+.cb[aria-checked=true] i::after{content:"";width:7px;height:4px;border-left:2px solid var(--bg);border-bottom:2px solid var(--bg);transform:rotate(-45deg) translate(1px,-1px)}
+.src{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);padding:2px 6px;border-radius:3px}
+.src.here{background:var(--chip);color:var(--green-ink)}
+.tfoot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line)}
+.tfoot .c{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.tfoot .row{display:flex;align-items:center;gap:10px}
+.two-up{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+pre.policy{margin:0;padding:14px 18px;font:12.5px/1.8 "IBM Plex Mono",monospace;overflow-x:auto}
+pre.policy .k{color:var(--green-ink)}
+pre.policy .c{color:var(--faint)}
+.rg{display:grid;grid-template-columns:72px minmax(0,1fr) auto;gap:12px;align-items:center;padding:9px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.rg:first-of-type{border-top:0}
+.rg .tr{display:inline-flex;align-items:center;gap:8px}
+.rg .tr i{width:8px;height:8px;display:inline-block}
+.rg .pt{color:var(--muted)}
+.warn{display:flex;gap:12px;padding:14px 18px;border:1px solid var(--warn-line);border-radius:4px;background:var(--warn-bg)}
+.warn i{flex:0 0 3px;background:var(--fail)}
+.warn div{display:flex;flex-direction:column;gap:2px;font-size:13px;color:var(--ink2)}
+.warn b{font-weight:500;color:var(--fail-ink)}
+.rt .msg{margin:0}
+@media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(3){border-left:0}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
+@media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
+@media (max-width:900px){.top .in{padding-top:10px;padding-bottom:10px;gap:10px}#bar{flex-basis:100%;gap:10px 12px}.slash,#bar>.sp{display:none}.scope{flex:1 1 120px;max-width:none}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 auto}.seg button{flex:1 1 0;min-width:0}#bar .navlink{order:4}#bar>.btn{order:5;padding:0 10px}}
+@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .h-type,.ev .h-trend,.ev .h-seen{display:none}.kpi .v{font-size:26px}}
 </style>
 </head>
 <body>
-<header><span class="brand">opencounter</span><span class="sp"></span><a href="/">API docs</a><button class="btn" id="signout" hidden>Sign out</button></header>
+<header class="top"><div class="in"><a class="brand" href="/">${LOGO}<span>OpenCounter</span></a><div id="bar"></div></div></header>
 <div id="app"></div>
 <script nonce="${nonce}" src="/dashboard/number-flow.js?v=${NUMBER_FLOW_VERSION}"></script>
 <script nonce="${nonce}">
@@ -107,17 +248,20 @@ const STORE = "opencounter.adminToken";
 const PREFS = "opencounter.dashboard";
 const MAX_EVENT_CHARTS = 12;
 const RANGES = { "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
-const METRICS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
-/** Gauges show their latest reading instead of a metric picked from the menu. */
-const LABELS = Object.assign({ lastValue: "Latest value" }, METRICS);
+const RANGE_DAYS = { "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
+const RANGE_NAMES = { "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
+/** What the main chart shows. Outcomes stacks ok, no status and failed; the others are lines. */
+const METRICS = { outcomes: "Outcomes", total: "Events", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
+const LABELS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum", lastValue: "Latest value" };
 const app = document.getElementById("app");
-const signout = document.getElementById("signout");
+const bar = document.getElementById("bar");
 let token = read(STORE);
-let prefs = Object.assign({ range: "24h", metric: "total" }, safeJson(read(PREFS)));
+let prefs = Object.assign({ range: "24h", metric: "outcomes" }, safeJson(read(PREFS)));
 if (!(prefs.range in RANGES)) prefs.range = "24h";
-if (!(prefs.metric in METRICS)) prefs.metric = "total";
+if (!(prefs.metric in METRICS)) prefs.metric = "outcomes";
 let side = null;
 let view = null;
+let mainEl = null;
 let loadSeq = 0;
 
 function read(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -133,31 +277,49 @@ function el(tag, attrs, ...kids) {
     else if (k === "text") e.textContent = v;
     else e.setAttribute(k, v === true ? "" : v);
   }
-  for (const kid of kids.flat()) if (kid !== null && kid !== undefined) e.append(kid);
+  for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined && kid !== false) e.append(kid);
   return e;
 }
 const SVG = "http://www.w3.org/2000/svg";
-function svg(tag, attrs) {
+function svg(tag, attrs, text) {
   const e = document.createElementNS(SVG, tag);
   for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
   return e;
 }
+function tip(node, text) { node.append(svg("title", {}, text)); return node; }
 
 class Unauthorized extends Error {}
 async function api(path, method, data) {
   const init = { headers: { authorization: "Bearer " + token } };
-  if (method) { init.method = method; init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
+  if (method) {
+    init.method = method;
+    if (data !== undefined) { init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
+  }
   const res = await fetch(path, init);
   if (res.status === 401) throw new Unauthorized();
   const body = await res.json().catch(() => null);
   if (!res.ok) throw new Error((body && body.error && body.error.message) || "Request failed (" + res.status + ")");
   return body;
 }
+/** For the side panels: a failed request leaves its panel empty, but a lost token still signs out. */
+function soft(x) { if (x instanceof Unauthorized) throw x; return null; }
 
 function tz() {
   const m = -new Date().getTimezoneOffset();
   const a = Math.abs(m);
   return (m < 0 ? "-" : "+") + String(Math.floor(a / 60)).padStart(2, "0") + ":" + String(a % 60).padStart(2, "0");
+}
+function isoT(t) { return new Date(t).toISOString(); }
+function two(n) { return String(n).padStart(2, "0"); }
+function hms(t) { const d = new Date(t); return two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds()); }
+function stamp(t) { const d = new Date(t); return two(d.getMonth() + 1) + "-" + two(d.getDate()) + " " + two(d.getHours()) + ":" + two(d.getMinutes()); }
+function ago(t) {
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return Math.floor(s) + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
 }
 
 /** How one metric is written; shared by plain text and the animated numbers. */
@@ -171,8 +333,8 @@ function fmt(v, metric) {
 }
 
 /**
- * Numbers that roll to their new value when live counts arrive. Redraws rebuild the cards and the
- * table, so each number keeps one element per key and is moved into the new markup, then updated.
+ * Numbers that roll to their new value when live counts arrive. Redraws rebuild the panels, so
+ * each number keeps one element per key and is moved into the new markup, then updated.
  */
 let nums = new Map();
 let numQueue = [];
@@ -210,93 +372,163 @@ function niceMax(v, metric) {
 
 function label(iso, daily, short) {
   const d = new Date(iso);
-  const md = (d.getMonth() + 1) + "-" + String(d.getDate()).padStart(2, "0");
-  const hm = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  const md = two(d.getMonth() + 1) + "-" + two(d.getDate());
+  const hm = two(d.getHours()) + ":" + two(d.getMinutes());
   return daily ? md : short ? hm : md + " " + hm;
 }
 
-/** A chart box that redraws at its real pixel width, so text and lines keep their size at any width. */
-function chart(points, metric, daily, height) {
-  const box = el("div", { class: "chart" });
+/** A box that draws its content at its real pixel width, so text and lines keep their size. */
+function sized(height, draw) {
+  const box = el("div", {});
   box.style.height = height + "px";
   let drawn = 0;
-  const draw = () => {
+  const go = () => {
     const w = Math.floor(box.clientWidth);
     if (!w || w === drawn) return;
     drawn = w;
-    box.replaceChildren(plot(points, metric, daily, w, height));
+    box.replaceChildren(draw(w));
   };
-  if (typeof ResizeObserver === "function") new ResizeObserver(draw).observe(box);
-  else requestAnimationFrame(draw);
+  if (typeof ResizeObserver === "function") new ResizeObserver(go).observe(box);
+  else requestAnimationFrame(go);
   return box;
 }
 
-/** A line chart of one metric; gaps where a rate or average has no data. */
-function plot(points, metric, daily, W, H) {
-  const L = 40, B = 20, T = 6;
-  const vals = points.map((p) => p[metric] ?? null);
-  const top = niceMax(Math.max(0, ...vals.map((v) => v ?? 0)), metric);
-  const n = points.length;
-  const x = (i) => L + (n <= 1 ? (W - L) / 2 : (i * (W - L)) / (n - 1));
-  const y = (v) => T + (H - T - B) * (1 - v / top);
-  const s = svg("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, class: "chart", role: "img" });
-  for (const f of [0, 0.5, 1]) {
-    s.append(svg("line", { x1: L, x2: W, y1: y(top * f), y2: y(top * f), class: "gl" }));
-    const t = svg("text", { x: L - 6, y: y(top * f) + 3, "text-anchor": "end" });
-    t.textContent = fmt(top * f, metric);
-    s.append(t);
+const STEP_MS = { "15m": 900000, "1h": 3600000, "1d": 86400000 };
+const LANE = { T: 16, UP: 180, GAP: 14, LOW: 56, AX: 22, L: 48, R: 6 };
+function chartHeight(mode) { return LANE.T + LANE.UP + (mode === "outcomes" ? LANE.GAP + LANE.LOW : 0) + LANE.AX; }
+
+/**
+ * The main chart. Outcomes: succeeded and no-status counts stacked in the upper lane, failures in
+ * their own lane below, on their own scale. Other metrics: one line. Marks are dashed lines across.
+ */
+function mainPlot(W, pts, mode, marks, stepMs, daily) {
+  const { T, UP, GAP, LOW, AX, L, R } = LANE;
+  const bars = mode === "outcomes";
+  const H = chartHeight(mode);
+  const s = svg("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, class: "plot", role: "img" });
+  const n = pts.length;
+  if (!n) return s;
+  const pw = W - L - R;
+  const step = pw / n;
+  const t0 = Date.parse(pts[0].start);
+  const xT = (t) => L + ((t - t0) / stepMs) * step;
+  const base = T + UP;
+  const upper = bars ? pts.map((p) => p.total - p.fail) : pts.map((p) => p[mode] ?? null);
+  const top = niceMax(Math.max(0, ...upper.map((v) => v ?? 0)), bars ? "total" : mode);
+  const yU = (v) => base - (UP * v) / top;
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    s.append(svg("line", { x1: L, x2: W - R, y1: yU(top * f), y2: yU(top * f), class: f ? "gl" : "ax" }));
+    if (f === 0 || f === 0.5 || f === 1) s.append(svg("text", { x: L - 10, y: yU(top * f) + 4, "text-anchor": "end" }, fmt(top * f, bars ? "total" : mode)));
   }
+  const gap = step > 6 ? 2 : step > 3 ? 1 : 0;
+  const bw = Math.max(1, step - gap);
+  const bx = (i) => L + i * step + gap / 2;
+  if (bars) {
+    pts.forEach((p, i) => {
+      const none = Math.max(0, p.total - p.ok - p.fail);
+      const hn = (UP * none) / top;
+      const ho = (UP * p.ok) / top;
+      if (hn > 0) s.append(svg("rect", { class: "none", x: bx(i), y: base - hn, width: bw, height: hn }));
+      // A 2px gap between the two segments keeps them apart.
+      const cut = hn > 0 && ho > 3 ? 2 : 0;
+      if (ho > 0) s.append(svg("rect", { class: "ok", x: bx(i), y: base - hn - ho, width: bw, height: Math.max(0.5, ho - cut), rx: bw > 4 ? 1.5 : 0 }));
+    });
+    const lowBase = base + GAP + LOW;
+    const ftop = niceMax(Math.max(0, ...pts.map((p) => p.fail)), "fail");
+    s.append(svg("line", { x1: L, x2: W - R, y1: base + GAP, y2: base + GAP, class: "gl" }));
+    s.append(svg("text", { x: L - 10, y: base + GAP + 9, "text-anchor": "end" }, fmt(ftop, "fail")));
+    s.append(svg("text", { x: L - 10, y: lowBase, "text-anchor": "end", class: "fail" }, "fail"));
+    pts.forEach((p, i) => {
+      if (!p.fail) return;
+      const h = Math.max(1, (LOW * p.fail) / ftop);
+      s.append(svg("rect", { class: "fl", x: bx(i), y: lowBase - h, width: bw, height: h, rx: bw > 4 ? 1.5 : 0 }));
+    });
+  } else {
+    const color = mode === "lastValue" ? "var(--gauge)" : "var(--green)";
+    const cx = (i) => L + (i + 0.5) * step;
+    let seg = [];
+    let last = null;
+    const flush = () => {
+      if (!seg.length) return;
+      const d = seg.map(([px, py], i) => (i ? "L" : "M") + px.toFixed(1) + " " + py.toFixed(1)).join("");
+      if (seg.length > 1) s.append(svg("path", { d: d + "L" + seg[seg.length - 1][0].toFixed(1) + " " + base + "L" + seg[0][0].toFixed(1) + " " + base + "Z", fill: color, opacity: "0.1" }));
+      s.append(svg("path", { class: "ln", stroke: color, d: seg.length > 1 ? d : d + "h0.01", "stroke-width": seg.length > 1 ? 2 : 5 }));
+      seg = [];
+    };
+    upper.forEach((v, i) => { if (v === null) flush(); else { seg.push([cx(i), yU(v)]); last = [cx(i), yU(v)]; } });
+    flush();
+    if (last) s.append(svg("circle", { cx: last[0], cy: last[1], r: 4, fill: color, stroke: "var(--panel)", "stroke-width": 2 }));
+  }
+  const bottom = H - AX;
+  s.append(svg("line", { x1: L, x2: W - R, y1: bottom, y2: bottom, class: "ax" }));
   // Within about a day the date adds nothing; show the time only, and fit one label per ~90px.
-  const short = n > 1 && new Date(points[n - 1].start) - new Date(points[0].start) <= 36 * 3600e3;
-  const ticks = Math.min(n, Math.max(2, Math.floor((W - L) / (short || daily ? 70 : 100)) + 1));
+  const short = n > 1 && Date.parse(pts[n - 1].start) - t0 <= 36 * 3600e3;
+  const ticks = Math.min(n, Math.max(2, Math.floor(pw / (short || daily ? 80 : 110)) + 1));
   for (let k = 0; k < ticks; k++) {
     const i = ticks === 1 ? 0 : Math.round((k * (n - 1)) / (ticks - 1));
-    const t = svg("text", { x: x(i), y: H - 4, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle" });
-    t.textContent = label(points[i].start, daily, short);
-    s.append(t);
+    const x = L + (i + 0.5) * step;
+    s.append(svg("text", { x, y: H - 5, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle" }, label(pts[i].start, daily, short)));
   }
-  let seg = [];
-  const flush = () => {
-    if (!seg.length) return;
-    const d = seg.map(([px, py], i) => (i ? "L" : "M") + px.toFixed(1) + " " + py.toFixed(1)).join("");
-    if (seg.length > 1) s.append(svg("path", { class: "ar", d: d + "L" + seg[seg.length - 1][0].toFixed(1) + " " + (H - B) + "L" + seg[0][0].toFixed(1) + " " + (H - B) + "Z" }));
-    s.append(svg("path", { class: "ln", d: seg.length > 1 ? d : d + "h0.01", "stroke-width": seg.length > 1 ? 1.75 : 4 }));
-    seg = [];
-  };
-  vals.forEach((v, i) => { if (v === null) flush(); else seg.push([x(i), y(v)]); });
-  flush();
-  const step = n > 1 ? (W - L) / (n - 1) : W - L;
-  points.forEach((p, i) => {
-    const r = svg("rect", { class: "hv", x: x(i) - step / 2, y: T, width: step, height: H - T - B });
-    const title = svg("title", {});
-    title.textContent = label(p.start, daily) + "\\n" + fmt(vals[i], metric) + " " + LABELS[metric].toLowerCase() +
-      " · " + p.total + (metric === "lastValue" ? " reports" : " events") + (p.ok + p.fail ? ", " + p.ok + " ok, " + p.fail + " failed" : "");
-    r.append(title);
-    s.append(r);
+  pts.forEach((p, i) => {
+    const v = upper[i];
+    const lines = [label(p.start, daily)];
+    if (bars) lines.push(p.total + " events · " + p.ok + " ok · " + p.fail + " failed · " + Math.max(0, p.total - p.ok - p.fail) + " no status");
+    else lines.push(fmt(v, mode) + " " + LABELS[mode].toLowerCase() + " · " + p.total + (mode === "lastValue" ? " reports" : " events"));
+    s.append(tip(svg("rect", { class: "hit", x: L + i * step, y: T, width: step, height: bottom - T }), lines.join("\\n")));
+  });
+  // Marks: a dashed line and a flag at its time, its title beside the flag where there is room.
+  const end = t0 + n * stepMs;
+  const shown = marks.map((m) => ({ m, t: Date.parse(m.at) })).filter((x) => x.t >= t0 && x.t <= end);
+  shown.forEach((x, k) => {
+    const px = Math.min(W - R, xT(x.t));
+    const next = k + 1 < shown.length ? Math.min(W - R, xT(shown[k + 1].t)) : W - R;
+    const prev = k > 0 ? Math.min(W - R, xT(shown[k - 1].t)) + 11 + 6.6 * Math.min(shown[k - 1].m.title.length, 30) : L;
+    s.append(svg("line", { class: "mk", x1: px, x2: px, y1: T - 8, y2: bottom }));
+    s.append(svg("path", { class: "flag", d: "M" + px + " " + (T - 12) + "h8l-2.5 3.5l2.5 3.5h-8z" }));
+    // The title goes right of the flag; near the right edge it goes left, if that side is free.
+    const right = Math.floor((next - px - 18) / 6.6);
+    const left = Math.floor((px - Math.max(prev, L) - 12) / 6.6);
+    const want = x.m.title.length;
+    const toLeft = right < Math.min(want, 12) && left > right;
+    const room = toLeft ? left : right;
+    if (room >= 4) {
+      const t = want > room ? x.m.title.slice(0, room - 1) + "…" : x.m.title;
+      s.append(svg("text", toLeft ? { class: "mkt", x: px - 5, y: T - 5, "text-anchor": "end" } : { class: "mkt", x: px + 11, y: T - 5 }, t));
+    }
+    const lines = [stamp(x.t) + " · " + x.m.title];
+    if (x.m.note) lines.push(x.m.note);
+    const about = [x.m.name ? "about " + x.m.name : "", x.m.bucket ? "bucket " + x.m.bucket : ""].filter(Boolean).join(" · ");
+    if (about) lines.push(about);
+    s.append(tip(svg("rect", { class: "mkhit", x: px - 5, y: T - 14, width: 10, height: bottom - T + 14 }), lines.join("\\n")));
   });
   return s;
 }
 
-function card(key, title, series, metric, daily, height, gauge) {
-  const sum = series.summary;
-  const parts = [sum.total + " events"];
-  if (gauge || series.type === "gauge") {
-    metric = "lastValue";
-    parts[0] = "Latest value · " + sum.total + (sum.total === 1 ? " report" : " reports") + " in range";
-  } else {
-    if (sum.ok + sum.fail) parts.push(fmt(sum.successRate, "successRate") + " ok");
-    if (sum.valueCount) parts.push("avg value " + fmt(sum.valueAvg, "valueAvg"));
-  }
-  return el("div", { class: "card" },
-    el("h3", { text: title }),
-    el("div", { class: "big" }, num(key, sum[metric], metric)),
-    el("div", { class: "sub", text: parts.join(" · ") }),
-    chart(series.points, metric, daily, height || 140));
+/** A small line of one value over the range; it stretches to its box. */
+function spark(points, key, color) {
+  const vals = points.map((p) => p[key] ?? null);
+  const real = vals.filter((v) => v !== null);
+  if (real.length < 2) return el("span", { class: "spark" });
+  const top = Math.max(...real, 0) || 1;
+  const n = vals.length;
+  const pts = [];
+  vals.forEach((v, i) => { if (v !== null) pts.push([(i / (n - 1)) * 120, 22 - (20 * v) / top]); });
+  const line = pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  const s = svg("svg", { viewBox: "0 0 120 24", preserveAspectRatio: "none", "aria-hidden": "true" });
+  s.append(svg("polygon", { points: line + " " + pts[pts.length - 1][0].toFixed(1) + ",24 " + pts[0][0].toFixed(1) + ",24", fill: color, opacity: "0.1" }));
+  s.append(svg("polyline", { points: line, fill: "none", stroke: color, "stroke-width": "1.5", "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
+  const dot = el("span", { class: "dot" });
+  dot.style.background = color;
+  dot.style.top = ((pts[pts.length - 1][1] / 24) * 100).toFixed(1) + "%";
+  return el("span", { class: "spark" }, s, dot);
 }
 
+/** Login, and everything after it. */
 function showLogin(message) {
   stopLive();
-  signout.hidden = true;
+  side = null;
+  view = null;
+  renderBar();
   const input = el("input", { type: "password", placeholder: "Admin token", autocomplete: "current-password", required: true });
   const err = el("div", { class: "err", text: message || "" });
   const form = el("form", { onsubmit: async (e) => {
@@ -326,105 +558,227 @@ function fail(x) {
 }
 
 async function start() {
-  signout.hidden = false;
   try {
     const [p, b] = await Promise.all([api("/v1/projects"), api("/v1/buckets")]);
     side = { projects: p.projects, buckets: b.buckets };
   } catch (x) {
-    if (!fail(x)) app.replaceChildren(el("p", { class: "err", text: x.message }));
+    if (!fail(x)) app.replaceChildren(el("main", {}, el("p", { class: "err", text: x.message })));
     return;
   }
   route();
 }
 
+/** #p/name, #b/name, either with /retention, and #retention for the global setting. */
 function parseHash() {
-  if (location.hash === "#settings") return { kind: "settings", name: "retention" };
-  const m = /^#(p|b)\\/(.+)$/.exec(location.hash);
-  if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]) };
-  if (side.projects.length) return { kind: "project", name: side.projects[0].name };
-  if (side.buckets.length) return { kind: "bucket", name: side.buckets[0].name };
+  const h = location.hash;
+  if (h === "#retention" || h === "#settings") return { kind: "global", name: "", tab: "retention" };
+  const m = /^#(p|b)[/]([^/]+)([/]retention)?$/.exec(h);
+  if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]), tab: m[3] ? "retention" : "overview" };
+  if (side.projects.length) return { kind: "project", name: side.projects[0].name, tab: "overview" };
+  if (side.buckets.length) return { kind: "bucket", name: side.buckets[0].name, tab: "overview" };
   return null;
+}
+function hashOf(kind, name, tab) {
+  if (kind === "global") return tab === "retention" ? "#retention" : "#";
+  return "#" + kind[0] + "/" + encodeURIComponent(name) + (tab === "retention" ? "/retention" : "");
+}
+
+function renderBar() {
+  if (!token || !side) { bar.replaceChildren(el("span", { class: "sp" }), el("a", { class: "navlink", href: "/docs", text: "Docs" })); return; }
+  const v = view;
+  const tab = v ? v.tab : "overview";
+  const cur = v && v.kind !== "global" ? v.kind[0] + "/" + v.name : "";
+  const scope = el("select", { class: "scope", "aria-label": "Project or bucket", onchange: (e) => {
+    const val = e.target.value;
+    if (!val) { location.hash = "#retention"; return; }
+    const kind = val[0] === "p" ? "project" : "bucket";
+    location.hash = hashOf(kind, val.slice(2), tab);
+  } },
+    tab === "retention" ? el("option", { value: "", selected: !cur, text: "global" }) : null,
+    side.projects.length ? el("optgroup", { label: "Projects" }, side.projects.map((p) => el("option", { value: "p/" + p.name, selected: cur === "p/" + p.name, text: p.name }))) : null,
+    side.buckets.length ? el("optgroup", { label: "Buckets" }, side.buckets.map((b) => el("option", { value: "b/" + b.name, selected: cur === "b/" + b.name, text: b.name }))) : null);
+  const target = (t) => {
+    if (v && v.kind !== "global") return hashOf(v.kind, v.name, t);
+    if (t === "retention") return "#retention";
+    return side.projects.length ? hashOf("project", side.projects[0].name, t) : side.buckets.length ? hashOf("bucket", side.buckets[0].name, t) : "#";
+  };
+  const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
+    el("a", { href: target("overview"), "aria-current": tab === "overview" ? "page" : null, text: "Overview" }),
+    el("a", { href: target("retention"), "aria-current": tab === "retention" ? "page" : null, text: "Retention" }));
+  const kids = [el("span", { class: "slash", "aria-hidden": "true", text: "/" })];
+  if (side.projects.length || side.buckets.length) kids.push(scope);
+  kids.push(tabs, el("span", { class: "sp" }));
+  if (v && tab === "overview") {
+    kids.push(el("div", { class: "seg", role: "group", "aria-label": "Time range" }, Object.keys(RANGES).map((r) =>
+      el("button", { type: "button", "aria-pressed": String(r === prefs.range), text: r, onclick: () => {
+        if (r === prefs.range) return;
+        prefs.range = r;
+        savePrefs();
+        renderBar();
+        if (mainEl) load(mainEl);
+      } }))));
+  }
+  kids.push(el("a", { class: "navlink", href: "/docs", text: "Docs" }),
+    el("button", { class: "btn", type: "button", text: "Sign out", onclick: () => { stopLive(); write(STORE, null); token = null; showLogin(""); } }));
+  bar.replaceChildren(...kids);
 }
 
 function route() {
   if (!token || !side) return;
   const target = parseHash();
-  if (!view || !target || view.kind !== target.kind || view.name !== target.name) {
-    view = target ? { ...target, event: "" } : null;
-  }
-  const link = (kind, name, extra) => el("a", {
-    href: "#" + kind[0] + "/" + encodeURIComponent(name),
-    class: view && view.kind === kind && view.name === name ? "on" : null,
-  }, el("span", { text: name }), extra);
-  const aside = el("aside", {},
-    el("h2", { text: "Projects" }),
-    side.projects.length ? side.projects.map((p) => link("project", p.name, el("small", { text: String(p.buckets.length) })))
-      : el("div", { class: "none", text: "No projects yet" }),
-    el("h2", { text: "Buckets" }),
-    side.buckets.length ? side.buckets.map((b) => link("bucket", b.name)) : el("div", { class: "none", text: "No buckets yet" }),
-    el("h2", { text: "Settings" }),
-    el("a", { href: "#settings", class: view && view.kind === "settings" ? "on" : null }, el("span", { text: "Data retention" })));
-  const main = el("main", {});
-  app.replaceChildren(el("div", { class: "layout" }, aside, main));
-  if (!view) { main.append(el("p", { class: "empty", text: "Create a bucket to see its counts here." })); return; }
-  if (view.kind === "settings") {
+  if (!view || !target || view.kind !== target.kind || view.name !== target.name) view = target ? Object.assign({ event: "" }, target) : null;
+  else view.tab = target.tab;
+  renderBar();
+  mainEl = el("main", {});
+  app.replaceChildren(mainEl);
+  if (!view) {
     stopLive();
-    loadSeq++;
-    main.append(el("div", { class: "title" }, el("h1", { text: "Data retention" })),
-      retentionForm("/v1/settings/retention", "global"));
+    mainEl.append(el("div", { class: "panel" }, el("p", { class: "empty", text: "No buckets yet. Create one with the API, send it an event, and its counts show up here." })));
     return;
   }
-  load(main);
+  if (view.tab === "retention") { stopLive(); loadSeq++; retentionPage(mainEl); return; }
+  load(mainEl);
 }
 
-const STEP_MS = { "15m": 900000, "1h": 3600000, "1d": 86400000 };
+/* ---------------- Retention ---------------- */
 
-const TIER_ROWS = [
-  ["raw", "Raw events", "Each event as sent, for the recent-events list."],
-  ["5m", "5-minute counts", "Charts at 15-minute detail."],
-  ["1h", "Hourly counts", "Charts at hourly detail."],
-  ["1d", "Daily counts", "Charts at daily detail."],
-];
-const TIER_NAMES = { "5m": "5-minute", "1h": "hourly", "1d": "daily" };
-function days(v) { return v === null ? "forever" : v === 0 ? "not kept" : v + (v === 1 ? " day" : " days"); }
+const TIERS = ["raw", "5m", "1h", "1d"];
+const TIER_WHAT = { raw: "events + props", "5m": "5-minute counts", "1h": "hourly counts", "1d": "daily counts" };
+const TIER_FILL = { raw: "#B8DCCB", "5m": "#7CC4A4", "1h": "#3DAE84", "1d": "#12A36E" };
+const SCALE = [[1, "1d"], [7, "7d"], [30, "30d"], [90, "90d"], [365, "1y"], [730, "2y"], [null, "∞"]];
+/** Position on the horizon scale, in percent: logarithmic up to 1000 days, forever at the end. */
+function logX(d) { if (d === null) return 100; if (d <= 0) return 0; return Math.max(2, Math.min(90, (Math.log10(d) / 3) * 90)); }
+function dd(d) { return d === null ? "forever" : d === 0 ? "not kept" : d + "d"; }
+
+function scopeTree() {
+  const v = view;
+  const item = (kind, name, branch, kd) => el("a", {
+    href: hashOf(kind, name, "retention"),
+    "aria-current": v.kind === kind && (kind === "global" || v.name === name) ? "page" : null,
+  }, branch ? el("span", { class: "br", text: branch }) : null, el("span", { class: "nm", text: name || "global" }), el("span", { class: "kd", text: kd }));
+  const inProject = new Set();
+  const rows = [item("global", "", "", "defaults")];
+  for (const p of side.projects) {
+    rows.push(item("project", p.name, "└─ ", "project"));
+    for (const b of p.buckets) { inProject.add(b); rows.push(item("bucket", b, "   └─ ", "bucket")); }
+  }
+  for (const b of side.buckets) if (!inProject.has(b.name)) rows.push(item("bucket", b.name, "└─ ", "bucket"));
+  return el("nav", { "aria-label": "Scope" }, el("div", { class: "cap", text: "scope" }), el("div", { class: "tree" }, rows));
+}
 
 /**
- * Edits one level of retention settings. A tier left on "Inherit" takes the value from the level
- * above (built-in default, then global, then project, then bucket).
+ * Edits one level of retention settings. An empty tier takes its value from the level above
+ * (built-in default, then global, then project, then bucket).
  */
-function retentionForm(url, level) {
-  const box = el("div", { class: "retform" }, el("p", { text: "Loading…" }));
-  const above = { global: "built-in default", project: "global setting", bucket: "projects or global setting" }[level];
+function retentionPage(main) {
+  const v = view;
+  const url = v.kind === "global" ? "/v1/settings/retention" : (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name) + "/retention";
+  const aside = el("aside", {},
+    el("div", {}, el("div", { class: "crumb", text: "Settings / Retention" }), el("h1", { text: "Data retention" }),
+      el("p", { class: "lede", text: "Each level inherits from the one above it. Override one tier; leave the rest empty." })),
+    scopeTree(),
+    el("div", {}, el("div", { class: "cap", text: "legend" }), el("div", { class: "lg" },
+      el("span", {}, el("i", { style: "background:var(--green)" }), "set on this level"),
+      el("span", {}, el("i", { style: "background:var(--green-soft)" }), "inherited"),
+      el("span", {}, el("i", { style: "border:1px dashed var(--faint2);height:8px" }), "the value above"))));
+  const right = el("div", { class: "stack" }, el("div", { class: "panel" }, el("p", { class: "empty", text: "Loading…" })));
+  main.replaceChildren(el("div", { class: "rt" }, aside, right));
+  const seq = loadSeq;
+  const parentName = v.kind === "project" ? "global" : "parent";
+
   const show = (data) => {
-    const inputs = {};
-    const rows = TIER_ROWS.map(([tier, name, hint]) => {
-      const saved = data.retention[tier];
-      const mode = saved === undefined ? "inherit" : saved === null ? "forever" : "days";
-      const n = el("input", { type: "number", min: tier === "raw" ? "0" : "1", max: "3650", step: "1", value: mode === "days" ? String(saved) : String(data.inherited[tier] ?? 365), hidden: mode !== "days" });
-      const sel = el("select", { onchange: () => { n.hidden = sel.value !== "days"; } },
-        el("option", { value: "inherit", selected: mode === "inherit", text: "Inherit (" + days(data.inherited[tier]) + ")" }),
-        el("option", { value: "days", selected: mode === "days", text: "Days" }),
-        el("option", { value: "forever", selected: mode === "forever", text: "Forever" }));
-      inputs[tier] = { sel, n };
-      return el("tr", {},
-        el("td", {}, el("div", { text: name }), el("div", { class: "eff", text: hint })),
-        el("td", {}, sel, n),
-        el("td", { class: "eff", text: days(data.effective[tier]) }));
-    });
+    if (seq !== loadSeq) return;
+    const saved = data.retention || {};
+    const above = data.inherited;
+    const eff = data.effective;
+    const from = v.kind === "bucket" && data.projects && data.projects.length ? data.projects.join(", ") : "global";
+    const state = {};
+    for (const t of TIERS) state[t] = { forever: saved[t] === null, days: typeof saved[t] === "number" ? String(saved[t]) : "", dirty: false };
+    const setHere = (t) => state[t].forever || state[t].days !== "";
+    const value = (t) => {
+      if (!state[t].dirty) return eff[t];
+      if (state[t].forever) return null;
+      const n = Number(state[t].days);
+      return state[t].days !== "" && Number.isFinite(n) ? n : above[t];
+    };
     const msg = el("span", { class: "msg" });
     const save = el("button", { class: "btn primary", type: "submit", text: "Save" });
-    const form = el("form", { onsubmit: async (e) => {
+    const clear = el("button", { class: "btn", type: "button", text: "Clear overrides", onclick: () => {
+      for (const t of TIERS) state[t] = { forever: false, days: "", dirty: true };
+      drawRows();
+      msg.className = "msg";
+      msg.textContent = "Every tier will inherit. Save to apply.";
+    } });
+    const body = el("div", {});
+    const drawRows = () => {
+      body.replaceChildren(...TIERS.map((t) => {
+        const st = state[t];
+        const hz = el("div", { class: "hz" });
+        const field = el("label", { class: "field" });
+        const input = el("input", { type: "text", inputmode: "numeric", "aria-label": "Days to keep " + t, value: st.days,
+          placeholder: st.forever ? "—" : above[t] === null ? "∞" : String(above[t] ?? ""), disabled: st.forever || null });
+        field.append(input, el("span", { text: "d" }));
+        const cb = el("button", { type: "button", class: "cb", role: "checkbox", "aria-checked": String(st.forever) }, el("i", { "aria-hidden": "true" }), "forever");
+        const src = el("span", { class: "src" });
+        const paint = () => {
+          const here = setHere(t);
+          const val = value(t);
+          field.className = "field" + (here ? " set" : "") + (st.forever ? " off" : "");
+          src.className = "src" + (here ? " here" : "");
+          src.textContent = here ? "set here" : v.kind === "global" ? "built-in" : "↑ " + from;
+          const kids = SCALE.slice(1, -1).map(([d]) => { const g = el("span", { class: "g" }); g.style.left = logX(d) + "%"; return g; });
+          const showGhost = here && v.kind !== "global" && above[t] !== val && above[t] !== undefined;
+          if (showGhost) {
+            const gh = el("div", { class: "gh" });
+            gh.style.width = logX(above[t]) + "%";
+            const gl = el("span", { class: "ghl", text: (v.kind === "bucket" ? from : parentName) + ": " + dd(above[t]) });
+            gl.style.left = Math.min(80, logX(above[t])) + "%";
+            kids.push(gh, gl);
+          }
+          const b = el("div", { class: "b" });
+          b.style.width = logX(val) + "%";
+          b.style.background = here || v.kind === "global" ? TIER_FILL[t] : "var(--green-soft)";
+          kids.push(b);
+          const bl = el("span", { class: "bl", text: dd(val) });
+          bl.style.left = Math.min(84, logX(val)) + "%";
+          if (val === null) { bl.style.left = "auto"; bl.style.right = "0"; bl.style.transform = "none"; }
+          kids.push(bl);
+          hz.replaceChildren(...kids);
+        };
+        input.addEventListener("input", () => { st.days = input.value.trim(); st.dirty = true; paint(); });
+        cb.addEventListener("click", () => { st.forever = !st.forever; st.dirty = true; drawRows(); });
+        paint();
+        return el("div", { class: "tier" },
+          el("div", { class: "nm" }, el("b", { text: t }), el("span", { text: TIER_WHAT[t] })),
+          hz,
+          el("div", { class: "keep" }, field, cb),
+          src);
+      }));
+    };
+    drawRows();
+    const scale = el("div", { class: "scale" }, SCALE.map(([d, l], i) => {
+      const s = el("span", { text: l });
+      s.style.left = (d === 1 ? 0 : logX(d)) + "%";
+      s.style.transform = i === 0 ? "none" : i === SCALE.length - 1 ? "translateX(-100%)" : "translateX(-50%)";
+      return s;
+    }));
+    const path = v.kind === "global" ? "global" : v.kind + " " + v.name;
+    const form = el("form", { class: "panel", onsubmit: async (e) => {
       e.preventDefault();
-      const body = {};
-      for (const [tier, { sel, n }] of Object.entries(inputs)) {
-        if (sel.value === "forever") body[tier] = null;
-        else if (sel.value === "days") body[tier] = Number(n.value);
+      const out = {};
+      for (const t of TIERS) {
+        if (state[t].forever) out[t] = null;
+        else if (state[t].days !== "") {
+          const n = Number(state[t].days);
+          if (!Number.isInteger(n)) { msg.className = "msg bad"; msg.textContent = t + ": enter whole days, or leave it empty to inherit."; return; }
+          out[t] = n;
+        }
       }
       save.disabled = true;
       msg.className = "msg";
       msg.textContent = "Saving…";
       try {
-        show(await api(url, "PUT", body));
+        show(await api(url, "PUT", out));
       } catch (x) {
         if (fail(x)) return;
         save.disabled = false;
@@ -432,21 +786,46 @@ function retentionForm(url, level) {
         msg.textContent = x.message;
       }
     } },
-      el("div", { class: "tablewrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, el("th", { text: "Data" }), el("th", { text: "Keep" }), el("th", { text: "In effect" }))),
-        el("tbody", {}, rows))),
-      el("div", { class: "row" }, save, msg));
-    const notes = [
-      el("p", { text: "Inherit takes the " + above + ". A coarser tier is never kept shorter than a finer one; charts of older ranges use the finest tier still kept." }),
-    ];
-    if (level === "bucket" && data.projects && data.projects.length > 1) {
-      notes.push(el("p", { text: "This bucket is in " + data.projects.length + " projects (" + data.projects.join(", ") + "); it inherits the longest setting of each tier." }));
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Tiers" }), el("span", { class: "s", text: path })),
+        el("span", { class: "s", text: "Horizon on a log scale, from now on the left." })),
+      el("div", { class: "tier head" }, el("span", { text: "Tier" }), scale, el("span", { text: "Keep for" }), el("span", { text: "Source" })),
+      body,
+      el("div", { class: "tfoot" }, el("span", { class: "c", text: "raw ≤ 5m ≤ 1h ≤ 1d. Empty fields inherit." }),
+        el("div", { class: "row" }, msg, v.kind === "global" ? null : clear, save)));
+
+    const pad = (s, n) => s + " ".repeat(Math.max(1, n - s.length));
+    const policy = el("pre", { class: "policy" },
+      el("span", { class: "c", text: "# " + (v.kind === "global" ? "defaults for every bucket" : path) + "\\n" }),
+      TIERS.map((t) => [
+        el("span", { class: "k", text: pad(t, 5) + "= " }),
+        pad(dd(eff[t]), 10),
+        el("span", { class: "c", text: "# " + (typeof saved[t] === "number" || saved[t] === null ? "set here" : v.kind === "global" ? "built-in" : "from " + from) + "\\n" }),
+      ]));
+    const ORDER = ["5m", "1h", "1d"];
+    const ASK = { "24h": "5m", "7d": "1h", "30d": "1d", "90d": "1d" };
+    const PER_DAY = { "5m": 96, "1h": 24, "1d": 1 };
+    const ranges = Object.keys(RANGES).map((r) => {
+      let t = ASK[r];
+      while (t !== "1d" && eff[t] !== null && eff[t] < RANGE_DAYS[r]) t = ORDER[ORDER.indexOf(t) + 1];
+      const sw = el("i", {});
+      sw.style.background = TIER_FILL[t];
+      return el("div", { class: "rg" }, el("span", { text: r }), el("span", { class: "tr" }, sw, t + " · " + TIER_WHAT[t]), el("span", { class: "pt", text: RANGE_DAYS[r] * PER_DAY[t] + " pts" }));
+    });
+    const notes = [];
+    if (v.kind === "bucket" && data.projects && data.projects.length > 1) {
+      notes.push(el("p", { class: "note", style: "margin:0", text: "This bucket is in " + data.projects.length + " projects (" + data.projects.join(", ") + "); it inherits the longest setting of each tier." }));
     }
-    box.replaceChildren(...notes, form);
+    right.replaceChildren(form, ...notes,
+      el("div", { class: "two-up" },
+        el("section", { class: "panel", "aria-label": "Effective policy" }, el("div", { class: "phead" }, el("span", { class: "t", text: "Effective policy" }), el("span", { class: "s", text: "resolved" })), policy),
+        el("section", { class: "panel", "aria-label": "Chart ranges" }, el("div", { class: "phead" }, el("span", { class: "t", text: "Chart range → tier read" }), el("span", { class: "s", text: "finest tier still kept" })), ranges)),
+      el("div", { class: "warn", role: "note" }, el("i", {}), el("div", {}, el("b", { text: "Shortening is permanent." }),
+        el("span", { text: "Saving a shorter limit deletes data older than it on the next sweep. Deleted data can't be restored." }))));
   };
-  api(url).then(show, (x) => { if (!fail(x)) box.replaceChildren(el("p", { class: "err", text: x.message })); });
-  return box;
+  api(url).then(show, (x) => { if (!fail(x)) right.replaceChildren(el("div", { class: "panel" }, el("p", { class: "err empty", text: x.message }))); });
 }
+
+/* ---------------- Live ---------------- */
 
 /** Adds (sign 1) or removes (sign -1) counts and works the rates out again. */
 function mix(p, it, sign) {
@@ -474,19 +853,43 @@ function addToSeries(series, it, step) {
   mix(series.summary, it, 1);
 }
 
+/** The last minute of pushed events in 2-second bins, for the live panel. */
+const PULSE_BINS = 30;
+let pulse = new Array(PULSE_BINS).fill(0);
+function drawPulse() {
+  const box = document.getElementById("pulse");
+  if (!box) return;
+  const max = Math.max(1, ...pulse);
+  box.replaceChildren(...pulse.map((n) => {
+    const s = el("span", { class: n ? null : "z" });
+    if (n) s.style.height = Math.max(3, (n / max) * 44) + "px";
+    return s;
+  }));
+  const rate = document.getElementById("pulse-rate");
+  if (rate) rate.textContent = live ? pulse.reduce((a, b) => a + b, 0) + " /min" : "";
+  const st = document.getElementById("pulse-state");
+  if (st) {
+    const s = live ? live.state : "off";
+    st.className = "state" + (s === "live" ? " on" : "");
+    st.textContent = s === "live" ? "Live · last 60 s" : s === "reconnecting" ? "Reconnecting…" : s === "connecting" ? "Connecting…" : "Not live";
+  }
+}
+
 let live = null;
 function stopLive() {
   if (!live) return;
   live.closed = true;
   clearInterval(live.ping);
+  clearInterval(live.tick);
   for (const s of live.sockets) { s.onclose = null; try { s.close(1000); } catch {} }
   live = null;
 }
 /** One WebSocket per bucket. Any drop closes them all and reconnects with a fresh ticket. */
 function startLive(buckets, onItems, onStatus, onResync) {
   stopLive();
+  pulse = new Array(PULSE_BINS).fill(0);
   // The handlers are swapped by a reload that keeps the sockets open.
-  const L = { closed: false, sockets: [], retry: 0, waiting: false, ping: null, key: buckets.join(","), state: "connecting", onItems, onStatus, onResync };
+  const L = { closed: false, sockets: [], retry: 0, waiting: false, ping: null, tick: null, key: buckets.join(","), state: "connecting", onItems, onStatus, onResync };
   live = L;
   const retry = () => {
     if (L.closed || L.waiting) return;
@@ -524,9 +927,29 @@ function startLive(buckets, onItems, onStatus, onResync) {
     });
   };
   L.ping = setInterval(() => { for (const s of L.sockets) if (s.readyState === 1) s.send("ping"); }, 30000);
+  L.tick = setInterval(() => { pulse.shift(); pulse.push(0); drawPulse(); }, 2000);
   L.setStatus = (st) => { L.state = st; L.onStatus(st); };
   L.setStatus("connecting");
   connect(false);
+}
+
+/* ---------------- Overview ---------------- */
+
+async function fetchRecent(buckets, name) {
+  const q = new URLSearchParams({ limit: "8" });
+  if (name) q.set("name", name);
+  const lists = await Promise.all(buckets.map((b) =>
+    api("/v1/buckets/" + encodeURIComponent(b) + "/events?" + q).then((r) => r.events.map((e) => Object.assign({ bucket: b }, e)), soft)));
+  return lists.flatMap((l) => l || []).sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8);
+}
+
+function change(a, b) { return b ? (a - b) / b : null; }
+function signed(v, digits, unit) { return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits) + unit; }
+/** A change against the previous period; past ten times it says the old number instead. */
+function pct(a, b, vs) {
+  const c = change(a, b);
+  if (c === null) return null;
+  return Math.abs(c) >= 10 ? "was " + fmt(b, "total") + " " + vs.replace("vs ", "in ") : signed(c * 100, 1, "% ") + vs;
 }
 
 /**
@@ -536,121 +959,212 @@ function startLive(buckets, onItems, onStatus, onResync) {
 async function load(main, quiet, keepLive) {
   const seq = ++loadSeq;
   const v = view;
-  const base = v.kind === "project" ? "/v1/projects/" : "/v1/buckets/";
-  const root = base + encodeURIComponent(v.name);
+  const root = (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name);
   const meta = v.kind === "project" ? side.projects.find((p) => p.name === v.name) : null;
-  if (!quiet) { stopLive(); nums = new Map(); main.replaceChildren(el("p", { class: "empty", text: "Loading…" })); }
-  const q = new URLSearchParams({ range: prefs.range, interval: RANGES[prefs.range], tz: tz() });
+  const known = new Set(side.buckets.map((b) => b.name));
+  const buckets = (meta ? meta.buckets : [v.name]).filter((b) => known.has(b));
+  if (!quiet) { stopLive(); nums = new Map(); main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "Loading…" }))); }
+  const interval = RANGES[prefs.range];
+  const span = RANGE_DAYS[prefs.range] * 864e5;
+  const now = Date.now();
+  const q = new URLSearchParams({ range: prefs.range, interval, tz: tz() });
   if (v.event) q.set("name", v.event);
   if (v.kind === "project") q.set("by", "bucket");
+  const pq = new URLSearchParams({ from: isoT(now - 2 * span), to: isoT(now - span), interval, tz: tz() });
+  if (v.event) pq.set("name", v.event);
   const nq = new URLSearchParams({ range: prefs.range, limit: "200" });
-  let series, names, perEvent = [];
+  let series, names, prev, perEvent = [], reasons = null, marks = [], recent = [];
   try {
-    [series, names] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq)]);
-    // With every event selected, also chart the busiest events one by one.
-    if (!v.event && names.names.length > 1) {
-      const top = names.names.slice(0, MAX_EVENT_CHARTS);
-      const each = await Promise.all(top.map((n) => {
-        const eq = new URLSearchParams(q);
-        eq.set("name", n.name);
-        eq.delete("by");
-        return api(root + "/series?" + eq);
-      }));
-      perEvent = top.map((n, i) => ({ name: n.name, series: each[i] }));
-    }
+    [series, names, prev] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq), api(root + "/series?" + pq).catch(soft)]);
+    const top = names.names.slice(0, MAX_EVENT_CHARTS);
+    // Reasons for the event in focus, or else for the one that failed most.
+    const failing = v.event ? names.names.find((n) => n.name === v.event)
+      : names.names.filter((n) => n.type !== "gauge" && n.fail > 0).sort((a, b) => b.fail - a.fail)[0];
+    const mq = new URLSearchParams({ from: series.from, to: series.to, limit: "500" });
+    if (v.event) mq.set("name", v.event);
+    const [each, br, mk, rc] = await Promise.all([
+      Promise.all(top.map((n) => api(root + "/series?" + new URLSearchParams({ range: prefs.range, interval, tz: tz(), name: n.name })).catch(soft))),
+      failing && failing.fail > 0 ? api(root + "/breakdown?" + new URLSearchParams({ name: failing.name, by: "reason", range: prefs.range, limit: "6" })).catch(soft) : null,
+      api(root + "/marks?" + mq).catch(soft),
+      fetchRecent(buckets, v.event),
+    ]);
+    perEvent = top.map((n, i) => ({ name: n.name, series: each[i] })).filter((e) => e.series);
+    reasons = br ? { name: failing.name, fail: failing.fail, rows: br.rows } : null;
+    marks = mk ? mk.marks : [];
+    recent = rc;
   } catch (x) {
     if (seq !== loadSeq) return;
-    if (!fail(x)) main.replaceChildren(el("p", { class: "err", text: x.message }));
+    if (!fail(x)) main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "err empty", text: x.message })));
     return;
   }
   if (seq !== loadSeq) return;
-  const d = { series, names: names.names, perEvent };
+  const d = { series, prev, names: names.names, perEvent, reasons, marks, recent, updated: Date.now() };
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
   const daily = series.interval === "1d";
-  const step = STEP_MS[series.interval] || STEP_MS[RANGES[prefs.range]];
+  const step = STEP_MS[series.interval] || STEP_MS[interval];
+  const gauge = series.type === "gauge";
+  const mode = gauge ? "lastValue" : prefs.metric;
+  const focus = (name) => { v.event = name === v.event ? "" : name; load(main); };
 
-  const select = (value, options, onchange) => el("select", { onchange: (e) => onchange(e.target.value) },
-    Object.entries(options).map(([k, text]) => el("option", { value: k, selected: k === value, text })));
-  const events = { "": "All events" };
-  for (const n of d.names) events[n.name] = n.name;
-  if (v.event && !(v.event in events)) events[v.event] = v.event;
-  const ranges = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days" };
-  const status = el("span", { class: "live", text: "Connecting…" });
-
-  const header = [
-    el("div", { class: "title" }, el("h1", { text: v.name }), el("span", { class: "kind", text: v.kind })),
-    meta ? el("div", { class: "chips" }, meta.buckets.length ? meta.buckets.map((b) => el("a", { class: "chip", href: "#b/" + encodeURIComponent(b), text: b })) : el("span", { class: "sub", text: "This project has no buckets." })) : el("div", { class: "chips" }),
-    el("div", { class: "controls" },
-      el("label", {}, "Event", select(v.event, events, (val) => { v.event = val; load(main); })),
-      d.series.type === "gauge"
-        ? el("label", { title: "A gauge shows its latest value" }, "Metric", el("select", { disabled: true }, el("option", { text: LABELS.lastValue })))
-        : el("label", {}, "Metric", select(prefs.metric, METRICS, (val) => { prefs.metric = val; savePrefs(); load(main); })),
-      el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); })),
-      status),
-  ];
-  if (series.interval !== RANGES[prefs.range]) {
-    header.push(el("p", { class: "note", text: "Shown in " + TIER_NAMES[series.resolution] + " points: finer counts for this range are no longer kept." }));
+  const updated = el("span", { class: "metatext" });
+  const setUpdated = () => { updated.textContent = RANGE_NAMES[prefs.range] + " · " + series.interval + " points · updated " + hms(d.updated); };
+  setUpdated();
+  const top = el("div", { class: "meta" },
+    el("div", { class: "chips", role: "group", "aria-label": "Buckets" },
+      meta ? (meta.buckets.length ? meta.buckets.map((b) => el("a", { class: "chip", href: hashOf("bucket", b, "overview") }, el("span", { text: b }))) : el("span", { class: "metatext", text: "This project has no buckets." }))
+        : el("span", { class: "chip", style: "cursor:default" }, el("span", { text: v.name }), el("span", { class: "muted", text: "bucket" }))),
+    updated);
+  const head = [top];
+  if (series.interval !== interval) {
+    head.push(el("p", { class: "note", text: "Shown in " + series.interval + " points: finer counts for this range are no longer kept." }));
   }
-  const box = el("div", {});
-  // Kept on the view so a live refresh does not close the form or drop edits in progress.
-  const ret = v.ret || (v.ret = el("details", { class: "ret", ontoggle: () => {
-    if (ret.open && ret.children.length === 1) ret.append(retentionForm(root + "/retention", v.kind));
-  } }, el("summary", { text: "Data retention" })));
+
+  /* Panels that keep their own state across live redraws. */
+  const reasonsPanel = el("section", { class: "panel", "aria-label": "Failure reasons" },
+    el("div", { class: "phead" }, el("span", { class: "t", text: "Failure reasons" }), el("span", { class: "s", text: d.reasons ? d.reasons.name : "by=reason" })),
+    d.reasons && d.reasons.rows.length ? d.reasons.rows.map((r) => {
+      const share = d.reasons.fail ? r.total / d.reasons.fail : 0;
+      const bar = el("i", {});
+      bar.style.width = (Math.min(1, share) * 100).toFixed(1) + "%";
+      return el("div", { class: "rrow" },
+        el("span", { class: "k" }, el("span", { text: r.key === null ? "(no reason)" : String(r.key) }), el("span", { class: "track" }, bar)),
+        el("span", { class: "c", text: fmt(r.total, "total") }),
+        el("span", { class: "c m", text: Math.round(share * 100) + "%" }));
+    }) : el("p", { class: "empty", text: v.event ? "No failures for " + v.event + " in this range." : "No failures in this range." }));
+
+  const recentBox = el("div", { class: "recent" });
+  const drawRecent = () => {
+    recentBox.replaceChildren(...(d.recent.length ? d.recent.map((e) => {
+      const props = e.props ? Object.entries(e.props).map(([k, val]) => k + "=" + val).join(" ") : "";
+      const o = e.ok === false ? "fail" + (e.reason ? " · " + e.reason : "") : e.ok === true ? "ok" : e.value !== null ? "= " + fmt(e.value, "valueAvg") : "";
+      return el("div", { class: "rc" },
+        el("span", { class: "t", text: hms(Date.parse(e.ts)) }),
+        el("span", { class: "w" }, el("span", { text: e.name }), el("span", { text: [meta ? e.bucket : null, props || null].filter(Boolean).join(" · ") || " " })),
+        el("span", { class: "o" + (e.ok === false ? " bad" : e.ok === true ? " ok" : ""), text: o }));
+    }) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No raw events kept for this view." })]));
+  };
+  drawRecent();
+  const recentPanel = el("section", { class: "panel", "aria-label": "Recent events" },
+    el("div", { class: "phead" }, el("span", { class: "t", text: "Recent" }), el("span", { class: "s", text: buckets.length ? "tail · websocket" : "tail" })), recentBox);
+  let recentTimer = 0;
+  const refreshRecent = () => {
+    if (recentTimer) return;
+    recentTimer = setTimeout(async () => {
+      recentTimer = 0;
+      try { const r = await fetchRecent(buckets, v.event); if (seq === loadSeq) { d.recent = r; drawRecent(); } } catch (x) { fail(x); }
+    }, 1500);
+  };
+
+  const marksPanel = marksSection(v, root, d.marks, buckets, () => load(main, true, true));
 
   const render = () => {
+    const sum = d.series.summary;
+    const p = d.prev ? d.prev.summary : null;
+    const vs = "vs previous " + prefs.range;
+    const k = (label, value, delta, tone, cls) => el("div", { class: "kpi" },
+      el("span", { class: "l", text: label }),
+      el("span", { class: "v" + (cls ? " " + cls : "") }, value),
+      el("span", { class: "d" + (tone ? " " + tone : ""), text: delta }));
+    let tiles;
+    if (gauge) {
+      const dv = p && sum.lastValue !== null && p.lastValue !== null ? sum.lastValue - p.lastValue : null;
+      tiles = [
+        k("Latest value", num("k:last", sum.lastValue, "lastValue"), dv === null ? " " : (dv >= 0 ? "+" : "−") + fmt(Math.abs(dv), "valueAvg") + " " + vs, ""),
+        k("Reports", num("k:total", sum.total, "total"), (p && pct(sum.total, p.total, vs)) || " ", ""),
+        k("Average value", num("k:avg", sum.valueAvg, "valueAvg"), p && p.valueAvg !== null ? "was " + fmt(p.valueAvg, "valueAvg") : " ", ""),
+        k("Value sum", num("k:sum", sum.valueSum, "valueSum"), p ? "was " + fmt(p.valueSum, "valueSum") : " ", ""),
+      ];
+    } else {
+      const ct = p ? change(sum.total, p.total) : null;
+      const cf = p ? change(sum.fail, p.fail) : null;
+      const rated = sum.ok + sum.fail > 0;
+      const dr = rated && p && p.successRate !== null ? (sum.successRate - p.successRate) * 100 : null;
+      const top = d.reasons && d.reasons.rows[0];
+      tiles = [
+        k("Events", num("k:total", sum.total, "total"), ct === null ? (p ? "none in previous " + prefs.range : " ") : pct(sum.total, p.total, vs), ""),
+        k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad"),
+        k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : ""),
+        k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : "no failures in range", "", "word"),
+      ];
+    }
+    const livePanel = el("div", { class: "kpi live" },
+      el("span", { class: "l" }, el("span", { id: "pulse-state", class: "state" }), el("span", { id: "pulse-rate", class: "mono", style: "color:var(--ink)" })),
+      el("div", { id: "pulse", class: "pulse", "aria-hidden": "true" }),
+      el("span", { class: "paxis" }, el("span", { text: "−60 s" }), el("span", { text: "now" })));
+    const kpis = el("section", { class: "panel kpis", "aria-label": "Summary" }, tiles, livePanel);
+
+    // Main chart.
     const what = v.event || "All events";
-    const body = [card("main", v.kind === "project" ? what + " · all buckets" : what, d.series, prefs.metric, daily, 220)];
-    const gauge = d.series.type === "gauge";
-    if (d.perEvent.length) {
-      const more = d.names.length - d.perEvent.length;
-      body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + d.perEvent.length + " of " + d.names.length : "") }));
-      body.push(el("div", { class: "grid" }, d.perEvent.map((e) => {
-        const c = card("ev:" + e.name, e.name, e.series, prefs.metric, daily);
-        c.classList.add("pick");
-        c.title = "Show only " + e.name;
-        c.addEventListener("click", () => { v.event = e.name; load(main); });
-        return c;
-      })));
+    const legend = el("div", { class: "legend" });
+    const sw = (color, text, value) => { const s = el("span", { class: "sw" }); s.style.background = color; return el("span", { class: "i" }, s, el("span", { class: "muted", text }), value !== undefined ? el("span", { class: "mono", text: value }) : null); };
+    if (mode === "outcomes") {
+      legend.append(sw("var(--green)", "ok", fmt(sum.ok, "total")), sw("var(--none)", "no status", fmt(Math.max(0, sum.total - sum.ok - sum.fail), "total")), sw("var(--fail)", "fail", fmt(sum.fail, "total")));
     }
-    if (d.series.byBucket && d.series.byBucket.length > 1) {
-      body.push(el("h2", { class: "section", text: "By bucket" + (v.event ? " · " + v.event : "") }));
-      body.push(el("div", { class: "grid" }, d.series.byBucket.map((b) => card("bk:" + b.bucket, b.bucket, b, prefs.metric, daily, 140, gauge))));
-    }
-    // A gauge has one number that matters, its latest reading; counts of its reports would mislead.
-    const anyGauge = d.names.some((n) => n.type === "gauge");
+    const shownMarks = d.marks.length;
+    if (shownMarks) legend.append(el("span", { class: "i" }, el("span", { class: "sw mk" }), el("span", { class: "muted", text: "marks" }), el("span", { class: "mono", text: String(shownMarks) })));
+    legend.append(gauge
+      ? el("select", { disabled: true, title: "A gauge shows its latest value" }, el("option", { text: LABELS.lastValue }))
+      : el("select", { "aria-label": "Metric", onchange: (e) => { prefs.metric = e.target.value; savePrefs(); load(main, true, true); } },
+          Object.entries(METRICS).map(([key, text]) => el("option", { value: key, selected: key === prefs.metric, text }))));
+    const chartPanel = el("section", { class: "panel", "aria-label": "Events over time" },
+      el("div", { class: "phead" },
+        el("span", { class: "ctitle" }, el("span", { class: "n", text: what }),
+          el("span", { class: "s", text: (gauge ? "gauge · latest value" : mode === "outcomes" ? "ok · no status · fail" : LABELS[mode].toLowerCase()) + (v.kind === "project" ? " · all buckets" : "") }),
+          v.event ? el("button", { class: "linkbtn", type: "button", text: "show all events", onclick: () => focus(v.event) }) : null),
+        legend),
+      el("div", { class: "plotbox" }, sized(chartHeight(mode), (w) => mainPlot(w, d.series.points, mode, d.marks, step, daily))));
+
+    // Events table.
+    const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
     const rows = d.names.map((n) => {
       const g = n.type === "gauge";
-      const cell = (k, value, metric) => el("td", { class: "n" }, g ? "—" : num("r:" + n.name + ":" + k, value, metric));
-      return el("tr", { class: n.name === v.event ? "on" : null, onclick: () => { v.event = n.name === v.event ? "" : n.name; load(main); } },
-        el("td", {}, n.name, g ? el("span", { class: "tag", text: "gauge", title: "Shows its latest value" }) : null),
-        anyGauge ? el("td", { class: "n" }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : "—") : null,
-        cell("total", n.total, "total"),
-        cell("ok", n.ok, "ok"),
-        cell("fail", n.fail, "fail"),
-        cell("rate", n.successRate, "successRate"),
-        cell("avg", n.valueCount ? n.valueAvg : null, "valueAvg"),
-        el("td", { text: new Date(n.lastSeen).toLocaleString() }));
+      const rated = n.ok + n.fail > 0;
+      const s = sparkOf.get(n.name);
+      const meterFill = el("i", {});
+      meterFill.style.width = rated ? (n.successRate * 100).toFixed(1) + "%" : "0";
+      return el("button", { type: "button", class: "ev", "aria-pressed": String(n.name === v.event), title: n.name === v.event ? "Show all events" : "Show only " + n.name, onclick: () => focus(n.name) },
+        el("span", { class: "name", text: n.name }),
+        el("span", { class: "type" + (g ? " g" : ""), text: g ? "gauge" : "counter" }),
+        el("span", { class: "r", title: g ? "Latest value" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
+        g || !rated ? el("span", { class: "dash", text: "—" })
+          : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
+              el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
+        s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
+        el("span", { class: "seen", text: ago(Date.parse(n.lastSeen)) }));
     });
-    const heads = ["Event", ...(anyGauge ? ["Latest"] : []), "Total", "OK", "Failed", "Success", "Avg value", "Last seen"];
-    body.push(rows.length
-      ? el("div", { class: "tablewrap" }, el("table", {},
-          el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: i && i < heads.length - 1 ? "n" : null, text: h })))),
-          el("tbody", {}, rows)))
-      : el("p", { class: "empty", text: "No events in this range." }));
-    box.replaceChildren(...body);
+    const table = el("section", { class: "panel", "aria-label": "Events" },
+      el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
+        el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
+      rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
+
+    const right = [reasonsPanel, recentPanel, marksPanel];
+    if (d.series.byBucket && d.series.byBucket.length > 1) {
+      right.push(el("section", { class: "panel", "aria-label": "By bucket" },
+        el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
+        d.series.byBucket.map((b) => el("div", { class: "brow" },
+          el("a", { href: hashOf("bucket", b.bucket, "overview"), text: b.bucket }),
+          el("span", { class: "r" }, gauge ? num("bk:" + b.bucket, b.summary.lastValue, "lastValue") : num("bk:" + b.bucket, b.summary.total, "total")),
+          el("span", { class: "r muted", text: gauge || !(b.summary.ok + b.summary.fail) ? "" : fmt(b.summary.successRate, "successRate") }),
+          spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
+    }
+    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartPanel, table), el("div", { class: "stack" }, right)));
+    drawPulse();
     if (box.isConnected) flushNums();
   };
+  const box = el("div", { class: "stack" });
   render();
-  main.replaceChildren(...header, box, ret);
+  main.replaceChildren(...head, box);
   flushNums();
+  drawPulse();
 
-  // Live: counts pushed by each bucket go into the data above and the charts redraw.
+  // Live: counts pushed by each bucket go into the data above and the panels redraw.
   let frame = 0;
   let refresh = 0;
   const isGauge = (it) => it.type === "gauge" || d.names.some((n) => n.name === it.name && n.type === "gauge");
   const onItems = (bucket, items) => {
     if (seq !== loadSeq) return;
     for (const it of items) {
+      pulse[PULSE_BINS - 1] += it.total;
       // A project adds its buckets' latest readings up, which a push from one bucket cannot redo
       // on its own; fetch again, and the numbers roll to the new values.
       if (isGauge(it)) {
@@ -665,29 +1179,93 @@ async function load(main, quiet, keepLive) {
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
       let row = d.names.find((n) => n.name === it.name);
-      if (!row) { row = Object.assign({ name: it.name, lastSeen: new Date(it.last).toISOString() }, emptyPoint(0)); delete row.start; d.names.push(row); }
+      if (!row) { row = Object.assign({ name: it.name, type: "counter", lastSeen: new Date(it.last).toISOString() }, emptyPoint(0)); delete row.start; d.names.push(row); }
       mix(row, it, 1);
       if (it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
     }
     d.names.sort((a, b) => b.total - a.total);
+    d.updated = Date.now();
+    setUpdated();
+    drawPulse();
+    refreshRecent();
     if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (seq === loadSeq) render(); });
   };
-  const onStatus = (st) => {
-    status.className = st === "live" ? "live on" : "live";
-    status.textContent = st === "live" ? "Live" : st === "reconnecting" ? "Reconnecting…" : "Connecting…";
-    status.title = st === "live" ? "New events appear as they arrive" : "";
-  };
-  const known = new Set(side.buckets.map((b) => b.name));
-  const buckets = (meta ? meta.buckets : [v.name]).filter((b) => known.has(b));
+  const onStatus = () => drawPulse();
   const onResync = () => load(main, true);
-  if (!buckets.length) status.remove();
+  if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
-    onStatus(live.state);
+    drawPulse();
   } else startLive(buckets, onItems, onStatus, onResync);
 }
 
-signout.addEventListener("click", () => { stopLive(); write(STORE, null); token = null; side = null; view = null; showLogin(""); });
+/* ---------------- Marks ---------------- */
+
+/**
+ * The marks of the range, newest first, and a form to add one. A mark notes what was done at a
+ * point in time (a release, a config change) and shows on the chart as a dashed line.
+ */
+function marksSection(v, root, marks, buckets, reload) {
+  const list = el("div", {});
+  const rows = marks.slice().reverse().map((m) => {
+    const t = Date.parse(m.at);
+    const where = v.kind === "project" ? (m.bucket ? "bucket " + m.bucket : "project") : "";
+    const scope = [m.name ? "about " + m.name : "", where].filter(Boolean).join(" · ");
+    const del = el("button", { class: "x", type: "button", title: "Delete this mark", "aria-label": "Delete mark " + m.title, text: "Delete", onclick: async () => {
+      if (!confirm("Delete the mark \\u201c" + m.title + "\\u201d? This cannot be undone.")) return;
+      const path = m.bucket ? "/v1/buckets/" + encodeURIComponent(m.bucket) + "/marks/" + m.id : root + "/marks/" + m.id;
+      del.disabled = true;
+      try { await api(path, "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; alert(x.message); } }
+    } });
+    return el("div", { class: "mrow" },
+      el("span", { class: "t", text: stamp(t) }),
+      el("span", { class: "w" },
+        m.url ? el("a", { class: "ti", href: m.url, target: "_blank", rel: "noopener noreferrer", text: m.title }) : el("span", { class: "ti", text: m.title }),
+        m.note ? el("span", { class: "nt", text: m.note }) : null,
+        scope ? el("span", { class: "sc", text: scope }) : null),
+      del);
+  });
+  list.append(...(rows.length ? rows : [el("p", { class: "empty", style: "padding:12px 18px", text: "No marks in this range. Add one when you ship or change something; it shows on the chart." })]));
+
+  const title = el("input", { type: "text", maxlength: "200", required: true, placeholder: "Shipped the new onboarding" });
+  const at = el("input", { type: "datetime-local", step: "60" });
+  const note = el("textarea", { maxlength: "2000", placeholder: "What changed, and why (optional)" });
+  const link = el("input", { type: "url", maxlength: "500", placeholder: "https://… (optional)" });
+  const about = v.event ? el("input", { type: "checkbox" }) : null;
+  const msg = el("span", { class: "msg" });
+  const add = el("button", { class: "btn primary small", type: "submit", text: "Add mark" });
+  const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    const body = { title: title.value.trim() };
+    if (at.value) body.at = new Date(at.value).toISOString();
+    if (note.value.trim()) body.note = note.value.trim();
+    if (link.value.trim()) body.url = link.value.trim();
+    if (about && about.checked) body.name = v.event;
+    add.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Saving…";
+    try {
+      await api(root + "/marks", "POST", body);
+      reload();
+    } catch (x) {
+      if (fail(x)) return;
+      add.disabled = false;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+  } },
+    el("label", {}, "Title", title),
+    el("div", { class: "two" }, el("label", {}, "Time (empty: now)", at), el("label", {}, "Link", link)),
+    el("label", {}, "Note", note),
+    about ? el("label", { class: "chk" }, about, "Only about " + v.event) : null,
+    el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg),
+    el("span", { class: "msg", text: v.kind === "project" ? "Pinned to the project; it shows on every bucket's view in it." : "Pinned to this bucket. Deploy scripts can add marks with the bucket's ingest key." }));
+  const toggle = el("button", { class: "btn small", type: "button", text: "Add mark", onclick: () => { form.hidden = false; toggle.hidden = true; title.focus(); } });
+  return el("section", { class: "panel", "aria-label": "Marks" },
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Marks" }), el("span", { class: "s", text: String(marks.length) })), toggle),
+    list, form);
+}
+
 addEventListener("hashchange", route);
 if (token) start(); else showLogin("");
 </script>

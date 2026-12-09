@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { safeEqual } from "./keys";
+import { MarkStore, type MarkInput } from "./marks";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { HOUR, Store, type Interval, type SqlLike } from "./store";
@@ -18,6 +19,7 @@ const LIVE_TAG = "live";
  */
 export class Bucket extends DurableObject<Env> {
   private readonly store: Store;
+  private readonly marks: MarkStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -25,6 +27,7 @@ export class Bucket extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new Store(ctx.storage.sql as unknown as SqlLike, (fn) => ctx.storage.transactionSync(fn));
+    this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -182,6 +185,26 @@ export class Bucket extends DurableObject<Env> {
 
   async recent(q: { name: string | null; before: number | null; limit: number }) {
     return this.store.isReady() ? this.store.recent(q) : null;
+  }
+
+  /** Whether `keyHash` is this bucket's ingest key. */
+  async isIngestKey(keyHash: string): Promise<boolean> {
+    const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
+    return !!stored && safeEqual(stored, keyHash);
+  }
+
+  /** Null when the bucket does not exist; "full" when it has as many marks as it may. */
+  async addMark(id: string, m: MarkInput) {
+    if (!this.store.isReady()) return null;
+    return this.marks.add("", id, m, Date.now()) ?? "full";
+  }
+
+  async listMarks(q: { from: number; to: number; name: string | null; limit: number }) {
+    return this.store.isReady() ? this.marks.list("", q) : null;
+  }
+
+  async deleteMark(id: string): Promise<boolean> {
+    return this.store.isReady() && this.marks.delete("", id);
   }
 
   /** Deletes everything in the bucket. False when it did not exist. */

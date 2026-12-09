@@ -1,4 +1,4 @@
-# opencounter
+# OpenCounter
 
 Count product events — sign-ups, a feature that succeeded or failed, how long it took — on your own Cloudflare
 account. One Worker, one Durable Object (with SQLite) per bucket.
@@ -20,7 +20,8 @@ pnpm deploy
 
 Locally: copy `.dev.vars.example` to `.dev.vars`, then `pnpm dev`.
 
-The Worker serves this API reference at `/`, with examples that use its own URL. `GET /health` returns JSON.
+The Worker serves a landing page at `/`, the API reference at `/docs` (with examples that use its own URL) and the
+dashboard at `/dashboard`. `GET /health` returns JSON.
 
 ## Create a bucket
 
@@ -176,6 +177,64 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 `series?by=bucket` adds each bucket's own points. Every bucket must exist when the project is saved, and deleting a
 bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
+
+## Marks
+
+A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can
+be traced to what was done. The dashboard draws marks on its charts, and the MCP tool `list_marks` gives them to an
+agent. A bucket's ingest key can add marks to it, so a deploy script needs only that key:
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/marks -H "authorization: Bearer oc_myapp_…" \
+  -d '{"title": "Shipped v2 onboarding", "name": "signup", "url": "https://github.com/acme/app/pull/42"}'
+```
+
+`title` is required; `at` (ms or ISO 8601, default now), `note`, `name` (the event it is about; leave out for
+everything) and `url` are optional. `GET /v1/buckets/:b/marks` lists them oldest first (`range` or `from`/`to`, default
+90 days; `name`; `limit`) with the admin token or an API key, and `DELETE /v1/buckets/:b/marks/:id` removes one with the
+admin token. Projects have the same endpoints under `/v1/projects/:project/marks`; adding one needs the admin token, and
+listing returns the project's own marks plus those of its buckets, each with the `bucket` it is kept in. Up to 5000
+marks per bucket or project; retention never removes them.
+
+## MCP
+
+`POST /mcp` is a Model Context Protocol server, so an agent can read your product's numbers and decide what to work on
+next. It only reads.
+
+**OAuth.** Add the URL alone and the client signs in. It finds the authorization server from the `401` on `/mcp`,
+registers itself and opens a page here. Paste a read-only key to grant its bucket or project, or the admin token to
+pick one. The client gets a one-hour access token and a 30-day refresh token, never the key itself.
+
+```json
+{
+  "mcpServers": {
+    "opencounter": { "type": "http", "url": "https://<worker>/mcp" }
+  }
+}
+```
+
+Access granted with a key ends when the key is deleted; changing `ADMIN_TOKEN` ends every OAuth grant.
+
+**A key.** Clients without OAuth send a read-only key instead: an API key (`ocr_…`) for one bucket or a project key
+(`ocp_…`) for a project.
+
+```json
+{
+  "mcpServers": {
+    "opencounter": {
+      "type": "http",
+      "url": "https://<worker>/mcp",
+      "headers": { "Authorization": "Bearer ocp_shop_…" }
+    }
+  }
+}
+```
+
+Tools: `list_events`, `query_series`, `success_rate`, `breakdown`, `list_marks` and `compare_ranges`. Each goes through
+the granted bucket's or project's read endpoints, so it can do no more than a read-only key.
+
+**Charts.** Clients that support MCP Apps draw tool results as charts: the chart tools point at
+`ui://opencounter/chart.html`, a self-contained view with no network access. Other clients get the same data as JSON.
 
 ## Data retention
 

@@ -2,6 +2,8 @@ import { Bucket } from "./bucket";
 import type { Env } from "./env";
 import { renderDashboard } from "./dashboard";
 import { renderDocs } from "./docs";
+import { renderLanding } from "./landing";
+import { MCP_PARSE_ERROR, handleMcp, type McpRead, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
@@ -17,6 +19,22 @@ import {
 } from "./keys";
 import { mergeBreakdown, mergeNames, mergeSeries } from "./merge";
 import { signTicket, verifyTicket } from "./live";
+import { MAX_MARKS, parseMark, type Mark } from "./marks";
+import {
+  authorizationServerMetadata,
+  exchangeToken,
+  issueCode,
+  oauthSecret,
+  parseAuthorize,
+  protectedResourceMetadata,
+  redirectWith,
+  registerClient,
+  renderConsent,
+  renderOAuthError,
+  verifyAccessToken,
+  type AuthorizeRequest,
+  type Grant,
+} from "./oauth";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, type Interval, type SeriesResult } from "./store";
@@ -40,7 +58,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What an API key may call; everything else needs the admin token. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /marks"]);
 
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
@@ -48,16 +66,25 @@ const MAX_PROJECT_BUCKETS = 20;
 const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
-  async fetch(request, env): Promise<Response> {
-    try {
-      return await route(request, env);
-    } catch (err) {
-      if (err instanceof HttpError) return error(err.status, err.code, err.message);
-      console.error(err);
-      return error(500, "internal_error", "Something went wrong");
-    }
-  },
+  fetch: handleRequest,
 } satisfies ExportedHandler<Env>;
+
+async function handleRequest(request: Request, env: Env): Promise<Response> {
+  try {
+    return await route(request, env);
+  } catch (err) {
+    if (err instanceof HttpError) return error(err.status, err.code, err.message);
+    console.error(err);
+    return error(500, "internal_error", "Something went wrong");
+  }
+}
+
+const MCP_CORS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type, mcp-protocol-version, mcp-session-id",
+  "access-control-max-age": "86400",
+};
 
 class HttpError extends Error {
   constructor(
@@ -90,15 +117,24 @@ async function route(req: Request, env: Env): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
   if (path === "/health") return json(200, { ok: true, service: "opencounter" });
-  if (path === "/" && (req.method === "GET" || req.method === "HEAD")) {
-    return new Response(renderDocs(url.origin), {
+  if ((path === "/" || path === "/docs") && (req.method === "GET" || req.method === "HEAD")) {
+    const landing = path === "/";
+    return new Response(landing ? renderLanding(url.origin) : renderDocs(url.origin), {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "content-security-policy": landing
+          ? "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:"
+          : "default-src 'none'; style-src 'unsafe-inline'",
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=300",
       },
     });
+  }
+
+  if (path === "/mcp") return mcp(req, env, url);
+  if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
+    const res = await oauth(req, env, url, path);
+    if (res) return res;
   }
 
   // The animated-number component the dashboard loads. The URL carries the version, so it caches for good.
@@ -119,7 +155,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     return new Response(renderDashboard(nonce), {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff",
         "cache-control": "no-store",
@@ -178,7 +214,18 @@ async function route(req: Request, env: Env): Promise<Response> {
   const bucket = parts[0];
   const token = bearer(req);
   const apiKey = token ? parseApiKey(token) : null;
+  const ingestKey = token ? parseIngestKey(token) : null;
 
+  if (ingestKey) {
+    // A bucket's ingest key may also add marks to it, so a deploy script needs only that key.
+    if (req.method !== "POST" || parts.length !== 2 || parts[1] !== "marks") {
+      return error(403, "forbidden", "Ingest keys can send events and add marks only");
+    }
+    if (ingestKey.bucket !== bucket) return error(401, "unauthorized", "Unknown ingest key");
+    const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
+    if (!(await stub.isIngestKey(await sha256Hex(token)))) return error(401, "unauthorized", "Unknown ingest key");
+    return bucketAction(req, stub, registry, bucket, "POST /marks", url);
+  }
   if (!apiKey) {
     const denied = await checkAdmin(token, env);
     if (denied) return denied;
@@ -199,13 +246,218 @@ async function route(req: Request, env: Env): Promise<Response> {
       return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
     }
     if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "API keys can read names, series and breakdowns only", {}, READ_CORS);
+      return error(403, "forbidden", "API keys can read names, series, breakdowns and marks only", {}, READ_CORS);
     }
     const res = await bucketAction(req, stub, registry, bucket, action, url);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
   return bucketAction(req, stub, registry, bucket, action, url);
+}
+
+/**
+ * `POST /mcp` with a read-only key. Each tool call goes through the key's own read endpoints,
+ * so it gets exactly the access, checks and errors those endpoints have.
+ */
+async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: MCP_CORS });
+  const auth = await mcpScope(bearer(req), env);
+  if (!auth) {
+    // Points OAuth clients at the discovery document; key holders keep sending their key.
+    return error(401, "unauthorized", "Sign in with OAuth, or send a read-only key (ocr_… or ocp_…) as a Bearer token", {}, {
+      ...MCP_CORS,
+      "www-authenticate": `Bearer realm="opencounter", resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp", scope="read"`,
+    });
+  }
+  if (req.method !== "POST") {
+    return error(405, "method_not_allowed", "Use POST; this server does not stream", {}, { ...MCP_CORS, allow: "POST" });
+  }
+  const { scope, token } = auth;
+  let body: unknown;
+  try {
+    body = JSON.parse(await req.text());
+  } catch {
+    return json(400, MCP_PARSE_ERROR, MCP_CORS);
+  }
+  const base = `${url.origin}/v1/${scope.kind === "bucket" ? "buckets" : "projects"}/${scope.name}/`;
+  const read: McpRead = async (endpoint, params) => {
+    const res = await handleRequest(
+      new Request(`${base}${endpoint}?${new URLSearchParams(params)}`, { headers: { authorization: `Bearer ${token}` } }),
+      env,
+    );
+    return { status: res.status, body: await res.json() };
+  };
+  const answer = await handleMcp(body, scope, read);
+  if (answer === null) return new Response(null, { status: 202, headers: MCP_CORS });
+  return json(200, answer, { ...MCP_CORS, "cache-control": "no-store" });
+}
+
+/**
+ * The bucket or project a bearer token may read, and the token to read it with: a read-only key reads
+ * with itself; an OAuth access token reads with the admin token, limited to its grant's base path.
+ */
+async function mcpScope(token: string, env: Env): Promise<{ scope: McpScope; token: string } | null> {
+  if (!token) return null;
+  if (token.startsWith("oca_")) {
+    if (!env.ADMIN_TOKEN) return null;
+    const grant = await verifyAccessToken(await oauthSecret(env.ADMIN_TOKEN), token, Date.now());
+    if (!grant || !(await grantAlive(grant, env))) return null;
+    return { scope: { kind: grant.kind, name: grant.name }, token: env.ADMIN_TOKEN };
+  }
+  const hash = await sha256Hex(token);
+  const apiKey = parseApiKey(token);
+  if (apiKey) {
+    const stub = env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket));
+    return (await stub.useApiKey(hash)) ? { scope: { kind: "bucket", name: apiKey.bucket }, token } : null;
+  }
+  const projectKey = parseProjectKey(token);
+  if (projectKey) {
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    return (await registry.useProjectKey(projectKey.project, hash)) ? { scope: { kind: "project", name: projectKey.project }, token } : null;
+  }
+  return null;
+}
+
+/** A grant made with a read-only key lasts as long as the key; one made with the admin token, as long as its target. */
+async function grantAlive(grant: Grant, env: Env): Promise<boolean> {
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  if (grant.kind === "bucket") {
+    const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
+    return grant.h ? Boolean(await stub.useApiKey(grant.h)) : (await stub.info()) !== null;
+  }
+  return grant.h ? Boolean(await registry.useProjectKey(grant.name, grant.h)) : (await registry.getProject(grant.name)) !== null;
+}
+
+const OAUTH_CORS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type, mcp-protocol-version",
+  "access-control-max-age": "86400",
+};
+
+const OAUTH_PAGE_HEADERS: Record<string, string> = {
+  "content-type": "text/html; charset=utf-8",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "cache-control": "no-store",
+};
+
+function oauthJson(status: number, body: unknown): Response {
+  return json(status, body, { ...OAUTH_CORS, "cache-control": "no-store", pragma: "no-cache" });
+}
+
+const oauthError = (status: number, error: string, description: string) => oauthJson(status, { error, error_description: description });
+
+/** OAuth discovery and the authorization server's endpoints; null for any other path. */
+async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Response | null> {
+  const o = url.origin;
+  const get = req.method === "GET" || req.method === "HEAD";
+  if (path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp") {
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: OAUTH_CORS });
+    return get ? json(200, protectedResourceMetadata(o), { ...OAUTH_CORS, "cache-control": "public, max-age=3600" }) : null;
+  }
+  if (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") {
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: OAUTH_CORS });
+    return get ? json(200, authorizationServerMetadata(o), { ...OAUTH_CORS, "cache-control": "public, max-age=3600" }) : null;
+  }
+  if (path !== "/oauth/register" && path !== "/oauth/token" && path !== "/oauth/authorize") return null;
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: OAUTH_CORS });
+  if (!env.ADMIN_TOKEN) return oauthError(503, "temporarily_unavailable", "ADMIN_TOKEN is not set on this server");
+  const secret = await oauthSecret(env.ADMIN_TOKEN);
+  const now = Date.now();
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+
+  if (path === "/oauth/register") {
+    if (req.method !== "POST") return oauthError(405, "invalid_request", "Use POST");
+    let input: unknown;
+    try {
+      input = JSON.parse(await req.text());
+    } catch {
+      return oauthError(400, "invalid_client_metadata", "The body must be JSON");
+    }
+    const r = await registerClient(secret, input, now);
+    return r.ok ? oauthJson(201, r.body) : oauthError(400, r.error, r.description);
+  }
+
+  if (path === "/oauth/token") {
+    if (req.method !== "POST") return oauthError(405, "invalid_request", "Use POST");
+    const type = req.headers.get("content-type") ?? "";
+    let form: URLSearchParams;
+    if (type.includes("application/json")) {
+      const body = await readJson(req).catch(() => ({}));
+      form = new URLSearchParams(Object.entries(body).filter((e): e is [string, string] => typeof e[1] === "string"));
+    } else {
+      form = new URLSearchParams(await req.text());
+    }
+    const result = await exchangeToken(form, {
+      secret,
+      resource: `${o}/mcp`,
+      now,
+      claim: (id, expiresAt) => registry.claimOnce(id, expiresAt),
+      alive: (grant) => grantAlive(grant, env),
+    });
+    return result.ok ? oauthJson(200, result.body) : oauthError(result.status, result.error, result.description);
+  }
+
+  // /oauth/authorize: the consent page, and the form it posts back.
+  const page = (html: string, status = 200) => new Response(html, { status, headers: OAUTH_PAGE_HEADERS });
+  if (!get && req.method !== "POST") return page(renderOAuthError("Use GET or POST."), 405);
+  const params = req.method === "POST" ? new URLSearchParams(await req.text()) : url.searchParams;
+  const parsed = await parseAuthorize(secret, params, `${o}/mcp`);
+  if (!parsed.ok) return "fatal" in parsed ? page(renderOAuthError(parsed.fatal), 400) : Response.redirect(parsed.redirect, 302);
+  const ar = parsed.req;
+  if (get) return page(renderConsent({ req: ar }));
+  if (params.get("decision") !== "allow") {
+    return Response.redirect(redirectWith(ar.redirectUri, { error: "access_denied", error_description: "The request was cancelled", state: ar.state }), 302);
+  }
+  const credential = (params.get("credential") ?? "").trim();
+  const approve = async (grant: Grant) =>
+    Response.redirect(redirectWith(ar.redirectUri, { code: await issueCode(secret, ar, grant, now), state: ar.state, iss: o }), 302);
+  const retry = (message: string) => page(renderConsent({ req: ar, error: message }), 401);
+  if (credential && safeEqual(await sha256Hex(credential), await sha256Hex(env.ADMIN_TOKEN))) {
+    return adminConsent(ar, params, env, registry, approve, page);
+  }
+  const hash = await sha256Hex(credential);
+  const apiKey = parseApiKey(credential);
+  if (apiKey) {
+    const ok = await env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket)).useApiKey(hash);
+    return ok ? approve({ kind: "bucket", name: apiKey.bucket, h: hash }) : retry("That key is not valid.");
+  }
+  const projectKey = parseProjectKey(credential);
+  if (projectKey) {
+    const ok = await registry.useProjectKey(projectKey.project, hash);
+    return ok ? approve({ kind: "project", name: projectKey.project, h: hash }) : retry("That key is not valid.");
+  }
+  if (parseIngestKey(credential)) return retry("That is an ingest key, which can only send events. Use a read-only key (ocr_…) instead.");
+  return retry("Paste a read-only key (ocr_… or ocp_…) or the admin token.");
+}
+
+/** With the admin token, the person picks the bucket or project to grant. */
+async function adminConsent(
+  ar: AuthorizeRequest,
+  params: URLSearchParams,
+  env: Env,
+  registry: RegistryStub,
+  approve: (grant: Grant) => Promise<Response>,
+  page: (html: string, status?: number) => Response,
+): Promise<Response> {
+  const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
+  const target = params.get("target");
+  const m = target ? /^(bucket|project):(.+)$/.exec(target) : null;
+  if (m) {
+    const kind = m[1] as "bucket" | "project";
+    const exists = kind === "bucket" ? buckets.some((b) => b.name === m[2]) : projects.some((p) => p.name === m[2]);
+    if (exists) return approve({ kind, name: m[2]! });
+  }
+  return page(
+    renderConsent({
+      req: ar,
+      error: target ? "Choose a bucket or project from the list." : undefined,
+      pick: { adminToken: env.ADMIN_TOKEN!, buckets: buckets.map((b) => b.name), projects: projects.map((p) => ({ name: p.name, buckets: p.buckets })) },
+    }),
+  );
 }
 
 /** A retention settings body: tiers to set, `null` for forever; tiers left out inherit. */
@@ -238,6 +490,10 @@ async function bucketAction(
   const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
   if (keyMatch) {
     return (await stub.deleteApiKey(keyMatch[1]!)) ? json(200, { deleted: keyMatch[1] }) : error(404, "key_not_found", "No such API key");
+  }
+  const markMatch = /^DELETE \/marks\/([a-z0-9_]+)$/.exec(action);
+  if (markMatch) {
+    return (await stub.deleteMark(markMatch[1]!)) ? json(200, { deleted: markMatch[1] }) : error(404, "mark_not_found", "No such mark");
   }
 
   switch (action) {
@@ -310,6 +566,16 @@ async function bucketAction(
       const rows = await stub.byProp({ name, key, from, to, limit });
       return rows ? json(200, { name, by, from: iso(from), to: iso(to), source: "raw", rows }) : missing();
     }
+    case "POST /marks": {
+      const added = await stub.addMark(`mk_${randomHex(8)}`, await markBody(req, now));
+      if (added === null) return missing();
+      if (added === "full") return error(409, "too_many_marks", `A bucket can have at most ${MAX_MARKS} marks`);
+      return json(201, { bucket, ...added });
+    }
+    case "GET /marks": {
+      const marks = await stub.listMarks(markQuery(q, now));
+      return marks ? json(200, { marks }) : missing();
+    }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;
       const events = await stub.recent({ name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
@@ -361,9 +627,9 @@ async function projects(req: Request, env: Env, url: URL, path: string): Promise
     const use = projectKey.project === project ? await registry.useProjectKey(project, await sha256Hex(token)) : null;
     if (!use) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
     if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "Project keys can read names, series and breakdowns only", {}, READ_CORS);
+      return error(403, "forbidden", "Project keys can read names, series, breakdowns and marks only", {}, READ_CORS);
     }
-    const res = await projectRead(env, use.buckets, action, url);
+    const res = await projectRead(env, use.buckets, action, url, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
@@ -380,6 +646,12 @@ async function projectAction(
 ): Promise<Response> {
   const missing = () => error(404, "project_not_found", `Project "${project}" does not exist`);
 
+  const markMatch = /^DELETE \/marks\/([a-z0-9_]+)$/.exec(action);
+  if (markMatch) {
+    return (await registry.deleteProjectMark(project, markMatch[1]!))
+      ? json(200, { deleted: markMatch[1] })
+      : error(404, "mark_not_found", "No such project mark; delete a bucket's mark through its bucket");
+  }
   const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
   if (keyMatch) {
     return (await registry.deleteProjectKey(project, keyMatch[1]!))
@@ -438,11 +710,18 @@ async function projectAction(
       }
       return json(201, { ...created, key });
     }
+    case "POST /marks": {
+      const added = await registry.addProjectMark(project, `mk_${randomHex(8)}`, await markBody(req, Date.now()));
+      if (added === null) return missing();
+      if (added === "full") return error(409, "too_many_marks", `A project can have at most ${MAX_MARKS} marks`);
+      return json(201, { project, bucket: null, ...added });
+    }
     case "GET /names":
     case "GET /series":
-    case "GET /breakdown": {
+    case "GET /breakdown":
+    case "GET /marks": {
       const p = await registry.getProject(project);
-      return p ? projectRead(env, p.buckets, action, url) : missing();
+      return p ? projectRead(env, p.buckets, action, url, project) : missing();
     }
     default:
       return error(404, "not_found", "No such route");
@@ -450,7 +729,7 @@ async function projectAction(
 }
 
 /** Asks every bucket of a project the same question at once and adds the answers up. */
-async function projectRead(env: Env, buckets: string[], action: string, url: URL): Promise<Response> {
+async function projectRead(env: Env, buckets: string[], action: string, url: URL, project: string): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
   const stubs = buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)));
@@ -490,6 +769,19 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
       if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
       const rows = mergeBreakdown(await all((s) => s.byProp({ name, key, from, to, limit: 500 })), limit);
       return json(200, { name, by, from: iso(from), to: iso(to), source: "raw", buckets, rows });
+    }
+    case "GET /marks": {
+      // The project's own marks and those of each of its buckets, oldest first.
+      const mq = markQuery(q, now);
+      const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+      const own = ((await registry.listProjectMarks(project, mq)) ?? []).map((m) => ({ ...m, bucket: null as string | null }));
+      const perBucket = await Promise.all(stubs.map((s) => s.listMarks(mq)));
+      const marks: (Mark & { bucket: string | null })[] = [
+        ...own,
+        ...perBucket.flatMap((list, i) => (list ?? []).map((m) => ({ ...m, bucket: buckets[i]! }))),
+      ];
+      marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+      return json(200, { buckets, marks: marks.slice(-mq.limit) });
     }
     default:
       return error(404, "not_found", "No such route");
@@ -648,6 +940,18 @@ function seriesParams(q: URLSearchParams, now: number, chart: boolean) {
     throw bad(`At most ${MAX_POINTS} points; narrow the range or use a larger interval`);
   }
   return { name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q) };
+}
+
+async function markBody(req: Request, now: number) {
+  const parsed = parseMark(await readJson(req), now);
+  if (typeof parsed === "string") throw new HttpError(400, "invalid_mark", parsed);
+  return parsed;
+}
+
+/** Marks to list: `from`/`to` or `range` (default the last 90 days), `name`, `limit` (default 200). */
+function markQuery(q: URLSearchParams, now: number) {
+  const { from, to } = range(q, now, 90 * DAY);
+  return { from, to, name: nameParam(q, false), limit: intParam(q, "limit", 200, 1, 1000) };
 }
 
 async function readJson(req: Request): Promise<Record<string, unknown>> {

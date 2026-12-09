@@ -1,8 +1,9 @@
 import { METRICS, escapeHtml } from "./embed";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
+import { MAX_MARKS } from "./marks";
 
-/** The API reference served at `/`. Examples use the origin the page was requested from. */
+/** The API reference served at `/docs`. Examples use the origin the page was requested from. */
 export function renderDocs(origin: string): string {
   const o = escapeHtml(origin);
   const intervals = Object.keys(INTERVALS).map((i) => `<code>${i}</code>`).join(", ");
@@ -19,7 +20,10 @@ export function renderDocs(origin: string): string {
     ["keys", "API keys"],
     ["embed", "Embedded charts"],
     ["projects", "Projects"],
+    ["marks", "Marks"],
+    ["mcp", "MCP"],
     ["retention", "Data retention"],
+    ["live", "Live updates"],
     ["errors", "Errors"],
   ];
 
@@ -28,7 +32,7 @@ export function renderDocs(origin: string): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>opencounter API</title>
+<title>OpenCounter API</title>
 <style>
 :root{--bg:#fff;--fg:#1a1d21;--muted:#5f6670;--line:#e4e7eb;--code:#f4f5f7;--accent:#2563eb;--get:#15803d;--post:#b45309;--del:#b91c1c;--put:#7c3aed}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e6e8eb;--muted:#9aa1ab;--line:#262a31;--code:#181b21;--accent:#60a5fa;--get:#4ade80;--post:#fbbf24;--del:#f87171;--put:#c4b5fd}}
@@ -65,13 +69,13 @@ td:first-child{white-space:nowrap}
 <body>
 <div class="wrap">
 <nav>
-<div class="brand">opencounter</div>
+<div class="brand">OpenCounter</div>
 ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <a href="/dashboard">Dashboard →</a>
 </nav>
 <main>
 
-<h1 id="overview">opencounter API</h1>
+<h1 id="overview">OpenCounter API</h1>
 <p class="lead">Count product events — sign-ups, operations that succeed or fail, how long they take — and read them back as series, breakdowns and embeddable charts.</p>
 <ul>
 <li><strong>Buckets</strong> keep data apart: one per app or environment, each with its own keys and storage.</li>
@@ -85,8 +89,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <table>
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
-<tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket. One per bucket; rotating replaces it</td></tr>
-<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code> of its bucket, and render embedded charts</td></tr>
+<tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. One per bucket; rotating replaces it</td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code> and <code>marks</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a></td></tr>
 </table>
 <p>Keys are shown once when created and stored only as a hash.</p>
@@ -238,6 +242,62 @@ await counter.shutdown();</code></pre>
 <div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=ocp_…<span class="who">project key</span></div>
 <p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
 
+<h2 id="marks">Marks</h2>
+<p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> draws them on the chart, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/marks<span class="who">admin · ingest key</span></div>
+<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/marks<span class="who">admin</span></div>
+<p>Adds a mark (<code>201</code>). A bucket's ingest key can add marks to it, so a deploy script needs only that key.</p>
+<table>
+<tr><th>Field</th><th>Type</th><th></th></tr>
+<tr><td><code>title</code></td><td>string</td><td>Required, 1 to 200 characters</td></tr>
+<tr><td><code>at</code></td><td>ms or ISO 8601</td><td>When it happened. Defaults to now; after 2000 and at most a year ahead</td></tr>
+<tr><td><code>note</code></td><td>string</td><td>Up to 2000 characters</td></tr>
+<tr><td><code>name</code></td><td>string</td><td>The event it is about. Leave out for the whole bucket or project</td></tr>
+<tr><td><code>url</code></td><td>string</td><td>An http(s) link, such as the pull request or release</td></tr>
+</table>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/marks -H "authorization: Bearer oc_myapp_…" \\
+  -d '{"title": "Shipped v2 onboarding", "name": "signup", "url": "https://github.com/acme/app/pull/42"}'
+{"bucket":"myapp","id":"mk_…","at":"…","title":"Shipped v2 onboarding","note":null,"name":"signup","url":"https://…","createdAt":"…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/marks<span class="who">admin · API key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/marks<span class="who">admin · project key</span></div>
+<p>Marks in the range, oldest first. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 90 days), <code>name</code> (only marks about that event, plus those about everything) and <code>limit</code> (default 200, at most 1000). A project returns its own marks and those of its buckets; <code>bucket</code> says where each one is kept, <code>null</code> for the project's own.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/marks/:id<span class="who">admin</span></div>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project/marks/:id<span class="who">admin</span></div>
+<p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
+
+<h2 id="mcp">MCP</h2>
+<p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next. It only reads.</p>
+<h3>Sign in with OAuth</h3>
+<p>Add the URL alone and the client signs in: it finds the authorization server from the <code>401</code> on <code>/mcp</code>, registers itself and opens a page here. Paste a read-only key there to grant its bucket or project, or the admin token to pick one. The client gets a one-hour access token and a 30-day refresh token; it never sees the key you pasted.</p>
+<pre><code>{
+  "mcpServers": {
+    "opencounter": { "type": "http", "url": "${o}/mcp" }
+  }
+}</code></pre>
+<p>Access granted with a key ends when that key is deleted. Changing <code>ADMIN_TOKEN</code> ends every OAuth grant. Discovery lives at <code>/.well-known/oauth-protected-resource/mcp</code> and <code>/.well-known/oauth-authorization-server</code>; PKCE (S256) is required, and redirect URIs must use https, http on localhost, or an app's own scheme.</p>
+<h3>Or send a key</h3>
+<p>Clients without OAuth send a read-only key as a Bearer token: an API key (<code>ocr_…</code>) reads its bucket, a project key (<code>ocp_…</code>) its project. Each tool goes through that key's own read endpoints, so it can do no more than the key.</p>
+<pre><code>{
+  "mcpServers": {
+    "opencounter": {
+      "type": "http",
+      "url": "${o}/mcp",
+      "headers": { "Authorization": "Bearer ocp_shop_…" }
+    }
+  }
+}</code></pre>
+<h3>Charts</h3>
+<p>Every tool returns its data as JSON text and <code>structuredContent</code>. Clients that support MCP Apps also draw it: the chart tools point at <code>ui://opencounter/chart.html</code> (<code>_meta.ui.resourceUri</code>), a self-contained view that draws series, success rates, breakdowns and comparisons and makes no network requests.</p>
+<table>
+<tr><th>Tool</th><th>What it returns</th><th>Chart</th></tr>
+<tr><td><code>list_events</code></td><td>Every event name in the range with totals, ok, fail, success rate and when it was last seen</td><td>bars</td></tr>
+<tr><td><code>query_series</code></td><td>Counts over time for one event or all of them, with a summary</td><td>stacked bars, or a line for a gauge</td></tr>
+<tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
+<tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property</td><td>bars</td></tr>
+<tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
+<tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
+</table>
+
 <h2 id="retention">Data retention</h2>
 <p>Each bucket keeps four tiers, each for a number of days or forever. Every batch is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than a finer one; a shorter value is raised to match. Old data is removed every few hours.</p>
 <table>
@@ -277,12 +337,12 @@ await counter.shutdown();</code></pre>
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code></td></tr>
+<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_retention</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: an API key used outside what it can read</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code></td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code>, <code>too_many_marks</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 </table>
 <p>Health check: <code>GET /health</code> returns <code>{"ok": true}</code>.</p>

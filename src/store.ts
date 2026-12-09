@@ -1,4 +1,5 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier } from "./retention";
+import { MARKS_SCHEMA } from "./marks";
 import type { EventType, NormalizedEvent, PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
@@ -164,6 +165,8 @@ const MIGRATIONS = [
   `CREATE INDEX IF NOT EXISTS reason_rollups_slot ON reason_rollups (slot)`,
   ...coarserTier("1h"),
   ...coarserTier("1d"),
+  // Notes pinned to a point in time.
+  ...MARKS_SCHEMA,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.

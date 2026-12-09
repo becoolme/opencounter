@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
+import { MarkStore, type MarkInput } from "./marks";
 import { RegistryStore } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
 import type { SqlLike } from "./store";
@@ -10,10 +11,22 @@ import type { SqlLike } from "./store";
  */
 export class Registry extends DurableObject<Env> {
   private readonly store: RegistryStore;
+  private readonly marks: MarkStore;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new RegistryStore(ctx.storage.sql as unknown as SqlLike);
+    this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS oauth_used (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`);
+  }
+
+  /** Marks an OAuth code or refresh token as used; false when it already was. Forgets expired ones. */
+  async claimOnce(id: string, expiresAt: number): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`DELETE FROM oauth_used WHERE expires_at < ?`, Date.now());
+    if (sql.exec(`SELECT 1 FROM oauth_used WHERE id = ?`, id).toArray().length) return false;
+    sql.exec(`INSERT INTO oauth_used (id, expires_at) VALUES (?, ?)`, id, expiresAt);
+    return true;
   }
 
   private defaults(): Retention {
@@ -110,5 +123,19 @@ export class Registry extends DurableObject<Env> {
 
   async useProjectKey(project: string, hash: string) {
     return this.store.useKey(project, hash, Date.now());
+  }
+
+  /** Null when the project does not exist; "full" when it has as many marks as it may. */
+  async addProjectMark(project: string, id: string, m: MarkInput) {
+    if (!this.store.getProject(project)) return null;
+    return this.marks.add(project, id, m, Date.now()) ?? "full";
+  }
+
+  async listProjectMarks(project: string, q: { from: number; to: number; name: string | null; limit: number }) {
+    return this.store.getProject(project) ? this.marks.list(project, q) : null;
+  }
+
+  async deleteProjectMark(project: string, id: string) {
+    return this.marks.delete(project, id);
   }
 }
