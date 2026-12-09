@@ -56,8 +56,9 @@ main{padding:20px 24px 48px;min-width:0}
 .card.pick{cursor:pointer}
 .card.pick:hover{border-color:var(--accent)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;margin-top:14px}
-svg.chart{display:block;width:100%;height:auto;overflow:visible}
-svg.chart text{fill:var(--muted);font-size:10px}
+div.chart{width:100%;margin-top:8px}
+svg.chart{display:block;overflow:visible}
+svg.chart text{fill:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
 svg.chart .gl{stroke:var(--line);stroke-width:1}
 svg.chart .ln{fill:none;stroke:var(--accent);stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round}
 svg.chart .ar{fill:var(--accent);opacity:.1}
@@ -149,32 +150,51 @@ function niceMax(v, metric) {
   return 10 * p;
 }
 
-function label(iso, daily) {
+function label(iso, daily, short) {
   const d = new Date(iso);
   const md = (d.getMonth() + 1) + "-" + String(d.getDate()).padStart(2, "0");
-  return daily ? md : md + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  const hm = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  return daily ? md : short ? hm : md + " " + hm;
+}
+
+/** A chart box that redraws at its real pixel width, so text and lines keep their size at any width. */
+function chart(points, metric, daily, height) {
+  const box = el("div", { class: "chart" });
+  box.style.height = height + "px";
+  let drawn = 0;
+  const draw = () => {
+    const w = Math.floor(box.clientWidth);
+    if (!w || w === drawn) return;
+    drawn = w;
+    box.replaceChildren(plot(points, metric, daily, w, height));
+  };
+  if (typeof ResizeObserver === "function") new ResizeObserver(draw).observe(box);
+  else requestAnimationFrame(draw);
+  return box;
 }
 
 /** A line chart of one metric; gaps where a rate or average has no data. */
-function chart(points, metric, daily) {
-  const W = 600, H = 170, L = 40, B = 20, T = 6;
+function plot(points, metric, daily, W, H) {
+  const L = 40, B = 20, T = 6;
   const vals = points.map((p) => p[metric] ?? null);
   const top = niceMax(Math.max(0, ...vals.map((v) => v ?? 0)), metric);
   const n = points.length;
   const x = (i) => L + (n <= 1 ? (W - L) / 2 : (i * (W - L)) / (n - 1));
   const y = (v) => T + (H - T - B) * (1 - v / top);
-  const s = svg("svg", { viewBox: "0 0 " + W + " " + H, class: "chart", role: "img" });
+  const s = svg("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, class: "chart", role: "img" });
   for (const f of [0, 0.5, 1]) {
     s.append(svg("line", { x1: L, x2: W, y1: y(top * f), y2: y(top * f), class: "gl" }));
     const t = svg("text", { x: L - 6, y: y(top * f) + 3, "text-anchor": "end" });
     t.textContent = fmt(top * f, metric);
     s.append(t);
   }
-  const ticks = Math.min(n, 5);
+  // Within about a day the date adds nothing; show the time only, and fit one label per ~90px.
+  const short = n > 1 && new Date(points[n - 1].start) - new Date(points[0].start) <= 36 * 3600e3;
+  const ticks = Math.min(n, Math.max(2, Math.floor((W - L) / (short || daily ? 70 : 100)) + 1));
   for (let k = 0; k < ticks; k++) {
     const i = ticks === 1 ? 0 : Math.round((k * (n - 1)) / (ticks - 1));
     const t = svg("text", { x: x(i), y: H - 4, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle" });
-    t.textContent = label(points[i].start, daily);
+    t.textContent = label(points[i].start, daily, short);
     s.append(t);
   }
   let seg = [];
@@ -199,7 +219,7 @@ function chart(points, metric, daily) {
   return s;
 }
 
-function card(title, series, metric, daily) {
+function card(title, series, metric, daily, height) {
   const sum = series.summary;
   const parts = [sum.total + " events"];
   if (sum.ok + sum.fail) parts.push(fmt(sum.successRate, "successRate") + " ok");
@@ -208,7 +228,7 @@ function card(title, series, metric, daily) {
     el("h3", { text: title }),
     el("div", { class: "big", text: fmt(sum[metric], metric) }),
     el("div", { class: "sub", text: parts.join(" · ") }),
-    chart(series.points, metric, daily));
+    chart(series.points, metric, daily, height || 140));
 }
 
 function showLogin(message) {
@@ -332,7 +352,7 @@ async function load(main) {
       el("label", {}, "Range", select(prefs.range, ranges, (val) => { prefs.range = val; savePrefs(); load(main); }))),
   ];
   const what = v.event || "All events";
-  const body = [card(v.kind === "project" ? what + " · all buckets" : what, series, prefs.metric, daily)];
+  const body = [card(v.kind === "project" ? what + " · all buckets" : what, series, prefs.metric, daily, 220)];
   if (perEvent.length) {
     const more = names.names.length - perEvent.length;
     body.push(el("h2", { class: "section", text: "By event" + (more > 0 ? " · top " + perEvent.length + " of " + names.names.length : "") }));
