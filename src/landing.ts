@@ -5,7 +5,7 @@ import { escapeHtml as esc } from "./embed";
  * Static HTML and CSS, no script. The charts are drawn from fixed sample data.
  */
 
-const REPO = "https://github.com/becoolme/opencounter";
+export const REPO = "https://github.com/becoolme/opencounter";
 
 export const LOGO = `<svg width="24" height="18" viewBox="0 0 30 22" aria-hidden="true"><g stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 19v-5M10 19v-8M16 19v-6M22 19v-11"/></g><path d="M28 19V3" stroke="#1FCB8E" stroke-width="2.8" stroke-linecap="round"/></svg>`;
 

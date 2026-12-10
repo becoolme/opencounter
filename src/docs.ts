@@ -2,6 +2,7 @@ import { METRICS, escapeHtml } from "./embed";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
+import { REPO } from "./landing";
 
 /** The API reference served at `/docs`. Examples use the origin the page was requested from. */
 export function renderDocs(origin: string): string {
@@ -63,8 +64,11 @@ td:first-child{white-space:nowrap}
 .ep{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;margin:20px 0 8px;font:14px ui-monospace,SFMono-Regular,Menlo,monospace}
 .m{font-weight:700;font-size:12px;letter-spacing:.03em}
 .GET{color:var(--get)}.POST{color:var(--post)}.DELETE{color:var(--del)}.PUT{color:var(--put)}
+.foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 24px;max-width:1060px;margin:0 auto;padding:24px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+.foot span:last-child{display:flex;gap:20px}
+.foot a{color:var(--muted);text-decoration:none}.foot a:hover{color:var(--fg)}
 .who{font:12px ui-sans-serif,system-ui,sans-serif;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
-@media (max-width:760px){html{scroll-padding-top:60px}body{font-size:14.5px}.wrap{grid-template-columns:minmax(0,1fr);gap:0;padding:0 16px 64px}nav{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:18px;margin:0 -16px 24px;padding:12px 16px;background:var(--bg);border-bottom:1px solid var(--line);overflow-x:auto;white-space:nowrap;scrollbar-width:none;-webkit-overflow-scrolling:touch}nav::-webkit-scrollbar{display:none}nav a{flex:none;padding:0}nav .brand{flex:none;margin:0;font-size:15px}h1{font-size:24px}h2{margin-top:36px}td{min-width:150px}td:first-child,th:first-child{min-width:0}pre{font-size:12.5px}}
+@media (max-width:760px){html{scroll-padding-top:60px}body{font-size:14.5px}.wrap{grid-template-columns:minmax(0,1fr);gap:0;padding:0 16px 64px}nav{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:18px;margin:0 -16px 24px;padding:12px 16px;background:var(--bg);border-bottom:1px solid var(--line);overflow-x:auto;white-space:nowrap;scrollbar-width:none;-webkit-overflow-scrolling:touch}nav::-webkit-scrollbar{display:none}nav a{flex:none;padding:0}nav .brand{flex:none;margin:0;font-size:15px}h1{font-size:24px}h2{margin-top:36px}td{min-width:150px}td:first-child,th:first-child{min-width:0}pre{font-size:12.5px}.foot{padding:20px 16px}}
 </style>
 <script defer data-domain="opencounter.app" src="https://click.pageview.click/js/script.js"></script>
 </head>
@@ -351,6 +355,7 @@ await counter.shutdown();</code></pre>
 
 </main>
 </div>
+<footer class="foot"><span>OpenCounter · MIT License</span><span><a href="/">Home</a><a href="/dashboard">Dashboard</a><a href="${REPO}">GitHub</a></span></footer>
 </body>
 </html>`;
 }
