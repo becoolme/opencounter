@@ -4,7 +4,7 @@ import { safeEqual } from "./keys";
 import { MarkStore, type MarkInput } from "./marks";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
-import { HOUR, Store, type Interval, type SqlLike } from "./store";
+import { HOUR, Store, type Interval, type PropFilter, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 
 const PURGE_BATCH = 10_000;
@@ -179,8 +179,21 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.reasons(q) : null;
   }
 
-  async byProp(q: { name: string; key: string; from: number; to: number; limit: number }) {
-    return this.store.isReady() ? this.store.byProp(q) : null;
+  /** Rows from raw events, with the time those start for this bucket: see `rawFrom`. */
+  async byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
+    return this.store.isReady() ? { rows: this.store.byProp(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
+  }
+
+  async propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
+    return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
+  }
+
+  /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
+  private rawFrom(from: number, to: number): number {
+    const days = this.retention().raw;
+    if (days === null) return from;
+    if (days === 0) return to;
+    return Math.min(to, Math.max(from, Date.now() - days * 24 * HOUR));
   }
 
   async recent(q: { name: string | null; before: number | null; limit: number }) {

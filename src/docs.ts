@@ -135,11 +135,20 @@ await counter.shutdown();</code></pre>
 <p><code>name</code> plus <code>by</code>:</p>
 <ul>
 <li><code>by=reason</code> (default): failure reasons, from the counts, any range.</li>
-<li><code>by=prop:&lt;key&gt;</code>: counts per property value, from raw events, so within the retention period only.</li>
+<li><code>by=prop:&lt;key&gt;</code>: counts per property value, from raw events, so within the retention period only. A <code>null</code> key counts events without that property.</li>
 </ul>
+<p>With <code>by=prop:&lt;key&gt;</code>, <code>where</code> keeps only events whose properties match a JSON object of up to 3 exact values, so you can drill in one level at a time. <code>rawFrom</code> says how far back raw events reach; counts before it are not included.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=user_signed_up&amp;by=prop:plan&amp;range=7d" \\
   -H "authorization: Bearer $KEY"
 {"rows":[{"key":"free","total":120,"ok":0,"fail":0,"successRate":null}, …]}</code></pre>
+
+<pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=checkout&amp;by=prop:country&amp;where=%7B%22plan%22%3A%22pro%22%7D" \\
+  -H "authorization: Bearer $KEY"
+{"by":"prop:country","where":{"plan":"pro"},"source":"raw","rawFrom":"…","rows":[{"key":"DE","total":42,…}, …]}</code></pre>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/props<span class="who">admin or API key</span></div>
+<p>The property keys sent with event <code>name</code>, most used first, from raw events. Takes the same range and <code>where</code> as the breakdown; <code>limit</code> up to 100 (default 25).</p>
+<pre><code>{"source":"raw","rawFrom":"…","keys":[{"key":"plan","total":310},{"key":"country","total":290}]}</code></pre>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/events<span class="who">admin</span></div>
 <p>Raw events, newest first. Filter with <code>name</code>; <code>limit</code> up to 500 (default 50). Pass the last event's <code>ts</code> as <code>before</code> for the next page.</p>
@@ -209,6 +218,7 @@ await counter.shutdown();</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/names<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/series<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/breakdown<span class="who">admin · project key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/props<span class="who">admin · project key</span></div>
 <p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
 <pre><code>curl "${o}/v1/projects/shop/series?name=checkout&amp;range=7d&amp;interval=1d&amp;by=bucket" -H "authorization: Bearer ocp_shop_…"
 {"interval":"1d","points":[…],"summary":{…},"buckets":["shop-web","shop-ios"],
@@ -220,7 +230,7 @@ await counter.shutdown();</code></pre>
 <p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
 
 <div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/public<span class="who">admin</span></div>
-<p>Body <code>{"public": true}</code> opens the project's dashboard to anyone at <code>/p/:project</code>, and lets <code>names</code>, <code>series</code>, <code>breakdown</code> and <code>marks</code> answer without a token. Raw events, keys and settings stay behind the admin token. <code>{"public": false}</code> closes it again. Projects are private until made public; the dashboard has the same switch.</p>
+<p>Body <code>{"public": true}</code> opens the project's dashboard to anyone at <code>/p/:project</code>, and lets <code>names</code>, <code>series</code>, <code>breakdown?by=reason</code> and <code>marks</code> answer without a token. Raw events, property breakdowns, keys and settings stay behind a token. <code>{"public": false}</code> closes it again. Projects are private until made public; the dashboard has the same switch.</p>
 <pre><code>curl -X PUT ${o}/v1/projects/shop/public -H "authorization: Bearer $ADMIN_TOKEN" -d '{"public": true}'
 # then open ${o}/p/shop</code></pre>
 

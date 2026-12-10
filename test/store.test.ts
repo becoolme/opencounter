@@ -108,6 +108,47 @@ describe("Store", () => {
     ]);
   });
 
+  it("drills into raw events by property values", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("checkout", T0 + 1, { props: { plan: "pro", country: "DE", beta: true } }),
+        ev("checkout", T0 + 2, { ok: false, props: { plan: "pro", country: "US" } }),
+        ev("checkout", T0 + 3, { props: { plan: "pro", country: "DE", seats: 3 } }),
+        ev("checkout", T0 + 4, { props: { plan: "free" } }),
+        ev("checkout", T0 + 5),
+        ev("other", T0 + 6, { props: { plan: "pro" } }),
+      ],
+      T0,
+      true,
+    );
+    const r = { name: "checkout", from: T0, to: T0 + DAY, limit: 10 };
+
+    expect(store.propKeys(r)).toEqual([
+      { key: "plan", total: 4 },
+      { key: "country", total: 3 },
+      { key: "beta", total: 1 },
+      { key: "seats", total: 1 },
+    ]);
+    expect(store.propKeys({ ...r, where: [{ key: "plan", value: "free" }] })).toEqual([{ key: "plan", total: 1 }]);
+
+    const pro = [{ key: "plan", value: "pro" }];
+    expect(store.byProp({ ...r, key: "country", where: pro }).map((x) => [x.key, x.total, x.fail])).toEqual([
+      ["DE", 2, 0],
+      ["US", 1, 1],
+    ]);
+    expect(store.byProp({ ...r, key: "seats", where: [...pro, { key: "country", value: "DE" }] }).map((x) => [x.key, x.total])).toEqual([
+      [3, 1],
+      [null, 1],
+    ]);
+    // Booleans and missing values match too.
+    expect(store.byProp({ ...r, key: "country", where: [{ key: "beta", value: true }] }).map((x) => x.key)).toEqual(["DE"]);
+    expect(store.byProp({ ...r, key: "plan", where: [{ key: "country", value: null }] }).map((x) => [x.key, x.total])).toEqual([
+      ["free", 1],
+      [null, 1],
+    ]);
+  });
+
   it("pages raw events and purges old ones", () => {
     const store = readyStore();
     store.insert([1, 2, 3, 4, 5].map((i) => ev("a", T0 + i, { props: { i } })), T0, true);

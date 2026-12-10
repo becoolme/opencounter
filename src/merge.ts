@@ -1,5 +1,5 @@
 import { ROLLUP_TIERS } from "./retention";
-import { counts, type BreakdownRow, type Counts, type NameSummary, type SeriesResult } from "./store";
+import { counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesResult } from "./store";
 
 /**
  * Adds up the answers of several buckets queried with the same parameters. Rates and averages
@@ -72,5 +72,14 @@ export function mergeBreakdown(list: BreakdownRow[][], limit: number): Breakdown
   return [...groups.values()]
     .map((g) => ({ ...g, successRate: g.ok + g.fail === 0 ? null : g.ok / (g.ok + g.fail) }))
     .sort((a, b) => b.total - a.total || (JSON.stringify(a.key) < JSON.stringify(b.key) ? -1 : 1))
+    .slice(0, limit);
+}
+
+export function mergePropKeys(list: PropKey[][], limit: number): PropKey[] {
+  const totals = new Map<string, number>();
+  for (const keys of list) for (const k of keys) totals.set(k.key, (totals.get(k.key) ?? 0) + k.total);
+  return [...totals.entries()]
+    .map(([key, total]) => ({ key, total }))
+    .sort((a, b) => b.total - a.total || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
     .slice(0, limit);
 }

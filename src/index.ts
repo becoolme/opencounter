@@ -18,7 +18,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
-import { mergeBreakdown, mergeNames, mergeSeries } from "./merge";
+import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries } from "./merge";
 import { signTicket, verifyTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
 import {
@@ -38,7 +38,7 @@ import {
 } from "./oauth";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
-import { DAY, INTERVALS, parseInterval, type Interval, type SeriesResult } from "./store";
+import { DAY, INTERVALS, parseInterval, type Interval, type PropFilter, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -59,7 +59,16 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What an API key may call; everything else needs the admin token. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /marks"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks"]);
+
+/**
+ * What anyone can read from a public project: counts, failure reasons and marks. Property values
+ * can carry more than the owner meant to show, so property breakdowns still need a key.
+ */
+function publicRead(action: string, q: URLSearchParams): boolean {
+  if (action === "GET /breakdown") return (q.get("by") ?? "reason") === "reason";
+  return action === "GET /names" || action === "GET /series" || action === "GET /marks";
+}
 
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
@@ -258,7 +267,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
     }
     if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "API keys can read names, series, breakdowns and marks only", {}, READ_CORS);
+      return error(403, "forbidden", "API keys can read names, series, breakdowns, properties and marks only", {}, READ_CORS);
     }
     const res = await bucketAction(req, stub, registry, bucket, action, url);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
@@ -570,13 +579,22 @@ async function bucketAction(
       const { from, to } = range(q, now, 7 * DAY);
       const limit = intParam(q, "limit", 50, 1, 500);
       if (by === "reason") {
+        if (q.has("where")) throw bad("where works with by=prop:<key> only");
         const rows = await stub.reasons({ name, from, to, limit });
         return rows ? json(200, { name, by, from: iso(from), to: iso(to), rows }) : missing();
       }
       const key = by.startsWith("prop:") ? by.slice(5) : "";
       if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
-      const rows = await stub.byProp({ name, key, from, to, limit });
-      return rows ? json(200, { name, by, from: iso(from), to: iso(to), source: "raw", rows }) : missing();
+      const where = whereParam(q);
+      const r = await stub.byProp({ name, key, where, from, to, limit });
+      return r ? json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), rows: r.rows }) : missing();
+    }
+    case "GET /props": {
+      const name = nameParam(q, true)!;
+      const { from, to } = range(q, now, 7 * DAY);
+      const where = whereParam(q);
+      const r = await stub.propKeys({ name, where, from, to, limit: intParam(q, "limit", 25, 1, 100) });
+      return r ? json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), keys: r.keys }) : missing();
     }
     case "POST /marks": {
       const added = await stub.addMark(`mk_${randomHex(8)}`, await markBody(req, now));
@@ -624,7 +642,7 @@ async function projects(req: Request, env: Env, url: URL, path: string): Promise
 
   if (!projectKey) {
     // A public project answers the read endpoints without a token.
-    if (!token && project !== undefined && BUCKET_RE.test(project) && API_KEY_ACTIONS.has(action)) {
+    if (!token && project !== undefined && BUCKET_RE.test(project) && publicRead(action, url.searchParams)) {
       const p = await registry.getProject(project);
       if (p?.public) {
         const res = await projectRead(env, p.buckets, action, url, project);
@@ -648,7 +666,7 @@ async function projects(req: Request, env: Env, url: URL, path: string): Promise
     const use = projectKey.project === project ? await registry.useProjectKey(project, await sha256Hex(token)) : null;
     if (!use) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
     if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "Project keys can read names, series, breakdowns and marks only", {}, READ_CORS);
+      return error(403, "forbidden", "Project keys can read names, series, breakdowns, properties and marks only", {}, READ_CORS);
     }
     const res = await projectRead(env, use.buckets, action, url, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
@@ -746,6 +764,7 @@ async function projectAction(
     case "GET /names":
     case "GET /series":
     case "GET /breakdown":
+    case "GET /props":
     case "GET /marks": {
       const p = await registry.getProject(project);
       return p ? projectRead(env, p.buckets, action, url, project) : missing();
@@ -789,13 +808,25 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
       const { from, to } = range(q, now, 7 * DAY);
       const limit = intParam(q, "limit", 50, 1, 500);
       if (by === "reason") {
+        if (q.has("where")) throw bad("where works with by=prop:<key> only");
         const rows = mergeBreakdown(await all((s) => s.reasons({ name, from, to, limit: 500 })), limit);
         return json(200, { name, by, from: iso(from), to: iso(to), buckets, rows });
       }
       const key = by.startsWith("prop:") ? by.slice(5) : "";
       if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
-      const rows = mergeBreakdown(await all((s) => s.byProp({ name, key, from, to, limit: 500 })), limit);
-      return json(200, { name, by, from: iso(from), to: iso(to), source: "raw", buckets, rows });
+      const where = whereParam(q);
+      const parts = await all((s) => s.byProp({ name, key, where, from, to, limit: 500 }));
+      const rows = mergeBreakdown(parts.map((r) => r.rows), limit);
+      return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(latestRawFrom(parts, from)), buckets, rows });
+    }
+    case "GET /props": {
+      const name = nameParam(q, true)!;
+      const { from, to } = range(q, now, 7 * DAY);
+      const where = whereParam(q);
+      const limit = intParam(q, "limit", 25, 1, 100);
+      const parts = await all((s) => s.propKeys({ name, where, from, to, limit: 100 }));
+      const keys = mergePropKeys(parts.map((r) => r.keys), limit);
+      return json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(latestRawFrom(parts, from)), buckets, keys });
     }
     case "GET /marks": {
       // The project's own marks and those of each of its buckets, oldest first.
@@ -943,6 +974,43 @@ function intParam(q: URLSearchParams, key: string, fallback: number, min: number
   const n = Number(q.get(key));
   if (!Number.isInteger(n) || n < min || n > max) throw bad(`${key} must be an integer from ${min} to ${max}`);
   return n;
+}
+
+/** The most property filters one query takes: enough to drill a few levels down. */
+const MAX_WHERE = 3;
+
+/** `where={"plan":"pro","region":"eu"}`: raw events whose properties have these exact values. */
+function whereParam(q: URLSearchParams): PropFilter[] {
+  const raw = q.get("where");
+  if (raw === null || raw === "") return [];
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    throw bad("where must be a JSON object of property values");
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw bad("where must be a JSON object of property values");
+  const entries = Object.entries(obj as Record<string, unknown>);
+  if (entries.length > MAX_WHERE) throw bad(`where takes at most ${MAX_WHERE} properties`);
+  return entries.map(([key, value]) => {
+    if (!PROP_KEY_RE.test(key)) throw bad(`where key "${key}" must be 1-50 letters, digits, _ or -`);
+    const ok =
+      value === null ||
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value)) ||
+      (typeof value === "string" && value.length <= LIMITS.maxPropStringLength);
+    if (!ok) throw bad(`where.${key} must be a string, number, boolean or null`);
+    return { key, value: value as PropFilter["value"] };
+  });
+}
+
+function whereJson(where: PropFilter[]): Record<string, PropFilter["value"]> {
+  return Object.fromEntries(where.map((w) => [w.key, w.value]));
+}
+
+/** The time from which every bucket still has raw events. */
+function latestRawFrom(parts: { rawFrom: number }[], from: number): number {
+  return parts.reduce((acc, p) => Math.max(acc, p.rawFrom), from);
 }
 
 function nameParam(q: URLSearchParams, required: boolean): string | null {

@@ -163,6 +163,29 @@ button.ev:hover{background:var(--sel)}
 .spark svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .spark .dot{position:absolute;right:-3px;width:6px;height:6px;margin-top:-3px;border-radius:99px;box-shadow:0 0 0 2px var(--panel)}
 .dash{color:var(--faint)}
+.drill{padding:4px 18px 12px 18px;border-top:1px solid var(--line2);background:var(--sel);box-shadow:inset 2px 0 0 var(--green)}
+.drill .dh{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;padding:8px 0}
+.drill .crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-family:"IBM Plex Mono",monospace;font-size:12.5px;min-width:0}
+.drill .crumbs .linkbtn{font-family:inherit;font-size:inherit;color:var(--ink);overflow-wrap:anywhere;text-align:left}
+.drill .crumbs .linkbtn:disabled{text-decoration:none;cursor:default}
+.drill .by{display:inline-flex;align-items:center;gap:8px;font-size:12.5px}
+.drill .dd-btn{height:28px;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.drows{border:1px solid var(--line);border-radius:4px;background:var(--panel)}
+.drow{display:grid;grid-template-columns:minmax(0,1fr) 64px 48px 64px;gap:12px;align-items:center;width:100%;min-height:40px;padding:6px 14px;border:0;border-top:1px solid var(--line2);background:none;color:var(--ink);text-align:left;font:inherit}
+.drow.h{min-height:0;padding:8px 14px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.drow.h+.drow{border-top:0}
+.drow.go{cursor:pointer}
+.drow.go:hover{background:var(--sel)}
+.drow.go:hover .k>span:first-child{text-decoration:underline}
+.drow .k{display:flex;flex-direction:column;gap:5px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.drow .k>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drow .track{height:3px;background:var(--track);position:relative}
+.drow .track i{position:absolute;left:0;top:0;bottom:0;background:var(--green)}
+.drow .c{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.drow .c.m{color:var(--muted)}
+.drow .c.bad{color:var(--fail-ink)}
+.dnote{margin:8px 0 0;font-size:12px;color:var(--muted)}
+.dnote.err{color:var(--fail-ink)}
 .rrow{display:grid;grid-template-columns:minmax(0,1fr) 56px 44px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
 .rrow:first-of-type{border-top:0}
 .rrow .k{display:flex;flex-direction:column;gap:6px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
@@ -209,7 +232,7 @@ button.ev:hover{background:var(--sel)}
 @media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
 .vs-s{display:none}
-@media (max-width:760px){.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
+@media (max-width:760px){.drill{padding:4px 16px 12px}.drow{grid-template-columns:minmax(0,1fr) 52px 40px 56px;gap:8px;padding:6px 10px}.drow.h{padding:8px 10px}.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
 .pubtag{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:2px 6px}
 .share{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .share a{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink)}
@@ -454,6 +477,76 @@ async function api(path, method, data) {
   if (!res.ok) throw new Error((body && body.error && body.error.message) || "Request failed (" + res.status + ")");
   return body;
 }
+/**
+ * Splits the focused event by its properties, from raw events: pick a property, click a value to
+ * keep only events with it, then split again by another property, up to MAX_DRILL levels. The
+ * path survives reloads of the same event, so a new range keeps where you were.
+ */
+const MAX_DRILL = 3;
+let drill = { event: "", path: [], key: "" };
+function drillPanel(root, event) {
+  if (drill.event !== event) drill = { event, path: [], key: "" };
+  const box = el("div", { class: "drill", "aria-label": "Break down " + event });
+  let seq = 0;
+  const label = (x) => x === null ? "(not set)" : String(x);
+  const go = async () => {
+    const my = ++seq;
+    const where = {};
+    for (const p of drill.path) where[p.key] = p.value;
+    const base = { name: event, range: prefs.range };
+    if (drill.path.length) base.where = JSON.stringify(where);
+    const crumbs = el("div", { class: "crumbs" },
+      el("button", { type: "button", class: "linkbtn", text: event, disabled: !drill.path.length, onclick: () => { drill.path = []; go(); } }),
+      drill.path.map((p, i) => [el("span", { class: "muted", text: "›" }),
+        el("button", { type: "button", class: "linkbtn", text: p.key + " = " + label(p.value), disabled: i === drill.path.length - 1,
+          onclick: () => { drill.key = drill.path[i + 1].key; drill.path = drill.path.slice(0, i + 1); go(); } })]));
+    box.replaceChildren(el("div", { class: "dh" }, crumbs), el("p", { class: "dnote", text: "Loading properties…" }));
+    let keys;
+    try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
+    if (my !== seq) return;
+    const used = new Set(drill.path.map((p) => p.key));
+    const free = keys.keys.filter((k) => !used.has(k.key));
+    const since = Date.parse(keys.rawFrom), from = Date.parse(keys.from), to = Date.parse(keys.to);
+    const note = since >= to ? "Raw events are not kept here, so properties cannot be split."
+      : "From raw events" + (since > from + 6e4 ? ", since " + stamp(since) : "") + ".";
+    if (!free.length) {
+      box.replaceChildren(el("div", { class: "dh" }, crumbs), el("p", { class: "dnote", text: since >= to ? note
+        : drill.path.length ? "No other properties on these events." : "No properties on " + event + " in this range. Send props with the event to split it here." }));
+      return;
+    }
+    if (!free.some((k) => k.key === drill.key)) drill.key = free[0].key;
+    const pick = dropdown({ label: "Property", value: drill.key, align: "start",
+      groups: [{ items: free.map((k) => ({ value: k.key, text: k.key })) }], onChange: (val) => { drill.key = val; go(); } });
+    const head = el("div", { class: "dh" }, crumbs, el("span", { class: "by" }, el("span", { class: "muted", text: "by" }), pick));
+    box.replaceChildren(head, el("p", { class: "dnote", text: "Loading…" }));
+    let br;
+    try { br = await api(root + "/breakdown?" + new URLSearchParams(Object.assign({ by: "prop:" + drill.key, limit: "20" }, base))); } catch (x) { if (my === seq) box.replaceChildren(head, el("p", { class: "dnote err", text: x.message })); soft(x); return; }
+    if (my !== seq) return;
+    const total = br.rows.reduce((a, r) => a + r.total, 0);
+    const deeper = drill.path.length < MAX_DRILL && free.length > 1;
+    const rows = br.rows.map((r) => {
+      const share = total ? r.total / total : 0;
+      const fill = el("i", {});
+      fill.style.width = (share * 100).toFixed(1) + "%";
+      const rated = r.ok + r.fail > 0;
+      const attrs = { class: "drow" + (deeper ? " go" : "") };
+      if (deeper) Object.assign(attrs, { type: "button", title: "Keep only " + drill.key + " = " + label(r.key) + " and split further",
+        onclick: () => { drill.path = drill.path.concat([{ key: drill.key, value: r.key }]); drill.key = ""; go(); } });
+      return el(deeper ? "button" : "div", attrs,
+        el("span", { class: "k" }, el("span", { class: r.key === null ? "muted" : "", text: label(r.key) }), el("span", { class: "track" }, fill)),
+        el("span", { class: "c", text: fmt(r.total, "total") }),
+        el("span", { class: "c m", text: Math.round(share * 100) + "%" }),
+        el("span", { class: "c" + (rated && r.successRate < 0.95 ? " bad" : "") + (rated ? "" : " m"), text: rated ? fmt(r.successRate, "successRate") : "—" }));
+    });
+    box.replaceChildren(head,
+      rows.length ? el("div", { class: "drows" }, el("div", { class: "drow h" }, el("span", { text: drill.key }), el("span", { class: "c", text: "Events" }), el("span", { class: "c", text: "Share" }), el("span", { class: "c", text: "Success" })), rows)
+        : el("p", { class: "dnote", text: "No events in this range." }),
+      el("p", { class: "dnote", text: note + (br.rows.length >= 20 ? " Top 20 values." : "") }));
+  };
+  go();
+  return box;
+}
+
 /** For the side panels: a failed request leaves its panel empty, but a lost token still signs out. */
 function soft(x) { if (x instanceof Unauthorized) throw x; return null; }
 
@@ -1201,6 +1294,7 @@ async function load(main, quiet, keepLive) {
   const gauge = series.type === "gauge";
   const mode = gauge ? "lastValue" : prefs.metric;
   const focus = (name) => { v.event = name === v.event ? "" : name; load(main); };
+  const drillBox = !PUB && v.event && !gauge ? drillPanel(root, v.event) : null;
 
   const updated = el("span", { class: "metatext" });
   const setUpdated = () => { updated.textContent = RANGE_NAMES[prefs.range] + " · " + series.interval + " points · updated " + hms(d.updated); };
@@ -1337,6 +1431,10 @@ async function load(main, quiet, keepLive) {
       el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
         el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
+    if (drillBox) {
+      const at = d.names.findIndex((n) => n.name === v.event);
+      if (at >= 0) rows[at].after(drillBox);
+    }
 
     const right = PUB ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {

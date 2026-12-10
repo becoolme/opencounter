@@ -138,6 +138,23 @@ describe("worker", () => {
     };
     expect(plans.rows.map((r) => r.key).sort()).toEqual(["free", "pro"]);
 
+    const props = (await (await admin("/v1/buckets/myapp/props?name=user_signed_up")).json()) as {
+      source: string; rawFrom: string; keys: { key: string; total: number }[];
+    };
+    expect(props.source).toBe("raw");
+    expect(props.keys.map((k) => k.key)).toContain("plan");
+    expect(Date.parse(props.rawFrom)).not.toBeNaN();
+    const pro = (await (await admin(`/v1/buckets/myapp/breakdown?name=user_signed_up&by=prop:plan&where=${encodeURIComponent('{"plan":"pro"}')}`)).json()) as {
+      where: unknown; rows: { key: string }[];
+    };
+    expect(pro.where).toEqual({ plan: "pro" });
+    expect(pro.rows.map((r) => r.key)).toEqual(["pro"]);
+    for (const where of ["nope", "[1]", '{"bad key":1}', '{"a":{}}', '{"a":1,"b":1,"c":1,"d":1}']) {
+      expect((await admin(`/v1/buckets/myapp/breakdown?name=user_signed_up&by=prop:plan&where=${encodeURIComponent(where)}`)).status, where).toBe(400);
+    }
+    expect((await admin(`/v1/buckets/myapp/breakdown?name=user_signed_up&where=${encodeURIComponent('{"plan":"pro"}')}`)).status).toBe(400);
+    expect((await admin("/v1/buckets/myapp/props")).status).toBe(400);
+
     const recent = (await (await admin("/v1/buckets/myapp/events?limit=2")).json()) as { events: unknown[] };
     expect(recent.events).toHaveLength(2);
 
@@ -389,6 +406,11 @@ describe("worker", () => {
     expect(((await names.json()) as { names: { name: string }[] }).names.map((n) => n.name)).toEqual(["signup"]);
     expect((await fetch(`${base}/v1/projects/pub/series?range=24h`)).status).toBe(200);
     expect((await fetch(`${base}/v1/projects/pub/marks`)).status).toBe(200);
+    expect((await fetch(`${base}/v1/projects/pub/breakdown?name=signup`)).status).toBe(200);
+    // Property breakdowns read raw events, so they stay behind a token.
+    expect((await fetch(`${base}/v1/projects/pub/breakdown?name=signup&by=prop:plan`)).status).toBe(401);
+    expect((await fetch(`${base}/v1/projects/pub/props?name=signup`)).status).toBe(401);
+    expect((await admin("/v1/projects/pub/props?name=signup")).status).toBe(200);
     // Only the read endpoints: not the project, its keys or settings, nor its buckets' raw events.
     expect((await fetch(`${base}/v1/projects/pub`)).status).toBe(401);
     expect((await fetch(`${base}/v1/projects/pub/keys`)).status).toBe(401);

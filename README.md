@@ -100,7 +100,8 @@ counts back from `to`.
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
-| `GET /v1/buckets/:b/breakdown?name&by=prop:<key>` | Counts per property value (raw events, retention period only) |
+| `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into |
+| `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
 
@@ -173,14 +174,14 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
-`/v1/projects/:project/names`, `/series` and `/breakdown` take the same parameters as the bucket endpoints;
+`/v1/projects/:project/names`, `/series`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points. Every bucket must exist when the project is saved, and deleting a
 bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
 
 A project can be made public: `PUT /v1/projects/shop/public` with `{"public": true}` (or the switch on its dashboard)
-opens a read-only dashboard at `/p/shop` to anyone, and lets its `names`, `series`, `breakdown` and `marks` endpoints
-answer without a token. Raw events, keys and settings stay behind the admin token. `{"public": false}` closes it again.
+opens a read-only dashboard at `/p/shop` to anyone, and lets its `names`, `series`, `breakdown?by=reason` and `marks` endpoints
+answer without a token. Raw events, property breakdowns, keys and settings stay behind a token. `{"public": false}` closes it again.
 
 ## Marks
 

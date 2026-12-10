@@ -65,6 +65,34 @@ export interface SeriesResult {
   summary: Counts;
 }
 
+/** Keeps only raw events whose property `key` equals `value`; `null` matches a missing property too. */
+export interface PropFilter {
+  key: string;
+  value: string | number | boolean | null;
+}
+
+export interface PropKey {
+  key: string;
+  total: number;
+}
+
+/** The `AND …` conditions for a list of property filters. Keys are checked by the caller. */
+function propWhere(where: PropFilter[]): { sql: string; bindings: unknown[] } {
+  let sql = "";
+  const bindings: unknown[] = [];
+  for (const w of where) {
+    if (w.value === null) {
+      sql += ` AND json_extract(events.props, ?) IS NULL`;
+      bindings.push(`$."${w.key}"`);
+    } else {
+      // json_extract gives booleans back as 1 and 0.
+      sql += ` AND json_extract(events.props, ?) = ?`;
+      bindings.push(`$."${w.key}"`, typeof w.value === "boolean" ? (w.value ? 1 : 0) : w.value);
+    }
+  }
+  return { sql, bindings };
+}
+
 export interface BreakdownRow {
   key: string | number | null;
   total: number;
@@ -630,15 +658,17 @@ export class Store {
   }
 
   /** Counts grouped by one property, from raw events, so only within the retention period. */
-  byProp(q: { name: string; key: string; from: number; to: number; limit: number }): BreakdownRow[] {
+  byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }): BreakdownRow[] {
+    const f = propWhere(q.where ?? []);
     return this.sql
       .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null }>(
         `SELECT json_extract(props, ?) AS v, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail
-         FROM events WHERE name = ? AND ts >= ? AND ts < ? GROUP BY v ORDER BY total DESC LIMIT ?`,
+         FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v ORDER BY total DESC LIMIT ?`,
         `$."${q.key}"`,
         q.name,
         q.from,
         q.to,
+        ...f.bindings,
         q.limit,
       )
       .toArray()
@@ -647,6 +677,24 @@ export class Store {
         const fail = Number(row.fail ?? 0);
         return { key: row.v, total: Number(row.total), ok, fail, successRate: rate(ok, fail) };
       });
+  }
+
+  /** The property keys an event was sent with, most used first, from raw events. */
+  propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }): PropKey[] {
+    const f = propWhere(q.where ?? []);
+    return this.sql
+      .exec<{ key: string; total: number }>(
+        `SELECT j.key AS key, COUNT(*) AS total FROM events, json_each(events.props) AS j
+         WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} AND events.props IS NOT NULL
+         GROUP BY j.key ORDER BY total DESC, j.key LIMIT ?`,
+        q.name,
+        q.from,
+        q.to,
+        ...f.bindings,
+        q.limit,
+      )
+      .toArray()
+      .map((row) => ({ key: String(row.key), total: Number(row.total) }));
   }
 
   /** Newest raw events first. Pass the last `ts` you saw as `before` to page. */
