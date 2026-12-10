@@ -248,9 +248,9 @@ describe("worker", () => {
       method: "POST",
       headers: { authorization: `Bearer ${ingest}` },
       body: JSON.stringify([
-        { name: "import_csv", ok: false, reason: "invalid_csv" },
-        { name: "import_csv", ok: false, reason: "invalid_csv" },
-        { name: "import_csv", ok: true },
+        { name: "import_csv", ok: false, reason: "invalid_csv", props: { source: "upload", size: "big" } },
+        { name: "import_csv", ok: false, reason: "invalid_csv", props: { source: "upload", size: "small" } },
+        { name: "import_csv", ok: true, props: { source: "url", size: "small" } },
         { name: "editor_opened" },
       ]),
     });
@@ -286,7 +286,7 @@ describe("worker", () => {
     expect(note.status).toBe(202);
 
     const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
-    expect(tools).toEqual(["list_events", "query_series", "success_rate", "breakdown", "list_marks", "compare_ranges"]);
+    expect(tools).toEqual(["list_events", "query_series", "success_rate", "breakdown", "list_properties", "list_marks", "compare_ranges"]);
 
     const events = await call("list_events", { range: "1h" });
     expect(events.structuredContent.names.map((n: { name: string }) => n.name).sort()).toEqual(["editor_opened", "import_csv"]);
@@ -294,6 +294,14 @@ describe("worker", () => {
     expect(rates.structuredContent.events).toEqual([{ name: "import_csv", total: 3, ok: 1, fail: 2, successRate: 1 / 3 }]);
     const reasons = await call("breakdown", { name: "import_csv", by: "reason" });
     expect(reasons.structuredContent.rows[0]).toMatchObject({ key: "invalid_csv", total: 2 });
+    const keys = await call("list_properties", { name: "import_csv" });
+    expect(keys.structuredContent.keys).toEqual([{ key: "size", total: 3 }, { key: "source", total: 3 }]);
+    const upload = await call("breakdown", { name: "import_csv", by: "prop:size", where: { source: "upload" } });
+    expect(upload.structuredContent.where).toEqual({ source: "upload" });
+    expect(upload.structuredContent.rows.map((r: { key: string; fail: number }) => [r.key, r.fail]).sort()).toEqual([["big", 1], ["small", 1]]);
+    expect((await call("breakdown", { name: "import_csv", by: "prop:size", where: ["upload"] })).isError).toBe(true);
+    expect((await call("breakdown", { name: "import_csv", where: { source: "upload" } })).isError).toBe(true);
+    expect((await call("list_properties", {})).isError).toBe(true);
     const series = await call("query_series", { name: "import_csv", range: "6h", interval: "1h" });
     expect(series.structuredContent.summary.total).toBe(3);
     const compared = await call("compare_ranges", { name: "import_csv", range: "1h" });

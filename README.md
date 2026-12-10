@@ -235,7 +235,8 @@ Access granted with a key ends when the key is deleted; changing `ADMIN_TOKEN` e
 }
 ```
 
-Tools: `list_events`, `query_series`, `success_rate`, `breakdown`, `list_marks` and `compare_ranges`. Each goes through
+Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values),
+`list_properties`, `list_marks` and `compare_ranges`. Each goes through
 the granted bucket's or project's read endpoints, so it can do no more than a read-only key.
 
 **Charts.** Clients that support MCP Apps draw tool results as charts: the chart tools point at

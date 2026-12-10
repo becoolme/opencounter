@@ -125,7 +125,7 @@ const TOOLS = [
   { name: "list_events", body: "Every event in the range, with its type, counts and when it was last seen.", ex: 'range: "7d"' },
   { name: "query_series", body: "Counts, success rate, sums, averages or gauge readings over time, at 5m to 1d.", ex: 'range: "30d", interval: "1d"' },
   { name: "success_rate", body: "Ok and fail counts and the rate for each event, most failures first.", ex: 'range: "7d"' },
-  { name: "breakdown", body: "Split an event by failure reason or by a property you sent, such as plan.", ex: 'by: "prop:plan"' },
+  { name: "breakdown", body: "Split an event by failure reason or by a property you sent, then drill into a value and split again.", ex: 'by: "prop:country", where: {plan: "pro"}' },
   { name: "compare_ranges", body: "The last range against the one before it, to check whether a release moved a number.", ex: 'range: "7d"' },
 ];
 

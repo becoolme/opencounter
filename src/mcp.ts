@@ -8,8 +8,8 @@ import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/** Reads one of the key's endpoints (`names`, `series`, `breakdown`, `marks`) and returns its JSON body. */
-export type McpRead = (endpoint: "names" | "series" | "breakdown" | "marks", params: Record<string, string>) => Promise<{ status: number; body: any }>;
+/** Reads one of the key's endpoints (`names`, `series`, `breakdown`, `props`, `marks`) and returns its JSON body. */
+export type McpRead = (endpoint: "names" | "series" | "breakdown" | "props" | "marks", params: Record<string, string>) => Promise<{ status: number; body: any }>;
 
 export interface McpScope {
   kind: "bucket" | "project";
@@ -32,6 +32,13 @@ const RANGE = {
 };
 const NAME = { type: "string", description: "Event name, such as export_run." };
 const LIMIT = (max: number) => ({ type: "integer", minimum: 1, maximum: max });
+const WHERE = {
+  type: "object",
+  description:
+    'Keep only events whose properties have these exact values, such as {"plan": "pro", "country": "DE"}; null matches events without that property. Up to 3 entries. Use it to drill in: split by one property, then pass a value back here and split by another.',
+  additionalProperties: { type: ["string", "number", "boolean", "null"] },
+  maxProperties: 3,
+};
 
 class ToolError extends Error {}
 
@@ -40,6 +47,14 @@ function str(args: Record<string, unknown>, key: string, fallback?: string): str
   if (v === undefined || v === null || v === "") return fallback;
   if (typeof v !== "string") throw new ToolError(`${key} must be a string`);
   return v;
+}
+
+/** The where filter as the endpoints take it: a JSON object, or nothing when empty. */
+function where(args: Record<string, unknown>): string | undefined {
+  const v = args.where;
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "object" || Array.isArray(v)) throw new ToolError("where must be an object of property values");
+  return Object.keys(v).length ? JSON.stringify(v) : undefined;
 }
 
 function int(args: Record<string, unknown>, key: string): string | undefined {
@@ -136,12 +151,13 @@ const TOOLS: Tool[] = [
     name: "breakdown",
     chart: true,
     description:
-      'Splits one event by failure reason (by: "reason") or by a property (by: "prop:<key>", read from raw events, so only as far back as they are kept). Reason rows give how many times each reason was sent; property rows also give ok, fail and success rate.',
+      'Splits one event by failure reason (by: "reason") or by a property (by: "prop:<key>", read from raw events, so only as far back as they are kept; rawFrom says where they start). Reason rows give how many times each reason was sent; property rows also give ok, fail and success rate, and a null key counts events without the property. With a property, where narrows to events with given property values, so you can split several levels deep. Use list_properties to see which properties an event has.',
     inputSchema: {
       type: "object",
       properties: {
         name: NAME,
         by: { type: "string", description: 'reason, or prop:<key> such as prop:plan', default: "reason" },
+        where: WHERE,
         range: { ...RANGE, default: "7d" },
         limit: { ...LIMIT(500), default: 50 },
       },
@@ -154,8 +170,24 @@ const TOOLS: Tool[] = [
       return ok(
         read,
         "breakdown",
-        params({ name, by: str(args, "by", "reason"), range: str(args, "range", "7d"), limit: int(args, "limit") }),
+        params({ name, by: str(args, "by", "reason"), where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit") }),
       );
+    },
+  },
+  {
+    name: "list_properties",
+    description:
+      "The property keys sent with one event in the range, with how many events carried each, most used first. Read from raw events, so only as far back as they are kept (rawFrom). Pass where to see what is left to split by after narrowing, then use breakdown with by: \"prop:<key>\".",
+    inputSchema: {
+      type: "object",
+      properties: { name: NAME, where: WHERE, range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(100), default: 25 } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    run(args, read) {
+      const name = str(args, "name");
+      if (!name) throw new ToolError("name is required");
+      return ok(read, "props", params({ name, where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit") }));
     },
   },
   {
@@ -245,7 +277,7 @@ async function handle(msg: RpcRequest, scope: McpScope, read: McpRead): Promise<
         protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
         serverInfo: { name: "opencounter", title: "OpenCounter", version: "0.1.0" },
-        instructions: `Read-only product metrics for the ${scope.kind} "${scope.name}". Start with list_events or success_rate, then breakdown and query_series; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.`,
+        instructions: `Read-only product metrics for the ${scope.kind} "${scope.name}". Start with list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.`,
       });
     }
     case "ping":

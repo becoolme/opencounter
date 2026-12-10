@@ -285,7 +285,8 @@ await counter.shutdown();</code></pre>
 <tr><td><code>list_events</code></td><td>Every event name in the range with totals, ok, fail, success rate and when it was last seen</td><td>bars</td></tr>
 <tr><td><code>query_series</code></td><td>Counts over time for one event or all of them, with a summary</td><td>stacked bars, or a line for a gauge</td></tr>
 <tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
-<tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property</td><td>bars</td></tr>
+<tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property; <code>where</code> narrows to property values, to split several levels deep</td><td>bars</td></tr>
+<tr><td><code>list_properties</code></td><td>The property keys sent with one event, most used first</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
 </table>
