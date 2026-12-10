@@ -106,6 +106,9 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 
 const FAVICON_ICO = Uint8Array.from(atob(FAVICON_ICO_BASE64), (c) => c.charCodeAt(0));
 
+// Page-view analytics on the public pages (landing and docs).
+const ANALYTICS_CSP = "script-src https://click.pageview.click; connect-src https://click.pageview.click";
+
 function bearer(req: Request): string {
   const auth = req.headers.get("authorization") ?? "";
   return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -126,8 +129,8 @@ async function route(req: Request, env: Env): Promise<Response> {
       headers: {
         "content-type": "text/html; charset=utf-8",
         "content-security-policy": landing
-          ? "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:"
-          : "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'",
+          ? `default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; ${ANALYTICS_CSP}`
+          : `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; ${ANALYTICS_CSP}`,
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=300",
       },

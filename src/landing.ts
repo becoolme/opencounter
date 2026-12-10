@@ -189,6 +189,7 @@ export function renderLanding(origin: string): string {
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">
 <style>${CSS}</style>
+<script defer data-domain="opencounter.app" src="https://click.pageview.click/js/script.js"></script>
 </head>
 <body>
 <header class="top"><div class="wrap nav">

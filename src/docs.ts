@@ -66,6 +66,7 @@ td:first-child{white-space:nowrap}
 .who{font:12px ui-sans-serif,system-ui,sans-serif;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
 @media (max-width:760px){html{scroll-padding-top:60px}body{font-size:14.5px}.wrap{grid-template-columns:minmax(0,1fr);gap:0;padding:0 16px 64px}nav{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:18px;margin:0 -16px 24px;padding:12px 16px;background:var(--bg);border-bottom:1px solid var(--line);overflow-x:auto;white-space:nowrap;scrollbar-width:none;-webkit-overflow-scrolling:touch}nav::-webkit-scrollbar{display:none}nav a{flex:none;padding:0}nav .brand{flex:none;margin:0;font-size:15px}h1{font-size:24px}h2{margin-top:36px}td{min-width:150px}td:first-child,th:first-child{min-width:0}pre{font-size:12.5px}}
 </style>
+<script defer data-domain="opencounter.app" src="https://click.pageview.click/js/script.js"></script>
 </head>
 <body>
 <div class="wrap">

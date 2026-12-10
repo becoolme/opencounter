@@ -60,8 +60,9 @@ describe("worker", () => {
   it("serves the landing page at the root, the API docs at /docs and health as JSON", async () => {
     const landing = await fetch(`${base}/`);
     expect(landing.status).toBe(200);
-    expect(landing.headers.get("content-security-policy")).not.toContain("script-src");
+    expect(landing.headers.get("content-security-policy")).toContain("script-src https://click.pageview.click;");
     const page = await landing.text();
+    expect(page).toContain('data-domain="opencounter.app"');
     expect(page).toContain(`${base}/mcp`);
     expect(page).toContain('href="/docs"');
 
