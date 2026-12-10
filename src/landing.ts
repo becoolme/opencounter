@@ -194,10 +194,8 @@ export function renderLanding(origin: string): string {
 <body>
 <header class="top"><div class="wrap nav">
 <a class="brand" href="/" aria-label="OpenCounter home">${LOGO}<span>OpenCounter</span></a>
-<nav aria-label="Main"><a href="#loop">How it works</a><a href="#mcp">MCP</a><a href="#features">Metrics</a><a href="#retention">Retention</a><a href="#self-host">Self-host</a><a class="keep" href="/docs">Docs</a><a class="keep" href="/dashboard">Dashboard</a></nav>
 <span class="grow"></span>
-<a class="mono gh" href="${REPO}">github.com/becoolme/opencounter</a>
-<a class="btn dark" href="#self-host">Deploy</a>
+<nav aria-label="Main"><a href="#mcp">MCP</a><a href="#self-host">Self-host</a><a href="/dashboard">Dashboard</a></nav>
 </div></header>
 
 <main>
@@ -206,7 +204,7 @@ export function renderLanding(origin: string): string {
 <span class="label">Open source · MIT · Cloudflare Workers · Realtime · MCP</span>
 <h1>Realtime product metrics <br>for your AI agent. <br><span>Iterate on usage, not guesses.</span></h1>
 <p>See how each feature is used as it happens. Your agent reads the numbers over MCP and decides what to fix next.</p>
-<div class="cta"><a class="btn dark big" href="#self-host">Deploy your own</a><a class="btn big" href="#mcp">Connect your agent</a><code class="pill"><span>$</span>git clone github.com/becoolme/opencounter</code></div>
+<div class="cta"><a class="btn dark big" href="#self-host">Deploy your own</a><a class="btn big" href="/dashboard">Dashboard</a></div>
 </div>
 <aside class="session" aria-label="An agent querying OpenCounter over MCP">
 <div class="bar mono"><span>agent session</span><span>mcp · opencounter</span></div>
@@ -300,17 +298,14 @@ code,pre,.mono{font-family:var(--mono)}
 .nav{height:60px;display:flex;align-items:center;gap:32px}
 .brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-weight:500}
 .nav nav{display:flex;gap:24px;font-size:14px}
-.nav nav a,.gh{color:var(--ink2);text-decoration:none}
-.nav nav a:hover,.gh:hover{color:var(--ink)}
-.gh{font-size:13px}
+.nav nav a{color:var(--ink2);text-decoration:none}
+.nav nav a:hover{color:var(--ink)}
 .hero{display:grid;grid-template-columns:minmax(0,1fr) 440px;gap:64px;align-items:start;padding-top:72px;padding-bottom:48px}
 .pitch{display:flex;flex-direction:column;gap:24px}
 h1{margin:0;font-weight:300;font-size:52px;line-height:1.12;letter-spacing:-.025em}
 h1 span{color:var(--ink3)}
 .pitch p{margin:0;max-width:520px;font-size:17px;color:var(--ink2)}
 .cta{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
-.pill{display:inline-flex;align-items:center;gap:10px;height:42px;padding:0 14px;border-radius:4px;border:1px dashed var(--field);font-size:13px;color:var(--ink2)}
-.pill span{color:var(--ink4)}
 .session{border:1px solid var(--line);border-radius:4px;background:#fff;font-size:13.5px}
 .session .bar{display:flex;justify-content:space-between;padding:12px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink3)}
 .session .bar.foot{border-bottom:0;border-top:1px solid var(--line);padding:9px 18px;font-size:11.5px;color:var(--ink4)}
@@ -415,8 +410,6 @@ pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12p
 .foot span:last-child{display:flex;gap:24px}
 .foot a{color:var(--ink3);text-decoration:none}.foot a:hover{color:var(--ink)}
 @media (max-width:1100px){
-.nav nav{order:2;gap:18px}.nav nav a:not(.keep){display:none}
-.nav .grow{order:1}.nav .gh{order:3}.nav>.btn{order:4}
 .steps .panel{flex:none}
 .hero,.mcpgrid{grid-template-columns:minmax(0,1fr)}
 .head{grid-template-columns:minmax(0,1fr);gap:8px}
@@ -433,7 +426,6 @@ pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12p
 }
 @media (max-width:640px){
 .wrap{padding-left:16px;padding-right:16px}
-.gh{display:none}
 .hero{padding-top:40px;gap:40px}
 h1{font-size:36px}
 h2{font-size:26px}
@@ -457,7 +449,6 @@ h1 br{display:none}h1 span{display:block;margin-top:6px}
 h1{font-size:34px}
 .pitch p{font-size:16px}
 .cta .btn.big{flex:1 1 140px;justify-content:center}
-.pill{width:100%;overflow-x:auto;white-space:nowrap;font-size:12px;scrollbar-width:none}
 .session{font-size:13px}
 .tbl{margin:8px 12px 14px;font-size:11.5px}
 .tbl .tr{grid-template-columns:minmax(0,1fr) 34px minmax(0,1.3fr);gap:8px;padding:7px 10px}
