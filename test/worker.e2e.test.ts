@@ -16,6 +16,8 @@ beforeAll(async () => {
   worker = await unstable_startWorker({
     config: join(import.meta.dirname, "..", "wrangler.jsonc"),
     bindings: { ADMIN_TOKEN: { type: "plain_text", value: ADMIN } },
+    // Without the custom-domain route, so requests keep the local origin.
+    triggers: [],
     dev: { server: { port: 0 }, inspector: false, persist: stateDir, logLevel: "error" },
   } as Parameters<typeof unstable_startWorker>[0]);
   await worker.ready;

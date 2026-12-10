@@ -4,6 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
+  // Custom domain; DNS lives in Cloudflare (CNAME to opencounter.website.run, TXT _openflare).
+  "routes": [{ "pattern": "opencounter.app", "custom_domain": true }],
   "durable_objects": {
     "bindings": [
       // One instance per bucket, addressed by the bucket name.
