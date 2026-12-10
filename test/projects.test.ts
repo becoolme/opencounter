@@ -160,8 +160,8 @@ describe("merge", () => {
     ]);
     const formats = mergeBreakdown(both.map((s) => s.byProp({ name: "export", key: "format", from: T0, to: T0 + DAY, limit: 10 })), 10);
     expect(formats).toEqual([
-      { key: null, total: 3, ok: 2, fail: 1, successRate: 2 / 3 },
-      { key: "csv", total: 2, ok: 0, fail: 2, successRate: 0 },
+      { key: null, total: 3, ok: 2, fail: 1, successRate: 2 / 3, uniques: null },
+      { key: "csv", total: 2, ok: 0, fail: 2, successRate: 0, uniques: null },
     ]);
   });
 });

@@ -100,9 +100,11 @@ counts back from `to`.
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
-| `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into |
+| `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
+| `GET /v1/buckets/:b/archive?from&to` | [Archive](#archive-to-r2) objects per UTC day (default last 30 days) |
+| `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
 
 `series`:
@@ -133,8 +135,19 @@ Server-side events without a `distinctId` are not counted, nor are gauges.
 - `series` points: `uniques` is the visitors on that day for `interval=1d` with `tz` `+00:00`; null otherwise.
 - `series` summary and `names`: daily visitors added up over the UTC days the range touches.
 - Projects add up their buckets, so a person seen by two buckets counts twice.
+- `breakdown` rows with `by=prop:<key>`: `uniques` is the visitors who sent events with that value, from raw events. A
+  `distinctId` counts once over the range; a visitor without one counts once per UTC day, since their hash changes
+  daily. `uniquesFrom` says from when visitors are known (null, with `uniques` null, for older events).
 - Days before the first counted visitor, or whose daily counts retention removed, are null. Events up to 7 days late
   still count once.
+
+**A/B tests.** Send the variant as a property on the exposure and the conversion event, break both down by it, and
+divide conversion visitors by exposure visitors per variant:
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/breakdown?name=paywall_viewed&by=prop:variant&range=14d" -H "authorization: Bearer $KEY"
+curl "https://<worker>/v1/buckets/myapp/breakdown?name=subscribed&by=prop:variant&range=14d" -H "authorization: Bearer $KEY"
+```
 
 The dashboard shows them as the Visitors tile, the "Visitors / day" chart and a column in the events table.
 
@@ -251,7 +264,7 @@ Access granted with a key ends when the key is deleted; changing `ADMIN_TOKEN` e
 }
 ```
 
-Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values),
+Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
 `list_properties`, `list_marks` and `compare_ranges`. Each goes through
 the granted bucket's or project's read endpoints, so it can do no more than a read-only key.
 
@@ -264,7 +277,7 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 
 | Tier | Default | Used for |
 | --- | --- | --- |
-| `raw` | `RAW_RETENTION_DAYS` (30) | Listing events and property breakdowns; `0` keeps none |
+| `raw` | `RAW_RETENTION_DAYS` (30) | Listing events and property breakdowns; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
 | `5m` | 30 days | Series at `5m` to `1d` |
 | `1h` | 400 days | Series at `1h` and `1d` |
 | `1d` | forever | Series at `1d` |
@@ -295,6 +308,23 @@ The dashboard edits the same settings under **Settings → Data retention** and 
 **Upgrading** from a version that kept 5-minute counts forever: the bucket fills its hourly and daily counts from the
 5-minute ones the first time it is opened, then removes 5-minute counts older than 30 days, unless a setting keeps
 them longer. Set the `5m` tier to `null` first to keep them all.
+
+## Archive to R2
+
+Raw events past retention can go to R2 instead of being lost. Create a bucket and bind it as `ARCHIVE`:
+
+```jsonc
+// wrangler.jsonc
+"r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "opencounter-archive" }]
+```
+
+Every few hours each bucket writes the events about to be removed as gzipped NDJSON, one object per UTC day and batch,
+at `<bucket>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`, and removes only what was written. A failed write leaves the
+events for the next run. Buckets that keep raw events forever write nothing.
+
+To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (one event per line, with `distinctId`,
+`visitor` and `props`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
+Both read at most 1000 objects per request. Without the binding they answer `501 archive_not_configured`.
 
 ## Dashboard
 
@@ -337,6 +367,7 @@ open.
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
 | `RAW_RETENTION_DAYS` | var | `30` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
+| `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
 
 ## Development
 

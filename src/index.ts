@@ -18,6 +18,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
+import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "./archive";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries } from "./merge";
 import { signTicket, verifyTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
@@ -245,7 +246,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (ingestKey.bucket !== bucket) return error(401, "unauthorized", "Unknown ingest key");
     const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
     if (!(await stub.isIngestKey(await sha256Hex(token)))) return error(401, "unauthorized", "Unknown ingest key");
-    return bucketAction(req, stub, registry, bucket, "POST /marks", url);
+    return bucketAction(req, stub, registry, bucket, "POST /marks", url, env.ARCHIVE);
   }
   if (!apiKey) {
     const denied = await checkAdmin(token, env);
@@ -269,11 +270,11 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (!API_KEY_ACTIONS.has(action)) {
       return error(403, "forbidden", "API keys can read names, series, breakdowns, properties and marks only", {}, READ_CORS);
     }
-    const res = await bucketAction(req, stub, registry, bucket, action, url);
+    const res = await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  return bucketAction(req, stub, registry, bucket, action, url);
+  return bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
 }
 
 /**
@@ -503,6 +504,7 @@ async function bucketAction(
   bucket: string,
   action: string,
   url: URL,
+  archive: R2Bucket | undefined,
 ): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
@@ -520,7 +522,7 @@ async function bucketAction(
   switch (action) {
     case "PUT /": {
       const key = generateIngestKey(bucket);
-      if (!(await stub.create(await sha256Hex(key)))) {
+      if (!(await stub.create(await sha256Hex(key), bucket))) {
         return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
       }
       const push = await registry.add(bucket);
@@ -578,16 +580,43 @@ async function bucketAction(
       const by = q.get("by") ?? "reason";
       const { from, to } = range(q, now, 7 * DAY);
       const limit = intParam(q, "limit", 50, 1, 500);
+      const source = q.get("source") ?? "raw";
+      if (source !== "raw" && source !== "archive") throw bad('source must be "raw" or "archive"');
       if (by === "reason") {
         if (q.has("where")) throw bad("where works with by=prop:<key> only");
+        if (source === "archive") throw bad("source=archive works with by=prop:<key> only");
         const rows = await stub.reasons({ name, from, to, limit });
         return rows ? json(200, { name, by, from: iso(from), to: iso(to), rows }) : missing();
       }
       const key = by.startsWith("prop:") ? by.slice(5) : "";
       if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
       const where = whereParam(q);
+      if (source === "archive") {
+        const r2 = needArchive(archive);
+        if (!(await stub.info())) return missing();
+        const objects = await archiveObjects(r2, bucket, from, to);
+        const rows = await archiveBreakdown(r2, objects, { name, key, where, from, to, limit });
+        return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source, objects: objects.length, rows });
+      }
       const r = await stub.byProp({ name, key, where, from, to, limit });
-      return r ? json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), rows: r.rows }) : missing();
+      return r ? json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), uniquesFrom: r.uniquesFrom === null ? null : iso(r.uniquesFrom), rows: r.rows }) : missing();
+    }
+    case "GET /archive": {
+      const r2 = needArchive(archive);
+      const { from, to } = range(q, now, 30 * DAY);
+      if (!(await stub.info())) return missing();
+      return json(200, { bucket, from: iso(from), to: iso(to), objects: await archiveObjects(r2, bucket, from, to) });
+    }
+    case "GET /archive/events": {
+      const r2 = needArchive(archive);
+      const { from, to } = range(q, now, 1 * DAY);
+      const name = nameParam(q, false);
+      const where = whereParam(q);
+      if (!(await stub.info())) return missing();
+      const objects = await archiveObjects(r2, bucket, from, to);
+      return new Response(archivedNdjson(r2, objects, { name, where, from, to }), {
+        headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
+      });
     }
     case "GET /props": {
       const name = nameParam(q, true)!;
@@ -815,9 +844,12 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
       const key = by.startsWith("prop:") ? by.slice(5) : "";
       if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
       const where = whereParam(q);
+      if ((q.get("source") ?? "raw") !== "raw") throw bad("source=archive works on a single bucket");
       const parts = await all((s) => s.byProp({ name, key, where, from, to, limit: 500 }));
       const rows = mergeBreakdown(parts.map((r) => r.rows), limit);
-      return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(latestRawFrom(parts, from)), buckets, rows });
+      const since = parts.map((r) => r.uniquesFrom).filter((t): t is number => t !== null);
+      const uniquesFrom = since.length ? iso(Math.max(...since)) : null;
+      return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(latestRawFrom(parts, from)), uniquesFrom, buckets, rows });
     }
     case "GET /props": {
       const name = nameParam(q, true)!;
@@ -912,7 +944,7 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   // IP address is the server's.
   const ip = req.headers.get("cf-connecting-ip");
   const anon = req.headers.get("origin") && ip ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anon);
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anon, parsed.bucket);
   if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   return json(202, { accepted: batch.events.length }, INGEST_CORS);
 }
@@ -942,6 +974,20 @@ async function checkAdmin(token: string, env: Env): Promise<Response | null> {
   if (!env.ADMIN_TOKEN) return error(503, "not_configured", "ADMIN_TOKEN is not set");
   const [given, expected] = await Promise.all([sha256Hex(token), sha256Hex(env.ADMIN_TOKEN)]);
   return token && safeEqual(given, expected) ? null : error(401, "unauthorized", "Missing or wrong admin token");
+}
+
+function needArchive(archive: R2Bucket | undefined): R2Bucket {
+  if (!archive) throw new HttpError(501, "archive_not_configured", "This deployment has no ARCHIVE R2 binding");
+  return archive;
+}
+
+async function archiveObjects(r2: R2Bucket, bucket: string, from: number, to: number) {
+  try {
+    return await listArchive(r2, bucket, from, to);
+  } catch (err) {
+    if (err instanceof ArchiveTooLarge) throw bad(`${err.message}; pick a shorter range`);
+    throw err;
+  }
 }
 
 function bad(message: string): HttpError {

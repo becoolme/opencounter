@@ -4,11 +4,15 @@ import { safeEqual } from "./keys";
 import { MarkStore, type MarkInput } from "./marks";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
-import { DAY, HOUR, Store, UNIQUE_DAYS, type Interval, type PropFilter, type SqlLike } from "./store";
+import { archiveKey, gzipLines } from "./archive";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Interval, type PropFilter, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 
 const PURGE_BATCH = 10_000;
 const PURGE_EVERY = 6 * HOUR;
+/** Raw events read per archive round, and rounds per alarm. */
+const ARCHIVE_BATCH = 5_000;
+const ARCHIVE_ROUNDS = 4;
 /** How soon a changed retention setting is applied. */
 const APPLY_SOON = 5_000;
 const LIVE_TAG = "live";
@@ -83,8 +87,15 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** False when the bucket already exists. */
-  async create(keyHash: string): Promise<boolean> {
-    return this.store.initialize(keyHash, Date.now());
+  async create(keyHash: string, name: string | null = null): Promise<boolean> {
+    const created = this.store.initialize(keyHash, Date.now());
+    if (name !== null) this.rememberName(name);
+    return created;
+  }
+
+  /** The bucket's name, which archive keys start with. The object only knows it once told. */
+  private rememberName(name: string): void {
+    if (this.store.getMeta("name") !== name) this.store.setMeta("name", name);
   }
 
   async rotateKey(keyHash: string): Promise<boolean> {
@@ -120,9 +131,10 @@ export class Bucket extends DurableObject<Env> {
    * `anon` identifies who sent a browser request without a distinctId (its IP address and user
    * agent). It is only hashed with the day's salt, never stored.
    */
-  async ingest(keyHash: string, events: NormalizedEvent[], anon: string | null = null): Promise<"ok" | "unauthorized"> {
+  async ingest(keyHash: string, events: NormalizedEvent[], anon: string | null = null, name: string | null = null): Promise<"ok" | "unauthorized"> {
     const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
     if (!stored || !safeEqual(stored, keyHash)) return "unauthorized";
+    if (name !== null) this.rememberName(name);
     const retention = this.retention();
     const now = Date.now();
     const visitors = await this.visitors(events, anon, now);
@@ -210,7 +222,10 @@ export class Bucket extends DurableObject<Env> {
 
   /** Rows from raw events, with the time those start for this bucket: see `rawFrom`. */
   async byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
-    return this.store.isReady() ? { rows: this.store.byProp(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
+    if (!this.store.isReady()) return null;
+    const rawFrom = this.rawFrom(q.from, q.to);
+    const since = this.store.rawUniquesFrom(q.from, q.to);
+    return { rows: this.store.byProp(q), rawFrom, uniquesFrom: since === null ? null : Math.max(since, rawFrom) };
   }
 
   async propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
@@ -260,12 +275,54 @@ export class Bucket extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Writes raw events older than `before` to R2, one gzipped NDJSON object per UTC day and batch,
+   * before retention removes them. Returns the last id written, which is as far as the purge may
+   * go, and whether more are waiting. A failed write leaves the rest in place for the next alarm.
+   */
+  private async archive(r2: R2Bucket, before: number): Promise<{ more: boolean; throughId: number }> {
+    const name = this.store.getMeta("name") ?? this.ctx.id.toString();
+    let through = Number(this.store.getMeta("archived_id") ?? 0);
+    for (let round = 0; round < ARCHIVE_ROUNDS; round++) {
+      const rows = this.store.archivable(before, through, ARCHIVE_BATCH);
+      if (!rows.length) return { more: false, throughId: through };
+      const days = new Map<string, ArchivedEvent[]>();
+      for (const e of rows) {
+        const day = e.ts.slice(0, 10);
+        const list = days.get(day);
+        if (list) list.push(e);
+        else days.set(day, [e]);
+      }
+      try {
+        for (const [day, events] of days) {
+          const body = await gzipLines(events.map((e) => JSON.stringify(e)));
+          await r2.put(archiveKey(name, day, events[0]!.id, events.at(-1)!.id), body, {
+            httpMetadata: { contentType: "application/gzip" },
+            customMetadata: { events: String(events.length), first: events[0]!.ts, last: events.at(-1)!.ts },
+          });
+        }
+      } catch (err) {
+        console.error("archive failed", err);
+        return { more: false, throughId: through };
+      }
+      through = rows.at(-1)!.id;
+      this.store.setMeta("archived_id", String(through));
+      if (rows.length < ARCHIVE_BATCH) return { more: false, throughId: through };
+    }
+    return { more: true, throughId: through };
+  }
+
   /** Removes raw events and counts past their retention, then wakes again when more run out. */
   async alarm(): Promise<void> {
     this.alarmSet = false;
     if (!this.store.isReady()) return;
     const now = Date.now();
-    const { more, nextExpiry } = this.store.purge(this.retention(), now, PURGE_BATCH);
+    const retention = this.retention();
+    let archived: { more: boolean; throughId: number | null } = { more: false, throughId: null };
+    if (this.env.ARCHIVE && retention.raw !== null) archived = await this.archive(this.env.ARCHIVE, rawCutoff(retention.raw, now));
+    const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
+    const more = purged.more || archived.more;
+    const nextExpiry = purged.nextExpiry;
     const next = more ? now + 1000 : nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);

@@ -72,20 +72,28 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
 }
 
 export function mergeBreakdown(list: BreakdownRow[][], limit: number): BreakdownRow[] {
-  const groups = new Map<string, BreakdownRow>();
+  const groups = new Map<string, BreakdownRow & { visitors: (number | null | undefined)[] }>();
+  let hasUniques = false;
   for (const rows of list) {
     for (const row of rows) {
       // JSON keeps "1", 1 and null apart.
       const k = JSON.stringify(row.key);
-      const g = groups.get(k) ?? { key: row.key, total: 0, ok: 0, fail: 0, successRate: null };
+      const g = groups.get(k) ?? { key: row.key, total: 0, ok: 0, fail: 0, successRate: null, visitors: [] };
       g.total += row.total;
       g.ok += row.ok;
       g.fail += row.fail;
+      // Buckets hash visitors with their own salts, so one person seen in two buckets counts twice.
+      if (row.uniques !== undefined) hasUniques = true;
+      g.visitors.push(row.uniques);
       groups.set(k, g);
     }
   }
   return [...groups.values()]
-    .map((g) => ({ ...g, successRate: g.ok + g.fail === 0 ? null : g.ok / (g.ok + g.fail) }))
+    .map(({ visitors, ...g }) => ({
+      ...g,
+      successRate: g.ok + g.fail === 0 ? null : g.ok / (g.ok + g.fail),
+      ...(hasUniques ? { uniques: sumNullable(visitors) } : {}),
+    }))
     .sort((a, b) => b.total - a.total || (JSON.stringify(a.key) < JSON.stringify(b.key) ? -1 : 1))
     .slice(0, limit);
 }

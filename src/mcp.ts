@@ -151,7 +151,7 @@ const TOOLS: Tool[] = [
     name: "breakdown",
     chart: true,
     description:
-      'Splits one event by failure reason (by: "reason") or by a property (by: "prop:<key>", read from raw events, so only as far back as they are kept; rawFrom says where they start). Reason rows give how many times each reason was sent; property rows also give ok, fail and success rate, and a null key counts events without the property. With a property, where narrows to events with given property values, so you can split several levels deep. Use list_properties to see which properties an event has.',
+      'Splits one event by failure reason (by: "reason") or by a property (by: "prop:<key>", read from raw events, so only as far back as they are kept; rawFrom says where they start). Reason rows give how many times each reason was sent; property rows also give ok, fail and success rate, and a null key counts events without the property. Property rows also give uniques, the distinct visitors with that value (a distinctId counts once in the range, an anonymous visitor once per UTC day; null when the bucket recorded none, and only since uniquesFrom), so per-person conversion is uniques of a where={\"variant\":...} success event over uniques of the exposure event. With a property, where narrows to events with given property values, so you can split several levels deep. source: \"archive\" reads raw events archived to R2 past retention instead (a single bucket only, and only when the deployment archives). Use list_properties to see which properties an event has.',
     inputSchema: {
       type: "object",
       properties: {
@@ -160,6 +160,7 @@ const TOOLS: Tool[] = [
         where: WHERE,
         range: { ...RANGE, default: "7d" },
         limit: { ...LIMIT(500), default: 50 },
+        source: { type: "string", enum: ["raw", "archive"], description: "raw (default): events still kept in the bucket; archive: events archived to R2 past retention", default: "raw" },
       },
       required: ["name"],
       additionalProperties: false,
@@ -167,10 +168,11 @@ const TOOLS: Tool[] = [
     run(args, read) {
       const name = str(args, "name");
       if (!name) throw new ToolError("name is required");
+      const source = str(args, "source");
       return ok(
         read,
         "breakdown",
-        params({ name, by: str(args, "by", "reason"), where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit") }),
+        params({ name, by: str(args, "by", "reason"), where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit"), source: source === "archive" ? source : undefined }),
       );
     },
   },

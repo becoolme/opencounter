@@ -8,6 +8,8 @@ export interface Env {
   ADMIN_TOKEN?: string;
   /** Days to keep raw events; hourly counts are kept forever. "0" keeps no raw events. */
   RAW_RETENTION_DAYS?: string;
+  /** Optional R2 bucket: raw events are written here before retention removes them. */
+  ARCHIVE?: R2Bucket;
 }
 
 export function retentionDays(env: Env): number {

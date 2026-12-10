@@ -103,9 +103,50 @@ describe("Store", () => {
       ["quota", 1],
     ]);
     expect(store.byProp({ name: "export", key: "format", from: T0, to: T0 + DAY, limit: 10 })).toEqual([
-      { key: "pdf", total: 3, ok: 1, fail: 2, successRate: 1 / 3 },
-      { key: "png", total: 1, ok: 0, fail: 1, successRate: 0 },
+      { key: "pdf", total: 3, ok: 1, fail: 2, successRate: 1 / 3, uniques: null },
+      { key: "png", total: 1, ok: 0, fail: 1, successRate: 0, uniques: null },
     ]);
+  });
+
+  it("counts visitors per property value", () => {
+    const store = readyStore();
+    const variant = (v: string, ok: boolean | null = null) => ({ ok, props: { variant: v } });
+    // Visitor a sees A twice and converts; b sees A; c sees B and converts; d (by distinctId) sees B on two days.
+    store.insert(
+      [
+        ev("checkout", T0 + 1, variant("A", true)),
+        ev("checkout", T0 + 2, variant("A", true)),
+        ev("checkout", T0 + 3, variant("A")),
+        ev("checkout", T0 + 4, variant("B", true)),
+        ev("checkout", T0 + 5, { ...variant("B"), distinctId: "u1" }),
+        ev("checkout", T0 + DAY + 5, { ...variant("B"), distinctId: "u1" }),
+        ev("checkout", T0 + 6, variant("C")),
+      ],
+      T0,
+      true,
+      ["a", "a", "b", "c", "d1", "d2", null],
+    );
+    const rows = store.byProp({ name: "checkout", key: "variant", from: T0, to: T0 + 2 * DAY, limit: 10 });
+    expect(rows.map((r) => [r.key, r.total, r.uniques]).sort()).toEqual([
+      ["A", 3, 2],
+      ["B", 3, 2],
+      ["C", 1, 0],
+    ]);
+    expect(store.rawUniquesFrom(T0 - DAY, T0 + DAY)).toBe(T0 + 1);
+  });
+
+  it("only purges raw events that were archived, when archiving", () => {
+    const store = readyStore();
+    store.insert([ev("a", T0 + 1), ev("a", T0 + 2), ev("a", T0 + 3)], T0, true);
+    const old = store.archivable(T0 + 10, 0, 2);
+    expect(old.map((e) => [e.id, e.name, e.visitor])).toEqual([
+      [1, "a", null],
+      [2, "a", null],
+    ]);
+    const retention = { raw: 1, "5m": null, "1h": null, "1d": null };
+    store.purge(retention, T0 + 2 * DAY, 100, old.at(-1)!.id);
+    expect(store.recent({ name: null, before: null, limit: 10 }).map((e) => e.id)).toEqual([3]);
+    expect(store.archivable(T0 + 10, 2, 10).map((e) => e.id)).toEqual([3]);
   });
 
   it("drills into raw events by property values", () => {

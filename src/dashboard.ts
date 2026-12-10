@@ -175,6 +175,7 @@ button.ev:hover{background:var(--sel)}
 .drill .dd-btn{height:28px;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
 .drows{border:1px solid var(--line);border-radius:4px;background:var(--panel)}
 .drow{display:grid;grid-template-columns:minmax(0,1fr) 64px 48px 64px;gap:12px;align-items:center;width:100%;min-height:40px;padding:6px 14px;border:0;border-top:1px solid var(--line2);background:none;color:var(--ink);text-align:left;font:inherit}
+.drows.v .drow{grid-template-columns:minmax(0,1fr) 64px 64px 48px 64px}
 .drow.h{min-height:0;padding:8px 14px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
 .drow.h+.drow{border-top:0}
 .drow.go{cursor:pointer}
@@ -235,7 +236,7 @@ button.ev:hover{background:var(--sel)}
 @media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}.kpis.five{grid-template-columns:repeat(5,minmax(0,1fr)) 300px}.kpis.five.nolive{grid-template-columns:repeat(5,minmax(0,1fr))}}
 .pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
 .vs-s{display:none}
-@media (max-width:760px){.drill{padding:4px 16px 12px}.drow{grid-template-columns:minmax(0,1fr) 52px 40px 56px;gap:8px;padding:6px 10px}.drow.h{padding:8px 10px}.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
+@media (max-width:760px){.drill{padding:4px 16px 12px}.drow{grid-template-columns:minmax(0,1fr) 52px 40px 56px;gap:8px;padding:6px 10px}.drow.h{padding:8px 10px}.drows.v .drow{grid-template-columns:minmax(0,1fr) 48px 48px 36px 52px}.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
 .pubtag{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:2px 6px}
 .share{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .share a{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink)}
@@ -536,6 +537,8 @@ function drillPanel(root, event, tools) {
     if (my !== seq) return;
     const total = br.rows.reduce((a, r) => a + r.total, 0);
     const deeper = drill.path.length < MAX_DRILL && free.length > 1;
+    // Visitors per value, when the bucket records who sent raw events.
+    const vis = br.uniquesFrom ? Date.parse(br.uniquesFrom) : null;
     const rows = br.rows.map((r) => {
       const share = total ? r.total / total : 0;
       const fill = el("i", {});
@@ -547,13 +550,16 @@ function drillPanel(root, event, tools) {
       return el(deeper ? "button" : "div", attrs,
         el("span", { class: "k" }, el("span", { class: r.key === null ? "muted" : "", text: label(r.key) }), el("span", { class: "track" }, fill)),
         el("span", { class: "c", text: fmt(r.total, "total") }),
+        vis === null ? null : el("span", { class: "c", text: r.uniques === null || r.uniques === undefined ? "—" : fmt(r.uniques, "uniques") }),
         el("span", { class: "c m", text: Math.round(share * 100) + "%" }),
         el("span", { class: "c" + (rated && r.successRate < 0.95 ? " bad" : "") + (rated ? "" : " m"), text: rated ? fmt(r.successRate, "successRate") : "—" }));
     });
     box.replaceChildren(head,
-      rows.length ? el("div", { class: "drows" }, el("div", { class: "drow h" }, el("span", { text: drill.key }), el("span", { class: "c", text: "Events" }), el("span", { class: "c", text: "Share" }), el("span", { class: "c", text: "Success" })), rows)
+      rows.length ? el("div", { class: "drows" + (vis === null ? "" : " v") }, el("div", { class: "drow h" }, el("span", { text: drill.key }), el("span", { class: "c", text: "Events" }),
+        vis === null ? null : el("span", { class: "c", text: "Visitors", title: "A distinctId counts once in the range; an anonymous visitor once per UTC day" }),
+        el("span", { class: "c", text: "Share" }), el("span", { class: "c", text: "Success" })), rows)
         : el("p", { class: "dnote", text: "No events in this range." }),
-      el("p", { class: "dnote", text: note + (br.rows.length >= 20 ? " Top 20 values." : "") }));
+      el("p", { class: "dnote", text: note + (vis !== null && vis > Math.max(from, since) + 6e4 ? " Visitors counted since " + stamp(vis) + "." : "") + (br.rows.length >= 20 ? " Top 20 values." : "") }));
   };
   go();
   return box;

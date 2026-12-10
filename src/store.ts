@@ -49,6 +49,13 @@ export interface Counts {
 export const UNIQUE_DAYS = 8;
 /** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
 const ALL = "";
+/** Who a raw event counts as: its distinctId over any range, or else its visitor hash, which changes daily. */
+const VISITOR_KEY = "CASE WHEN distinct_id IS NOT NULL THEN 'd:' || distinct_id ELSE visitor END";
+
+/** Raw events older than this are past `raw` days of retention. */
+export function rawCutoff(raw: number, now: number): number {
+  return raw > 0 ? now - raw * DAY : Number.MAX_SAFE_INTEGER;
+}
 
 export interface NameSummary extends Counts {
   name: string;
@@ -117,6 +124,22 @@ export interface BreakdownRow {
   ok: number;
   fail: number;
   successRate: number | null;
+  /** Distinct visitors with this value; only in property breakdowns, null when none were recorded. */
+  uniques?: number | null;
+}
+
+/** A raw event as it is written to the archive. */
+export interface ArchivedEvent {
+  id: number;
+  ts: string;
+  receivedAt: string;
+  name: string;
+  ok: boolean | null;
+  reason: string | null;
+  value: number | null;
+  distinctId: string | null;
+  visitor: string | null;
+  props: Record<string, PropValue> | null;
 }
 
 export interface StoredEvent {
@@ -227,6 +250,8 @@ const MIGRATIONS = [
     PRIMARY KEY (name, slot)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS uniques_1d_slot ON uniques_1d (slot)`,
+  // Who sent each raw event (the same salted daily hash), so breakdowns can count visitors.
+  `ALTER TABLE events ADD COLUMN visitor TEXT`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -574,9 +599,12 @@ export class Store {
         if (since === null || firstDay! < Number(since)) this.setMeta("uniques_since", String(firstDay));
       }
       if (keepRaw) {
-        for (const e of events) {
+        let firstTs: number | null = null;
+        events.forEach((e, i) => {
+          const h = visitors[i] ?? null;
+          if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
-            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             e.ts,
             receivedAt,
             e.name,
@@ -584,9 +612,13 @@ export class Store {
             e.reason,
             e.value,
             e.distinctId,
+            h,
             e.props ? JSON.stringify(e.props) : null,
           );
-        }
+        });
+        // Raw events before this have no visitor, so breakdowns count visitors from here on.
+        const since = this.getMeta("raw_visitors_since");
+        if (firstTs !== null && (since === null || firstTs < Number(since))) this.setMeta("raw_visitors_since", String(firstTs));
       }
       for (const name of gauges) {
         this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'gauge') ON CONFLICT (name) DO NOTHING`, name);
@@ -794,12 +826,17 @@ export class Store {
       .map((row) => ({ key: row.reason, total: Number(row.total), ok: 0, fail: 0, successRate: null }));
   }
 
-  /** Counts grouped by one property, from raw events, so only within the retention period. */
+  /**
+   * Counts grouped by one property, from raw events, so only within the retention period. `uniques`
+   * counts each distinctId once over the whole range and each anonymous visitor once per UTC day.
+   */
   byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }): BreakdownRow[] {
     const f = propWhere(q.where ?? []);
+    const counted = this.rawUniquesFrom(q.from, q.to) !== null;
     return this.sql
-      .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null }>(
-        `SELECT json_extract(props, ?) AS v, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail
+      .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null; uniques: number }>(
+        `SELECT json_extract(props, ?) AS v, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+           COUNT(DISTINCT ${VISITOR_KEY}) AS uniques
          FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v ORDER BY total DESC LIMIT ?`,
         `$."${q.key}"`,
         q.name,
@@ -812,8 +849,50 @@ export class Store {
       .map((row) => {
         const ok = Number(row.ok ?? 0);
         const fail = Number(row.fail ?? 0);
-        return { key: row.v, total: Number(row.total), ok, fail, successRate: rate(ok, fail) };
+        return { key: row.v, total: Number(row.total), ok, fail, successRate: rate(ok, fail), uniques: counted ? Number(row.uniques) : null };
       });
+  }
+
+  /** From when raw events in [from, to) carry who sent them, or null when none do. */
+  rawUniquesFrom(from: number, to: number): number | null {
+    const since = this.getMeta("raw_visitors_since");
+    return since === null ? null : Math.min(to, Math.max(from, Number(since)));
+  }
+
+  /** Raw events older than `before` that were not archived yet (id above `afterId`), oldest id first. */
+  archivable(before: number, afterId: number, limit: number): ArchivedEvent[] {
+    return this.sql
+      .exec<{
+        id: number;
+        ts: number;
+        received_at: number;
+        name: string;
+        ok: number | null;
+        reason: string | null;
+        value: number | null;
+        distinct_id: string | null;
+        visitor: string | null;
+        props: string | null;
+      }>(
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props FROM events
+         WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
+        before,
+        afterId,
+        limit,
+      )
+      .toArray()
+      .map((r) => ({
+        id: Number(r.id),
+        ts: iso(Number(r.ts)),
+        receivedAt: iso(Number(r.received_at)),
+        name: r.name,
+        ok: r.ok === null ? null : r.ok === 1,
+        reason: r.reason,
+        value: r.value,
+        distinctId: r.distinct_id,
+        visitor: r.visitor,
+        props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+      }));
   }
 
   /** The property keys an event was sent with, most used first, from raw events. */
@@ -881,21 +960,22 @@ export class Store {
    * Removes up to `limit` rows per table that are past their tier's retention. Returns whether a
    * table had more to remove, and when the oldest row left in a tier with a limit runs out.
    */
-  purge(retention: Retention, now: number, limit: number): { more: boolean; nextExpiry: number | null } {
+  purge(retention: Retention, now: number, limit: number, rawThroughId: number | null = null): { more: boolean; nextExpiry: number | null } {
     let more = false;
     let nextExpiry: number | null = null;
     const soonest = (t: number) => {
       nextExpiry = nextExpiry === null ? t : Math.min(nextExpiry, t);
     };
-    const deleteSome = (table: string, key: string, column: string, cutoff: number) => {
+    const deleteSome = (table: string, key: string, column: string, cutoff: number, maxId: number | null = null) => {
+      const and = maxId === null ? "" : ` AND id <= ${Math.floor(maxId)}`;
       const n = Number(
         this.sql
-          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${table} WHERE ${column} < ? LIMIT ?)`, cutoff, limit)
+          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${table} WHERE ${column} < ?${and} LIMIT ?)`, cutoff, limit)
           .toArray()[0]?.n ?? 0,
       );
       if (n > 0) {
         this.sql.exec(
-          `DELETE FROM ${table} WHERE (${key}) IN (SELECT ${key} FROM ${table} WHERE ${column} < ? LIMIT ?)`,
+          `DELETE FROM ${table} WHERE (${key}) IN (SELECT ${key} FROM ${table} WHERE ${column} < ?${and} LIMIT ?)`,
           cutoff,
           limit,
         );
@@ -910,7 +990,8 @@ export class Store {
     this.transaction(() => {
       const raw = retention.raw;
       if (raw !== null) {
-        deleteSome("events", "id", "ts", raw > 0 ? now - raw * DAY : Number.MAX_SAFE_INTEGER);
+        // When archiving, only what was archived goes.
+        deleteSome("events", "id", "ts", rawCutoff(raw, now), rawThroughId);
         const first = raw > 0 ? oldest("events", "ts") : null;
         if (first !== null) soonest(first + raw * DAY);
       }

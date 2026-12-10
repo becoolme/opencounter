@@ -25,6 +25,7 @@ export function renderDocs(origin: string): string {
     ["marks", "Marks"],
     ["mcp", "MCP"],
     ["retention", "Data retention"],
+    ["archive", "Archive"],
     ["live", "Live updates"],
     ["errors", "Errors"],
   ];
@@ -146,6 +147,11 @@ await counter.shutdown();</code></pre>
 <pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=checkout&amp;by=prop:country&amp;where=%7B%22plan%22%3A%22pro%22%7D" \\
   -H "authorization: Bearer $KEY"
 {"by":"prop:country","where":{"plan":"pro"},"source":"raw","rawFrom":"…","rows":[{"key":"DE","total":42,…}, …]}</code></pre>
+<p>Property rows also carry <code>uniques</code>, the visitors who sent those events (see <a href="#uniques">Unique visitors</a>). <code>uniquesFrom</code> says from when visitors are known; it is null, and <code>uniques</code> is null, for events stored before visitors were recorded. For an A/B test, send the variant as a property on both the exposure and the conversion event, then divide conversion visitors by exposure visitors per variant:</p>
+<pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=paywall_viewed&amp;by=prop:variant&amp;range=14d" -H "authorization: Bearer $KEY"
+curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;range=14d" -H "authorization: Bearer $KEY"
+{"rows":[{"key":"A","total":61,…,"uniques":48},{"key":"B","total":70,…,"uniques":59}]}</code></pre>
+<p>With <code>source=archive</code>, a property breakdown reads events archived to R2 instead (see <a href="#archive">Archive</a>), for ranges older than raw retention. It reads at most 1000 archive objects per request.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/props<span class="who">admin or API key</span></div>
 <p>The property keys sent with event <code>name</code>, most used first, from raw events. Takes the same range and <code>where</code> as the breakdown; <code>limit</code> up to 100 (default 25).</p>
@@ -180,6 +186,7 @@ await counter.shutdown();</code></pre>
 <tr><th>Field</th><th>Value</th></tr>
 <tr><td><code>series</code> points</td><td>Visitors on that day, only for <code>interval=1d</code> with <code>tz=+00:00</code> (the default). Null for other intervals and offsets, whose points are not UTC days</td></tr>
 <tr><td><code>series</code> summary, <code>names</code></td><td>Daily visitors added up over the UTC days the range touches: someone who came on three days counts three times</td></tr>
+<tr><td><code>breakdown</code> rows (<code>by=prop:</code>)</td><td>Visitors who sent events with that value, from raw events. A <code>distinctId</code> counts once over the whole range; a visitor without one counts once per UTC day, since their hash changes daily</td></tr>
 </table>
 <p>A project adds up its buckets, so a person seen by two buckets counts in both. Days before the first counted visitor, and days whose daily counts were removed by retention, are null rather than 0. Events arriving up to 7 days late are still counted once.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/series?interval=1d&amp;range=7d" -H "authorization: Bearer $KEY"
@@ -303,7 +310,7 @@ await counter.shutdown();</code></pre>
 <tr><td><code>list_events</code></td><td>Every event name in the range with totals, ok, fail, success rate and when it was last seen</td><td>bars</td></tr>
 <tr><td><code>query_series</code></td><td>Counts over time for one event or all of them, with a summary</td><td>stacked bars, or a line for a gauge</td></tr>
 <tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
-<tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property; <code>where</code> narrows to property values, to split several levels deep</td><td>bars</td></tr>
+<tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property, with visitors per value; <code>where</code> narrows to property values, to split several levels deep; <code>source: "archive"</code> reads the R2 archive</td><td>bars</td></tr>
 <tr><td><code>list_properties</code></td><td>The property keys sent with one event, most used first</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
@@ -313,7 +320,7 @@ await counter.shutdown();</code></pre>
 <p>Each bucket keeps four tiers, each for a number of days or forever. Every batch is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than a finer one; a shorter value is raised to match. Old data is removed every few hours.</p>
 <table>
 <tr><th>Tier</th><th>Default</th><th>Used for</th></tr>
-<tr><td><code>raw</code></td><td><code>RAW_RETENTION_DAYS</code> (30)</td><td>Listing events and property breakdowns; <code>0</code> keeps none</td></tr>
+<tr><td><code>raw</code></td><td><code>RAW_RETENTION_DAYS</code> (30)</td><td>Listing events and property breakdowns; <code>0</code> keeps none. With an <a href="#archive">archive</a>, written to R2 before removal</td></tr>
 <tr><td><code>5m</code></td><td>30 days</td><td>Series at <code>5m</code> to <code>1d</code></td></tr>
 <tr><td><code>1h</code></td><td>400 days</td><td>Series at <code>1h</code> and <code>1d</code></td></tr>
 <tr><td><code>1d</code></td><td>forever</td><td>Series at <code>1d</code></td></tr>
@@ -332,6 +339,19 @@ await counter.shutdown();</code></pre>
   -d '{"raw": 90, "1h": null}'
 {"project":"shop","retention":{"raw":90,"1h":null},"inherited":{"raw":30,"5m":30,"1h":400,"1d":null},
  "effective":{"raw":90,"5m":90,"1h":null,"1d":null}}</code></pre>
+
+<h2 id="archive">Archive</h2>
+<p>Raw events past retention can be kept in R2 instead of being lost. Bind an R2 bucket as <code>ARCHIVE</code>; every few hours each bucket writes the events about to be removed as gzipped NDJSON, one object per UTC day and batch, at <code>&lt;bucket&gt;/&lt;YYYY-MM-DD&gt;/&lt;first id&gt;-&lt;last id&gt;.ndjson.gz</code>, and removes only what was written. If a write fails, the events stay until the next run. Buckets whose raw tier is kept forever write nothing.</p>
+<pre><code>// wrangler.jsonc
+"r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "opencounter-archive" }]</code></pre>
+<p>Without the binding these endpoints answer <code>501 archive_not_configured</code>. Each reads at most 1000 objects; a wider range is <code>400</code>.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/archive<span class="who">admin</span></div>
+<p>The archive objects for UTC days in the range (default the last 30 days), with their day, size and event count.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/archive/events<span class="who">admin</span></div>
+<p>Archived events in the range (default the last day) as NDJSON, oldest first, optionally narrowed by <code>name</code> and <code>where</code>. Each line has <code>id</code>, <code>ts</code>, <code>receivedAt</code>, <code>name</code>, <code>ok</code>, <code>reason</code>, <code>value</code>, <code>distinctId</code>, <code>visitor</code> and <code>props</code>.</p>
+<pre><code>curl "${o}/v1/buckets/myapp/archive/events?name=checkout&amp;from=2026-09-01&amp;to=2026-10-01" \\
+  -H "authorization: Bearer $ADMIN_TOKEN" &gt; checkout-sept.ndjson</code></pre>
+<p>A property breakdown with <code>source=archive</code> counts archived events the same way as raw ones, <code>uniques</code> included.</p>
 
 <h2 id="live">Live updates</h2>
 <p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>

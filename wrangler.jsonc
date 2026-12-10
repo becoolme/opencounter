@@ -15,6 +15,8 @@
     ]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Bucket", "Registry"] }],
+  // Raw events past retention are written here before they are removed (optional).
+  "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "opencounter-archive" }],
   "vars": {
     // Days to keep raw events. Hourly counts are kept forever. 0 stores no raw events.
     "RAW_RETENTION_DAYS": "30"

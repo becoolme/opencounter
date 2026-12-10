@@ -111,7 +111,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     if (Array.isArray(s.points) && s.summary) series(s);
     else if (s.current && s.previous && s.change) compare(s);
     else if (Array.isArray(s.rows)) rows("Breakdown of " + s.name + " by " + s.by, span(s.from, s.to), s.rows.map(function (r) {
-      return { label: r.key === null ? "(none)" : String(r.key), total: r.total, ok: r.ok, fail: r.fail, rate: r.successRate };
+      return { label: r.key === null ? "(none)" : String(r.key), total: r.total, ok: r.ok, fail: r.fail, rate: r.successRate, uniques: r.uniques };
     }), s.by === "reason" ? "count" : "split");
     else if (Array.isArray(s.events)) rows("Success rate by event", span(s.from, s.to), s.events.map(function (r) {
       return { label: r.name, total: r.total, ok: r.ok, fail: r.fail, rate: r.successRate };
@@ -249,6 +249,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
         bar.appendChild(el("span", { style: "width:" + Math.max(1, r.total / (max || 1) * 100) + "%;background:var(--gauge);border-radius:4px" }));
       }
       var value = mode === "split" ? pct(r.rate) + " · " + num(r.fail) + " failed" : num(r.total) + (r.rate !== null && r.rate !== undefined ? " · " + pct(r.rate) : "");
+      if (typeof r.uniques === "number") value += " · " + num(r.uniques) + " visitors";
       tb.appendChild(el("tr", {}, [el("td", { class: "n", text: r.label }), el("td", { class: "b" }, [bar]), el("td", { class: "v", text: value })]));
     });
     if (mode === "split") app.appendChild(el("div", { class: "legend" }, [
