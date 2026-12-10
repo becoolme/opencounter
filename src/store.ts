@@ -40,14 +40,31 @@ export interface Counts {
   lastValue: number | null;
 }
 
+/**
+ * Unique visitors are counted per UTC day: a person counts once a day for each event name, and
+ * once a day for the bucket as a whole. Who was seen is kept this many days (today and the seven
+ * before it), long enough for events that arrive up to seven days late; then only the daily
+ * numbers remain.
+ */
+export const UNIQUE_DAYS = 8;
+/** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
+const ALL = "";
+
 export interface NameSummary extends Counts {
   name: string;
   type: EventType;
   lastSeen: string;
+  /**
+   * Unique visitors summed over the UTC days the range touches: a person counts once per day.
+   * Null for gauges and when no visitor was counted on those days yet.
+   */
+  uniques: number | null;
 }
 
 export interface SeriesPoint extends Counts {
   start: string;
+  /** Unique visitors on this UTC day. Only for 1d points in UTC (`tz` 0); null otherwise. */
+  uniques: number | null;
 }
 
 export interface SeriesResult {
@@ -62,7 +79,8 @@ export interface SeriesResult {
   from: string;
   to: string;
   points: SeriesPoint[];
-  summary: Counts;
+  /** `uniques` is summed over the UTC days the range touches, so a person counts once per day. */
+  summary: Counts & { uniques: number | null };
 }
 
 /** Keeps only raw events whose property `key` equals `value`; `null` matches a missing property too. */
@@ -195,6 +213,20 @@ const MIGRATIONS = [
   ...coarserTier("1d"),
   // Notes pinned to a point in time.
   ...MARKS_SCHEMA,
+  // Unique visitors: who was seen on which UTC day (kept UNIQUE_DAYS), and the count per day.
+  `CREATE TABLE IF NOT EXISTS uniques_seen (
+    day INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    h TEXT NOT NULL,
+    PRIMARY KEY (day, name, h)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS uniques_1d (
+    name TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (name, slot)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS uniques_1d_slot ON uniques_1d (slot)`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -444,8 +476,28 @@ export class Store {
     return apiKey(row);
   }
 
-  /** Adds events to the 5-minute, hourly and daily counts, and to the raw table when `keepRaw` is set. */
-  insert(events: NormalizedEvent[], receivedAt: number, keepRaw: boolean): void {
+  /**
+   * The random salt that visitor hashes of one UTC day are made with. It is deleted with that
+   * day's visitors, after which a hash can no longer be tied to who sent it.
+   */
+  uniqueSalt(day: number): string {
+    const k = `uv_salt:${day}`;
+    let salt = this.getMeta(k);
+    if (salt === null) {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      salt = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+      this.setMeta(k, salt);
+    }
+    return salt;
+  }
+
+  /**
+   * Adds events to the 5-minute, hourly and daily counts, and to the raw table when `keepRaw` is
+   * set. `visitors[i]` is the salted hash of who sent event `i`, or null to leave it out of the
+   * unique counts. Returns whether any visitor was recorded.
+   */
+  insert(events: NormalizedEvent[], receivedAt: number, keepRaw: boolean, visitors: (string | null)[] = []): boolean {
     type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
     // Aggregate the batch first so each (name, slot) is written once per tier.
     const tiers = ROLLUP_TIERS.map((tier) => ({
@@ -485,7 +537,42 @@ export class Store {
       }
     }
 
+    // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
+    const seen = new Map<string, { day: number; name: string; h: string }>();
+    let firstDay: number | null = null;
+    events.forEach((e, i) => {
+      const h = visitors[i];
+      if (!h || e.type === "gauge") return;
+      const day = floorTo(e.ts, DAY);
+      for (const name of [e.name, ALL]) seen.set(`${day}\u0000${name}\u0000${h}`, { day, name, h });
+      if (firstDay === null || day < firstDay) firstDay = day;
+    });
+
     this.transaction(() => {
+      if (seen.size) {
+        const added = new Map<string, { name: string; day: number; n: number }>();
+        for (const v of seen.values()) {
+          const fresh = this.sql
+            .exec(`INSERT INTO uniques_seen (day, name, h) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING 1 AS x`, v.day, v.name, v.h)
+            .toArray().length;
+          if (!fresh) continue;
+          const k = `${v.day}\u0000${v.name}`;
+          const a = added.get(k);
+          if (a) a.n += 1;
+          else added.set(k, { name: v.name, day: v.day, n: 1 });
+        }
+        for (const a of added.values()) {
+          this.sql.exec(
+            `INSERT INTO uniques_1d (name, slot, n) VALUES (?, ?, ?) ON CONFLICT (name, slot) DO UPDATE SET n = n + excluded.n`,
+            a.name,
+            a.day,
+            a.n,
+          );
+        }
+        // The first day with counted visitors: days before it have no unique counts, not zero.
+        const since = this.getMeta("uniques_since");
+        if (since === null || firstDay! < Number(since)) this.setMeta("uniques_since", String(firstDay));
+      }
       if (keepRaw) {
         for (const e of events) {
           this.sql.exec(
@@ -541,6 +628,34 @@ export class Store {
         }
       }
     });
+    return seen.size > 0;
+  }
+
+  /** From which UTC day unique counts exist: the first day with a visitor, unless those were removed. Null before any. */
+  private uniquesFrom(): number | null {
+    const since = this.getMeta("uniques_since");
+    if (since === null) return null;
+    return Math.max(Number(since), this.purgedBefore("1d"));
+  }
+
+  /**
+   * Unique visitors of one event name (or all, with null) per UTC day touching [from, to), and
+   * their sum. Days before counting started are left out; `total` is null when none is left.
+   */
+  private uniqueDays(name: string | null, from: number, to: number): { days: Map<number, number>; total: number | null; known: number | null } {
+    const known = this.uniquesFrom();
+    const days = new Map<number, number>();
+    if (known === null) return { days, total: null, known };
+    const start = Math.max(floorTo(from, DAY), known);
+    if (start >= to) return { days, total: null, known };
+    let total = 0;
+    for (const row of this.sql
+      .exec<{ slot: number; n: number }>(`SELECT slot, n FROM uniques_1d WHERE name = ? AND slot >= ? AND slot < ?`, name ?? ALL, start, to)
+      .toArray()) {
+      days.set(Number(row.slot), Number(row.n));
+      total += Number(row.n);
+    }
+    return { days, total, known };
   }
 
   /** The start of the newest slot with an event, from the finest tier that has one. */
@@ -567,6 +682,22 @@ export class Store {
       )
       .toArray();
     const gauges = this.gauges();
+    // Unique visitors per name over the UTC days the range touches, in one query.
+    const known = this.uniquesFrom();
+    const uStart = known === null ? q.to : Math.max(floorTo(q.from, DAY), known);
+    const uniques = new Map<string, number>();
+    if (uStart < q.to && rows.length) {
+      for (const r of this.sql
+        .exec<{ name: string; n: number }>(
+          `SELECT name, SUM(n) AS n FROM uniques_1d WHERE slot >= ? AND slot < ? AND name != ? GROUP BY name`,
+          uStart,
+          q.to,
+          ALL,
+        )
+        .toArray()) {
+        uniques.set(r.name, Number(r.n));
+      }
+    }
     return rows.map((row) => {
       const gauge = gauges.has(row.name);
       return {
@@ -574,6 +705,7 @@ export class Store {
         type: gauge ? "gauge" : "counter",
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
+        uniques: gauge || uStart >= q.to ? null : (uniques.get(row.name) ?? 0),
       };
     });
   }
@@ -630,14 +762,19 @@ export class Store {
       point.last = carried;
     }
 
+    // Unique visitors exist per UTC day, so points carry them only when each point is one.
+    const u = gauge ? null : this.uniqueDays(q.name, q.from, q.to);
+    const utcDays = interval === "1d" && q.offsetMinutes % 1440 === 0;
+    const uniqueOn = (at: number) => (!u || !utcDays || u.known === null || at < u.known ? null : (u.days.get(at) ?? 0));
+
     return {
       type: gauge ? "gauge" : "counter",
       interval,
       resolution,
       from: iso(q.from),
       to: iso(q.to),
-      points: [...raw.entries()].map(([at, c]) => ({ start: iso(at), ...counts(c, c.last) })),
-      summary: counts(sum, carried),
+      points: [...raw.entries()].map(([at, c]) => ({ start: iso(at), ...counts(c, c.last), uniques: uniqueOn(at) })),
+      summary: { ...counts(sum, carried), uniques: u ? u.total : null },
     };
   }
 
@@ -786,9 +923,16 @@ export class Store {
         if (cutoff > this.purgedBefore(tier)) this.setMeta(`purged_${tier}`, String(cutoff));
         deleteSome(t.rollups, "name, slot", "slot", cutoff);
         deleteSome(t.reasons, "name, slot, reason", "slot", cutoff);
+        if (tier === "1d") deleteSome("uniques_1d", "name, slot", "slot", cutoff);
         const first = oldest(t.rollups, "slot");
         if (first !== null) soonest(first + t.size + days * DAY);
       }
+      // Who was seen, and the salts their hashes were made with, go after UNIQUE_DAYS.
+      const dayCutoff = floorTo(now, DAY) - (UNIQUE_DAYS - 1) * DAY;
+      deleteSome("uniques_seen", "day, name, h", "day", dayCutoff);
+      this.sql.exec(`DELETE FROM meta WHERE k LIKE 'uv_salt:%' AND CAST(substr(k, 9) AS INTEGER) < ?`, dayCutoff);
+      const firstSeen = oldest("uniques_seen", "day");
+      if (firstSeen !== null) soonest(firstSeen + UNIQUE_DAYS * DAY);
     });
     return { more, nextExpiry };
   }

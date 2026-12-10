@@ -907,7 +907,12 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   }
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
-  const result = await stub.ingest(await sha256Hex(key), batch.events);
+  // Browser requests (they carry an Origin) without a distinctId count visitors by IP address and
+  // user agent, hashed in the bucket with a salt that changes daily. Server requests do not: their
+  // IP address is the server's.
+  const ip = req.headers.get("cf-connecting-ip");
+  const anon = req.headers.get("origin") && ip ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anon);
   if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   return json(202, { accepted: batch.events.length }, INGEST_CORS);
 }

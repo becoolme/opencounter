@@ -187,6 +187,28 @@ describe("worker", () => {
     expect((await post(rotated.ingestKey, { name: "ok" })).status).toBe(401);
   });
 
+  it("counts unique visitors from browsers and distinct ids", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/visits", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}`, ...headers }, body: JSON.stringify(body) });
+    const browser = { origin: "https://example.com", "user-agent": "test-browser" };
+    expect((await send({ events: [{ name: "view" }, { name: "view" }] }, browser)).status).toBe(202);
+    expect((await send({ name: "view" }, browser)).status).toBe(202);
+    expect((await send({ name: "view" }, { ...browser, "user-agent": "other-browser" })).status).toBe(202);
+    // Server-side without a distinctId: not counted. With one: counted.
+    expect((await send({ name: "view" })).status).toBe(202);
+    expect((await send({ name: "view", distinctId: "u_1" })).status).toBe(202);
+    expect((await send({ name: "view", distinctId: "u_1" })).status).toBe(202);
+
+    const s = (await (await admin("/v1/buckets/visits/series?interval=1d&range=2d")).json()) as { points: { uniques: number | null }[]; summary: { total: number; uniques: number } };
+    expect(s.summary.total).toBe(7);
+    expect(s.summary.uniques).toBe(3);
+    expect(s.points.at(-1)!.uniques).toBe(3);
+    const names = (await (await admin("/v1/buckets/visits/names")).json()) as { names: { name: string; uniques: number }[] };
+    expect(names.names[0]).toMatchObject({ name: "view", total: 7, uniques: 3 });
+    expect((await admin("/v1/buckets/visits", { method: "DELETE" })).status).toBe(200);
+  });
+
   it("issues API keys that read aggregates and render embeds", async () => {
     await admin("/v1/buckets/charts", { method: "PUT" }).then((r) => r.json());
     const ingest = ((await (await admin("/v1/buckets/charts/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;

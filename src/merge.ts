@@ -21,13 +21,23 @@ export function sumCounts(list: Counts[]): Counts {
   return counts(sum, last);
 }
 
+/**
+ * Unique visitors of several buckets: their sum, so a person seen by two buckets counts twice.
+ * Null when no bucket has a number.
+ */
+export function sumNullable(list: (number | null | undefined)[]): number | null {
+  let sum: number | null = null;
+  for (const n of list) if (n !== null && n !== undefined) sum = (sum ?? 0) + n;
+  return sum;
+}
+
 /** Series from the same from, to, interval and offset, so their points line up one for one. */
 export function mergeSeries(
   list: SeriesResult[],
   fallback: Omit<SeriesResult, "type" | "points" | "summary" | "resolution">,
 ): SeriesResult {
   const first = list[0];
-  if (!first) return { ...fallback, type: "counter", resolution: "5m", points: [], summary: sumCounts([]) };
+  if (!first) return { ...fallback, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null } };
   return {
     type: list.some((s) => s.type === "gauge") ? "gauge" : "counter",
     interval: first.interval,
@@ -35,8 +45,12 @@ export function mergeSeries(
     resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
     from: first.from,
     to: first.to,
-    points: first.points.map((p, i) => ({ start: p.start, ...sumCounts(list.map((s) => s.points[i] ?? p)) })),
-    summary: sumCounts(list.map((s) => s.summary)),
+    points: first.points.map((p, i) => ({
+      start: p.start,
+      ...sumCounts(list.map((s) => s.points[i] ?? p)),
+      uniques: sumNullable(list.map((s) => s.points[i]?.uniques)),
+    })),
+    summary: { ...sumCounts(list.map((s) => s.summary)), uniques: sumNullable(list.map((s) => s.summary.uniques)) },
   };
 }
 
@@ -51,6 +65,7 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
       type: rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const),
       ...sumCounts(rows),
       lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
+      uniques: sumNullable(rows.map((r) => r.uniques)),
     }))
     .sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .slice(0, limit);

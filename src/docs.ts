@@ -18,6 +18,7 @@ export function renderDocs(origin: string): string {
     ["ingest", "Send events"],
     ["query", "Query"],
     ["series", "Series"],
+    ["uniques", "Unique visitors"],
     ["keys", "API keys"],
     ["embed", "Embedded charts"],
     ["projects", "Projects"],
@@ -105,7 +106,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><td><code>ok</code></td><td>boolean</td><td>Outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, up to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
-<tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events</td></tr>
+<tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time</td></tr>
 </table>
@@ -126,7 +127,7 @@ await counter.shutdown();</code></pre>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/names<span class="who">admin or API key</span></div>
-<p>Event names with total, ok, fail and last seen time, most frequent first. Default range: last 7 days. <code>limit</code> up to 1000.</p>
+<p>Event names with total, ok, fail, last seen time and <code>uniques</code> (<a href="#uniques">unique visitors</a>), most frequent first. Default range: last 7 days. <code>limit</code> up to 1000.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/series<span class="who">admin or API key</span></div>
 <p>Counts per interval. See <a href="#series">Series</a>.</p>
@@ -161,11 +162,28 @@ await counter.shutdown();</code></pre>
 <tr><td><code>range</code> / <code>from</code> / <code>to</code></td><td>last 24 h</td><td>Last 30 days when <code>interval=1d</code></td></tr>
 <tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for interval boundaries, e.g. <code>+08:00</code>, <code>-05:00</code>, <code>+05:30</code> (a multiple of 5 minutes)</td></tr>
 </table>
-<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>. The response's <code>type</code> is <code>gauge</code> or <code>counter</code>; for a gauge, <code>lastValue</code> is its reading (null for counters).</p>
+<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>. The response's <code>type</code> is <code>gauge</code> or <code>counter</code>; for a gauge, <code>lastValue</code> is its reading (null for counters). Points and the summary also carry <code>uniques</code>; see <a href="#uniques">Unique visitors</a>.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/series?name=export_run&amp;interval=15m&amp;range=6h&amp;tz=%2B08:00" \\
   -H "authorization: Bearer $KEY"
 {"interval":"15m","from":"…","to":"…","points":[{"start":"…","total":12,"ok":11,"fail":1,"successRate":0.9167,…}, …],
  "summary":{"total":340,"ok":322,"fail":18,…}}</code></pre>
+
+<h2 id="uniques">Unique visitors</h2>
+<p>Besides counting events, OpenCounter counts the people who sent them: each person counts once per UTC day, for each event name and for the bucket as a whole. A person is</p>
+<ul>
+<li>the event's <code>distinctId</code>, when it has one;</li>
+<li>otherwise, for requests from a browser (they carry an <code>Origin</code> header), the IP address and user agent, hashed with a random salt that changes every UTC day. The IP address is never stored, and each day's salt is deleted after 8 days, so a hash cannot be tied back to anyone or followed from one day to the next.</li>
+</ul>
+<p>Server-side events without a <code>distinctId</code> are not counted, since their IP address is the server's. Gauges are not counted.</p>
+<p>Where they appear, all as <code>uniques</code>:</p>
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td><code>series</code> points</td><td>Visitors on that day, only for <code>interval=1d</code> with <code>tz=+00:00</code> (the default). Null for other intervals and offsets, whose points are not UTC days</td></tr>
+<tr><td><code>series</code> summary, <code>names</code></td><td>Daily visitors added up over the UTC days the range touches: someone who came on three days counts three times</td></tr>
+</table>
+<p>A project adds up its buckets, so a person seen by two buckets counts in both. Days before the first counted visitor, and days whose daily counts were removed by retention, are null rather than 0. Events arriving up to 7 days late are still counted once.</p>
+<pre><code>curl "${o}/v1/buckets/myapp/series?interval=1d&amp;range=7d" -H "authorization: Bearer $KEY"
+{"interval":"1d","points":[{"start":"…","total":1840,…,"uniques":312}, …],"summary":{"total":12040,…,"uniques":2105}}</code></pre>
 
 <h2 id="keys">API keys</h2>
 <p>Read-only keys for one bucket, for dashboards, scripts in the browser and embedded charts. They cannot read raw events or bucket info, or manage anything. Up to 100 per bucket.</p>

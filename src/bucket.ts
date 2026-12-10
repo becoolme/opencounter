@@ -4,7 +4,7 @@ import { safeEqual } from "./keys";
 import { MarkStore, type MarkInput } from "./marks";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
-import { HOUR, Store, type Interval, type PropFilter, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, type Interval, type PropFilter, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 
 const PURGE_BATCH = 10_000;
@@ -93,16 +93,45 @@ export class Bucket extends DurableObject<Env> {
     return true;
   }
 
-  async ingest(keyHash: string, events: NormalizedEvent[]): Promise<"ok" | "unauthorized"> {
+  /**
+   * The salted hash of who sent each event, for unique visitor counts: their distinctId, or else
+   * `anon`. Null for gauges, for events with neither, and for days whose visitors are already gone.
+   */
+  private async visitors(events: NormalizedEvent[], anon: string | null, now: number): Promise<(string | null)[]> {
+    const oldest = Math.floor(now / DAY) * DAY - (UNIQUE_DAYS - 1) * DAY;
+    const cache = new Map<string, Promise<string>>();
+    return Promise.all(
+      events.map((e) => {
+        const id = e.distinctId !== null ? `d:${e.distinctId}` : anon !== null ? `a:${anon}` : null;
+        const day = Math.floor(e.ts / DAY) * DAY;
+        if (id === null || e.type === "gauge" || day < oldest) return null;
+        const k = `${day}\n${id}`;
+        let h = cache.get(k);
+        if (!h) {
+          h = visitorHash(this.store.uniqueSalt(day), id);
+          cache.set(k, h);
+        }
+        return h;
+      }),
+    );
+  }
+
+  /**
+   * `anon` identifies who sent a browser request without a distinctId (its IP address and user
+   * agent). It is only hashed with the day's salt, never stored.
+   */
+  async ingest(keyHash: string, events: NormalizedEvent[], anon: string | null = null): Promise<"ok" | "unauthorized"> {
     const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
     if (!stored || !safeEqual(stored, keyHash)) return "unauthorized";
     const retention = this.retention();
-    this.store.insert(events, Date.now(), retention.raw !== 0);
+    const now = Date.now();
+    const visitors = await this.visitors(events, anon, now);
+    const counted = this.store.insert(events, now, retention.raw !== 0, visitors);
     if (this.ctx.getWebSockets(LIVE_TAG).length) {
       this.live.add(events);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
     }
-    if (hasLimit(retention) && !this.alarmSet) {
+    if ((hasLimit(retention) || counted) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
@@ -243,6 +272,12 @@ export class Bucket extends DurableObject<Env> {
       this.alarmSet = true;
     }
   }
+}
+
+/** The first 8 bytes of SHA-256(salt, id) in hex: enough to keep visitors of one day apart. */
+async function visitorHash(salt: string, id: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}\n${id}`));
+  return [...new Uint8Array(digest, 0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Whether any tier is kept for a limited time, so the bucket needs to purge. */

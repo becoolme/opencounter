@@ -97,7 +97,7 @@ counts back from `to`.
 | --- | --- |
 | `GET /v1/buckets` | All buckets |
 | `GET /v1/buckets/:b` | Bucket info |
-| `GET /v1/buckets/:b/names?from&to` | Event names with counts, most frequent first (default last 7 days) |
+| `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into |
@@ -113,6 +113,7 @@ counts back from `to`.
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
   `valueSum`, `valueAvg`. The response's `type` is `gauge` or `counter`; for a gauge, `lastValue` is its reading.
+- Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
   back hourly or daily).
@@ -121,6 +122,21 @@ counts back from `to`.
 curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%2B08:00" \
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
+
+## Unique visitors
+
+Each person counts once per UTC day, for each event name and for the bucket as a whole. A person is the event's
+`distinctId`, or else, for browser requests (they send an `Origin` header), the IP address and user agent hashed with a
+random salt that changes every UTC day. The IP address is never stored, and each salt is deleted after 8 days.
+Server-side events without a `distinctId` are not counted, nor are gauges.
+
+- `series` points: `uniques` is the visitors on that day for `interval=1d` with `tz` `+00:00`; null otherwise.
+- `series` summary and `names`: daily visitors added up over the UTC days the range touches.
+- Projects add up their buckets, so a person seen by two buckets counts twice.
+- Days before the first counted visitor, or whose daily counts retention removed, are null. Events up to 7 days late
+  still count once.
+
+The dashboard shows them as the Visitors tile, the "Visitors / day" chart and a column in the events table.
 
 ## API keys and embedded charts
 
@@ -284,7 +300,8 @@ them longer. Set the `5m` tier to `null` first to keep them all.
 
 `/dashboard` charts every project and bucket in the browser. It asks for the admin token once and keeps it in that
 browser's localStorage until you sign out; it calls the same API as any other client. Pick a project to see its
-buckets added up and one chart per bucket, then choose the event, metric and range, or click an event in the table.
+buckets added up and one chart per bucket, then choose the metric and range. Click an event in the table to break it
+down by property right under its row, and from there chart only that event.
 Use it only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the charts and the table about a second after they are stored. It opens

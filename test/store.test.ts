@@ -338,6 +338,54 @@ describe("Store", () => {
     ]);
   });
 
+  it("counts unique visitors once per UTC day, per name and overall", () => {
+    const store = readyStore();
+    const day = (ts: number) => ({ name: null, from: T0, to: ts, interval: "1d" as const, offsetMinutes: 0 });
+    // Nothing counted yet: null, not 0.
+    expect(store.series(day(T0 + DAY)).summary.uniques).toBeNull();
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 })).toEqual([]);
+
+    expect(store.insert([ev("view", T0 + 1), ev("view", T0 + 2), ev("click", T0 + 3), ev("view", T0 + 4)], T0, false, ["a", "a", "a", "b"])).toBe(true);
+    // A second batch: "a" again the same day, "c" new, a gauge and an event with no visitor left out.
+    store.insert([ev("view", T0 + HOUR), ev("view", T0 + HOUR, { distinctId: "x" }), ev("users", T0 + 5, { type: "gauge", value: 3 }), ev("view", T0 + 6)], T0, false, ["a", "c", "d", null]);
+    // The next day counts everyone again.
+    store.insert([ev("view", T0 + DAY + 1)], T0 + DAY, false, ["a"]);
+
+    const all = store.series({ ...day(T0 + 3 * DAY), interval: "1d" });
+    expect(all.points.map((p) => p.uniques)).toEqual([3, 1, 0]);
+    expect(all.summary.uniques).toBe(4);
+    const view = store.series({ ...day(T0 + 2 * DAY), name: "view" });
+    expect(view.points.map((p) => p.uniques)).toEqual([3, 1]);
+    // Points that are not UTC days have no visitors; the summary still sums the days touched.
+    const hourly = store.series({ name: null, from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(hourly.points.map((p) => p.uniques)).toEqual([null, null]);
+    expect(hourly.summary.uniques).toBe(3);
+    expect(store.series({ ...day(T0 + 2 * DAY), offsetMinutes: 480 }).points.every((p) => p.uniques === null)).toBe(true);
+    expect(store.series({ ...day(T0 + DAY), name: "users" }).summary.uniques).toBeNull();
+
+    const names = store.names({ from: T0, to: T0 + DAY, limit: 10 });
+    expect(Object.fromEntries(names.map((n) => [n.name, n.uniques]))).toEqual({ view: 3, click: 1, users: null });
+    // Days before the first visitor are unknown.
+    expect(store.series({ name: null, from: T0 - DAY, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).points.map((p) => p.uniques)).toEqual([null, 3]);
+  });
+
+  it("forgets who was seen after a week but keeps the daily counts", () => {
+    const store = readyStore();
+    store.insert([ev("view", T0 + 1)], T0, false, ["a"]);
+    const salt = store.uniqueSalt(T0);
+    expect(store.uniqueSalt(T0)).toBe(salt);
+    const none = { raw: null, "5m": null, "1h": null, "1d": null };
+    expect(store.purge(none, T0 + 1, 100).nextExpiry).toBe(T0 + 8 * DAY);
+    expect(store.purge(none, T0 + 8 * DAY, 100)).toEqual({ more: false, nextExpiry: null });
+    expect(store.getMeta(`uv_salt:${T0}`)).toBeNull();
+    // A late event for that day counts "a" again, since who was seen is gone; the daily count stays.
+    store.insert([ev("view", T0 + 2)], T0 + 8 * DAY, false, ["b"]);
+    expect(store.series({ name: null, from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.uniques).toBe(2);
+    // Removing the daily counts makes those days unknown.
+    store.purge({ ...none, "1d": 3 }, T0 + 9 * DAY, 100);
+    expect(store.series({ name: null, from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.uniques).toBeNull();
+  });
+
   it("stores API keys by hash and records use at most once a minute", () => {
     const store = readyStore();
     store.createApiKey({ id: "key_1", hash: "h1", prefix: "ocr_app_abc123", label: "Dashboard", origins: ["https://example.com"], now: T0 });

@@ -147,7 +147,10 @@ svg.plot text.fail{fill:var(--fail-ink)}
 .ev.head{min-height:0;padding:10px 18px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
 .ev.head+.ev{border-top:0}
 button.ev:hover{background:var(--sel)}
-.ev[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 var(--green)}
+.ev[aria-pressed=true],.ev[aria-expanded=true]{background:var(--sel);box-shadow:inset 2px 0 0 var(--green)}
+.ev .name .fx{margin-left:8px;font-size:11px;color:var(--green-ink,var(--green))}
+.uvt .ev{grid-template-columns:minmax(0,1.5fr) 72px 96px 80px 160px minmax(0,1fr) 76px}
+.drill .dchart{display:inline-flex;margin-left:12px}
 .ev .name{font-family:"IBM Plex Mono",monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ev .type{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
 .ev .type.g{color:var(--gauge)}
@@ -229,7 +232,7 @@ button.ev:hover{background:var(--sel)}
 .brow a:hover{text-decoration:underline}
 .brow .r{text-align:right}
 .brow>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}.kpis.five{grid-template-columns:repeat(5,minmax(0,1fr)) 300px}.kpis.five.nolive{grid-template-columns:repeat(5,minmax(0,1fr))}}
 .pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
 .vs-s{display:none}
 @media (max-width:760px){.drill{padding:4px 16px 12px}.drow{grid-template-columns:minmax(0,1fr) 52px 40px 56px;gap:8px;padding:6px 10px}.drow.h{padding:8px 10px}.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
@@ -297,7 +300,7 @@ pre.policy .c{color:var(--faint)}
 .warn div{display:flex;flex-direction:column;gap:2px;font-size:13px;color:var(--ink2)}
 .warn b{font-weight:500;color:var(--fail-ink)}
 .rt .msg{margin:0}
-@media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(3){border-left:0}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
+@media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(odd){border-left:0}.kpis.five .kpi:nth-child(5){grid-column:1/-1}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
 @media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
 .acts{display:flex;align-items:center;gap:20px}
 body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
@@ -307,7 +310,7 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 .sfoot a{color:var(--muted);text-decoration:none}.sfoot a:hover{color:var(--ink)}
 @media (max-width:760px){.sfoot .in{padding:20px 16px}}
 @media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.dd-o{min-height:40px}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
-@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .h-type,.ev .h-trend,.ev .h-seen{display:none}.kpi .v{font-size:26px}}
+@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev,.uvt .ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .uv,.ev .h-type,.ev .h-trend,.ev .h-seen,.ev .h-uv{display:none}.kpi .v{font-size:26px}}
 </style>
 </head>
 <body>
@@ -329,8 +332,8 @@ const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" 
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
 /** What the main chart shows. Outcomes stacks ok, no status and failed; the others are lines. */
-const METRICS = { outcomes: "Outcomes", total: "Events", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
-const LABELS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum", lastValue: "Latest value" };
+const METRICS = { outcomes: "Outcomes", total: "Events", uniques: "Visitors / day", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
+const LABELS = { uniques: "Visitors", total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum", lastValue: "Latest value" };
 const app = document.getElementById("app");
 const bar = document.getElementById("bar");
 let token = PUB ? null : read(STORE);
@@ -485,13 +488,15 @@ async function api(path, method, data) {
   return body;
 }
 /**
- * Splits the focused event by its properties, from raw events: pick a property, click a value to
+ * Splits one event by its properties, from raw events, in a panel that opens under its row: pick a property, click a value to
  * keep only events with it, then split again by another property, up to MAX_DRILL levels. The
  * path survives reloads of the same event, so a new range keeps where you were.
  */
 const MAX_DRILL = 3;
 let drill = { event: "", path: [], key: "" };
-function drillPanel(root, event) {
+/** The breakdown open under one row of the events table: kept across redraws and quiet reloads. */
+let openDrill = null;
+function drillPanel(root, event, tools) {
   if (drill.event !== event) drill = { event, path: [], key: "" };
   const box = el("div", { class: "drill", "aria-label": "Break down " + event });
   let seq = 0;
@@ -507,7 +512,7 @@ function drillPanel(root, event) {
       drill.path.map((p, i) => [el("span", { class: "muted", text: "›" }),
         el("button", { type: "button", class: "linkbtn", text: p.key + " = " + label(p.value), disabled: i === drill.path.length - 1,
           onclick: () => { drill.key = drill.path[i + 1].key; drill.path = drill.path.slice(0, i + 1); go(); } })]));
-    box.replaceChildren(el("div", { class: "dh" }, crumbs), el("p", { class: "dnote", text: "Loading properties…" }));
+    box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: "Loading properties…" }));
     let keys;
     try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
@@ -517,14 +522,14 @@ function drillPanel(root, event) {
     const note = since >= to ? "Raw events are not kept here, so properties cannot be split."
       : "From raw events" + (since > from + 6e4 ? ", since " + stamp(since) : "") + ".";
     if (!free.length) {
-      box.replaceChildren(el("div", { class: "dh" }, crumbs), el("p", { class: "dnote", text: since >= to ? note
+      box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: since >= to ? note
         : drill.path.length ? "No other properties on these events." : "No properties on " + event + " in this range. Send props with the event to split it here." }));
       return;
     }
     if (!free.some((k) => k.key === drill.key)) drill.key = free[0].key;
     const pick = dropdown({ label: "Property", value: drill.key, align: "start",
       groups: [{ items: free.map((k) => ({ value: k.key, text: k.key })) }], onChange: (val) => { drill.key = val; go(); } });
-    const head = el("div", { class: "dh" }, crumbs, el("span", { class: "by" }, el("span", { class: "muted", text: "by" }), pick));
+    const head = el("div", { class: "dh" }, crumbs, el("span", { class: "by" }, el("span", { class: "muted", text: "by" }), pick, tools));
     box.replaceChildren(head, el("p", { class: "dnote", text: "Loading…" }));
     let br;
     try { br = await api(root + "/breakdown?" + new URLSearchParams(Object.assign({ by: "prop:" + drill.key, limit: "20" }, base))); } catch (x) { if (my === seq) box.replaceChildren(head, el("p", { class: "dnote err", text: x.message })); soft(x); return; }
@@ -622,9 +627,10 @@ function niceMax(v, metric) {
   return 10 * p;
 }
 
+/** daily is "utc" for days counted in UTC, such as unique visitors. */
 function label(iso, daily, short) {
   const d = new Date(iso);
-  const md = two(d.getMonth() + 1) + "-" + two(d.getDate());
+  const md = daily === "utc" ? two(d.getUTCMonth() + 1) + "-" + two(d.getUTCDate()) : two(d.getMonth() + 1) + "-" + two(d.getDate());
   const hm = two(d.getHours()) + ":" + two(d.getMinutes());
   return daily ? md : short ? hm : md + " " + hm;
 }
@@ -1269,7 +1275,15 @@ async function load(main, quiet, keepLive) {
   const pq = new URLSearchParams({ from: isoT(now - 2 * span), to: isoT(now - span), interval, tz: tz() });
   if (v.event) pq.set("name", v.event);
   const nq = new URLSearchParams({ range: prefs.range, limit: "200" });
-  let series, names, prev, perEvent = [], reasons = null, marks = [], recent = [];
+  // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included,
+  // and as many before them to compare with. The chart shows at least a week.
+  const uvDays = Math.max(1, Math.round(RANGE_DAYS[prefs.range]));
+  const uvTo = now;
+  const uvFrom = Math.floor(now / 864e5) * 864e5 - (uvDays - 1) * 864e5;
+  const uvq = new URLSearchParams({ from: isoT(uvFrom - Math.max(uvDays, 6) * 864e5), to: isoT(uvTo), interval: "1d", tz: "Z" });
+  if (v.event) uvq.set("name", v.event);
+  const uvnq = new URLSearchParams({ from: isoT(uvFrom), to: isoT(uvTo), limit: "200" });
+  let series, names, prev, perEvent = [], reasons = null, marks = [], recent = [], uv = null, uvNames = null;
   try {
     [series, names, prev] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq), api(root + "/series?" + pq).catch(soft)]);
     const top = names.names.slice(0, MAX_EVENT_CHARTS);
@@ -1278,12 +1292,16 @@ async function load(main, quiet, keepLive) {
       : names.names.filter((n) => n.type !== "gauge" && n.fail > 0).sort((a, b) => b.fail - a.fail)[0];
     const mq = new URLSearchParams({ from: series.from, to: series.to, limit: "500" });
     if (v.event) mq.set("name", v.event);
-    const [each, br, mk, rc] = await Promise.all([
+    const [each, br, mk, rc, uvs, uvn] = await Promise.all([
       Promise.all(top.map((n) => api(root + "/series?" + new URLSearchParams({ range: prefs.range, interval, tz: tz(), name: n.name })).catch(soft))),
       failing && failing.fail > 0 ? api(root + "/breakdown?" + new URLSearchParams({ name: failing.name, by: "reason", range: prefs.range, limit: "6" })).catch(soft) : null,
       api(root + "/marks?" + mq).catch(soft),
       PUB ? [] : fetchRecent(buckets, v.event),
+      api(root + "/series?" + uvq).catch(soft),
+      api(root + "/names?" + uvnq).catch(soft),
     ]);
+    uv = uvs;
+    uvNames = uvn ? new Map(uvn.names.map((n) => [n.name, n.uniques])) : null;
     perEvent = top.map((n, i) => ({ name: n.name, series: each[i] })).filter((e) => e.series);
     reasons = br ? { name: failing.name, fail: failing.fail, rows: br.rows } : null;
     marks = mk ? mk.marks : [];
@@ -1295,13 +1313,49 @@ async function load(main, quiet, keepLive) {
   }
   if (seq !== loadSeq) return;
   const d = { series, prev, names: names.names, perEvent, reasons, marks, recent, updated: Date.now() };
+  // Visitors over the last uvDays UTC days and the uvDays before; null where none were counted.
+  const uvPts = uv && uv.type !== "gauge" ? uv.points : [];
+  const uvSum = (a, b) => { let t = null; for (const p of uvPts) { const at = Date.parse(p.start); if (at >= a && at < b && p.uniques !== null) t = (t ?? 0) + p.uniques; } return t; };
+  const uvNow = uvSum(uvFrom, uvTo + 1);
+  const uvPrev = uvDays > 1 ? uvSum(uvFrom - uvDays * 864e5, uvFrom) : null;
+  const hasUv = uvNow !== null && (uvNow > 0 || (uvPrev ?? 0) > 0);
+  const uvChart = uvPts.slice(-Math.max(uvDays, 7));
+  const uvColumn = !!uvNames && [...uvNames.values()].some((n) => n);
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
   const daily = series.interval === "1d";
   const step = STEP_MS[series.interval] || STEP_MS[interval];
   const gauge = series.type === "gauge";
   const mode = gauge ? "lastValue" : prefs.metric;
-  const focus = (name) => { v.event = name === v.event ? "" : name; load(main); };
-  const drillBox = !PUB && v.event && !gauge ? drillPanel(root, v.event) : null;
+  // Charting one event fetches again, but keeps the page on screen until the new numbers are in.
+  const focus = (name) => { v.event = name === v.event ? "" : name; load(main, true, true); };
+  // A row of the events table opens its breakdown right under it; nothing else is redrawn.
+  const canDrill = (n) => !PUB && n.type !== "gauge";
+
+  const rowEls = new Map();
+  const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "chart all events" : "chart only this event", onclick: () => focus(name) });
+  const openPanel = (name) => {
+    const slot = el("span", { class: "dchart" }, chartBtn(name));
+    openDrill = { root, range: prefs.range, name, slot, el: drillPanel(root, name, slot) };
+  };
+  if (openDrill) {
+    const row = d.names.find((n) => n.name === openDrill.name);
+    if (!row || !canDrill(row) || openDrill.root !== root) openDrill = null;
+    // Another range: the same breakdown again, for the new range.
+    else if (openDrill.range !== prefs.range) openPanel(openDrill.name);
+    else openDrill.slot.replaceChildren(chartBtn(openDrill.name));
+  }
+  const placeDrill = () => {
+    for (const [name, r] of rowEls) if (r.hasAttribute("aria-expanded")) r.setAttribute("aria-expanded", String(!!openDrill && openDrill.name === name));
+    const r = openDrill && rowEls.get(openDrill.name);
+    if (r) r.after(openDrill.el);
+  };
+  const toggleDrill = (name) => {
+    const was = openDrill && openDrill.name;
+    if (openDrill) openDrill.el.remove();
+    openDrill = null;
+    if (was !== name) openPanel(name);
+    placeDrill();
+  };
 
   const updated = el("span", { class: "metatext" });
   const setUpdated = () => { updated.textContent = RANGE_NAMES[prefs.range] + " · " + series.interval + " points · updated " + hms(d.updated); };
@@ -1387,13 +1441,19 @@ async function load(main, quiet, keepLive) {
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : ""),
         k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
+      if (hasUv) {
+        // Days are UTC days, so 1h and 24h show today so far; a week or more compares with the one before.
+        tiles.splice(1, 0, k(uvDays === 1 ? "Visitors today" : "Visitors", num("k:uv", uvNow, "total"),
+          uvDays === 1 ? "UTC day so far" : uvPrev ? pct(uvNow, uvPrev, vs) : "daily uniques summed · UTC", ""));
+      }
     }
     const livePanel = el("div", { class: "kpi live" },
       el("span", { class: "l" }, el("span", { id: "pulse-state", class: "state" }), el("span", { id: "pulse-rate", class: "mono", style: "color:var(--ink)" })),
       el("div", { id: "pulse", class: "pulse", "aria-hidden": "true" }),
       el("span", { class: "paxis" }, el("span", { text: "−60 s" }), el("span", { text: "now" })));
-    const kpis = PUB ? el("section", { class: "panel kpis nolive", "aria-label": "Summary" }, tiles)
-      : el("section", { class: "panel kpis", "aria-label": "Summary" }, tiles, livePanel);
+    const five = tiles.length === 5 ? " five" : "";
+    const kpis = PUB ? el("section", { class: "panel kpis nolive" + five, "aria-label": "Summary" }, tiles)
+      : el("section", { class: "panel kpis" + five, "aria-label": "Summary" }, tiles, livePanel);
 
     // Main chart.
     const what = v.event || "All events";
@@ -1411,37 +1471,47 @@ async function load(main, quiet, keepLive) {
     const chartPanel = el("section", { class: "panel", "aria-label": "Events over time" },
       el("div", { class: "phead" },
         el("span", { class: "ctitle" }, el("span", { class: "n", text: what }),
-          el("span", { class: "s", text: (gauge ? "gauge · latest value" : mode === "outcomes" ? "ok · no status · fail" : LABELS[mode].toLowerCase()) + (v.kind === "project" ? " · all buckets" : "") }),
+          el("span", { class: "s", text: (gauge ? "gauge · latest value" : mode === "outcomes" ? "ok · no status · fail" : mode === "uniques" ? "unique visitors per UTC day · last " + uvChart.length + " days" : LABELS[mode].toLowerCase()) + (v.kind === "project" ? " · all buckets" : "") }),
           v.event ? el("button", { class: "linkbtn", type: "button", text: "show all events", onclick: () => focus(v.event) }) : null),
         legend),
-      el("div", { class: "plotbox" }, sized(chartHeight(mode), (w) => mainPlot(w, d.series.points, mode, d.marks, step, daily))));
+      el("div", { class: "plotbox" }, mode === "uniques"
+        ? (uvChart.some((p) => p.uniques !== null) ? sized(chartHeight(mode), (w) => mainPlot(w, uvChart, mode, d.marks, 864e5, "utc"))
+          : el("p", { class: "empty", text: "No visitors counted yet. Browser events and events with a distinctId count once per person per UTC day." }))
+        : sized(chartHeight(mode), (w) => mainPlot(w, d.series.points, mode, d.marks, step, daily))));
 
     // Events table.
     const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
+    rowEls.clear();
     const rows = d.names.map((n) => {
       const g = n.type === "gauge";
       const rated = n.ok + n.fail > 0;
       const s = sparkOf.get(n.name);
       const meterFill = el("i", {});
       meterFill.style.width = rated ? (n.successRate * 100).toFixed(1) + "%" : "0";
-      return el("button", { type: "button", class: "ev", "aria-pressed": String(n.name === v.event), title: n.name === v.event ? "Show all events" : "Show only " + n.name, onclick: () => focus(n.name) },
-        el("span", { class: "name", text: n.name }),
+      const drillable = canDrill(n);
+      const open = drillable && !!openDrill && openDrill.name === n.name;
+      const charted = n.name === v.event;
+      const row = el("button", { type: "button", class: "ev", "aria-pressed": drillable ? null : String(charted), "aria-expanded": drillable ? String(open) : null,
+        title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
+        onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
+        el("span", { class: "name" }, el("span", { text: n.name }), drillable && charted ? el("span", { class: "fx", text: "charted" }) : null),
         el("span", { class: "type" + (g ? " g" : ""), text: g ? "gauge" : "counter" }),
         el("span", { class: "r", title: g ? "Latest value" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
+        uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
         g || !rated ? el("span", { class: "dash", text: "—" })
           : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
               el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
         s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
         el("span", { class: "seen", "data-t": String(Date.parse(n.lastSeen)), text: ago(Date.parse(n.lastSeen)) }));
+      rowEls.set(n.name, row);
+      return row;
     });
-    const table = el("section", { class: "panel", "aria-label": "Events" },
+    const table = el("section", { class: "panel" + (uvColumn ? " uvt" : ""), "aria-label": "Events" },
       el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
+        uvColumn ? el("span", { class: "h-uv", style: "text-align:right", title: "Unique visitors, " + (uvDays === 1 ? "today (UTC)" : "summed over the last " + uvDays + " UTC days"), text: "Visitors" }) : null,
         el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
-    if (drillBox) {
-      const at = d.names.findIndex((n) => n.name === v.event);
-      if (at >= 0) rows[at].after(drillBox);
-    }
+    placeDrill();
 
     const right = PUB ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {
