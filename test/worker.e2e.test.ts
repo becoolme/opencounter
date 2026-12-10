@@ -74,6 +74,18 @@ describe("worker", () => {
     expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, service: "opencounter" });
   });
 
+  it("serves the favicon as ICO and SVG", async () => {
+    const ico = await fetch(`${base}/favicon.ico`);
+    expect(ico.status).toBe(200);
+    expect(ico.headers.get("content-type")).toBe("image/x-icon");
+    const bytes = new Uint8Array(await ico.arrayBuffer());
+    expect([...bytes.slice(0, 4)]).toEqual([0, 0, 1, 0]);
+    expect(bytes[4]).toBe(3);
+    const svg = await fetch(`${base}/favicon.svg`);
+    expect(svg.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await svg.text()).toContain("<svg");
+  });
+
   it("creates a bucket, ingests through the SDK and answers queries", async () => {
     expect((await fetch(`${base}/v1/buckets`)).status).toBe(401);
 

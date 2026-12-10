@@ -33,6 +33,7 @@ export function renderDocs(origin: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenCounter API</title>
+<link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root{--bg:#fff;--fg:#1a1d21;--muted:#5f6670;--line:#e4e7eb;--code:#f4f5f7;--accent:#2563eb;--get:#15803d;--post:#b45309;--del:#b91c1c;--put:#7c3aed}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e6e8eb;--muted:#9aa1ab;--line:#262a31;--code:#181b21;--accent:#60a5fa;--get:#4ade80;--post:#fbbf24;--del:#f87171;--put:#c4b5fd}}

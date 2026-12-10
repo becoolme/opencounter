@@ -5,6 +5,7 @@ import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
 import { MCP_PARSE_ERROR, handleMcp, type McpRead, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
+import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
   generateApiKey,
@@ -103,6 +104,8 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   });
 }
 
+const FAVICON_ICO = Uint8Array.from(atob(FAVICON_ICO_BASE64), (c) => c.charCodeAt(0));
+
 function bearer(req: Request): string {
   const auth = req.headers.get("authorization") ?? "";
   return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -123,8 +126,8 @@ async function route(req: Request, env: Env): Promise<Response> {
       headers: {
         "content-type": "text/html; charset=utf-8",
         "content-security-policy": landing
-          ? "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:"
-          : "default-src 'none'; style-src 'unsafe-inline'",
+          ? "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:"
+          : "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'",
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=300",
       },
@@ -135,6 +138,17 @@ async function route(req: Request, env: Env): Promise<Response> {
   if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
     const res = await oauth(req, env, url, path);
     if (res) return res;
+  }
+
+  if ((path === "/favicon.ico" || path === "/favicon.svg") && (req.method === "GET" || req.method === "HEAD")) {
+    const ico = path === "/favicon.ico";
+    return new Response(ico ? FAVICON_ICO : FAVICON_SVG, {
+      headers: {
+        "content-type": ico ? "image/x-icon" : "image/svg+xml",
+        "x-content-type-options": "nosniff",
+        "cache-control": "public, max-age=86400",
+      },
+    });
   }
 
   // The animated-number component the dashboard loads. The URL carries the version, so it caches for good.
@@ -155,7 +169,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     return new Response(renderDashboard(nonce), {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff",
         "cache-control": "no-store",

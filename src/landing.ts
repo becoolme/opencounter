@@ -7,7 +7,7 @@ import { escapeHtml as esc } from "./embed";
 
 const REPO = "https://github.com/becoolme/opencounter";
 
-export const LOGO = `<svg width="24" height="18" viewBox="0 0 30 22" aria-hidden="true"><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 3v16M11 3v16M17 3v16M23 3v16"/></g><path d="M2 16.5L28 5" stroke="#1FCB8E" stroke-width="2.6" stroke-linecap="round"/></svg>`;
+export const LOGO = `<svg width="24" height="18" viewBox="0 0 30 22" aria-hidden="true"><g stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 19v-5M10 19v-8M16 19v-6M22 19v-11"/></g><path d="M28 19V3" stroke="#1FCB8E" stroke-width="2.8" stroke-linecap="round"/></svg>`;
 
 /** Repeatable noise in [0, 1). */
 const noise = (i: number) => {
@@ -185,7 +185,7 @@ export function renderLanding(origin: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenCounter · realtime product metrics for your AI agent</title>
 <meta name="description" content="Open-source, MIT-licensed event counter on Cloudflare Workers. Track feature use, success and failure in real time; your coding agent reads the numbers over MCP.">
-<link rel="icon" href="data:image/svg+xml,${encodeURIComponent(LOGO.replace("currentColor", "#111614").replace('width="24" height="18" ', 'xmlns="http://www.w3.org/2000/svg" '))}">
+<link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">
 <style>${CSS}</style>
