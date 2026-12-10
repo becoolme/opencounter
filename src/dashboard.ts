@@ -31,7 +31,23 @@ button{cursor:pointer}
 .brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-weight:500}
 #bar{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:8px 20px;align-self:stretch}
 .slash{color:var(--faint2)}
-.scope{height:32px;padding:0 8px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-family:"IBM Plex Mono",monospace;font-size:13px;max-width:240px}
+.scope{min-width:150px;max-width:240px}
+.scope .dd-btn{font-family:"IBM Plex Mono",monospace;font-size:13px}
+.dd{position:relative;display:inline-flex}
+.dd-btn{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;height:32px;padding:0 8px 0 10px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink);text-align:left;cursor:pointer}
+.dd-btn:hover:not(:disabled){border-color:var(--field)}
+.dd-btn:disabled{color:var(--muted);cursor:default}
+.dd-btn .t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dd-btn svg{flex:none;color:var(--faint);transition:transform .12s}
+.dd.open .dd-btn{border-color:var(--ink2)}
+.dd.open .dd-btn svg{transform:rotate(180deg)}
+.dd-menu{position:absolute;z-index:40;top:calc(100% + 4px);left:0;min-width:100%;max-height:min(320px,60vh);overflow-y:auto;padding:4px;border:1px solid var(--line);border-radius:4px;background:var(--panel);box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.dd-menu.end{left:auto;right:0}
+.dd-g{padding:8px 8px 4px;color:var(--faint);font-size:11px;letter-spacing:.04em;text-transform:uppercase}
+.dd-o{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:32px;padding:0 8px;border:0;border-radius:3px;background:none;color:var(--ink2);text-align:left;white-space:nowrap;cursor:pointer}
+.dd-o:hover,.dd-o.act{background:var(--track);color:var(--ink)}
+.dd-o[aria-selected=true]{color:var(--ink);font-weight:500}
+.dd-o[aria-selected=true]::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--green)}
 .tabs{display:flex;align-self:stretch;gap:4px}
 .tabs a{display:flex;align-items:center;padding:0 10px;color:var(--muted);text-decoration:none}
 .tabs a[aria-current]{color:var(--ink);font-weight:500;box-shadow:inset 0 -2px 0 var(--ink)}
@@ -91,7 +107,7 @@ main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-dir
 .legend .i{display:inline-flex;align-items:center;gap:8px}
 .legend .sw{width:10px;height:10px;display:inline-block}
 .legend .sw.mk{width:2px;height:12px;background:repeating-linear-gradient(var(--mark) 0 3px,transparent 3px 5px)}
-.legend select{height:28px;padding:0 6px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-size:12.5px}
+.legend .dd-btn{height:28px;font-size:12.5px}
 .plotbox{padding:16px 18px 8px;width:100%}
 .plotbox>div{width:100%}
 svg.plot{display:block;overflow:visible}
@@ -103,11 +119,19 @@ svg.plot .none{fill:var(--none)}
 svg.plot .fl{fill:var(--fail)}
 svg.plot .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 svg.plot .hit{fill:transparent}
-svg.plot .hit:hover{fill:var(--ink);opacity:.05}
+svg.plot .hit.on{fill:var(--ink);opacity:.06}
 svg.plot .mk{stroke:var(--mark);stroke-width:1.25;stroke-dasharray:3 3}
 svg.plot .flag{fill:var(--mark)}
 svg.plot text.mkt{fill:var(--ink2)}
 svg.plot .mkhit{fill:transparent;cursor:help}
+.tt{position:fixed;z-index:50;left:0;top:0;min-width:150px;max-width:min(300px,calc(100vw - 24px));padding:9px 11px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink);box-shadow:0 6px 20px rgba(0,0,0,.12);font-size:12.5px;line-height:1.45;pointer-events:none;opacity:0;transition:opacity .08s}
+.tt.on{opacity:1}
+.tt .h{color:var(--muted);font:11.5px "IBM Plex Mono",monospace;margin-bottom:5px}
+.tt .r{display:flex;align-items:center;gap:8px}
+.tt .r i{flex:none;width:8px;height:8px;border-radius:2px}
+.tt .r span{flex:1 1 auto;color:var(--ink2)}
+.tt .r b{font:500 12px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums}
+.tt .note{color:var(--ink2);white-space:pre-wrap}
 svg.plot text.fail{fill:var(--fail-ink)}
 .ev{display:grid;grid-template-columns:minmax(0,1.5fr) 72px 96px 160px minmax(0,1fr) 76px;gap:16px;align-items:center;width:100%;min-height:44px;padding:0 18px;border:0;border-top:1px solid var(--line2);background:var(--panel);text-align:left}
 .ev.head{min-height:0;padding:10px 18px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
@@ -235,7 +259,7 @@ pre.policy .c{color:var(--faint)}
 @media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(3){border-left:0}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
 @media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
 .acts{display:flex;align-items:center;gap:20px}
-@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none;height:36px}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
+@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.dd-o{min-height:40px}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
 @media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .h-type,.ev .h-trend,.ev .h-seen{display:none}.kpi .v{font-size:26px}}
 </style>
 </head>
@@ -281,6 +305,67 @@ function el(tag, attrs, ...kids) {
   for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined && kid !== false) e.append(kid);
   return e;
 }
+/**
+ * Our own dropdown, in place of the system select. groups: [{ label?, items: [{ value, text }] }].
+ * Keyboard: arrows move, Enter or Space picks, Escape closes, typing a letter jumps.
+ */
+function dropdown({ cls, label, value, groups, onChange, disabled, title, align }) {
+  const items = groups.flatMap((g) => g.items);
+  const cur = items.find((it) => it.value === value) || items[0];
+  const chev = svg("svg", { width: 10, height: 10, viewBox: "0 0 10 10", "aria-hidden": "true" });
+  chev.append(svg("path", { d: "M2 3.5l3 3 3-3", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+  const btn = el("button", { type: "button", class: "dd-btn", "aria-haspopup": "listbox", "aria-expanded": "false", "aria-label": label, title, disabled: !!disabled },
+    el("span", { class: "t", text: cur ? cur.text : "" }), chev);
+  const box = el("span", { class: "dd" + (cls ? " " + cls : "") }, btn);
+  let menu = null, opts = [], act = -1;
+  const mark = (i) => { opts.forEach((o, k) => o.classList.toggle("act", k === i)); act = i; if (opts[i]) opts[i].scrollIntoView({ block: "nearest" }); };
+  const close = (focus) => {
+    if (!menu) return;
+    menu.remove(); menu = null; opts = [];
+    box.classList.remove("open"); btn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", outside, true);
+    if (focus) btn.focus();
+  };
+  const pick = (it) => { close(true); if (it.value !== value) onChange(it.value); };
+  const outside = (e) => { if (!box.contains(e.target)) close(false); };
+  const open = () => {
+    if (menu || disabled) return;
+    menu = el("div", { class: "dd-menu" + (align === "end" ? " end" : ""), role: "listbox", "aria-label": label },
+      groups.map((g) => [g.label ? el("div", { class: "dd-g", role: "presentation", text: g.label }) : null,
+        g.items.map((it) => {
+          const o = el("button", { type: "button", class: "dd-o", role: "option", tabindex: "-1", "aria-selected": String(it.value === value), text: it.text,
+            onclick: () => pick(it), onpointermove: () => mark(opts.indexOf(o)) });
+          opts.push(o);
+          return o;
+        })]));
+    box.append(menu);
+    box.classList.add("open"); btn.setAttribute("aria-expanded", "true");
+    // Open upward when there is no room below.
+    const r = menu.getBoundingClientRect();
+    if (r.bottom > innerHeight - 8 && box.getBoundingClientRect().top > r.height + 12) { menu.style.top = "auto"; menu.style.bottom = "calc(100% + 4px)"; }
+    if (r.right > innerWidth - 8) menu.classList.add("end");
+    mark(Math.max(0, items.indexOf(cur)));
+    document.addEventListener("pointerdown", outside, true);
+  };
+  btn.addEventListener("click", () => (menu ? close(true) : open()));
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && menu) { e.preventDefault(); close(true); return; }
+    if (e.key === "Tab") { close(false); return; }
+    if (!menu) { if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(); } return; }
+    if (e.key === "ArrowDown") { e.preventDefault(); mark(Math.min(opts.length - 1, act + 1)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); mark(Math.max(0, act - 1)); }
+    else if (e.key === "Home") { e.preventDefault(); mark(0); }
+    else if (e.key === "End") { e.preventDefault(); mark(opts.length - 1); }
+    else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (items[act]) pick(items[act]); }
+    else if (e.key.length === 1) {
+      const k = e.key.toLowerCase();
+      const n = items.findIndex((it, i) => i > act && it.text.toLowerCase().startsWith(k));
+      const m = n >= 0 ? n : items.findIndex((it) => it.text.toLowerCase().startsWith(k));
+      if (m >= 0) mark(m);
+    }
+  });
+  return box;
+}
 const SVG = "http://www.w3.org/2000/svg";
 function svg(tag, attrs, text) {
   const e = document.createElementNS(SVG, tag);
@@ -288,7 +373,47 @@ function svg(tag, attrs, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
-function tip(node, text) { node.append(svg("title", {}, text)); return node; }
+/**
+ * A hover card for a chart mark: a heading, then rows of [color, label, value], or note lines.
+ * One card is shared by every chart; it follows the pointer and also opens on tap.
+ */
+function tip(node, data) {
+  node.__tip = data;
+  node.setAttribute("aria-label", [data.head, ...(data.rows || []).map((r) => r[1] + " " + r[2]), ...(data.notes || [])].join(", "));
+  return node;
+}
+let ttBox = null;
+let ttOn = null;
+function ttHide() {
+  if (ttOn) ttOn.classList.remove("on");
+  ttOn = null;
+  if (ttBox) ttBox.classList.remove("on");
+}
+function ttShow(node, x, y) {
+  if (!ttBox) { ttBox = el("div", { class: "tt", role: "tooltip" }); document.body.append(ttBox); }
+  if (ttOn !== node) {
+    if (ttOn) ttOn.classList.remove("on");
+    ttOn = node;
+    node.classList.add("on");
+    const d = node.__tip;
+    ttBox.replaceChildren(el("div", { class: "h", text: d.head }),
+      ...(d.rows || []).map(([c, k, v]) => { const sw = el("i", {}); if (c) sw.style.background = c; else sw.style.visibility = "hidden"; return el("div", { class: "r" }, sw, el("span", { text: k }), el("b", { text: v })); }),
+      ...(d.notes || []).map((t) => el("div", { class: "note", text: t })));
+    ttBox.classList.add("on");
+  }
+  const w = ttBox.offsetWidth, h = ttBox.offsetHeight, pad = 12;
+  let left = x + 14, top = y - h - 12;
+  if (left + w > innerWidth - pad) left = x - w - 14;
+  if (left < pad) left = Math.max(pad, Math.min(innerWidth - w - pad, x - w / 2));
+  if (top < pad) top = y + 18;
+  ttBox.style.transform = "translate(" + Math.round(left) + "px," + Math.round(top) + "px)";
+}
+function tipTarget(t) { while (t && t !== document) { if (t.__tip) return t; t = t.parentNode; } return null; }
+document.addEventListener("pointermove", (e) => { const t = tipTarget(e.target); if (t) ttShow(t, e.clientX, e.clientY); else if (ttOn) ttHide(); });
+document.addEventListener("pointerdown", (e) => { const t = tipTarget(e.target); if (t) ttShow(t, e.clientX, e.clientY); else ttHide(); });
+document.addEventListener("pointerleave", ttHide);
+document.addEventListener("click", (e) => { if (!tipTarget(e.target)) ttHide(); });
+addEventListener("scroll", () => { if (ttOn && matchMedia("(hover:hover)").matches) ttHide(); }, { passive: true });
 
 class Unauthorized extends Error {}
 async function api(path, method, data) {
@@ -472,10 +597,12 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
   }
   pts.forEach((p, i) => {
     const v = upper[i];
-    const lines = [label(p.start, daily)];
-    if (bars) lines.push(p.total + " events · " + p.ok + " ok · " + p.fail + " failed · " + Math.max(0, p.total - p.ok - p.fail) + " no status");
-    else lines.push(fmt(v, mode) + " " + LABELS[mode].toLowerCase() + " · " + p.total + (mode === "lastValue" ? " reports" : " events"));
-    s.append(tip(svg("rect", { class: "hit", x: L + i * step, y: T, width: step, height: bottom - T }), lines.join("\\n")));
+    const head = label(p.start, daily);
+    const rows = bars
+      ? [[null, "Events", fmt(p.total, "total")], ["var(--green)", "Succeeded", fmt(p.ok, "ok")], ["var(--fail)", "Failed", fmt(p.fail, "fail")], ["var(--none)", "No status", fmt(Math.max(0, p.total - p.ok - p.fail), "total")]]
+      : [[mode === "lastValue" ? "var(--gauge)" : "var(--green)", LABELS[mode], v === null ? "—" : fmt(v, mode)], [null, mode === "lastValue" ? "Reports" : "Events", fmt(p.total, "total")]];
+    if (bars && p.total) rows.push([null, "Success rate", ((100 * p.ok) / Math.max(1, p.ok + p.fail)).toFixed(1) + "%"]);
+    s.append(tip(svg("rect", { class: "hit", x: L + i * step, y: T, width: step, height: bottom - T }), { head, rows }));
   });
   // Marks: a dashed line and a flag at its time, its title beside the flag where there is room.
   const end = t0 + n * stepMs;
@@ -496,11 +623,11 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
       const t = want > room ? x.m.title.slice(0, room - 1) + "…" : x.m.title;
       s.append(svg("text", toLeft ? { class: "mkt", x: px - 5, y: T - 5, "text-anchor": "end" } : { class: "mkt", x: px + 11, y: T - 5 }, t));
     }
-    const lines = [stamp(x.t) + " · " + x.m.title];
-    if (x.m.note) lines.push(x.m.note);
+    const notes = [x.m.title];
+    if (x.m.note) notes.push(x.m.note);
     const about = [x.m.name ? "about " + x.m.name : "", x.m.bucket ? "bucket " + x.m.bucket : ""].filter(Boolean).join(" · ");
-    if (about) lines.push(about);
-    s.append(tip(svg("rect", { class: "mkhit", x: px - 5, y: T - 14, width: 10, height: bottom - T + 14 }), lines.join("\\n")));
+    if (about) notes.push(about);
+    s.append(tip(svg("rect", { class: "mkhit", x: px - 5, y: T - 14, width: 10, height: bottom - T + 14 }), { head: "Mark · " + stamp(x.t), notes }));
   });
   return s;
 }
@@ -589,15 +716,15 @@ function renderBar() {
   const v = view;
   const tab = v ? v.tab : "overview";
   const cur = v && v.kind !== "global" ? v.kind[0] + "/" + v.name : "";
-  const scope = el("select", { class: "scope", "aria-label": "Project or bucket", onchange: (e) => {
-    const val = e.target.value;
+  const groups = [];
+  if (tab === "retention") groups.push({ items: [{ value: "", text: "global" }] });
+  if (side.projects.length) groups.push({ label: "Projects", items: side.projects.map((p) => ({ value: "p/" + p.name, text: p.name })) });
+  if (side.buckets.length) groups.push({ label: "Buckets", items: side.buckets.map((b) => ({ value: "b/" + b.name, text: b.name })) });
+  const scope = dropdown({ cls: "scope", label: "Project or bucket", value: cur, groups, onChange: (val) => {
     if (!val) { location.hash = "#retention"; return; }
     const kind = val[0] === "p" ? "project" : "bucket";
     location.hash = hashOf(kind, val.slice(2), tab);
-  } },
-    tab === "retention" ? el("option", { value: "", selected: !cur, text: "global" }) : null,
-    side.projects.length ? el("optgroup", { label: "Projects" }, side.projects.map((p) => el("option", { value: "p/" + p.name, selected: cur === "p/" + p.name, text: p.name }))) : null,
-    side.buckets.length ? el("optgroup", { label: "Buckets" }, side.buckets.map((b) => el("option", { value: "b/" + b.name, selected: cur === "b/" + b.name, text: b.name }))) : null);
+  } });
   const target = (t) => {
     if (v && v.kind !== "global") return hashOf(v.kind, v.name, t);
     if (t === "retention") return "#retention";
@@ -861,9 +988,12 @@ function drawPulse() {
   const box = document.getElementById("pulse");
   if (!box) return;
   const max = Math.max(1, ...pulse);
-  box.replaceChildren(...pulse.map((n) => {
+  if (ttOn && box.contains(ttOn)) ttHide();
+  box.replaceChildren(...pulse.map((n, i) => {
     const s = el("span", { class: n ? null : "z" });
     if (n) s.style.height = Math.max(3, (n / max) * 44) + "px";
+    const ago = (PULSE_BINS - 1 - i) * 2;
+    tip(s, { head: ago ? ago + 2 + "–" + ago + " s ago" : "last 2 s", rows: [["var(--green)", "Events", String(n)]] });
     return s;
   }));
   const rate = document.getElementById("pulse-rate");
@@ -1104,9 +1234,9 @@ async function load(main, quiet, keepLive) {
     const shownMarks = d.marks.length;
     if (shownMarks) legend.append(el("span", { class: "i" }, el("span", { class: "sw mk" }), el("span", { class: "muted", text: "marks" }), el("span", { class: "mono", text: String(shownMarks) })));
     legend.append(gauge
-      ? el("select", { disabled: true, title: "A gauge shows its latest value" }, el("option", { text: LABELS.lastValue }))
-      : el("select", { "aria-label": "Metric", onchange: (e) => { prefs.metric = e.target.value; savePrefs(); load(main, true, true); } },
-          Object.entries(METRICS).map(([key, text]) => el("option", { value: key, selected: key === prefs.metric, text }))));
+      ? dropdown({ label: "Metric", value: "lastValue", groups: [{ items: [{ value: "lastValue", text: LABELS.lastValue }] }], disabled: true, title: "A gauge shows its latest value", align: "end" })
+      : dropdown({ label: "Metric", value: prefs.metric, groups: [{ items: Object.entries(METRICS).map(([value, text]) => ({ value, text })) }], align: "end",
+          onChange: (val) => { prefs.metric = val; savePrefs(); load(main, true, true); } }));
     const chartPanel = el("section", { class: "panel", "aria-label": "Events over time" },
       el("div", { class: "phead" },
         el("span", { class: "ctitle" }, el("span", { class: "n", text: what }),
