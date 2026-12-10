@@ -2,7 +2,7 @@ import { METRICS, escapeHtml } from "./embed";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
-import { REPO } from "./landing";
+import { ANALYTICS, FONTS, SITE_CSS, siteFooter, siteHeader } from "./site";
 
 /** The API reference served at `/docs`. Examples use the origin the page was requested from. */
 export function renderDocs(origin: string): string {
@@ -35,54 +35,25 @@ export function renderDocs(origin: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenCounter API</title>
 <link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<style>
-:root{--bg:#fff;--fg:#1a1d21;--muted:#5f6670;--line:#e4e7eb;--code:#f4f5f7;--accent:#2563eb;--get:#15803d;--post:#b45309;--del:#b91c1c;--put:#7c3aed}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e6e8eb;--muted:#9aa1ab;--line:#262a31;--code:#181b21;--accent:#60a5fa;--get:#4ade80;--post:#fbbf24;--del:#f87171;--put:#c4b5fd}}
-*{box-sizing:border-box}
-html{scroll-padding-top:16px}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-.wrap{display:grid;grid-template-columns:200px minmax(0,1fr);gap:48px;max-width:1060px;margin:0 auto;padding:40px 24px 80px}
-nav{position:sticky;top:40px;align-self:start;font-size:14px}
-nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 0}
-nav a:hover{color:var(--fg)}
-nav .brand{color:var(--fg);font-weight:600;font-size:16px;margin-bottom:12px}
-main{min-width:0}
-h1{font-size:28px;margin:0 0 8px}
-h2{font-size:20px;margin:48px 0 12px;padding-top:16px;border-top:1px solid var(--line)}
-h3{font-size:15px;margin:24px 0 8px}
-p,ul{margin:0 0 12px}
-ul{padding-left:20px}
-a{color:var(--accent)}
-.lead{color:var(--muted);font-size:16px;margin-bottom:24px}
-code{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:1px 5px;border-radius:4px}
-pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;margin:0 0 16px}
-pre code{background:none;padding:0}
-table{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:14px;display:block;overflow-x:auto}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:500;white-space:nowrap}
-td:first-child{white-space:nowrap}
-.ep{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;margin:20px 0 8px;font:14px ui-monospace,SFMono-Regular,Menlo,monospace}
-.m{font-weight:700;font-size:12px;letter-spacing:.03em}
-.GET{color:var(--get)}.POST{color:var(--post)}.DELETE{color:var(--del)}.PUT{color:var(--put)}
-.foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 24px;max-width:1060px;margin:0 auto;padding:24px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
-.foot span:last-child{display:flex;gap:20px}
-.foot a{color:var(--muted);text-decoration:none}.foot a:hover{color:var(--fg)}
-.who{font:12px ui-sans-serif,system-ui,sans-serif;color:var(--muted);border:1px solid var(--line);border-radius:99px;padding:0 8px}
-@media (max-width:760px){html{scroll-padding-top:60px}body{font-size:14.5px}.wrap{grid-template-columns:minmax(0,1fr);gap:0;padding:0 16px 64px}nav{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:18px;margin:0 -16px 24px;padding:12px 16px;background:var(--bg);border-bottom:1px solid var(--line);overflow-x:auto;white-space:nowrap;scrollbar-width:none;-webkit-overflow-scrolling:touch}nav::-webkit-scrollbar{display:none}nav a{flex:none;padding:0}nav .brand{flex:none;margin:0;font-size:15px}h1{font-size:24px}h2{margin-top:36px}td{min-width:150px}td:first-child,th:first-child{min-width:0}pre{font-size:12.5px}.foot{padding:20px 16px}}
-</style>
-<script defer data-domain="opencounter.app" src="https://click.pageview.click/js/script.js"></script>
+${FONTS}
+<style>${SITE_CSS}${DOCS_CSS}</style>
+${ANALYTICS}
 </head>
 <body>
-<div class="wrap">
-<nav>
-<div class="brand">OpenCounter</div>
+${siteHeader("/docs")}
+<main class="wrap docs">
+<nav class="side" aria-label="On this page">
+<span class="label">API reference</span>
 ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
-<a href="/dashboard">Dashboard →</a>
+<a class="out" href="/dashboard">Open the dashboard →</a>
 </nav>
-<main>
+<article>
 
+<div class="intro">
+<span class="label">Docs · v1</span>
 <h1 id="overview">OpenCounter API</h1>
 <p class="lead">Count product events — sign-ups, operations that succeed or fail, how long they take — and read them back as series, breakdowns and embeddable charts.</p>
+</div>
 <ul>
 <li><strong>Buckets</strong> keep data apart: one per app or environment, each with its own keys and storage.</li>
 <li><strong>Counts</strong> (total, ok, fail, value sum, failure reasons) are kept per 5 minutes, per hour and per day: by default for 30 days, 400 days and forever. See <a href="#retention">Data retention</a>.</li>
@@ -353,9 +324,61 @@ await counter.shutdown();</code></pre>
 </table>
 <p>Health check: <code>GET /health</code> returns <code>{"ok": true}</code>.</p>
 
+</article>
 </main>
-</div>
-<footer class="foot"><span>OpenCounter · MIT License</span><span><a href="/">Home</a><a href="/dashboard">Dashboard</a><a href="${REPO}">GitHub</a></span></footer>
+${siteFooter()}
 </body>
 </html>`;
 }
+
+const DOCS_CSS = `
+.docs{display:grid;grid-template-columns:200px minmax(0,1fr);gap:64px;padding-top:56px;padding-bottom:96px}
+.side{position:sticky;top:32px;align-self:start;display:flex;flex-direction:column;gap:2px;font-size:14px}
+.side .label{margin-bottom:10px}
+.side a{color:var(--ink3);text-decoration:none;padding:4px 0 4px 12px;border-left:1px solid var(--line)}
+.side a:hover{color:var(--ink);border-left-color:var(--ink3)}
+.side .out{margin-top:14px;border-left:0;padding-left:0;color:var(--green2)}
+article{min-width:0;max-width:800px;color:var(--ink2)}
+article strong{color:var(--ink);font-weight:500}
+.intro{display:flex;flex-direction:column;gap:16px;padding-bottom:40px}
+h1{margin:0;font-weight:300;font-size:44px;line-height:1.12;letter-spacing:-.025em;color:var(--ink)}
+.lead{margin:0;font-size:17px;color:var(--ink2)}
+h2{margin:56px 0 16px;padding-top:40px;border-top:1px solid var(--line);font-weight:300;font-size:30px;line-height:1.2;letter-spacing:-.02em;color:var(--ink)}
+h3{margin:32px 0 10px;font-weight:500;font-size:16px;color:var(--ink)}
+p,ul{margin:0 0 14px}
+ul{padding-left:20px}
+li{margin-bottom:4px}
+li::marker{color:var(--ink5)}
+code{font-size:12.5px;color:var(--ink);background:#F0F2F1;padding:1px 5px;border-radius:3px}
+pre{margin:0 0 20px;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12.5px;line-height:1.7;border-radius:4px;white-space:pre;overflow-x:auto;-webkit-overflow-scrolling:touch}
+pre code{background:none;padding:0;color:inherit;font-size:inherit}
+table{display:block;overflow-x:auto;width:100%;margin:0 0 20px;border:1px solid var(--line);border-radius:4px;background:var(--panel);border-collapse:separate;border-spacing:0;font-size:14px;-webkit-overflow-scrolling:touch}
+th,td{text-align:left;vertical-align:top;padding:10px 16px;border-top:1px solid var(--line2)}
+tr:first-child th,tr:first-child td{border-top:0}
+th{border-bottom:1px solid var(--line);font:400 12px var(--mono);color:var(--ink3);white-space:nowrap;background:#F7F8F7}
+tr:nth-child(2) td{border-top:0}
+td:first-child{white-space:nowrap;color:var(--ink)}
+.ep{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:28px 0 10px;padding:10px 14px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font:500 13.5px var(--mono);color:var(--ink);overflow-wrap:anywhere}
+.m{flex:none;min-width:56px;text-align:center;padding:1px 6px;border-radius:3px;font-size:11px;font-weight:500;letter-spacing:.04em}
+.GET{color:var(--green2);background:#EAF5EF}.POST{color:#9A5B0B;background:#FBF1E2}.DELETE{color:#B3261E;background:#FCECEA}.PUT{color:#5446B0;background:#EFEDFB}
+.who{margin-left:auto;font:400 12px var(--mono);color:var(--ink3)}
+@media (max-width:900px){
+html{scroll-padding-top:56px}
+.docs{grid-template-columns:minmax(0,1fr);gap:0;padding-top:0}
+.side{top:0;z-index:5;flex-direction:row;align-items:center;gap:20px;margin:0 -40px 32px;padding:0 40px;height:48px;background:var(--bg);border-bottom:1px solid var(--line);overflow-x:auto;white-space:nowrap;scrollbar-width:none}
+.side::-webkit-scrollbar{display:none}
+.side .label{display:none}
+.side a,.side .out{flex:none;margin:0;padding:0;border:0}
+}
+@media (max-width:640px){
+.side{margin:0 -16px 28px;padding:0 16px}
+h1{font-size:34px}
+.lead{font-size:16px}
+h2{font-size:24px;margin-top:40px;padding-top:32px}
+td{min-width:150px}td:first-child,th:first-child{min-width:0}
+th,td{padding:9px 12px}
+pre{padding:14px;font-size:12px;border-radius:0;margin-left:-16px;margin-right:-16px}
+.ep{padding:9px 12px}
+.who{margin-left:0;flex-basis:100%}
+}
+`;

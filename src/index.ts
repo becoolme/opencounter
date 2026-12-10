@@ -128,9 +128,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     return new Response(landing ? renderLanding(url.origin) : renderDocs(url.origin), {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": landing
-          ? `default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; ${ANALYTICS_CSP}`
-          : `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; ${ANALYTICS_CSP}`,
+        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; ${ANALYTICS_CSP}`,
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=300",
       },

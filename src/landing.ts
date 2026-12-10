@@ -1,13 +1,10 @@
 import { escapeHtml as esc } from "./embed";
+import { ANALYTICS, FONTS, REPO, SITE_CSS, siteFooter, siteHeader } from "./site";
 
 /**
  * The page at `/`: what OpenCounter is for, with examples that use this Worker's own URL.
  * Static HTML and CSS, no script. The charts are drawn from fixed sample data.
  */
-
-export const REPO = "https://github.com/becoolme/opencounter";
-
-export const LOGO = `<svg width="24" height="18" viewBox="0 0 30 22" aria-hidden="true"><g stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 19v-5M10 19v-8M16 19v-6M22 19v-11"/></g><path d="M28 19V3" stroke="#1FCB8E" stroke-width="2.8" stroke-linecap="round"/></svg>`;
 
 /** Repeatable noise in [0, 1). */
 const noise = (i: number) => {
@@ -186,17 +183,12 @@ export function renderLanding(origin: string): string {
 <title>OpenCounter · realtime product metrics for your AI agent</title>
 <meta name="description" content="Open-source, MIT-licensed event counter on Cloudflare Workers. Track feature use, success and failure in real time; your coding agent reads the numbers over MCP.">
 <link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">
-<style>${CSS}</style>
-<script defer data-domain="opencounter.app" src="https://click.pageview.click/js/script.js"></script>
+${FONTS}
+<style>${SITE_CSS}${CSS}</style>
+${ANALYTICS}
 </head>
 <body>
-<header class="top"><div class="wrap nav">
-<a class="brand" href="/" aria-label="OpenCounter home">${LOGO}<span>OpenCounter</span></a>
-<span class="grow"></span>
-<nav aria-label="Main"><a href="#mcp">MCP</a><a href="#self-host">Self-host</a><a href="/dashboard">Dashboard</a></nav>
-</div></header>
+${siteHeader("/")}
 
 <main>
 <section class="wrap hero">
@@ -273,33 +265,12 @@ ${head("05", "Self-host", "Yours to run. MIT licensed.", "The whole service, MCP
 </div></section>
 </main>
 
-<footer class="band"><div class="wrap foot mono"><span>OpenCounter · MIT License</span><span><a href="${REPO}">GitHub</a><a href="/docs">Docs</a><a href="/dashboard">Dashboard</a></span></div></footer>
+${siteFooter()}
 </body>
 </html>`;
 }
 
 const CSS = `
-:root{--bg:#FAFAF8;--panel:#fff;--line:#E3E6E4;--line2:#EEF0EF;--field:#D5DAD7;--ink:#111614;--ink2:#3B4541;--ink3:#6E7873;--ink4:#9AA39F;--ink5:#B4BBB7;--green:#12A36E;--green2:#0E7A53;--mono:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace}
-*{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.6 'IBM Plex Sans',system-ui,-apple-system,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
-a{color:var(--green2)}
-code,pre,.mono{font-family:var(--mono)}
-.muted{color:var(--ink4)}.muted2{color:var(--ink2)}.small{font-size:12px;color:var(--ink3)}
-.wrap{max-width:1240px;margin:0 auto;padding-left:40px;padding-right:40px}
-.grow{flex:1 1 auto}
-.label{font-family:var(--mono);font-size:12.5px;color:var(--ink3)}
-.panel{border:1px solid var(--line);border-radius:4px;background:var(--panel);overflow:hidden}
-.btn{display:inline-flex;align-items:center;height:36px;padding:0 14px;border-radius:4px;border:1px solid var(--field);background:#fff;color:var(--ink);text-decoration:none;font-size:14px;font-weight:500;white-space:nowrap}
-.btn.dark{background:var(--ink);border-color:var(--ink);color:#fff}
-.btn.big{height:42px;padding:0 18px;font-size:15px}
-.btn:hover{border-color:var(--ink3)}.btn.dark:hover{background:#2A322F}
-.top{border-bottom:1px solid var(--line)}
-.nav{height:60px;display:flex;align-items:center;gap:32px}
-.brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-weight:500}
-.nav nav{display:flex;gap:24px;font-size:14px}
-.nav nav a{color:var(--ink2);text-decoration:none}
-.nav nav a:hover{color:var(--ink)}
 .hero{display:grid;grid-template-columns:minmax(0,1fr) 440px;gap:64px;align-items:start;padding-top:72px;padding-bottom:48px}
 .pitch{display:flex;flex-direction:column;gap:24px}
 h1{margin:0;font-weight:300;font-size:52px;line-height:1.12;letter-spacing:-.025em}
@@ -360,8 +331,6 @@ h1 span{color:var(--ink3)}
 .seglegend em{font-style:normal;color:var(--ink4)}
 .stat{display:flex;flex-direction:column;align-items:flex-end;align-self:center}
 .stat>span:first-child{font-weight:300;font-size:24px;letter-spacing:-.01em;line-height:1.2}
-.band{border-top:1px solid var(--line);background:var(--bg)}
-.band.white{background:#fff}
 #loop{border-bottom:1px solid var(--line)}
 #loop+#mcp{padding-top:88px}
 .sect{padding-top:88px;padding-bottom:88px;display:flex;flex-direction:column;gap:32px}
@@ -406,9 +375,6 @@ pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12p
 .steps .panel{flex:1 1 0;display:flex;flex-direction:column}
 .steps pre{flex:1 1 auto;font-size:12.5px;padding:16px 18px}
 .steps .ph{justify-content:flex-start}
-.foot{padding-top:28px;padding-bottom:28px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px;font-size:12.5px;color:var(--ink3)}
-.foot span:last-child{display:flex;gap:24px}
-.foot a{color:var(--ink3);text-decoration:none}.foot a:hover{color:var(--ink)}
 @media (max-width:1100px){
 .steps .panel{flex:none}
 .hero,.mcpgrid{grid-template-columns:minmax(0,1fr)}
@@ -425,7 +391,6 @@ pre{margin:0;padding:14px 18px;background:var(--ink);color:#DCE3DF;font-size:12p
 .steps{flex-direction:column}
 }
 @media (max-width:640px){
-.wrap{padding-left:16px;padding-right:16px}
 .hero{padding-top:40px;gap:40px}
 h1{font-size:36px}
 h2{font-size:26px}
@@ -444,7 +409,6 @@ h2{font-size:26px}
 .tiers .tr>:nth-child(2){display:none}
 .tiers .tr>:nth-child(4){grid-column:1/-1}
 .tiers .th>:nth-child(2){display:none}
-.nav{gap:14px}.nav nav{gap:14px}.nav>.btn{display:none}
 h1 br{display:none}h1 span{display:block;margin-top:6px}
 h1{font-size:34px}
 .pitch p{font-size:16px}
@@ -463,6 +427,5 @@ h1{font-size:34px}
 .steps pre{font-size:12px}
 .ph{padding:12px 14px}
 pre{padding:14px}
-.foot{flex-direction:column}
 }
 `;

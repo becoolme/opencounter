@@ -3,7 +3,7 @@
  * localStorage, and draws charts from the same JSON API that scripts use. Nothing on the
  * server knows about the page: every request it makes carries the token like any other client.
  */
-import { LOGO } from "./landing";
+import { LOGO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
 export function renderDashboard(nonce: string): string {
