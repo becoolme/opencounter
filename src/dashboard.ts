@@ -208,6 +208,8 @@ button.ev:hover{background:var(--sel)}
 .brow>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
+.vs-s{display:none}
+@media (max-width:760px){.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
 .pubtag{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:2px 6px}
 .share{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .share a{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink)}
@@ -754,6 +756,7 @@ function hashOf(kind, name, tab) {
 }
 
 function renderBar() {
+  bar.classList.toggle("pub", !!PUB);
   if (PUB && side) {
     bar.replaceChildren(el("span", { class: "slash", "aria-hidden": "true", text: "/" }), el("span", { class: "pubname", text: PUB.project }),
       el("span", { class: "pubtag", text: "public" }), el("span", { class: "sp" }), rangeSeg(),
@@ -1223,7 +1226,7 @@ async function load(main, quiet, keepLive) {
         el("span", { class: "k" }, el("span", { text: r.key === null ? "(no reason)" : String(r.key) }), el("span", { class: "track" }, bar)),
         el("span", { class: "c", text: fmt(r.total, "total") }),
         el("span", { class: "c m", text: Math.round(share * 100) + "%" }));
-    }) : el("p", { class: "empty", text: v.event ? "No failures for " + v.event + " in this range." : "No failures in this range." }));
+    }) : el("p", { class: "empty", text: d.series.summary.fail ? "These failures came without a reason." : v.event ? "No failures for " + v.event + " in this range." : "No failures in this range." }));
 
   const recentBox = el("div", { class: "recent" });
   const drawRecent = () => {
@@ -1254,10 +1257,14 @@ async function load(main, quiet, keepLive) {
     const sum = d.series.summary;
     const p = d.prev ? d.prev.summary : null;
     const vs = "vs previous " + prefs.range;
-    const k = (label, value, delta, tone, cls) => el("div", { class: "kpi" },
-      el("span", { class: "l", text: label }),
-      el("span", { class: "v" + (cls ? " " + cls : "") }, value),
-      el("span", { class: "d" + (tone ? " " + tone : ""), text: delta }));
+    const k = (label, value, delta, tone, cls) => {
+      const at = delta.endsWith(vs) ? delta.length - vs.length : -1;
+      const d = at < 0 ? delta : [delta.slice(0, at), el("span", { class: "vs-l", text: vs }), el("span", { class: "vs-s", text: "vs prev." })];
+      return el("div", { class: "kpi" },
+        el("span", { class: "l", text: label }),
+        el("span", { class: "v" + (cls ? " " + cls : "") }, value),
+        el("span", { class: "d" + (tone ? " " + tone : "") }, d));
+    };
     let tiles;
     if (gauge) {
       const dv = p && sum.lastValue !== null && p.lastValue !== null ? sum.lastValue - p.lastValue : null;
@@ -1277,7 +1284,7 @@ async function load(main, quiet, keepLive) {
         k("Events", num("k:total", sum.total, "total"), ct === null ? (p ? "none in previous " + prefs.range : " ") : pct(sum.total, p.total, vs), ""),
         k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad"),
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : ""),
-        k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : "no failures in range", "", "word"),
+        k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
     }
     const livePanel = el("div", { class: "kpi live" },
