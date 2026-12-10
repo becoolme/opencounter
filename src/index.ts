@@ -527,6 +527,8 @@ async function bucketAction(
     case "PUT /": {
       const key = generateIngestKey(bucket);
       if (!(await stub.create(await sha256Hex(key), bucket))) {
+        // The bucket keeps its data even if the list lost it; asking again puts it back in the list.
+        await registry.add(bucket);
         return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
       }
       const push = await registry.add(bucket);
