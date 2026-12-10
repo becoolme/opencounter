@@ -360,6 +360,50 @@ describe("worker", () => {
     expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/projects/shop")).status).toBe(404);
   });
+  it("opens a public project's dashboard and reads to anyone", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/pub-web", { method: "PUT" })).json()) as { ingestKey: string };
+    await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify([{ name: "signup", ok: true }]) });
+    expect((await admin("/v1/projects/pub", { method: "PUT", body: JSON.stringify({ buckets: ["pub-web"] }) })).status).toBe(201);
+
+    // Private by default: no page, no anonymous reads.
+    expect((await fetch(`${base}/p/pub`)).status).toBe(404);
+    expect((await fetch(`${base}/v1/projects/pub/names`)).status).toBe(401);
+
+    const setPublic = (on: unknown) => admin("/v1/projects/pub/public", { method: "PUT", body: JSON.stringify({ public: on }) });
+    expect((await fetch(`${base}/v1/projects/pub/public`, { method: "PUT", body: JSON.stringify({ public: true }) })).status).toBe(401);
+    expect((await setPublic("yes")).status).toBe(400);
+    const made = await setPublic(true);
+    expect(made.status).toBe(200);
+    expect(await made.json()).toMatchObject({ name: "pub", public: true });
+
+    const page = await fetch(`${base}/p/pub`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    const html = await page.text();
+    expect(html).toContain("<title>pub · OpenCounter</title>");
+    expect(html).toContain('const PUB = {"project":"pub","buckets":["pub-web"]};');
+
+    const names = await fetch(`${base}/v1/projects/pub/names`);
+    expect(names.status).toBe(200);
+    expect(names.headers.get("access-control-allow-origin")).toBe("*");
+    expect(((await names.json()) as { names: { name: string }[] }).names.map((n) => n.name)).toEqual(["signup"]);
+    expect((await fetch(`${base}/v1/projects/pub/series?range=24h`)).status).toBe(200);
+    expect((await fetch(`${base}/v1/projects/pub/marks`)).status).toBe(200);
+    // Only the read endpoints: not the project, its keys or settings, nor its buckets' raw events.
+    expect((await fetch(`${base}/v1/projects/pub`)).status).toBe(401);
+    expect((await fetch(`${base}/v1/projects/pub/keys`)).status).toBe(401);
+    expect((await fetch(`${base}/v1/projects/pub/retention`)).status).toBe(401);
+    expect((await fetch(`${base}/v1/projects/pub/marks`, { method: "POST", body: "{}" })).status).toBe(401);
+    expect((await fetch(`${base}/v1/buckets/pub-web/events`)).status).toBe(401);
+    expect((await fetch(`${base}/v1/projects`)).status).toBe(401);
+
+    expect((await setPublic(false)).status).toBe(200);
+    expect((await fetch(`${base}/p/pub`)).status).toBe(404);
+    expect((await fetch(`${base}/v1/projects/pub/names`)).status).toBe(401);
+    expect((await fetch(`${base}/p/Not_A_Name`)).status).toBe(404);
+    expect((await admin("/v1/projects/nope/public", { method: "PUT", body: JSON.stringify({ public: true }) })).status).toBe(404);
+  });
+
   it("pins marks to a bucket or a project and lists them together", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/mark-web", { method: "PUT" })).json()) as { ingestKey: string };
     await admin("/v1/buckets/mark-api", { method: "PUT" });

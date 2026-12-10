@@ -219,6 +219,11 @@ await counter.shutdown();</code></pre>
 <div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=ocp_…<span class="who">project key</span></div>
 <p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
 
+<div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/public<span class="who">admin</span></div>
+<p>Body <code>{"public": true}</code> opens the project's dashboard to anyone at <code>/p/:project</code>, and lets <code>names</code>, <code>series</code>, <code>breakdown</code> and <code>marks</code> answer without a token. Raw events, keys and settings stay behind the admin token. <code>{"public": false}</code> closes it again. Projects are private until made public; the dashboard has the same switch.</p>
+<pre><code>curl -X PUT ${o}/v1/projects/shop/public -H "authorization: Bearer $ADMIN_TOKEN" -d '{"public": true}'
+# then open ${o}/p/shop</code></pre>
+
 <h2 id="marks">Marks</h2>
 <p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> draws them on the chart, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/marks<span class="who">admin · ingest key</span></div>

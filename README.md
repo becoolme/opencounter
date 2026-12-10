@@ -178,6 +178,10 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
 
+A project can be made public: `PUT /v1/projects/shop/public` with `{"public": true}` (or the switch on its dashboard)
+opens a read-only dashboard at `/p/shop` to anyone, and lets its `names`, `series`, `breakdown` and `marks` endpoints
+answer without a token. Raw events, keys and settings stay behind the admin token. `{"public": false}` closes it again.
+
 ## Marks
 
 A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can

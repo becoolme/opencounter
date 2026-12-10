@@ -63,6 +63,10 @@ export class Registry extends DurableObject<Env> {
     return this.store.getProject(name);
   }
 
+  async setProjectPublic(name: string, on: boolean) {
+    return this.store.setPublic(name, on, Date.now());
+  }
+
   async listProjects() {
     return this.store.listProjects();
   }

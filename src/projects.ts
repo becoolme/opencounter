@@ -6,6 +6,8 @@ import { apiKey, type ApiKey, type ApiKeyRow, type SqlLike } from "./store";
 export interface Project {
   name: string;
   buckets: string[];
+  /** Anyone can read its counts and open its dashboard at `/p/:project`, without a token. */
+  public: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -48,6 +50,8 @@ const COLUMNS: [string, string, string][] = [
   // Retention overrides, as JSON; null inherits every tier.
   ["projects", "retention", "TEXT"],
   ["buckets", "retention", "TEXT"],
+  // 1 when anyone may read the project's counts without a token.
+  ["projects", "public", "INTEGER"],
 ];
 
 function parseOverride(v: string | null | undefined): RetentionOverride {
@@ -63,6 +67,7 @@ function parseOverride(v: string | null | undefined): RetentionOverride {
 interface ProjectRow {
   name: string;
   buckets: string;
+  public: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -71,6 +76,7 @@ function project(row: ProjectRow): Project {
   return {
     name: row.name,
     buckets: JSON.parse(row.buckets) as string[],
+    public: Number(row.public ?? 0) === 1,
     createdAt: new Date(Number(row.created_at)).toISOString(),
     updatedAt: new Date(Number(row.updated_at)).toISOString(),
   };
@@ -192,16 +198,23 @@ export class RegistryStore {
 
   getProject(name: string): Project | null {
     const row = this.sql
-      .exec<ProjectRow>(`SELECT name, buckets, created_at, updated_at FROM projects WHERE name = ?`, name)
+      .exec<ProjectRow>(`SELECT name, buckets, public, created_at, updated_at FROM projects WHERE name = ?`, name)
       .toArray()[0];
     return row ? project(row) : null;
   }
 
   listProjects(): Project[] {
     return this.sql
-      .exec<ProjectRow>(`SELECT name, buckets, created_at, updated_at FROM projects ORDER BY name`)
+      .exec<ProjectRow>(`SELECT name, buckets, public, created_at, updated_at FROM projects ORDER BY name`)
       .toArray()
       .map(project);
+  }
+
+  /** Null when there is no such project. */
+  setPublic(name: string, on: boolean, now: number): Project | null {
+    if (!this.getProject(name)) return null;
+    this.sql.exec(`UPDATE projects SET public = ?, updated_at = ? WHERE name = ?`, on ? 1 : 0, now, name);
+    return this.getProject(name);
   }
 
   /** Deletes the project and its keys. False when there was no such project. */

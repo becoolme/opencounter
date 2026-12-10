@@ -33,6 +33,20 @@ describe("RegistryStore", () => {
     expect(reg.listBuckets().map((b) => b.name)).toEqual(["web"]);
   });
 
+  it("keeps projects private until made public", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("web", T0);
+    reg.putProject("shop", ["web"], T0);
+    expect(reg.getProject("shop")?.public).toBe(false);
+    expect(reg.setPublic("shop", true, T0 + 1)).toMatchObject({ public: true, buckets: ["web"] });
+    expect(reg.listProjects()[0]?.public).toBe(true);
+    // Replacing the bucket list keeps the setting.
+    reg.putProject("shop", ["web"], T0 + 2);
+    expect(reg.getProject("shop")?.public).toBe(true);
+    expect(reg.setPublic("shop", false, T0 + 3)?.public).toBe(false);
+    expect(reg.setPublic("nope", true, T0)).toBeNull();
+  });
+
   it("stores project keys by hash and deletes them with the project", () => {
     const reg = new RegistryStore(memorySql());
     reg.addBucket("web", T0);

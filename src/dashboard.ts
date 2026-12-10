@@ -2,18 +2,27 @@
  * The page served at `/dashboard`. It asks for the admin token, keeps it in the browser's
  * localStorage, and draws charts from the same JSON API that scripts use. Nothing on the
  * server knows about the page: every request it makes carries the token like any other client.
+ *
+ * With a `PublicView` it is a public project's page at `/p/:project`: read-only, without a token,
+ * and refreshed by polling instead of live sockets.
  */
 import { LOGO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
-export function renderDashboard(nonce: string): string {
+/** A public project's page, or `missing` when the project does not exist or is not public. */
+export type PublicView = { project: string; buckets: string[] } | { missing: true };
+
+export function renderDashboard(nonce: string, pub: PublicView | null = null): string {
+  const title = pub && "project" in pub ? `${pub.project} · OpenCounter` : "OpenCounter dashboard";
+  // Project and bucket names are lowercase letters, digits and dashes; escape "<" all the same.
+  const pubJson = JSON.stringify(pub).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>OpenCounter dashboard</title>
+<title>${title}</title>
 <link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">
@@ -196,6 +205,12 @@ button.ev:hover{background:var(--sel)}
 .brow a{color:var(--ink);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .brow a:hover{text-decoration:underline}
 .brow .r{text-align:right}
+.brow>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
+.pubtag{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:2px 6px}
+.share{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.share a{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink)}
 /* Retention */
 .rt{display:grid;grid-template-columns:300px minmax(0,1fr);gap:28px;align-items:start}
 .rt aside{display:flex;flex-direction:column;gap:20px;position:sticky;top:20px}
@@ -271,6 +286,11 @@ pre.policy .c{color:var(--faint)}
 <script nonce="${nonce}">
 "use strict";
 const STORE = "opencounter.adminToken";
+/** Set on a public project's page: { project, buckets }, or { missing: true }. */
+const PUB = ${pubJson};
+/** How often a public page fetches again; it has no live sockets. */
+const PUBLIC_POLL_MS = 30000;
+let pollTimer = 0;
 const PREFS = "opencounter.dashboard";
 const MAX_EVENT_CHARTS = 12;
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
@@ -281,7 +301,7 @@ const METRICS = { outcomes: "Outcomes", total: "Events", successRate: "Success r
 const LABELS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum", lastValue: "Latest value" };
 const app = document.getElementById("app");
 const bar = document.getElementById("bar");
-let token = read(STORE);
+let token = PUB ? null : read(STORE);
 let prefs = Object.assign({ range: "24h", metric: "outcomes" }, safeJson(read(PREFS)));
 if (!(prefs.range in RANGES)) prefs.range = "24h";
 if (!(prefs.metric in METRICS)) prefs.metric = "outcomes";
@@ -421,7 +441,7 @@ addEventListener("scroll", () => { if (ttOn && matchMedia("(hover:hover)").match
 
 class Unauthorized extends Error {}
 async function api(path, method, data) {
-  const init = { headers: { authorization: "Bearer " + token } };
+  const init = { headers: token ? { authorization: "Bearer " + token } : {} };
   if (method) {
     init.method = method;
     if (data !== undefined) { init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
@@ -687,8 +707,23 @@ function showLogin(message) {
 }
 
 function fail(x) {
+  if (PUB && x instanceof Unauthorized) { clearTimeout(pollTimer); clearInterval(clockTimer); notPublic(); return true; }
   if (x instanceof Unauthorized) { write(STORE, null); token = null; showLogin("The saved token is no longer accepted."); return true; }
   return false;
+}
+
+/** A public project's page. */
+function startPublic() {
+  if (PUB.missing) { notPublic(); return; }
+  side = { projects: [{ name: PUB.project, buckets: PUB.buckets, public: true }], buckets: PUB.buckets.map((name) => ({ name })) };
+  route();
+}
+function notPublic() {
+  side = null;
+  bar.replaceChildren(el("span", { class: "sp" }), el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" })));
+  app.replaceChildren(el("div", { class: "login" },
+    el("h1", { text: "Not available" }),
+    el("p", { text: "This dashboard does not exist or is not public." })));
 }
 
 async function start() {
@@ -704,6 +739,7 @@ async function start() {
 
 /** #p/name, #b/name, either with /retention, and #retention for the global setting. */
 function parseHash() {
+  if (PUB) return { kind: "project", name: PUB.project, tab: "overview" };
   const h = location.hash;
   if (h === "#retention" || h === "#settings") return { kind: "global", name: "", tab: "retention" };
   const m = /^#(p|b)[/]([^/]+)([/]retention)?$/.exec(h);
@@ -718,6 +754,12 @@ function hashOf(kind, name, tab) {
 }
 
 function renderBar() {
+  if (PUB && side) {
+    bar.replaceChildren(el("span", { class: "slash", "aria-hidden": "true", text: "/" }), el("span", { class: "pubname", text: PUB.project }),
+      el("span", { class: "pubtag", text: "public" }), el("span", { class: "sp" }), rangeSeg(),
+      el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" })));
+    return;
+  }
   if (!token || !side) { bar.replaceChildren(el("span", { class: "sp" }), el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }))); return; }
   const v = view;
   const tab = v ? v.tab : "overview";
@@ -742,23 +784,25 @@ function renderBar() {
   const kids = [el("span", { class: "slash", "aria-hidden": "true", text: "/" })];
   if (side.projects.length || side.buckets.length) kids.push(scope);
   kids.push(tabs, el("span", { class: "sp" }));
-  if (v && tab === "overview") {
-    kids.push(el("div", { class: "seg", role: "group", "aria-label": "Time range" }, Object.keys(RANGES).map((r) =>
-      el("button", { type: "button", "aria-pressed": String(r === prefs.range), text: r, onclick: () => {
-        if (r === prefs.range) return;
-        prefs.range = r;
-        savePrefs();
-        renderBar();
-        if (mainEl) load(mainEl);
-      } }))));
-  }
+  if (v && tab === "overview") kids.push(rangeSeg());
   kids.push(el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }),
     el("button", { class: "btn", type: "button", text: "Sign out", onclick: () => { stopLive(); write(STORE, null); token = null; showLogin(""); } })));
   bar.replaceChildren(...kids);
 }
 
+function rangeSeg() {
+  return el("div", { class: "seg", role: "group", "aria-label": "Time range" }, Object.keys(RANGES).map((r) =>
+    el("button", { type: "button", "aria-pressed": String(r === prefs.range), text: r, onclick: () => {
+      if (r === prefs.range) return;
+      prefs.range = r;
+      savePrefs();
+      renderBar();
+      if (mainEl) load(mainEl);
+    } })));
+}
+
 function route() {
-  if (!token || !side) return;
+  if ((!token && !PUB) || !side) return;
   const target = parseHash();
   if (!view || !target || view.kind !== target.kind || view.name !== target.name) view = target ? Object.assign({ event: "" }, target) : null;
   else view.tab = target.tab;
@@ -1135,7 +1179,7 @@ async function load(main, quiet, keepLive) {
       Promise.all(top.map((n) => api(root + "/series?" + new URLSearchParams({ range: prefs.range, interval, tz: tz(), name: n.name })).catch(soft))),
       failing && failing.fail > 0 ? api(root + "/breakdown?" + new URLSearchParams({ name: failing.name, by: "reason", range: prefs.range, limit: "6" })).catch(soft) : null,
       api(root + "/marks?" + mq).catch(soft),
-      fetchRecent(buckets, v.event),
+      PUB ? [] : fetchRecent(buckets, v.event),
     ]);
     perEvent = top.map((n, i) => ({ name: n.name, series: each[i] })).filter((e) => e.series);
     reasons = br ? { name: failing.name, fail: failing.fail, rows: br.rows } : null;
@@ -1160,9 +1204,9 @@ async function load(main, quiet, keepLive) {
   setUpdated();
   const top = el("div", { class: "meta" },
     el("div", { class: "chips", role: "group", "aria-label": "Buckets" },
-      meta ? (meta.buckets.length ? meta.buckets.map((b) => el("a", { class: "chip", href: hashOf("bucket", b, "overview") }, el("span", { text: b }))) : el("span", { class: "metatext", text: "This project has no buckets." }))
+      meta ? (meta.buckets.length ? meta.buckets.map((b) => PUB ? el("span", { class: "chip", style: "cursor:default" }, el("span", { text: b })) : el("a", { class: "chip", href: hashOf("bucket", b, "overview") }, el("span", { text: b }))) : el("span", { class: "metatext", text: "This project has no buckets." }))
         : el("span", { class: "chip", style: "cursor:default" }, el("span", { text: v.name }), el("span", { class: "muted", text: "bucket" }))),
-    updated);
+    el("div", { class: "share" }, meta && !PUB ? shareControl(meta) : null, updated));
   const head = [top];
   if (series.interval !== interval) {
     head.push(el("p", { class: "note", text: "Shown in " + series.interval + " points: finer counts for this range are no longer kept." }));
@@ -1240,7 +1284,8 @@ async function load(main, quiet, keepLive) {
       el("span", { class: "l" }, el("span", { id: "pulse-state", class: "state" }), el("span", { id: "pulse-rate", class: "mono", style: "color:var(--ink)" })),
       el("div", { id: "pulse", class: "pulse", "aria-hidden": "true" }),
       el("span", { class: "paxis" }, el("span", { text: "−60 s" }), el("span", { text: "now" })));
-    const kpis = el("section", { class: "panel kpis", "aria-label": "Summary" }, tiles, livePanel);
+    const kpis = PUB ? el("section", { class: "panel kpis nolive", "aria-label": "Summary" }, tiles)
+      : el("section", { class: "panel kpis", "aria-label": "Summary" }, tiles, livePanel);
 
     // Main chart.
     const what = v.event || "All events";
@@ -1286,12 +1331,12 @@ async function load(main, quiet, keepLive) {
         el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
 
-    const right = [reasonsPanel, recentPanel, marksPanel];
+    const right = PUB ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {
       right.push(el("section", { class: "panel", "aria-label": "By bucket" },
         el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
         d.series.byBucket.map((b) => el("div", { class: "brow" },
-          el("a", { href: hashOf("bucket", b.bucket, "overview"), text: b.bucket }),
+          PUB ? el("span", { text: b.bucket }) : el("a", { href: hashOf("bucket", b.bucket, "overview"), text: b.bucket }),
           el("span", { class: "r" }, gauge ? num("bk:" + b.bucket, b.summary.lastValue, "lastValue") : num("bk:" + b.bucket, b.summary.total, "total")),
           el("span", { class: "r muted", text: gauge || !(b.summary.ok + b.summary.fail) ? "" : fmt(b.summary.successRate, "successRate") }),
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
@@ -1364,11 +1409,38 @@ async function load(main, quiet, keepLive) {
   }, CLOCK_MS);
   const onStatus = () => drawPulse();
   const onResync = () => load(main, true);
-  if (!buckets.length) { stopLive(); drawPulse(); }
+  if (PUB) {
+    // No live sockets on a public page: fetch again now and then.
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => { if (seq === loadSeq) load(main, true); }, PUBLIC_POLL_MS);
+  } else if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
     drawPulse();
   } else startLive(buckets, onItems, onStatus, onResync);
+}
+
+/* ---------------- Sharing ---------------- */
+
+/** Makes a project's dashboard public at /p/:project, or private again. */
+function shareControl(meta) {
+  const box = el("span", { class: "share" });
+  const draw = () => {
+    const url = location.origin + "/p/" + encodeURIComponent(meta.name);
+    const btn = el("button", { class: "btn small", type: "button", text: meta.public ? "Make private" : "Make public", onclick: async () => {
+      const on = !meta.public;
+      if (on && !confirm("Anyone with the link will see this project's counts, event names, failure reasons and marks. Make it public?")) return;
+      btn.disabled = true;
+      try {
+        const p = await api("/v1/projects/" + encodeURIComponent(meta.name) + "/public", "PUT", { public: on });
+        meta.public = p.public;
+        draw();
+      } catch (x) { if (!fail(x)) { btn.disabled = false; alert(x.message); } }
+    } });
+    box.replaceChildren(...(meta.public ? [el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), btn] : [btn]));
+  };
+  draw();
+  return box;
 }
 
 /* ---------------- Marks ---------------- */
@@ -1383,7 +1455,7 @@ function marksSection(v, root, marks, buckets, reload) {
     const t = Date.parse(m.at);
     const where = v.kind === "project" ? (m.bucket ? "bucket " + m.bucket : "project") : "";
     const scope = [m.name ? "about " + m.name : "", where].filter(Boolean).join(" · ");
-    const del = el("button", { class: "x", type: "button", title: "Delete this mark", "aria-label": "Delete mark " + m.title, text: "Delete", onclick: async () => {
+    const del = PUB ? null : el("button", { class: "x", type: "button", title: "Delete this mark", "aria-label": "Delete mark " + m.title, text: "Delete", onclick: async () => {
       if (!confirm("Delete the mark \\u201c" + m.title + "\\u201d? This cannot be undone.")) return;
       const path = m.bucket ? "/v1/buckets/" + encodeURIComponent(m.bucket) + "/marks/" + m.id : root + "/marks/" + m.id;
       del.disabled = true;
@@ -1397,7 +1469,12 @@ function marksSection(v, root, marks, buckets, reload) {
         scope ? el("span", { class: "sc", text: scope }) : null),
       del);
   });
-  list.append(...(rows.length ? rows : [el("p", { class: "empty", style: "padding:12px 18px", text: "No marks in this range. Add one when you ship or change something; it shows on the chart." })]));
+  list.append(...(rows.length ? rows : [el("p", { class: "empty", style: "padding:12px 18px", text: PUB ? "No marks in this range." : "No marks in this range. Add one when you ship or change something; it shows on the chart." })]));
+  if (PUB) {
+    return el("section", { class: "panel", "aria-label": "Marks" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Marks" }), el("span", { class: "s", text: String(marks.length) }))),
+      list);
+  }
 
   const title = el("input", { type: "text", maxlength: "200", required: true, placeholder: "Shipped the new onboarding" });
   const at = el("input", { type: "datetime-local", step: "60" });
@@ -1439,7 +1516,7 @@ function marksSection(v, root, marks, buckets, reload) {
 }
 
 addEventListener("hashchange", route);
-if (token) start(); else showLogin("");
+if (PUB) startPublic(); else if (token) start(); else showLogin("");
 </script>
 </body>
 </html>`;

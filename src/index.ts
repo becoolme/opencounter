@@ -1,6 +1,6 @@
 import { Bucket } from "./bucket";
 import type { Env } from "./env";
-import { renderDashboard } from "./dashboard";
+import { renderDashboard, type PublicView } from "./dashboard";
 import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
 import { MCP_PARSE_ERROR, handleMcp, type McpRead, type McpScope } from "./mcp";
@@ -163,20 +163,17 @@ async function route(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) {
-    const nonce = randomHex(16);
-    // 'self' covers same-host WebSockets in current browsers; name the ws(s) origin for older ones.
-    const ws = (url.protocol === "https:" ? "wss://" : "ws://") + url.host;
-    return new Response(renderDashboard(nonce), {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-        "referrer-policy": "no-referrer",
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-      },
-    });
+  if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) return dashboardPage(url, null);
+
+  // A public project's dashboard, read-only and open to anyone.
+  const shared = /^\/p\/([^/]+)$/.exec(path);
+  if (shared && (req.method === "GET" || req.method === "HEAD")) {
+    const name = shared[1]!;
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    const p = BUCKET_RE.test(name) ? await registry.getProject(name) : null;
+    return dashboardPage(url, p?.public ? { project: p.name, buckets: p.buckets } : { missing: true });
   }
+
 
   if (path === "/v1/events") {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: INGEST_CORS });
@@ -623,8 +620,18 @@ async function projects(req: Request, env: Env, url: URL, path: string): Promise
   const project = parts[0];
   const token = bearer(req);
   const projectKey = token ? parseProjectKey(token) : null;
+  const action = `${req.method} /${parts.slice(1).join("/")}`;
 
   if (!projectKey) {
+    // A public project answers the read endpoints without a token.
+    if (!token && project !== undefined && BUCKET_RE.test(project) && API_KEY_ACTIONS.has(action)) {
+      const p = await registry.getProject(project);
+      if (p?.public) {
+        const res = await projectRead(env, p.buckets, action, url, project);
+        for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+        return res;
+      }
+    }
     const denied = await checkAdmin(token, env);
     if (denied) return denied;
   }
@@ -636,7 +643,6 @@ async function projects(req: Request, env: Env, url: URL, path: string): Promise
   if (!BUCKET_RE.test(project)) {
     return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
   }
-  const action = `${req.method} /${parts.slice(1).join("/")}`;
 
   if (projectKey) {
     const use = projectKey.project === project ? await registry.useProjectKey(project, await sha256Hex(token)) : null;
@@ -700,6 +706,12 @@ async function projectAction(
       if (!result) return missing();
       await pushRetention(env, result.push);
       return json(200, { deleted: project });
+    }
+    case "PUT /public": {
+      const body = await readJson(req);
+      if (typeof body.public !== "boolean") throw bad("public must be true or false");
+      const p = await registry.setProjectPublic(project, body.public);
+      return p ? json(200, p) : missing();
     }
     case "GET /retention": {
       const r = await registry.getProjectRetention(project);
@@ -871,6 +883,23 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
 function tooLarge(): Response {
   return error(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`, {}, INGEST_CORS);
+}
+
+/** The dashboard: the admin view, or with `pub` a public project's read-only view (404 when it is not public). */
+function dashboardPage(url: URL, pub: PublicView | null): Response {
+  const nonce = randomHex(16);
+  // 'self' covers same-host WebSockets in current browsers; name the ws(s) origin for older ones.
+  const ws = (url.protocol === "https:" ? "wss://" : "ws://") + url.host;
+  return new Response(renderDashboard(nonce, pub), {
+    status: pub && "missing" in pub ? 404 : 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+    },
+  });
 }
 
 async function checkAdmin(token: string, env: Env): Promise<Response | null> {
