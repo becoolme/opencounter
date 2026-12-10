@@ -705,6 +705,11 @@ describe("worker", () => {
     const html = await page.text();
     expect(html).toContain("Connect Test &#60;Agent&#62;");
     expect(html).toContain("127.0.0.1:51234");
+    // The script that offers the dashboard's saved admin token runs under the page's nonce only.
+    const nonce = /script-src 'nonce-([0-9a-f]+)'/.exec(page.headers.get("content-security-policy")!)?.[1];
+    expect(nonce).toBeTruthy();
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    expect(html).toContain("Continue as admin");
 
     const submit = (extra: Record<string, string>) =>
       fetch(as.authorization_endpoint, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ ...Object.fromEntries(q), ...extra }) });

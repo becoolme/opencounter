@@ -237,7 +237,8 @@ next. It only reads.
 
 **OAuth.** Add the URL alone and the client signs in. It finds the authorization server from the `401` on `/mcp`,
 registers itself and opens a page here. Paste a read-only key to grant its bucket or project, or the admin token to
-pick one. The client gets a one-hour access token and a 30-day refresh token, never the key itself.
+pick one; a browser signed in to the dashboard can continue as admin
+with one click. The client gets a one-hour access token and a 30-day refresh token, never the key itself.
 
 ```json
 {

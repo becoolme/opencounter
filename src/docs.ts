@@ -285,7 +285,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <h2 id="mcp">MCP</h2>
 <p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next. It only reads.</p>
 <h3>Sign in with OAuth</h3>
-<p>Add the URL alone and the client signs in: it finds the authorization server from the <code>401</code> on <code>/mcp</code>, registers itself and opens a page here. Paste a read-only key there to grant its bucket or project, or the admin token to pick one. The client gets a one-hour access token and a 30-day refresh token; it never sees the key you pasted.</p>
+<p>Add the URL alone and the client signs in: it finds the authorization server from the <code>401</code> on <code>/mcp</code>, registers itself and opens a page here. Paste a read-only key there to grant its bucket or project, or the admin token to pick one; a browser signed in to the dashboard offers to continue as admin. The client gets a one-hour access token and a 30-day refresh token; it never sees the key you pasted.</p>
 <pre><code>{
   "mcpServers": {
     "opencounter": { "type": "http", "url": "${o}/mcp" }

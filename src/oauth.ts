@@ -354,6 +354,8 @@ function destination(uri: string): string {
 
 export interface ConsentView {
   req: AuthorizeRequest;
+  /** Allows the page's one script, which offers the admin token the dashboard saved in this browser. */
+  nonce: string;
   error?: string;
   /** Set once the admin token was accepted: what it may grant. The token rides along in a hidden field. */
   pick?: { adminToken: string; buckets: string[]; projects: { name: string; buckets: string[] }[] };
@@ -390,7 +392,10 @@ export function renderConsent(v: ConsentView): string {
 ${options.map(([value, label, kind], i) => `<label class="opt"><input type="radio" name="target" value="${esc(value!)}"${i === 0 ? " checked" : ""}><span class="n">${esc(label!)}</span><span class="k">${esc(kind!)}</span></label>`).join("\n")}
 </fieldset>`
       : `<p class="err">There are no buckets yet. Create one in the dashboard first.</p>`
-    : `<label for="credential">Read-only key or admin token</label>
+    : `<div id="saved" class="saved" hidden><p>This browser is signed in to the dashboard.</p>
+<button class="primary wide" type="button" id="use-saved">Continue as admin</button>
+<p class="or">or paste a key</p></div>
+<label for="credential">Read-only key or admin token</label>
 <input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" required autofocus placeholder="ocr_… · ocp_… · admin token">
 <p class="hint">A read-only key grants its own bucket or project. With the admin token you choose one next. Find keys in the dashboard under Keys.</p>`;
   return `<!doctype html>
@@ -412,6 +417,7 @@ fieldset{border:0;margin:0;padding:0;display:grid;gap:6px;max-height:300px;overf
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:22px}button{height:36px;padding:0 16px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;font-weight:500;cursor:pointer}
 button.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 ul{margin:0 0 18px;padding-left:18px;color:var(--ink2)}li{margin:2px 0}
+.saved p{margin:0 0 10px}button.wide{width:100%}.saved .or{margin:14px 0 10px;font-size:12.5px;color:var(--muted);text-align:center}
 </style></head><body><main>
 <div class="brand"><span class="dot"></span>OpenCounter</div>
 <h1>Connect ${app}</h1>
@@ -421,7 +427,26 @@ ${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">${hidden}
 ${body}
 <div class="row"><button type="submit" name="decision" value="deny" formnovalidate>Cancel</button>${pick && !options.length ? "" : `<button class="primary" type="submit" name="decision" value="allow">${pick ? "Allow access" : "Continue"}</button>`}</div>
-</form></main></body></html>`;
+</form></main>${
+    pick
+      ? ""
+      : `<script nonce="${esc(v.nonce)}">
+// The dashboard keeps the admin token in this origin's storage. Offer it, but only send it on a click:
+// this page is opened by another app, so it must never grant access by itself.
+try {
+  const token = localStorage.getItem("opencounter.adminToken");
+  if (token) {
+    document.getElementById("saved").hidden = false;
+    document.getElementById("credential").required = false;
+    document.querySelector('button[value="allow"]').classList.remove("primary");
+    document.getElementById("use-saved").addEventListener("click", () => {
+      document.getElementById("credential").value = token;
+      document.querySelector("form").requestSubmit(document.querySelector('button[value="allow"]'));
+    });
+  }
+} catch {}
+</script>`
+  }</body></html>`;
 }
 
 export function renderOAuthError(message: string): string {

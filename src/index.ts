@@ -37,6 +37,7 @@ import {
   type AuthorizeRequest,
   type Grant,
 } from "./oauth";
+import type { ConsentView } from "./oauth";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, type Interval, type PropFilter, type SeriesResult } from "./store";
@@ -357,14 +358,14 @@ const OAUTH_CORS: Record<string, string> = {
   "access-control-max-age": "86400",
 };
 
-const OAUTH_PAGE_HEADERS: Record<string, string> = {
+const oauthPageHeaders = (nonce: string): Record<string, string> => ({
   "content-type": "text/html; charset=utf-8",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+  "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`,
   "x-frame-options": "DENY",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
   "cache-control": "no-store",
-};
+});
 
 function oauthJson(status: number, body: unknown): Response {
   return json(status, body, { ...OAUTH_CORS, "cache-control": "no-store", pragma: "no-cache" });
@@ -424,22 +425,24 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
   }
 
   // /oauth/authorize: the consent page, and the form it posts back.
-  const page = (html: string, status = 200) => new Response(html, { status, headers: OAUTH_PAGE_HEADERS });
+  const nonce = randomHex(16);
+  const page = (html: string, status = 200) => new Response(html, { status, headers: oauthPageHeaders(nonce) });
+  const consent = (v: Omit<ConsentView, "nonce">) => renderConsent({ ...v, nonce });
   if (!get && req.method !== "POST") return page(renderOAuthError("Use GET or POST."), 405);
   const params = req.method === "POST" ? new URLSearchParams(await req.text()) : url.searchParams;
   const parsed = await parseAuthorize(secret, params, `${o}/mcp`);
   if (!parsed.ok) return "fatal" in parsed ? page(renderOAuthError(parsed.fatal), 400) : Response.redirect(parsed.redirect, 302);
   const ar = parsed.req;
-  if (get) return page(renderConsent({ req: ar }));
+  if (get) return page(consent({ req: ar }));
   if (params.get("decision") !== "allow") {
     return Response.redirect(redirectWith(ar.redirectUri, { error: "access_denied", error_description: "The request was cancelled", state: ar.state }), 302);
   }
   const credential = (params.get("credential") ?? "").trim();
   const approve = async (grant: Grant) =>
     Response.redirect(redirectWith(ar.redirectUri, { code: await issueCode(secret, ar, grant, now), state: ar.state, iss: o }), 302);
-  const retry = (message: string) => page(renderConsent({ req: ar, error: message }), 401);
+  const retry = (message: string) => page(consent({ req: ar, error: message }), 401);
   if (credential && safeEqual(await sha256Hex(credential), await sha256Hex(env.ADMIN_TOKEN))) {
-    return adminConsent(ar, params, env, registry, approve, page);
+    return adminConsent(ar, params, env, registry, approve, (html) => page(html), consent);
   }
   const hash = await sha256Hex(credential);
   const apiKey = parseApiKey(credential);
@@ -463,7 +466,8 @@ async function adminConsent(
   env: Env,
   registry: RegistryStub,
   approve: (grant: Grant) => Promise<Response>,
-  page: (html: string, status?: number) => Response,
+  page: (html: string) => Response,
+  consent: (v: Omit<ConsentView, "nonce">) => string,
 ): Promise<Response> {
   const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
   const target = params.get("target");
@@ -474,7 +478,7 @@ async function adminConsent(
     if (exists) return approve({ kind, name: m[2]! });
   }
   return page(
-    renderConsent({
+    consent({
       req: ar,
       error: target ? "Choose a bucket or project from the list." : undefined,
       pick: { adminToken: env.ADMIN_TOKEN!, buckets: buckets.map((b) => b.name), projects: projects.map((p) => ({ name: p.name, buckets: p.buckets })) },
