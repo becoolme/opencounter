@@ -288,6 +288,9 @@ let side = null;
 let view = null;
 let mainEl = null;
 let loadSeq = 0;
+/** How often an open overview moves its time window and ages its "last seen" times. */
+const CLOCK_MS = 20000;
+let clockTimer = 0;
 
 function read(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function write(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
@@ -965,16 +968,28 @@ function mix(p, it, sign) {
 function emptyPoint(t) {
   return { start: new Date(t).toISOString(), total: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
 }
+/**
+ * Slides the window forward so its last point is the one that holds time t, dropping points off
+ * the front. Returns how many points were added.
+ */
+function slideTo(series, t, step) {
+  const pts = series.points;
+  if (!pts.length) return 0;
+  let last = Date.parse(pts[pts.length - 1].start);
+  let added = 0;
+  while (t >= last + step) {
+    last += step;
+    pts.push(emptyPoint(last));
+    mix(series.summary, pts.shift(), -1);
+    added++;
+  }
+  return added;
+}
 /** Puts a pushed 5-minute count into its point, sliding the window forward when time has moved on. */
 function addToSeries(series, it, step) {
   const pts = series.points;
   if (!pts.length || it.slot < Date.parse(pts[0].start)) return;
-  let last = Date.parse(pts[pts.length - 1].start);
-  while (it.slot >= last + step) {
-    last += step;
-    pts.push(emptyPoint(last));
-    mix(series.summary, pts.shift(), -1);
-  }
+  slideTo(series, it.slot, step);
   const i = Math.floor((it.slot - Date.parse(pts[0].start)) / step);
   if (i < 0 || i >= pts.length) return;
   mix(pts[i], it, 1);
@@ -1261,7 +1276,7 @@ async function load(main, quiet, keepLive) {
           : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
               el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
         s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
-        el("span", { class: "seen", text: ago(Date.parse(n.lastSeen)) }));
+        el("span", { class: "seen", "data-t": String(Date.parse(n.lastSeen)), text: ago(Date.parse(n.lastSeen)) }));
     });
     const table = el("section", { class: "panel", "aria-label": "Events" },
       el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
@@ -1321,6 +1336,29 @@ async function load(main, quiet, keepLive) {
     refreshRecent();
     if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (seq === loadSeq) render(); });
   };
+  // The window keeps moving with the clock when no events arrive: a new point opens at the end
+  // and the oldest drops off, and "last seen" ages. After a long gap, fetch again instead.
+  clearInterval(clockTimer);
+  clockTimer = setInterval(() => {
+    if (seq !== loadSeq) { clearInterval(clockTimer); return; }
+    const t = Date.now();
+    // A gauge's latest reading is worked out by the server, so it fetches again on a new point.
+    if (gauge || d.perEvent.some((e) => e.series && e.series.type === "gauge")) {
+      const n = d.series.points.length;
+      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { load(main, true, true); return; }
+    } else {
+      const added = slideTo(d.series, t, step);
+      if (added > 1) { load(main, true, true); return; }
+      for (const b of d.series.byBucket || []) slideTo(b, t, step);
+      for (const e of d.perEvent) if (e.series) slideTo(e.series, t, step);
+      if (added) {
+        if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (seq === loadSeq) render(); });
+        return;
+      }
+    }
+    // Only the ages change: update them in place so an open menu stays open.
+    for (const s of box.querySelectorAll(".seen[data-t]")) s.textContent = ago(Number(s.dataset.t));
+  }, CLOCK_MS);
   const onStatus = () => drawPulse();
   const onResync = () => load(main, true);
   if (!buckets.length) { stopLive(); drawPulse(); }
