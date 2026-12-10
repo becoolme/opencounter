@@ -6,7 +6,7 @@
  * With a `PublicView` it is a public project's page at `/p/:project`: read-only, without a token,
  * and refreshed by polling instead of live sockets.
  */
-import { LOGO } from "./site";
+import { LOGO, REPO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
 /** A public project's page, or `missing` when the project does not exist or is not public. */
@@ -300,6 +300,12 @@ pre.policy .c{color:var(--faint)}
 @media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(3){border-left:0}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
 @media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
 .acts{display:flex;align-items:center;gap:20px}
+body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
+.sfoot{border-top:1px solid var(--line)}
+.sfoot .in{max-width:1376px;margin:0 auto;padding:24px 32px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 24px;font-size:12.5px;color:var(--muted)}
+.sfoot .in>span:last-child{display:flex;gap:24px}
+.sfoot a{color:var(--muted);text-decoration:none}.sfoot a:hover{color:var(--ink)}
+@media (max-width:760px){.sfoot .in{padding:20px 16px}}
 @media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.dd-o{min-height:40px}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
 @media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .h-type,.ev .h-trend,.ev .h-seen{display:none}.kpi .v{font-size:26px}}
 </style>
@@ -307,6 +313,7 @@ pre.policy .c{color:var(--faint)}
 <body>
 <header class="top"><div class="in"><a class="brand" href="/">${LOGO}<span>OpenCounter</span></a><div id="bar"></div></div></header>
 <div id="app"></div>
+<footer class="sfoot"><div class="in mono"><span>OpenCounter · MIT License</span><span><a href="/">Home</a><a href="/docs">Docs</a><a href="${REPO}">GitHub</a></span></div></footer>
 <script nonce="${nonce}" src="/dashboard/number-flow.js?v=${NUMBER_FLOW_VERSION}"></script>
 <script nonce="${nonce}">
 "use strict";
