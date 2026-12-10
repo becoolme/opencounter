@@ -273,9 +273,9 @@ pre.policy .c{color:var(--faint)}
 const STORE = "opencounter.adminToken";
 const PREFS = "opencounter.dashboard";
 const MAX_EVENT_CHARTS = 12;
-const RANGES = { "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
-const RANGE_DAYS = { "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
-const RANGE_NAMES = { "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
+const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
+const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
+const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
 /** What the main chart shows. Outcomes stacks ok, no status and failed; the others are lines. */
 const METRICS = { outcomes: "Outcomes", total: "Events", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
 const LABELS = { total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum", lastValue: "Latest value" };
@@ -523,7 +523,7 @@ function sized(height, draw) {
   return box;
 }
 
-const STEP_MS = { "15m": 900000, "1h": 3600000, "1d": 86400000 };
+const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
 const LANE = { T: 16, UP: 180, GAP: 14, LOW: 56, AX: 22, L: 48, R: 6 };
 function chartHeight(mode) { return LANE.T + LANE.UP + (mode === "outcomes" ? LANE.GAP + LANE.LOW : 0) + LANE.AX; }
 
@@ -593,11 +593,13 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
   s.append(svg("line", { x1: L, x2: W - R, y1: bottom, y2: bottom, class: "ax" }));
   // Within about a day the date adds nothing; show the time only, and fit one label per ~90px.
   const short = n > 1 && Date.parse(pts[n - 1].start) - t0 <= 36 * 3600e3;
-  const ticks = Math.min(n, Math.max(2, Math.floor(pw / (short || daily ? 80 : 110)) + 1));
-  for (let k = 0; k < ticks; k++) {
-    const i = ticks === 1 ? 0 : Math.round((k * (n - 1)) / (ticks - 1));
+  // Labels at an even step counted back from the newest point, so gaps between them are equal.
+  const fit = Math.max(2, Math.floor(pw / (short || daily ? 80 : 110)) + 1);
+  const every = n > 1 ? Math.max(1, Math.ceil((n - 1) / (fit - 1))) : 1;
+  for (let i = n - 1; i >= 0; i -= every) {
     const x = L + (i + 0.5) * step;
-    s.append(svg("text", { x, y: H - 5, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle" }, label(pts[i].start, daily, short)));
+    const anchor = i === n - 1 ? "end" : x - L < 30 ? "start" : "middle";
+    s.append(svg("text", { x, y: H - 5, "text-anchor": anchor }, label(pts[i].start, daily, short)));
   }
   pts.forEach((p, i) => {
     const v = upper[i];
@@ -934,14 +936,14 @@ function retentionPage(main) {
         el("span", { class: "c", text: "# " + (typeof saved[t] === "number" || saved[t] === null ? "set here" : v.kind === "global" ? "built-in" : "from " + from) + "\\n" }),
       ]));
     const ORDER = ["5m", "1h", "1d"];
-    const ASK = { "24h": "5m", "7d": "1h", "30d": "1d", "90d": "1d" };
-    const PER_DAY = { "5m": 96, "1h": 24, "1d": 1 };
+    const ASK = { "1h": "5m", "24h": "5m", "7d": "1h", "30d": "1d", "90d": "1d" };
+    const TIER_MS = { "5m": 300000, "1h": 3600000, "1d": 86400000 };
     const ranges = Object.keys(RANGES).map((r) => {
       let t = ASK[r];
       while (t !== "1d" && eff[t] !== null && eff[t] < RANGE_DAYS[r]) t = ORDER[ORDER.indexOf(t) + 1];
       const sw = el("i", {});
       sw.style.background = TIER_FILL[t];
-      return el("div", { class: "rg" }, el("span", { text: r }), el("span", { class: "tr" }, sw, t + " · " + TIER_WHAT[t]), el("span", { class: "pt", text: RANGE_DAYS[r] * PER_DAY[t] + " pts" }));
+      return el("div", { class: "rg" }, el("span", { text: r }), el("span", { class: "tr" }, sw, t + " · " + TIER_WHAT[t]), el("span", { class: "pt", text: Math.round((RANGE_DAYS[r] * 864e5) / Math.max(STEP_MS[RANGES[r]], TIER_MS[t])) + " pts" }));
     });
     const notes = [];
     if (v.kind === "bucket" && data.projects && data.projects.length > 1) {
