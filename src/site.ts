@@ -18,7 +18,7 @@ export function siteHeader(page: "/" | "/docs"): string {
   return `<header class="top"><div class="wrap nav">
 <a class="brand" href="/" aria-label="OpenCounter home">${LOGO}<span>OpenCounter</span></a>
 <span class="grow"></span>
-<nav aria-label="Main"><a href="${home}#mcp">MCP</a><a href="${home}#self-host">Self-host</a><a href="/dashboard">Dashboard</a></nav>
+<nav aria-label="Main"><a href="${home}#mcp">MCP</a><a href="${home}#self-host">Self-host</a><a href="/docs"${page === "/docs" ? ' aria-current="page"' : ""}>Docs</a><a href="/dashboard">Dashboard</a></nav>
 </div></header>`;
 }
 
@@ -47,7 +47,7 @@ code,pre,.mono{font-family:var(--mono)}
 .brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-weight:500}
 .nav nav{display:flex;gap:24px;font-size:14px}
 .nav nav a{color:var(--ink2);text-decoration:none}
-.nav nav a:hover{color:var(--ink)}
+.nav nav a:hover,.nav nav a[aria-current]{color:var(--ink)}
 .band{border-top:1px solid var(--line);background:var(--bg)}
 .band.white{background:#fff}
 .foot{padding-top:28px;padding-bottom:28px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px;font-size:12.5px;color:var(--ink3)}
@@ -55,7 +55,10 @@ code,pre,.mono{font-family:var(--mono)}
 .foot a{color:var(--ink3);text-decoration:none}.foot a:hover{color:var(--ink)}
 @media (max-width:640px){
 .wrap{padding-left:16px;padding-right:16px}
-.nav{gap:14px}.nav nav{gap:14px}
+.nav{gap:12px}.nav nav{gap:14px;font-size:13.5px}
 .foot{flex-direction:column}
+}
+@media (max-width:380px){
+.nav nav{gap:11px;font-size:13px}.brand{gap:8px}
 }
 `;
