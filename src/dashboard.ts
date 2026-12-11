@@ -128,6 +128,8 @@ svg.plot .ok{fill:var(--green)}
 svg.plot .none{fill:var(--none)}
 svg.plot .fl{fill:var(--fail)}
 svg.plot .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+svg.plot .ln.part{stroke-dasharray:4 4;stroke-linecap:butt}
+svg.plot rect.part{opacity:.45}
 svg.plot .hit{fill:transparent}
 svg.plot .hit.on{fill:var(--ink);opacity:.06}
 svg.plot .mk{stroke:var(--mark);stroke-width:1.25;stroke-dasharray:3 3}
@@ -348,6 +350,18 @@ let loadSeq = 0;
 /** How often an open overview moves its time window and ages its "last seen" times. */
 const CLOCK_MS = 20000;
 let clockTimer = 0;
+// Live pushes redraw the page many times a second. A redraw between pressing a button and letting
+// go swaps the button out, and the browser then drops the click, so redraws wait for the release.
+let pressing = false;
+let afterRelease = [];
+const whenReleased = (fn) => { if (pressing) afterRelease.push(fn); else fn(); };
+document.addEventListener("pointerdown", (e) => { if (e.isPrimary) pressing = true; }, true);
+for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, (e) => {
+  if (!e.isPrimary || !pressing) return;
+  pressing = false;
+  // The click follows pointerup in the same task; redraw once it has been delivered.
+  setTimeout(() => { const fns = afterRelease; afterRelease = []; for (const fn of fns) fn(); });
+}, true);
 
 function read(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function write(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
@@ -676,6 +690,9 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
   const step = pw / n;
   const t0 = Date.parse(pts[0].start);
   const xT = (t) => L + ((t - t0) / stepMs) * step;
+  // The newest point is still counting until its interval ends: its line is dashed, its bars faint.
+  const partial = Date.now() < Date.parse(pts[n - 1].start) + stepMs;
+  const part = (i) => partial && i === n - 1;
   const base = T + UP;
   const upper = bars ? pts.map((p) => p.total - p.fail) : pts.map((p) => p[mode] ?? null);
   const top = niceMax(Math.max(0, ...upper.map((v) => v ?? 0)), bars ? "total" : mode);
@@ -692,10 +709,11 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
       const none = Math.max(0, p.total - p.ok - p.fail);
       const hn = (UP * none) / top;
       const ho = (UP * p.ok) / top;
-      if (hn > 0) s.append(svg("rect", { class: "none", x: bx(i), y: base - hn, width: bw, height: hn }));
+      const pc = part(i) ? " part" : "";
+      if (hn > 0) s.append(svg("rect", { class: "none" + pc, x: bx(i), y: base - hn, width: bw, height: hn }));
       // A 2px gap between the two segments keeps them apart.
       const cut = hn > 0 && ho > 3 ? 2 : 0;
-      if (ho > 0) s.append(svg("rect", { class: "ok", x: bx(i), y: base - hn - ho, width: bw, height: Math.max(0.5, ho - cut), rx: bw > 4 ? 1.5 : 0 }));
+      if (ho > 0) s.append(svg("rect", { class: "ok" + pc, x: bx(i), y: base - hn - ho, width: bw, height: Math.max(0.5, ho - cut), rx: bw > 4 ? 1.5 : 0 }));
     });
     const lowBase = base + GAP + LOW;
     const ftop = niceMax(Math.max(0, ...pts.map((p) => p.fail)), "fail");
@@ -705,23 +723,30 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
     pts.forEach((p, i) => {
       if (!p.fail) return;
       const h = Math.max(1, (LOW * p.fail) / ftop);
-      s.append(svg("rect", { class: "fl", x: bx(i), y: lowBase - h, width: bw, height: h, rx: bw > 4 ? 1.5 : 0 }));
+      s.append(svg("rect", { class: "fl" + (part(i) ? " part" : ""), x: bx(i), y: lowBase - h, width: bw, height: h, rx: bw > 4 ? 1.5 : 0 }));
     });
   } else {
     const color = mode === "lastValue" ? "var(--gauge)" : "var(--green)";
     const cx = (i) => L + (i + 0.5) * step;
     let seg = [];
     let last = null;
+    const line = (ps) => ps.map(([px, py], i) => (i ? "L" : "M") + px.toFixed(1) + " " + py.toFixed(1)).join("");
     const flush = () => {
       if (!seg.length) return;
-      const d = seg.map(([px, py], i) => (i ? "L" : "M") + px.toFixed(1) + " " + py.toFixed(1)).join("");
+      const d = line(seg);
       if (seg.length > 1) s.append(svg("path", { d: d + "L" + seg[seg.length - 1][0].toFixed(1) + " " + base + "L" + seg[0][0].toFixed(1) + " " + base + "Z", fill: color, opacity: "0.1" }));
-      s.append(svg("path", { class: "ln", stroke: color, d: seg.length > 1 ? d : d + "h0.01", "stroke-width": seg.length > 1 ? 2 : 5 }));
+      // A segment that runs into the unfinished point ends in a dashed step.
+      const open = seg.length > 1 && part(seg[seg.length - 1][2]);
+      const solid = open ? seg.slice(0, -1) : seg;
+      if (solid.length > 1 || !open) s.append(svg("path", { class: "ln", stroke: color, d: solid.length > 1 ? line(solid) : line(solid) + "h0.01", "stroke-width": solid.length > 1 ? 2 : 5 }));
+      if (open) s.append(svg("path", { class: "ln part", stroke: color, d: line(seg.slice(-2)) }));
       seg = [];
     };
-    upper.forEach((v, i) => { if (v === null) flush(); else { seg.push([cx(i), yU(v)]); last = [cx(i), yU(v)]; } });
+    upper.forEach((v, i) => { if (v === null) flush(); else { seg.push([cx(i), yU(v), i]); last = [cx(i), yU(v), i]; } });
     flush();
-    if (last) s.append(svg("circle", { cx: last[0], cy: last[1], r: 4, fill: color, stroke: "var(--panel)", "stroke-width": 2 }));
+    if (last) s.append(svg("circle", part(last[2])
+      ? { cx: last[0], cy: last[1], r: 3.5, fill: "var(--panel)", stroke: color, "stroke-width": 2 }
+      : { cx: last[0], cy: last[1], r: 4, fill: color, stroke: "var(--panel)", "stroke-width": 2 }));
   }
   const bottom = H - AX;
   s.append(svg("line", { x1: L, x2: W - R, y1: bottom, y2: bottom, class: "ax" }));
@@ -737,7 +762,7 @@ function mainPlot(W, pts, mode, marks, stepMs, daily) {
   }
   pts.forEach((p, i) => {
     const v = upper[i];
-    const head = label(p.start, daily);
+    const head = label(p.start, daily) + (part(i) ? " · still counting" : "");
     const rows = bars
       ? [[null, "Events", fmt(p.total, "total")], ["var(--green)", "Succeeded", fmt(p.ok, "ok")], ["var(--fail)", "Failed", fmt(p.fail, "fail")], ["var(--none)", "No status", fmt(Math.max(0, p.total - p.ok - p.fail), "total")]]
       : [[mode === "lastValue" ? "var(--gauge)" : "var(--green)", LABELS[mode], v === null ? "—" : fmt(v, mode)], [null, mode === "lastValue" ? "Reports" : "Events", fmt(p.total, "total")]];
@@ -1351,7 +1376,12 @@ async function load(main, quiet, keepLive) {
     else openDrill.slot.replaceChildren(chartBtn(openDrill.name));
   }
   const placeDrill = () => {
-    for (const [name, r] of rowEls) if (r.hasAttribute("aria-expanded")) r.setAttribute("aria-expanded", String(!!openDrill && openDrill.name === name));
+    for (const [name, r] of rowEls) {
+      if (!r.hasAttribute("aria-expanded")) continue;
+      const open = !!openDrill && openDrill.name === name;
+      r.setAttribute("aria-expanded", String(open));
+      r.title = open ? "Hide the breakdown" : "Break " + name + " down by property";
+    }
     const r = openDrill && rowEls.get(openDrill.name);
     if (r) r.after(openDrill.el);
   };
@@ -1570,7 +1600,7 @@ async function load(main, quiet, keepLive) {
     setUpdated();
     drawPulse();
     refreshRecent();
-    if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (seq === loadSeq) render(); });
+    if (!frame) frame = requestAnimationFrame(() => whenReleased(() => { frame = 0; if (seq === loadSeq) render(); }));
   };
   // The window keeps moving with the clock when no events arrive: a new point opens at the end
   // and the oldest drops off, and "last seen" ages. After a long gap, fetch again instead.
@@ -1588,7 +1618,7 @@ async function load(main, quiet, keepLive) {
       for (const b of d.series.byBucket || []) slideTo(b, t, step);
       for (const e of d.perEvent) if (e.series) slideTo(e.series, t, step);
       if (added) {
-        if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (seq === loadSeq) render(); });
+        if (!frame) frame = requestAnimationFrame(() => whenReleased(() => { frame = 0; if (seq === loadSeq) render(); }));
         return;
       }
     }
