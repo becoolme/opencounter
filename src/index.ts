@@ -638,8 +638,19 @@ async function bucketAction(
       return json(201, { bucket, ...added });
     }
     case "GET /marks": {
-      const marks = await stub.listMarks(markQuery(q, now));
-      return marks ? json(200, { marks }) : missing();
+      // The bucket's own marks, then those pinned to a project that holds it: a project mark is
+      // about every bucket in the project. Each project mark carries the project's name.
+      const mq = markQuery(q, now);
+      const own = await stub.listMarks(mq);
+      if (!own) return missing();
+      const holders = (await registry.listProjects()).filter((p) => p.buckets.includes(bucket)).map((p) => p.name);
+      const perProject = await Promise.all(holders.map((p) => registry.listProjectMarks(p, mq)));
+      const marks: (Mark & { project?: string })[] = [
+        ...own,
+        ...perProject.flatMap((list, i) => (list ?? []).map((m) => ({ ...m, project: holders[i]! }))),
+      ];
+      marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+      return json(200, { marks: marks.slice(-mq.limit) });
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;

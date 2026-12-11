@@ -225,7 +225,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/marks -H "authorization: Bearer o
 
 `title` is required; `at` (ms or ISO 8601, default now), `note`, `name` (the event it is about; leave out for
 everything) and `url` are optional. `GET /v1/buckets/:b/marks` lists them oldest first (`range` or `from`/`to`, default
-90 days; `name`; `limit`) with the admin token or an API key, and `DELETE /v1/buckets/:b/marks/:id` removes one with the
+90 days; `name`; `limit`) with the admin token or an API key, together with the marks of every project that holds the
+bucket, each with the `project` it is pinned to; and `DELETE /v1/buckets/:b/marks/:id` removes one with the
 admin token. Projects have the same endpoints under `/v1/projects/:project/marks`; adding one needs the admin token, and
 listing returns the project's own marks plus those of its buckets, each with the `bucket` it is kept in. Up to 5000
 marks per bucket or project; retention never removes them.

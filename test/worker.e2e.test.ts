@@ -493,10 +493,17 @@ describe("worker", () => {
     const recent = (await (await admin("/v1/buckets/mark-web/marks")).json()) as { marks: unknown[] };
     expect(recent.marks).toEqual([]);
 
+    // A bucket's view shows the marks of the projects that hold it, named by project.
+    const webView = (await (await admin(`/v1/buckets/mark-web/marks?${span}`)).json()) as { marks: { title: string; project?: string }[] };
+    expect(webView.marks.map((m) => [m.title, m.project ?? null])).toEqual([
+      ["Pricing change", "marks"],
+      ["Deploy v2", null],
+    ]);
+
     // Read-only keys list marks too.
     const { key } = (await (await admin("/v1/buckets/mark-web/keys", { method: "POST", body: "{}" })).json()) as { key: string };
     const viaKey = await fetch(`${base}/v1/buckets/mark-web/marks?${span}`, { headers: { authorization: `Bearer ${key}` } });
-    expect(((await viaKey.json()) as { marks: unknown[] }).marks).toHaveLength(1);
+    expect(((await viaKey.json()) as { marks: unknown[] }).marks).toHaveLength(2);
     expect((await post("/v1/buckets/mark-web/marks", { title: "x" }, key)).status).toBe(403);
 
     expect((await admin(`/v1/buckets/mark-web/marks/${deployed.id}`, { method: "DELETE" })).status).toBe(200);

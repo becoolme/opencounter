@@ -1671,11 +1671,13 @@ function marksSection(v, root, marks, buckets, reload) {
   const list = el("div", {});
   const rows = marks.slice().reverse().map((m) => {
     const t = Date.parse(m.at);
-    const where = v.kind === "project" ? (m.bucket ? "bucket " + m.bucket : "project") : "";
+    const where = v.kind === "project" ? (m.bucket ? "bucket " + m.bucket : "project") : (m.project ? "project " + m.project : "");
     const scope = [m.name ? "about " + m.name : "", where].filter(Boolean).join(" · ");
     const del = PUB ? null : el("button", { class: "x", type: "button", title: "Delete this mark", "aria-label": "Delete mark " + m.title, text: "Delete", onclick: async () => {
       if (!confirm("Delete the mark \\u201c" + m.title + "\\u201d? This cannot be undone.")) return;
-      const path = m.bucket ? "/v1/buckets/" + encodeURIComponent(m.bucket) + "/marks/" + m.id : root + "/marks/" + m.id;
+      const path = m.bucket ? "/v1/buckets/" + encodeURIComponent(m.bucket) + "/marks/" + m.id
+        : m.project ? "/v1/projects/" + encodeURIComponent(m.project) + "/marks/" + m.id
+        : root + "/marks/" + m.id;
       del.disabled = true;
       try { await api(path, "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; alert(x.message); } }
     } });
