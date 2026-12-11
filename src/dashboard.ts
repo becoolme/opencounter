@@ -170,6 +170,7 @@ button.ev:hover{background:var(--sel)}
 .dash{color:var(--faint)}
 .drill{padding:4px 18px 12px 18px;border-top:1px solid var(--line2);background:var(--sel);box-shadow:inset 2px 0 0 var(--green)}
 .drill .dh{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;padding:8px 0}
+.drill .dtools{display:inline-flex;gap:14px;align-items:center}
 .drill .crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-family:"IBM Plex Mono",monospace;font-size:12.5px;min-width:0}
 .drill .crumbs .linkbtn{font-family:inherit;font-size:inherit;color:var(--ink);overflow-wrap:anywhere;text-align:left}
 .drill .crumbs .linkbtn:disabled{text-decoration:none;cursor:default}
@@ -182,7 +183,13 @@ button.ev:hover{background:var(--sel)}
 .drow.h+.drow{border-top:0}
 .drow.go{cursor:pointer}
 .drow.go:hover{background:var(--sel)}
-.drow.go:hover .k>span:first-child{text-decoration:underline}
+.drow.go:hover .kl>span{text-decoration:underline}
+.drow .kl{display:flex;align-items:baseline;gap:10px;min-width:0}
+.drow .kl>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drow .pin{flex:none;border:0;background:none;padding:0;font:inherit;font-size:11.5px;color:var(--faint);text-decoration:underline;cursor:pointer;opacity:0}
+.drow:hover .pin,.drow:focus-within .pin,.drow .pin:focus{opacity:1}
+.drow .pin:hover{color:var(--ink)}
+@media (hover:none){.drow .pin{opacity:1}}
 .drow .k{display:flex;flex-direction:column;gap:5px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
 .drow .k>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .drow .track{height:3px;background:var(--track);position:relative}
@@ -227,6 +234,18 @@ button.ev:hover{background:var(--sel)}
 .mform .chk{flex-direction:row;align-items:center;gap:8px;color:var(--ink2);font-size:12.5px}
 .mform .chk input{width:auto}
 .mform .row{display:flex;gap:10px;align-items:center}
+.mform select{padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
+.mform .wh{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));border-top:1px solid var(--line2)}
+.st{display:flex;flex-direction:column;gap:2px;padding:12px 18px 14px;border:0;border-right:1px solid var(--line2);border-bottom:1px solid var(--line2);margin:0 -1px -1px 0;background:none;text-align:left;color:var(--ink);font:inherit;min-width:0;cursor:pointer}
+.st:hover{background:var(--sel)}
+.st[aria-pressed=true]{background:var(--sel);box-shadow:inset 0 -2px 0 var(--green)}
+.st .l{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st .v{font-weight:300;font-size:26px;line-height:1.2;letter-spacing:-.02em}
+.st .v.bad{color:var(--fail-ink)}
+.st .v.good{color:var(--green-ink)}
+.st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.statp .phead .acts2{display:flex;gap:8px;align-items:center}
 .msg{font-size:12.5px;color:var(--muted)}
 .msg.bad{color:var(--fail-ink)}
 .brow{display:grid;grid-template-columns:minmax(0,1fr) 72px 56px 80px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
@@ -511,8 +530,9 @@ const MAX_DRILL = 3;
 let drill = { event: "", path: [], key: "" };
 /** The breakdown open under one row of the events table: kept across redraws and quiet reloads. */
 let openDrill = null;
-function drillPanel(root, event, tools) {
+function drillPanel(root, event, origTools) {
   if (drill.event !== event) drill = { event, path: [], key: "" };
+  let tools = origTools;
   const box = el("div", { class: "drill", "aria-label": "Break down " + event });
   let seq = 0;
   const label = (x) => x === null ? "(not set)" : String(x);
@@ -527,6 +547,10 @@ function drillPanel(root, event, tools) {
       drill.path.map((p, i) => [el("span", { class: "muted", text: "›" }),
         el("button", { type: "button", class: "linkbtn", text: p.key + " = " + label(p.value), disabled: i === drill.path.length - 1,
           onclick: () => { drill.key = drill.path[i + 1].key; drill.path = drill.path.slice(0, i + 1); go(); } })]));
+    // Pins this count, with the filters picked so far, above the chart.
+    const pin = pinStat ? el("button", { type: "button", class: "linkbtn", text: "pin count", title: "Show this count above the chart",
+      onclick: () => pinStat({ name: event, where: drill.path.map((p) => ({ key: p.key, value: p.value })) }) }) : null;
+    tools = el("span", { class: "dtools" }, pin, origTools);
     box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: "Loading properties…" }));
     let keys;
     try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
@@ -559,10 +583,15 @@ function drillPanel(root, event, tools) {
       fill.style.width = (share * 100).toFixed(1) + "%";
       const rated = r.ok + r.fail > 0;
       const attrs = { class: "drow" + (deeper ? " go" : "") };
-      if (deeper) Object.assign(attrs, { type: "button", title: "Keep only " + drill.key + " = " + label(r.key) + " and split further",
-        onclick: () => { drill.path = drill.path.concat([{ key: drill.key, value: r.key }]); drill.key = ""; go(); } });
-      return el(deeper ? "button" : "div", attrs,
-        el("span", { class: "k" }, el("span", { class: r.key === null ? "muted" : "", text: label(r.key) }), el("span", { class: "track" }, fill)),
+      const narrow = () => { drill.path = drill.path.concat([{ key: drill.key, value: r.key }]); drill.key = ""; go(); };
+      // A row is a button-like div, so the pin button can sit inside it.
+      if (deeper) Object.assign(attrs, { role: "button", tabindex: "0", title: "Keep only " + drill.key + " = " + label(r.key) + " and split further",
+        onclick: narrow, onkeydown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); narrow(); } } });
+      const where = drill.path.map((p) => ({ key: p.key, value: p.value })).concat([{ key: drill.key, value: r.key }]);
+      const pinRow = pinStat ? el("button", { type: "button", class: "pin", text: "pin", title: "Show this count above the chart",
+        "aria-label": "Pin the count of " + drill.key + " = " + label(r.key), onclick: (e) => { e.stopPropagation(); pinStat({ name: event, where }); } }) : null;
+      return el("div", attrs,
+        el("span", { class: "k" }, el("span", { class: "kl" }, el("span", { class: r.key === null ? "muted" : "", text: label(r.key) }), pinRow), el("span", { class: "track" }, fill)),
         el("span", { class: "c", text: fmt(r.total, "total") }),
         vis === null ? null : el("span", { class: "c", text: r.uniques === null || r.uniques === undefined ? "—" : fmt(r.uniques, "uniques") }),
         el("span", { class: "c m", text: Math.round(share * 100) + "%" }),
@@ -1314,7 +1343,7 @@ async function load(main, quiet, keepLive) {
   const uvq = new URLSearchParams({ from: isoT(uvFrom - Math.max(uvDays, 6) * 864e5), to: isoT(uvTo), interval: "1d", tz: "Z" });
   if (v.event) uvq.set("name", v.event);
   const uvnq = new URLSearchParams({ from: isoT(uvFrom), to: isoT(uvTo), limit: "200" });
-  let series, names, prev, perEvent = [], reasons = null, marks = [], recent = [], uv = null, uvNames = null;
+  let series, names, prev, perEvent = [], reasons = null, marks = [], recent = [], uv = null, uvNames = null, stats = null;
   try {
     [series, names, prev] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq), api(root + "/series?" + pq).catch(soft)]);
     const top = names.names.slice(0, MAX_EVENT_CHARTS);
@@ -1323,14 +1352,16 @@ async function load(main, quiet, keepLive) {
       : names.names.filter((n) => n.type !== "gauge" && n.fail > 0).sort((a, b) => b.fail - a.fail)[0];
     const mq = new URLSearchParams({ from: series.from, to: series.to, limit: "500" });
     if (v.event) mq.set("name", v.event);
-    const [each, br, mk, rc, uvs, uvn] = await Promise.all([
+    const [each, br, mk, rc, uvs, uvn, st] = await Promise.all([
       Promise.all(top.map((n) => api(root + "/series?" + new URLSearchParams({ range: prefs.range, interval, tz: tz(), name: n.name })).catch(soft))),
       failing && failing.fail > 0 ? api(root + "/breakdown?" + new URLSearchParams({ name: failing.name, by: "reason", range: prefs.range, limit: "6" })).catch(soft) : null,
       api(root + "/marks?" + mq).catch(soft),
       PUB ? [] : fetchRecent(buckets, v.event),
       api(root + "/series?" + uvq).catch(soft),
       api(root + "/names?" + uvnq).catch(soft),
+      v.kind === "bucket" && !PUB ? api(root + "/stats?" + new URLSearchParams({ range: prefs.range })).catch(soft) : null,
     ]);
+    stats = st;
     uv = uvs;
     uvNames = uvn ? new Map(uvn.names.map((n) => [n.name, n.uniques])) : null;
     perEvent = top.map((n, i) => ({ name: n.name, series: each[i] })).filter((e) => e.series);
@@ -1362,6 +1393,9 @@ async function load(main, quiet, keepLive) {
   // A row of the events table opens its breakdown right under it; nothing else is redrawn.
   const canDrill = (n) => !PUB && n.type !== "gauge";
 
+  // Before the breakdown below is built, so its pin button opens this bucket's form.
+  const statsUi = stats ? statsSection(root, stats, () => d.names.map((n) => n.name), () => seq === loadSeq) : null;
+  pinStat = statsUi ? statsUi.pin : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "chart all events" : "chart only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -1559,7 +1593,7 @@ async function load(main, quiet, keepLive) {
           el("span", { class: "r muted", text: gauge || !(b.summary.ok + b.summary.fail) ? "" : fmt(b.summary.successRate, "successRate") }),
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
     }
-    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartPanel, table), el("div", { class: "stack" }, right)));
+    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, statsUi ? statsUi.panel : null, chartPanel, table), el("div", { class: "stack" }, right)));
     drawPulse();
     if (box.isConnected) flushNums();
   };
@@ -1588,6 +1622,7 @@ async function load(main, quiet, keepLive) {
         const bb = d.series.byBucket && d.series.byBucket.find((x) => x.bucket === bucket);
         if (bb) addToSeries(bb, it, step);
       }
+      if (statsUi) statsUi.saw(it.name);
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
       let row = d.names.find((n) => n.name === it.name);
@@ -1667,6 +1702,142 @@ function shareControl(meta) {
  * The marks of the range, newest first, and a form to add one. A mark notes what was done at a
  * point in time (a release, a config change) and shows on the chart as a dashed line.
  */
+/** Set while a bucket's stats are on screen: opens the stat form with an event and filters filled in. */
+let pinStat = null;
+
+/** How a property value is typed into the stat form: strings as they are, other values as JSON. */
+function propText(x) { return typeof x === "string" ? x : JSON.stringify(x); }
+/** The other way: numbers, true, false and null become those; anything else, or text in quotes, is a string. */
+function propValue(t) {
+  if (/^-?[0-9]+([.][0-9]+)?$/.test(t) || t === "true" || t === "false" || t === "null") return JSON.parse(t);
+  if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') { try { return JSON.parse(t); } catch { return t; } }
+  return t;
+}
+
+/**
+ * Stats: counts pinned above a bucket's chart, each one event, optionally filtered by properties
+ * and by ok or fail, under a label the owner picks. Click a tile to edit, move or delete it.
+ */
+function statsSection(root, data, eventNames, current) {
+  let list = data.stats;
+  const STATUS = { all: "all", ok: "ok", fail: "fail" };
+  const grid = el("div", { class: "stats" });
+  const sub = el("span", { class: "s" });
+  let editing = null;
+
+  const query = (st) => [st.name].concat(Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" ? [] : [st.status]).join(" · ");
+  const draw = () => {
+    grid.replaceChildren(...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": String(!!editing && editing.id === st.id),
+      title: query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + " · click to edit",
+      onclick: () => editing && editing.id === st.id ? close() : open(st) },
+      el("span", { class: "l", text: st.label }),
+      el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + st.id, st.value, "total")),
+      el("span", { class: "q", text: query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "") }))));
+    grid.hidden = !list.length;
+    sub.textContent = list.length ? RANGE_NAMES[prefs.range] : "";
+    hint.hidden = !!list.length || !form.hidden;
+    if (panel.isConnected) flushNums();
+  };
+  let busy = false, again = false;
+  const refresh = async () => {
+    if (busy) { again = true; return; }
+    busy = true;
+    try {
+      const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range }));
+      if (current()) { list = r.stats; draw(); }
+    } catch (x) { soft(x); }
+    busy = false;
+    if (again) { again = false; refresh(); }
+  };
+
+  // The form, for a new stat or the one being edited.
+  const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures" });
+  const event = el("input", { type: "text", required: true, list: "stat-events", placeholder: "event name", autocomplete: "off" });
+  const names = el("datalist", { id: "stat-events" });
+  const keys = [0, 1, 2].map(() => el("input", { type: "text", maxlength: "50", placeholder: "property", autocomplete: "off" }));
+  const vals = [0, 1, 2].map(() => el("input", { type: "text", placeholder: "value", autocomplete: "off" }));
+  const status = el("select", {}, Object.entries({ all: "All events", ok: "Succeeded only", fail: "Failed only" }).map(([value, text]) => el("option", { value, text })));
+  const msg = el("span", { class: "msg" });
+  const save = el("button", { class: "btn primary small", type: "submit", text: "Add stat" });
+  const moveL = el("button", { class: "btn small", type: "button", text: "Move left", onclick: () => move(-1) });
+  const moveR = el("button", { class: "btn small", type: "button", text: "Move right", onclick: () => move(1) });
+  const del = el("button", { class: "btn small", type: "button", text: "Delete", onclick: async () => {
+    if (!editing || !confirm("Delete the stat \u201c" + editing.label + "\u201d?")) return;
+    await send(() => api(root + "/stats/" + editing.id, "DELETE"));
+  } });
+  const fill = (st) => {
+    label.value = st.label || "";
+    event.value = st.name || "";
+    const w = st.where || [];
+    keys.forEach((k, i) => { k.value = w[i] ? w[i].key : ""; vals[i].value = w[i] ? propText(w[i].value) : ""; });
+    status.value = st.status || "all";
+    names.replaceChildren(...eventNames().map((n) => el("option", { value: n })));
+  };
+  const open = (st) => {
+    editing = st && st.id ? st : null;
+    fill(st && st.id ? Object.assign({}, st, { where: Object.entries(st.where).map(([key, value]) => ({ key, value })) }) : st || {});
+    save.textContent = editing ? "Save" : "Add stat";
+    for (const b of [moveL, moveR, del]) b.hidden = !editing;
+    if (editing) { const i = list.findIndex((x) => x.id === editing.id); moveL.disabled = i <= 0; moveR.disabled = i >= list.length - 1; }
+    msg.className = "msg"; msg.textContent = "";
+    form.hidden = false; addBtn.hidden = true;
+    draw();
+    label.focus();
+    label.select();
+  };
+  const close = () => { editing = null; form.hidden = true; addBtn.hidden = false; draw(); };
+  const send = async (call) => {
+    save.disabled = true;
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try { await call(); close(); await refresh(); }
+    catch (x) { if (fail(x)) return; msg.className = "msg bad"; msg.textContent = x.message; }
+    save.disabled = false;
+  };
+  const move = (by) => {
+    const ids = list.map((x) => x.id);
+    const i = ids.indexOf(editing.id);
+    const j = i + by;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    list = ids.map((id) => list.find((x) => x.id === id));
+    moveL.disabled = j <= 0; moveR.disabled = j >= ids.length - 1;
+    draw();
+    api(root + "/stats/order", "PUT", { ids }).catch((x) => { if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; } });
+  };
+  const form = el("form", { class: "mform", hidden: true, onsubmit: (e) => {
+    e.preventDefault();
+    const where = {};
+    keys.forEach((k, i) => { if (k.value.trim()) where[k.value.trim()] = propValue(vals[i].value); });
+    const body = { label: label.value.trim(), name: event.value.trim(), where, status: status.value };
+    send(() => editing ? api(root + "/stats/" + editing.id, "PATCH", body) : api(root + "/stats", "POST", body));
+  } },
+    names,
+    el("div", { class: "two" }, el("label", {}, "Label", label), el("label", {}, "Event", event)),
+    el("label", {}, "Only where (optional)", el("div", { class: "wh" }, keys.map((k, i) => [k, vals[i]]))),
+    el("div", { class: "two" }, el("label", {}, "Count", status), el("span", {})),
+    el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
+    el("span", { class: "msg", text: "Counts over the range picked above. Filters on properties count raw events, so only as far back as raw events are kept. A value of 42, true or null matches that JSON value; put it in quotes to match text." }));
+  const addBtn = el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
+  const hint = el("p", { class: "empty", style: "padding:0 18px 12px", text: "Pin counts here: one event, filtered by properties and by ok or fail, under your own label. Or open an event below and choose \u201cpin count\u201d." });
+  const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), addBtn),
+    hint, grid, form);
+  draw();
+
+  // Live: counts that may have moved are fetched again, at most every few seconds.
+  let timer = 0;
+  const saw = (name) => {
+    if (timer || !list.some((st) => st.name === name)) return;
+    timer = setTimeout(() => { timer = 0; if (current()) refresh(); }, 3000);
+  };
+  const pin = ({ name, where }) => {
+    const lbl = where.length ? where.map((w) => propText(w.value)).join(" · ") : name;
+    open({ label: lbl.slice(0, 60), name, where, status: "all" });
+    panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+  return { panel, saw, pin };
+}
+
 function marksSection(v, root, marks, buckets, reload) {
   const list = el("div", {});
   const rows = marks.slice().reverse().map((m) => {

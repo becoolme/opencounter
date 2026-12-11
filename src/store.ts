@@ -1,5 +1,6 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
+import { STATS_SCHEMA, type StatQuery } from "./stats";
 import type { EventType, NormalizedEvent, PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
@@ -252,6 +253,8 @@ const MIGRATIONS = [
   `CREATE INDEX IF NOT EXISTS uniques_1d_slot ON uniques_1d (slot)`,
   // Who sent each raw event (the same salted daily hash), so breakdowns can count visitors.
   `ALTER TABLE events ADD COLUMN visitor TEXT`,
+  // Counts pinned above the chart.
+  ...STATS_SCHEMA,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -851,6 +854,47 @@ export class Store {
         const fail = Number(row.fail ?? 0);
         return { key: row.v, total: Number(row.total), ok, fail, successRate: rate(ok, fail), uniques: counted ? Number(row.uniques) : null };
       });
+  }
+
+  /**
+   * How many events of each query fell in [from, to). A query without property filters reads the
+   * stored counts, like the chart; one with filters reads raw events, so only within the retention
+   * period. Queries that differ only in status are counted once.
+   */
+  countStats(queries: StatQuery[], from: number, to: number): number[] {
+    const done = new Map<string, { total: number; ok: number; fail: number }>();
+    const t = TIER_TABLES[this.tierFor(from)];
+    return queries.map((q) => {
+      const key = JSON.stringify([q.name, q.where]);
+      let c = done.get(key);
+      if (!c) {
+        const row = q.where.length
+          ? (() => {
+              const f = propWhere(q.where);
+              return this.sql
+                .exec<{ total: number; ok: number | null; fail: number | null }>(
+                  `SELECT COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail FROM events
+                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql}`,
+                  q.name,
+                  from,
+                  to,
+                  ...f.bindings,
+                )
+                .toArray()[0];
+            })()
+          : this.sql
+              .exec<{ total: number | null; ok: number | null; fail: number | null }>(
+                `SELECT SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${t.rollups} WHERE name = ? AND slot >= ? AND slot < ?`,
+                q.name,
+                floorTo(from, t.size),
+                to,
+              )
+              .toArray()[0];
+        c = { total: Number(row?.total ?? 0), ok: Number(row?.ok ?? 0), fail: Number(row?.fail ?? 0) };
+        done.set(key, c);
+      }
+      return q.status === "ok" ? c.ok : q.status === "fail" ? c.fail : c.total;
+    });
   }
 
   /** From when raw events in [from, to) carry who sent them, or null when none do. */

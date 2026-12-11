@@ -22,6 +22,7 @@ import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries } from "./merge";
 import { signTicket, verifyTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
+import { MAX_STATS, parseStat, type StatInput } from "./stats";
 import {
   authorizationServerMetadata,
   exchangeToken,
@@ -61,7 +62,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What an API key may call; everything else needs the admin token. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -269,7 +270,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
     }
     if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "API keys can read names, series, breakdowns, properties and marks only", {}, READ_CORS);
+      return error(403, "forbidden", "API keys can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
     }
     const res = await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
@@ -522,6 +523,15 @@ async function bucketAction(
   if (markMatch) {
     return (await stub.deleteMark(markMatch[1]!)) ? json(200, { deleted: markMatch[1] }) : error(404, "mark_not_found", "No such mark");
   }
+  const statMatch = /^(PATCH|DELETE) \/stats\/([a-z0-9_]+)$/.exec(action);
+  if (statMatch && statMatch[2] !== "order") {
+    const id = statMatch[2]!;
+    if (statMatch[1] === "DELETE") {
+      return (await stub.deleteStat(id)) ? json(200, { deleted: id }) : error(404, "stat_not_found", "No such stat");
+    }
+    const updated = await stub.updateStat(id, (await statBody(req, true)) as Partial<StatInput>);
+    return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
+  }
 
   switch (action) {
     case "PUT /": {
@@ -652,6 +662,34 @@ async function bucketAction(
       marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
       return json(200, { marks: marks.slice(-mq.limit) });
     }
+    case "GET /stats": {
+      const { from, to } = range(q, now, 1 * DAY);
+      const r = await stub.listStats({ from, to });
+      if (!r) return missing();
+      return json(200, {
+        from: iso(from),
+        to: iso(to),
+        rawFrom: iso(r.rawFrom),
+        stats: statRows(r, from),
+      });
+    }
+    case "POST /stats": {
+      const added = await stub.addStat(`st_${randomHex(8)}`, (await statBody(req, false)) as StatInput);
+      if (added === null) return missing();
+      if (added === "full") return error(409, "too_many_stats", `A bucket can have at most ${MAX_STATS} stats`);
+      return json(201, { bucket, ...added });
+    }
+    case "PUT /stats/order": {
+      const ids = (await readJson(req)).ids;
+      if (!Array.isArray(ids) || ids.some((x) => typeof x !== "string") || ids.length > MAX_STATS) {
+        throw bad("ids must be a list of stat ids");
+      }
+      const ok = await stub.reorderStats(ids as string[]);
+      if (ok === null) return missing();
+      if (!ok) return error(404, "stat_not_found", "No such stat");
+      const r = await stub.listStats({ from: now, to: now });
+      return json(200, { stats: r!.stats.map(({ value: _v, ...st }) => st) });
+    }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;
       const events = await stub.recent({ name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
@@ -712,7 +750,7 @@ async function projects(req: Request, env: Env, url: URL, path: string): Promise
     const use = projectKey.project === project ? await registry.useProjectKey(project, await sha256Hex(token)) : null;
     if (!use) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
     if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "Project keys can read names, series, breakdowns, properties and marks only", {}, READ_CORS);
+      return error(403, "forbidden", "Project keys can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
     }
     const res = await projectRead(env, use.buckets, action, url, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
@@ -811,13 +849,19 @@ async function projectAction(
     case "GET /series":
     case "GET /breakdown":
     case "GET /props":
-    case "GET /marks": {
+    case "GET /marks":
+    case "GET /stats": {
       const p = await registry.getProject(project);
       return p ? projectRead(env, p.buckets, action, url, project) : missing();
     }
     default:
       return error(404, "not_found", "No such route");
   }
+}
+
+/** Stats as the API gives them. One with property filters counts raw events, which are kept for a while only; `since` says from when. */
+function statRows<T extends { where: Record<string, unknown> }>(r: { stats: T[]; rawFrom: number }, from: number) {
+  return r.stats.map((st) => ({ ...st, since: Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null }));
 }
 
 /** Asks every bucket of a project the same question at once and adds the answers up. */
@@ -876,6 +920,13 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
       const parts = await all((s) => s.propKeys({ name, where, from, to, limit: 100 }));
       const keys = mergePropKeys(parts.map((r) => r.keys), limit);
       return json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(latestRawFrom(parts, from)), buckets, keys });
+    }
+    case "GET /stats": {
+      // Each bucket's stats, in bucket order; a project has none of its own.
+      const { from, to } = range(q, now, 1 * DAY);
+      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to })));
+      const stats = lists.flatMap((r, i) => (r ? statRows(r, from).map((st) => ({ bucket: buckets[i]!, ...st })) : []));
+      return json(200, { from: iso(from), to: iso(to), buckets, stats });
     }
     case "GET /marks": {
       // The project's own marks and those of each of its buckets, oldest first.
@@ -1125,6 +1176,12 @@ function seriesParams(q: URLSearchParams, now: number, chart: boolean) {
 async function markBody(req: Request, now: number) {
   const parsed = parseMark(await readJson(req), now);
   if (typeof parsed === "string") throw new HttpError(400, "invalid_mark", parsed);
+  return parsed;
+}
+
+async function statBody(req: Request, partial: boolean) {
+  const parsed = parseStat(await readJson(req), partial);
+  if (typeof parsed === "string") throw new HttpError(400, "invalid_stat", parsed);
   return parsed;
 }
 

@@ -308,7 +308,7 @@ describe("worker", () => {
     expect(note.status).toBe(202);
 
     const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
-    expect(tools).toEqual(["list_events", "query_series", "success_rate", "breakdown", "list_properties", "list_marks", "compare_ranges"]);
+    expect(tools).toEqual(["list_events", "query_series", "success_rate", "breakdown", "list_properties", "list_marks", "list_stats", "compare_ranges"]);
 
     const events = await call("list_events", { range: "1h" });
     expect(events.structuredContent.names.map((n: { name: string }) => n.name).sort()).toEqual(["editor_opened", "import_csv"]);
@@ -511,6 +511,101 @@ describe("worker", () => {
     expect((await admin(`/v1/projects/marks/marks/${pricing.id}`, { method: "DELETE" })).status).toBe(200);
     const left = (await (await admin(`/v1/projects/marks/marks?${span}`)).json()) as { marks: { title: string }[] };
     expect(left.marks.map((m) => m.title)).toEqual(["New cache"]);
+  });
+
+  it("pins stats that count one event, filtered by properties and outcome", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/stats", { method: "PUT" })).json()) as { ingestKey: string };
+    const counter = createClient({ endpoint: base, key: ingestKey, flushIntervalMs: 0 });
+    counter.success("fetch", { props: { provider: "webshare" } });
+    counter.success("fetch", { props: { provider: "webshare" } });
+    counter.failure("fetch", "timeout", { props: { provider: "webshare" } });
+    counter.success("fetch", { props: { provider: "novproxy", port: 8080 } });
+    counter.failure("fetch", "403", { props: { provider: "novproxy", port: 8080 } });
+    counter.track("other");
+    await counter.flush();
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/stats${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: unknown) => {
+      const res = await send("POST", "/stats", body);
+      expect(res.status).toBe(201);
+      return (await res.json()) as { id: string };
+    };
+    const all = await add({ label: "All fetches", name: "fetch" });
+    const fails = await add({ label: "Failed fetches", name: "fetch", status: "fail" });
+    const webshare = await add({ label: "Webshare", name: "fetch", where: { provider: "webshare" } });
+    const nov = await add({ label: "Novproxy OK", name: "fetch", where: { provider: "novproxy", port: 8080 }, status: "ok" });
+    await add({ label: "Wrong type", name: "fetch", where: { port: "8080" } });
+
+    for (const bad of [
+      { label: "", name: "fetch" },
+      { label: "x".repeat(61), name: "fetch" },
+      { label: "x", name: "bad name!" },
+      { label: "x", name: "fetch", status: "maybe" },
+      { label: "x", name: "fetch", where: { a: 1, b: 2, c: 3, d: 4 } },
+      { label: "x", name: "fetch", where: { provider: { nested: true } } },
+    ]) {
+      expect((await send("POST", "/stats", bad)).status, JSON.stringify(bad)).toBe(400);
+    }
+    expect((await admin("/v1/buckets/nope/stats", { method: "POST", body: JSON.stringify({ label: "x", name: "fetch" }) })).status).toBe(404);
+
+    type Listed = { stats: { id: string; label: string; value: number; where: Record<string, unknown>; status: string; since: string | null }[] };
+    const read = async (token = ADMIN) => {
+      const res = await fetch(`${base}/v1/buckets/stats/stats?range=24h`, { headers: { authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(200);
+      return (await res.json()) as Listed;
+    };
+    const listed = await read();
+    expect(listed.stats.map((s) => [s.label, s.value])).toEqual([
+      ["All fetches", 5],
+      ["Failed fetches", 2],
+      ["Webshare", 3],
+      ["Novproxy OK", 1],
+      ["Wrong type", 0],
+    ]);
+    expect(listed.stats[3]).toMatchObject({ where: { provider: "novproxy", port: 8080 }, status: "ok" });
+
+    // Edit, move and delete; read-only keys can only read.
+    const edited = await send("PATCH", `/stats/${webshare.id}`, { label: "Webshare failures", status: "fail" });
+    expect(edited.status).toBe(200);
+    expect((await send("PATCH", `/stats/${webshare.id}`, { status: "nope" })).status).toBe(400);
+    expect((await send("PATCH", "/stats/st_missing", { label: "x" })).status).toBe(404);
+    expect((await send("PUT", "/stats/order", { ids: [nov.id, webshare.id] })).status).toBe(200);
+    expect((await send("PUT", "/stats/order", { ids: ["st_missing"] })).status).toBe(404);
+    expect((await admin(`/v1/buckets/stats/stats/${fails.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await admin(`/v1/buckets/stats/stats/${fails.id}`, { method: "DELETE" })).status).toBe(404);
+
+    const { key } = (await (await admin("/v1/buckets/stats/keys", { method: "POST", body: "{}" })).json()) as { key: string };
+    const viaKey = await read(key);
+    expect(viaKey.stats.map((s) => [s.label, s.value])).toEqual([
+      ["Novproxy OK", 1],
+      ["Webshare failures", 1],
+      ["All fetches", 5],
+      ["Wrong type", 0],
+    ]);
+    const denied = await fetch(`${base}/v1/buckets/stats/stats`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}` },
+      body: JSON.stringify({ label: "x", name: "fetch" }),
+    });
+    expect(denied.status).toBe(403);
+    expect(all.id).toMatch(/^st_[0-9a-f]+$/);
+
+    // MCP reads them with the same key.
+    const mcp = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_stats", arguments: { range: "1h" } } }),
+    });
+    const tool = ((await mcp.json()) as any).result.structuredContent;
+    expect(tool.stats.map((s: { label: string; value: number }) => [s.label, s.value])).toEqual(viaKey.stats.map((s) => [s.label, s.value]));
+
+    // A project lists the stats of each of its buckets.
+    expect((await admin("/v1/projects/statsproj", { method: "PUT", body: JSON.stringify({ buckets: ["stats"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin("/v1/projects/statsproj/stats?range=1h")).json()) as { stats: { bucket: string; label: string; value: number }[] };
+    expect(projected.stats.map((s) => [s.bucket, s.label, s.value])).toEqual(viaKey.stats.map((s) => ["stats", s.label, s.value]));
+    const { key: pkey } = (await (await admin("/v1/projects/statsproj/keys", { method: "POST", body: "{}" })).json()) as { key: string };
+    const viaProjectKey = await fetch(`${base}/v1/projects/statsproj/stats`, { headers: { authorization: `Bearer ${pkey}` } });
+    expect(viaProjectKey.status).toBe(200);
   });
 
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {

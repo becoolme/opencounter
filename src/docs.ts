@@ -2,6 +2,7 @@ import { METRICS, escapeHtml } from "./embed";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
+import { MAX_STATS, MAX_STAT_WHERE } from "./stats";
 import { ANALYTICS, FONTS, SITE_CSS, siteFooter, siteHeader } from "./site";
 
 /** The API reference served at `/docs`. Examples use the origin the page was requested from. */
@@ -23,6 +24,7 @@ export function renderDocs(origin: string): string {
     ["embed", "Embedded charts"],
     ["projects", "Projects"],
     ["marks", "Marks"],
+    ["stats", "Stats"],
     ["mcp", "MCP"],
     ["retention", "Data retention"],
     ["archive", "Archive"],
@@ -69,7 +71,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. One per bucket; rotating replaces it</td></tr>
-<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code> and <code>marks</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a></td></tr>
 </table>
 <p>Keys are shown once when created and stored only as a hash.</p>
@@ -282,6 +284,30 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project/marks/:id<span class="who">admin</span></div>
 <p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
 
+<h2 id="stats">Stats</h2>
+<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and <b>pin</b> in an event's breakdown fills it in with the filters picked so far. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/stats<span class="who">admin</span></div>
+<p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>.</p>
+<table>
+<tr><th>Field</th><th>Type</th><th></th></tr>
+<tr><td><code>label</code></td><td>string</td><td>Required, 1 to 60 characters</td></tr>
+<tr><td><code>name</code></td><td>string</td><td>Required. The event to count</td></tr>
+<tr><td><code>where</code></td><td>object</td><td>Up to ${MAX_STAT_WHERE} property values to match exactly, by JSON value: <code>8080</code> and <code>"8080"</code> differ, and <code>null</code> matches events without that property</td></tr>
+<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code> or <code>fail</code></td></tr>
+</table>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
+{"bucket":"myapp","id":"st_…","label":"Webshare failures","name":"fetch","where":{"provider":"webshare"},"status":"fail","createdAt":"…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/stats<span class="who">admin · API key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/stats<span class="who">admin · project key</span></div>
+<p>The stats in their order, each with its <code>value</code> over the range. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 24 hours). A stat without <code>where</code> counts from the stored totals, so it covers any range; one with <code>where</code> counts raw events, so it starts no earlier than raw events are kept, and its <code>since</code> says from when if that is later than <code>from</code>. A project lists the stats of each of its buckets, with <code>bucket</code> on each.</p>
+<div class="ep"><span class="m PATCH">PATCH</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
+<p>Changes the fields given and keeps the rest.</p>
+<div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/stats/order<span class="who">admin</span></div>
+<p>Body <code>{"ids": [...]}</code> puts those stats first, in that order; the others follow in theirs.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
+<p>Deletes one stat, or <code>404 stat_not_found</code>.</p>
+
 <h2 id="mcp">MCP</h2>
 <p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next. It only reads.</p>
 <h3>Sign in with OAuth</h3>
@@ -312,6 +338,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
 <tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property, with visitors per value; <code>where</code> narrows to property values, to split several levels deep; <code>source: "archive"</code> reads the R2 archive</td><td>bars</td></tr>
 <tr><td><code>list_properties</code></td><td>The property keys sent with one event, most used first</td><td>—</td></tr>
+<tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label and value over the range</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
 </table>
@@ -368,12 +395,12 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_retention</code></td></tr>
+<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: an API key used outside what it can read</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code></td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code>, <code>too_many_marks</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>too_many_stats</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 </table>
 <p>Health check: <code>GET /health</code> returns <code>{"ok": true}</code>.</p>
@@ -414,7 +441,7 @@ tr:nth-child(2) td{border-top:0}
 td:first-child{white-space:nowrap;color:var(--ink)}
 .ep{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:28px 0 10px;padding:10px 14px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font:500 13.5px var(--mono);color:var(--ink);overflow-wrap:anywhere}
 .m{flex:none;min-width:56px;text-align:center;padding:1px 6px;border-radius:3px;font-size:11px;font-weight:500;letter-spacing:.04em}
-.GET{color:var(--green2);background:#EAF5EF}.POST{color:#9A5B0B;background:#FBF1E2}.DELETE{color:#B3261E;background:#FCECEA}.PUT{color:#5446B0;background:#EFEDFB}
+.GET{color:var(--green2);background:#EAF5EF}.POST{color:#9A5B0B;background:#FBF1E2}.DELETE{color:#B3261E;background:#FCECEA}.PUT,.PATCH{color:#5446B0;background:#EFEDFB}
 .who{margin-left:auto;font:400 12px var(--mono);color:var(--ink3)}
 @media (max-width:900px){
 html{scroll-padding-top:56px}

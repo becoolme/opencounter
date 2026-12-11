@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { safeEqual } from "./keys";
 import { MarkStore, type MarkInput } from "./marks";
+import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
@@ -24,6 +25,7 @@ const LIVE_TAG = "live";
 export class Bucket extends DurableObject<Env> {
   private readonly store: Store;
   private readonly marks: MarkStore;
+  private readonly stats: StatStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -32,6 +34,7 @@ export class Bucket extends DurableObject<Env> {
     super(ctx, env);
     this.store = new Store(ctx.storage.sql as unknown as SqlLike, (fn) => ctx.storage.transactionSync(fn));
     this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
+    this.stats = new StatStore(ctx.storage.sql as unknown as SqlLike);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -262,6 +265,37 @@ export class Bucket extends DurableObject<Env> {
 
   async deleteMark(id: string): Promise<boolean> {
     return this.store.isReady() && this.marks.delete("", id);
+  }
+
+  /**
+   * The bucket's stats with their counts over [from, to). `rawFrom` is from when raw events are
+   * kept, which is where counts of stats with property filters start.
+   */
+  async listStats(q: { from: number; to: number }) {
+    if (!this.store.isReady()) return null;
+    const stats = this.stats.list();
+    const values = this.store.countStats(stats.map(statQuery), q.from, q.to);
+    return { stats: stats.map((s, i) => ({ ...s, value: values[i]! })), rawFrom: this.rawFrom(q.from, q.to) };
+  }
+
+  /** Null when the bucket does not exist; "full" when it has as many stats as it may. */
+  async addStat(id: string, s: StatInput) {
+    if (!this.store.isReady()) return null;
+    return this.stats.add(id, s, Date.now()) ?? "full";
+  }
+
+  /** Null when the bucket or the stat does not exist. */
+  async updateStat(id: string, s: Partial<StatInput>) {
+    return this.store.isReady() ? this.stats.update(id, s) : null;
+  }
+
+  /** Null when the bucket does not exist; false when an id is unknown. */
+  async reorderStats(ids: string[]) {
+    return this.store.isReady() ? this.stats.reorder(ids) : null;
+  }
+
+  async deleteStat(id: string): Promise<boolean> {
+    return this.store.isReady() && this.stats.delete(id);
   }
 
   /** Deletes everything in the bucket. False when it did not exist. */

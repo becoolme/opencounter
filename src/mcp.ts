@@ -8,8 +8,8 @@ import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/** Reads one of the key's endpoints (`names`, `series`, `breakdown`, `props`, `marks`) and returns its JSON body. */
-export type McpRead = (endpoint: "names" | "series" | "breakdown" | "props" | "marks", params: Record<string, string>) => Promise<{ status: number; body: any }>;
+/** Reads one of the key's endpoints (`names`, `series`, `breakdown`, `props`, `marks`, `stats`) and returns its JSON body. */
+export type McpRead = (endpoint: "names" | "series" | "breakdown" | "props" | "marks" | "stats", params: Record<string, string>) => Promise<{ status: number; body: any }>;
 
 export interface McpScope {
   kind: "bucket" | "project";
@@ -209,6 +209,17 @@ const TOOLS: Tool[] = [
       ok(read, "marks", params({ name: str(args, "name"), range: str(args, "range", "30d"), limit: int(args, "limit") })),
   },
   {
+    name: "list_stats",
+    description:
+      "The stats pinned on the dashboard, in their order: each a label someone chose and the count it saves (an event name, optional property values in where, and status all, ok or fail), with its value over the range. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where counts raw events only; since is when that count starts when raw events do not reach back over the whole range.",
+    inputSchema: {
+      type: "object",
+      properties: { range: { ...RANGE, default: "24h" } },
+      additionalProperties: false,
+    },
+    run: (args, read) => ok(read, "stats", params({ range: str(args, "range", "24h") })),
+  },
+  {
     name: "compare_ranges",
     chart: true,
     description:
@@ -279,7 +290,7 @@ async function handle(msg: RpcRequest, scope: McpScope, read: McpRead): Promise<
         protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
         serverInfo: { name: "opencounter", title: "OpenCounter", version: "0.1.0" },
-        instructions: `Read-only product metrics for the ${scope.kind} "${scope.name}". Start with list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.`,
+        instructions: `Read-only product metrics for the ${scope.kind} "${scope.name}". Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.`,
       });
     }
     case "ping":

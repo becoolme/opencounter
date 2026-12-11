@@ -231,6 +231,26 @@ admin token. Projects have the same endpoints under `/v1/projects/:project/marks
 listing returns the project's own marks plus those of its buckets, each with the `bucket` it is kept in. Up to 5000
 marks per bucket or project; retention never removes them.
 
+## Stats
+
+A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally
+only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
+**Add stat** opens the form, and **pin count** in an event's breakdown fills it in with the filters picked so far.
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
+```
+
+`label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
+`8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`. `GET /v1/buckets/:b/stats` (`range` or
+`from`/`to`, default 24 hours) returns each stat with its `value`, with the admin token or an API key;
+`GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads them. A stat without
+`where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
+raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,
+`PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
+the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per bucket.
+
 ## MCP
 
 `POST /mcp` is a Model Context Protocol server, so an agent can read your product's numbers and decide what to work on
@@ -267,7 +287,7 @@ Access granted with a key ends when the key is deleted; changing `ADMIN_TOKEN` e
 ```
 
 Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
-`list_properties`, `list_marks` and `compare_ranges`. Each goes through
+`list_properties`, `list_stats`, `list_marks` and `compare_ranges`. Each goes through
 the granted bucket's or project's read endpoints, so it can do no more than a read-only key.
 
 **Charts.** Clients that support MCP Apps draw tool results as charts: the chart tools point at
