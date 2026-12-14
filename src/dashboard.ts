@@ -72,6 +72,8 @@ button{cursor:pointer}
 .btn{height:32px;padding:0 14px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-weight:500}
 .btn.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 .btn.small{height:26px;padding:0 10px;font-size:12.5px;font-weight:400}
+.btn.danger{color:var(--fail-ink);border-color:var(--warn-line)}
+.btn.danger:hover{background:var(--warn-bg);border-color:var(--fail-ink)}
 .btn:disabled{opacity:.5;cursor:default}
 main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-direction:column;gap:20px}
 .login{max-width:380px;margin:12vh auto;padding:0 16px}
@@ -221,7 +223,8 @@ button.ev:hover{background:var(--sel)}
 .mrow .ti::before{content:"";display:inline-block;width:7px;height:7px;margin-right:8px;background:var(--mark);vertical-align:1px}
 .mrow .nt{color:var(--muted);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere}
 .mrow .sc{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint)}
-.mrow .x{border:0;background:none;color:var(--faint);font-size:12px;padding:0}
+.mrow .x{border:0;background:none;color:var(--fail-ink);font-size:12px;padding:0}
+.mrow .x:hover,.krow .x:hover{text-decoration:underline}
 .mrow .x:hover{color:var(--fail-ink)}
 .mform{display:grid;gap:10px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg)}
 .mform[hidden]{display:none}
@@ -275,7 +278,7 @@ button.ev:hover{background:var(--sel)}
 .krow .lb{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .krow .px,.krow .d{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .krow .or{display:block;font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.krow .x{border:0;background:none;color:var(--faint);font-size:12px;padding:0;text-align:right}
+.krow .x{border:0;background:none;color:var(--fail-ink);font-size:12px;padding:0;text-align:right}
 .krow .x:hover{color:var(--fail-ink)}
 .acc{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
 .acc.m{color:var(--ink);border-color:var(--ink2)}
@@ -2015,7 +2018,7 @@ function statsSection(root, data, eventNames, current, project) {
   const save = el("button", { class: "btn primary small", type: "submit", text: "Add stat" });
   const moveL = el("button", { class: "btn small", type: "button", text: "Move left", onclick: () => move(-1) });
   const moveR = el("button", { class: "btn small", type: "button", text: "Move right", onclick: () => move(1) });
-  const del = el("button", { class: "btn small", type: "button", text: "Delete", onclick: async () => {
+  const del = el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
     if (!editing || !confirm("Delete the stat \u201c" + editing.label + "\u201d?")) return;
     await send(() => api(root + "/stats/" + editing.id, "DELETE"));
   } });
