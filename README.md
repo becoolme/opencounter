@@ -87,6 +87,27 @@ latest reading per slot, so gauge history lasts as long as the counts.
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 
+### Import past events
+
+To bring in history from another tool, or events a client held longer than 7 days, send them to
+`POST /v1/buckets/:b/import` with the admin token or a manage key (not an ingest key). The body and limits are those of
+`/v1/events`, except that every event needs a `ts`, which may go back as far as the bucket keeps daily counts (forever by
+default, at most 3650 days):
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer $ADMIN_TOKEN" -d '[
+  {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
+  {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
+]'
+# {"bucket":"myapp","accepted":2,"raw":0}
+```
+
+- Each event goes into every tier of counts that still covers its time; charts of older ranges read the coarser tier.
+- It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
+- A `distinctId` counts as a unique visitor only within the last 7 days.
+- An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
+- Imports add to the counts: sending the same events twice counts them twice, so import each range once.
+
 ## Query
 
 Read endpoints take `Authorization: Bearer $ADMIN_TOKEN`, or an [API key](#api-keys-and-embedded-charts) for

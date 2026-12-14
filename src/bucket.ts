@@ -154,6 +154,29 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
+   * Adds past events, such as history from another tool. Each goes into the tiers that still keep
+   * its time; an event older than the daily counts reach is refused, and so is the whole batch.
+   * Null when the bucket does not exist.
+   */
+  async importEvents(events: NormalizedEvent[]): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | null> {
+    if (!this.store.isReady()) return null;
+    const retention = this.retention();
+    const now = Date.now();
+    const from = this.store.keptFrom(retention, now);
+    const tooOld = events.flatMap((e, index) =>
+      e.ts < from["1d"] ? [{ index, message: `ts is before ${new Date(from["1d"]).toISOString()}, the oldest day this bucket keeps counts for` }] : [],
+    );
+    if (tooOld.length) return { tooOld: tooOld.slice(0, 20) };
+    const visitors = await this.visitors(events, null, now);
+    const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from);
+    if ((hasLimit(retention) || counted) && !this.alarmSet) {
+      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+      this.alarmSet = true;
+    }
+    return { accepted: events.length, raw: events.filter((e) => e.ts >= from.raw).length };
+  }
+
+  /**
    * What this bucket keeps: the setting the worker last pushed, worked out from the global,
    * project and bucket settings, or the built-in defaults until one was pushed.
    */

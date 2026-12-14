@@ -9,7 +9,12 @@ export const LIMITS = {
   maxPastMs: 7 * 86_400_000,
   /** Small allowance for client clock skew. */
   maxFutureMs: 5 * 60_000,
+  /** How far back an import may reach; a bucket refuses what its daily counts no longer keep. */
+  maxImportPastMs: 3650 * 86_400_000,
 } as const;
+
+/** How a batch is read: live events, or an import of past events that must each carry `ts`. */
+export type BatchMode = "live" | "import";
 
 /** Event names: `user_signed_up`, `export.run`, `billing:charge`. */
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}$/;
@@ -50,7 +55,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 }
 
 /** Accepts one event, an array of events, or `{ "events": [...] }`. */
-export function parseBatch(body: unknown, now: number): BatchResult {
+export function parseBatch(body: unknown, now: number, mode: BatchMode = "live"): BatchResult {
   let list: unknown[];
   if (Array.isArray(body)) list = body;
   else if (isObject(body) && Array.isArray(body.events)) list = body.events;
@@ -63,7 +68,7 @@ export function parseBatch(body: unknown, now: number): BatchResult {
   const events: NormalizedEvent[] = [];
   const errors: ValidationError[] = [];
   list.forEach((raw, index) => {
-    const result = normalizeEvent(raw, now);
+    const result = normalizeEvent(raw, now, mode);
     if (typeof result === "string") errors.push({ index, message: result });
     else events.push(result);
   });
@@ -75,7 +80,7 @@ function fail(message: string): BatchResult {
 }
 
 /** Returns the event, or a message saying what is wrong with it. */
-export function normalizeEvent(raw: unknown, now: number): NormalizedEvent | string {
+export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "live"): NormalizedEvent | string {
   if (!isObject(raw)) return "An event must be an object";
   for (const key of Object.keys(raw)) {
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
@@ -87,12 +92,16 @@ export function normalizeEvent(raw: unknown, now: number): NormalizedEvent | str
   }
 
   let time = now;
+  if (mode === "import" && (ts === undefined || ts === null)) return "ts is required when importing";
   if (ts !== undefined && ts !== null) {
     if (typeof ts === "number") time = ts;
     else if (typeof ts === "string") time = Date.parse(ts);
     else return "ts must be milliseconds since the epoch or an ISO 8601 string";
     if (!Number.isFinite(time)) return "ts is not a valid time";
-    if (time < now - LIMITS.maxPastMs) return "ts is more than 7 days in the past";
+    if (mode === "live" && time < now - LIMITS.maxPastMs) {
+      return "ts is more than 7 days in the past; send older events to POST /v1/buckets/:bucket/import";
+    }
+    if (time < now - LIMITS.maxImportPastMs) return "ts is more than 3650 days in the past";
     if (time > now + LIMITS.maxFutureMs) return "ts is in the future";
     time = Math.floor(time);
   }

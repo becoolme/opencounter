@@ -62,4 +62,12 @@ describe("parseBatch", () => {
     expect(parseBatch(Array.from({ length: LIMITS.maxBatch + 1 }, () => ({ name: "a" })), NOW).ok).toBe(false);
     expect(parseBatch("nope", NOW).ok).toBe(false);
   });
+  it("needs ts on imports and lets them reach back past 7 days", () => {
+    const old = NOW - 90 * 86_400_000;
+    expect(parseBatch({ name: "a", ts: old }, NOW)).toMatchObject({ ok: false, errors: [{ message: expect.stringContaining("/import") }] });
+    expect(parseBatch({ name: "a", ts: old }, NOW, "import")).toMatchObject({ ok: true, events: [{ ts: old }] });
+    expect(parseBatch({ name: "a" }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is required when importing" }] });
+    expect(parseBatch({ name: "a", ts: NOW - 3651 * 86_400_000 }, NOW, "import")).toMatchObject({ ok: false });
+    expect(parseBatch({ name: "a", ts: NOW + 3_600_000 }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is in the future" }] });
+  });
 });

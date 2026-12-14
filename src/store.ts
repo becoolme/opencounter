@@ -1,4 +1,4 @@
-import { ROLLUP_TIERS, type Retention, type RollupTier } from "./retention";
+import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
 import { STATS_SCHEMA, type StatQuery } from "./stats";
 import type { EventType, NormalizedEvent, PropValue } from "./validate";
@@ -532,13 +532,21 @@ export class Store {
   /**
    * Adds events to the 5-minute, hourly and daily counts, and to the raw table when `keepRaw` is
    * set. `visitors[i]` is the salted hash of who sent event `i`, or null to leave it out of the
-   * unique counts. Returns whether any visitor was recorded.
+   * unique counts. An event goes into a tier only from `from[tier]` on, so an import leaves out
+   * what a tier no longer keeps. Returns whether any visitor was recorded.
    */
-  insert(events: NormalizedEvent[], receivedAt: number, keepRaw: boolean, visitors: (string | null)[] = []): boolean {
+  insert(
+    events: NormalizedEvent[],
+    receivedAt: number,
+    keepRaw: boolean,
+    visitors: (string | null)[] = [],
+    from: Partial<Record<Tier, number>> = {},
+  ): boolean {
     type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
     // Aggregate the batch first so each (name, slot) is written once per tier.
     const tiers = ROLLUP_TIERS.map((tier) => ({
       ...TIER_TABLES[tier],
+      from: from[tier] ?? -Infinity,
       rows: new Map<string, Rollup>(),
       reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
     }));
@@ -546,6 +554,7 @@ export class Store {
     for (const e of events) {
       if (e.type === "gauge") gauges.add(e.name);
       for (const t of tiers) {
+        if (e.ts < t.from) continue;
         const slot = floorTo(e.ts, t.size);
         const key = `${slot}\u0000${e.name}`;
         let r = t.rows.get(key);
@@ -612,7 +621,9 @@ export class Store {
       }
       if (keepRaw) {
         let firstTs: number | null = null;
+        const rawFrom = from.raw ?? -Infinity;
         events.forEach((e, i) => {
+          if (e.ts < rawFrom) return;
           const h = visitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
@@ -673,6 +684,23 @@ export class Store {
       }
     });
     return seen.size > 0;
+  }
+
+  /**
+   * From when each tier still keeps events under `retention`. A rollup tier's start is recorded
+   * as purged up to there, as the purge would, so reads of earlier ranges use a coarser tier
+   * rather than one an import left empty. Raw is Infinity when no raw events are kept.
+   */
+  keptFrom(retention: Retention, now: number): Record<Tier, number> {
+    const out = { raw: retention.raw === null ? 0 : retention.raw === 0 ? Infinity : rawCutoff(retention.raw, now) } as Record<Tier, number>;
+    for (const tier of ROLLUP_TIERS) {
+      const days = retention[tier];
+      const purged = this.purgedBefore(tier);
+      const cutoff = days === null ? purged : Math.max(purged, floorTo(now - days * DAY, TIER_TABLES[tier].size));
+      if (cutoff > purged) this.setMeta(`purged_${tier}`, String(cutoff));
+      out[tier] = cutoff;
+    }
+    return out;
   }
 
   /** From which UTC day unique counts exist: the first day with a visitor, unless those were removed. Null before any. */

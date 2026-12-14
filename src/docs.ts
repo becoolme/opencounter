@@ -120,7 +120,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
-<tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time.</td></tr>
+<tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
 </table>
 <p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code>. Returns <code>202 {"accepted": n}</code>.</p>
 <p>The JavaScript SDK batches, retries on network errors, 429 and 5xx, and flushes on shutdown:</p>
@@ -134,6 +134,23 @@ await counter.shutdown();</code></pre>
 
 <h3 id="gauges">Gauges</h3>
 <p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the latest reading per slot, so gauge history lasts as long as they do.</p>
+
+<h3 id="import">Import past events</h3>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/import<span class="who">admin · manage key</span></div>
+<p>Brings in history from another tool, or events a client held longer than 7 days. The body and limits are those of <a href="#ingest">Send events</a>, except that every event needs a <code>ts</code>, which may reach back as far as the bucket keeps daily counts (forever by default, at most 3650 days). An ingest key or a read-only key cannot import.</p>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/import -H "authorization: Bearer $ADMIN_TOKEN" -d '[
+  {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
+  {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
+]'
+{"bucket":"myapp","accepted":2,"raw":0}</code></pre>
+<ul>
+<li>Each event is counted into every tier that still covers its time: 5-minute counts within their retention, hourly within theirs, daily as far back as they reach. Charts of older ranges read the coarser tier.</li>
+<li>It is kept as a raw event, for breakdowns by property, only within raw retention. <code>raw</code> in the response is how many were.</li>
+<li>A <code>distinctId</code> counts as a <a href="#uniques">unique visitor</a> only within the last 7 days; older days get no visitor counts.</li>
+<li>An event older than the bucket's daily counts is refused with its <code>index</code>, and then nothing in the batch is stored.</li>
+<li>Imports add to the counts. Sending the same events twice counts them twice, so import each range once.</li>
+</ul>
+<p>Returns <code>200 {"bucket", "accepted", "raw"}</code>. Send more than ${LIMITS.maxBatch} events in several requests.</p>
 
 <h2 id="query">Query</h2>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>

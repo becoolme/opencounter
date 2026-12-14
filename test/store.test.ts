@@ -445,4 +445,30 @@ describe("Store", () => {
     expect(store.useApiKey("h1", T0)).toBeNull();
     expect(store.countApiKeys()).toBe(1);
   });
+  it("imports past events into only the tiers that still keep their time", () => {
+    const store = readyStore();
+    const retention = { raw: 30, "5m": 30, "1h": 400, "1d": null };
+    const from = store.keptFrom(retention, T0);
+    expect(from.raw).toBe(T0 - 30 * DAY);
+    expect(from["1d"]).toBe(0);
+    const old = T0 - 100 * DAY + HOUR;
+    const older = T0 - 500 * DAY;
+    store.insert([ev("signup", old, { ok: true }), ev("signup", old + 1), ev("signup", older), ev("signup", T0 - DAY)], T0, true, [], from);
+
+    // Daily counts hold all of them; hourly ones only what is within 400 days.
+    const day = store.series({ name: "signup", from: old - HOUR, to: old + 23 * HOUR, interval: "1d", offsetMinutes: 0 });
+    expect(day.summary).toMatchObject({ total: 2, ok: 1 });
+    const hours = store.series({ name: "signup", from: old - HOUR, to: old + 2 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(hours.points.map((p) => p.total)).toEqual([0, 2, 0]);
+    expect(store.series({ name: "signup", from: older, to: older + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(1);
+    // A 5-minute view of an old range reads a coarser tier instead of the empty 5-minute one.
+    expect(store.series({ name: "signup", from: old - HOUR, to: old + HOUR, interval: "5m", offsetMinutes: 0 }).summary.total).toBe(2);
+    // Raw events are kept only within raw retention.
+    expect(store.recent({ name: "signup", before: null, limit: 10 }).map((e) => e.ts)).toEqual([new Date(T0 - DAY).toISOString()]);
+  });
+
+  it("reports no raw window when raw events are off", () => {
+    const store = readyStore();
+    expect(store.keptFrom({ raw: 0, "5m": 30, "1h": 400, "1d": 730 }, T0)).toMatchObject({ raw: Infinity, "1d": T0 - 730 * DAY });
+  });
 });

@@ -77,6 +77,56 @@ describe("worker", () => {
     expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, service: "opencounter" });
   });
 
+  it("imports past events with a manage key, and refuses read and ingest keys", async () => {
+    const created = (await (await admin("/v1/buckets/history", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const day = 86_400_000;
+    const old = Math.floor(now / day) * day - 90 * day + 3_600_000;
+    const events = [
+      { name: "signup", ts: new Date(old).toISOString(), ok: true },
+      { name: "signup", ts: old + 60_000, ok: false, reason: "email_taken" },
+      { name: "signup", ts: now - day },
+    ];
+    const post = (token: string, body: unknown) =>
+      fetch(`${base}/v1/buckets/history/import`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+
+    // The live endpoint still refuses events older than 7 days and points to the import.
+    const live = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+    expect(live.status).toBe(400);
+    expect(JSON.stringify(await live.json())).toContain("/import");
+
+    expect((await post(created.ingestKey, events)).status).toBe(403);
+    const readKey = ((await (await admin("/v1/buckets/history/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await post(readKey, events)).status).toBe(403);
+    const manageKey = ((await (await admin("/v1/buckets/history/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+
+    const missingTs = await post(manageKey, [{ name: "signup" }]);
+    expect(missingTs.status).toBe(400);
+    expect(((await missingTs.json()) as { error: { details: { message: string }[] } }).error.details[0]!.message).toBe("ts is required when importing");
+
+    const res = await post(manageKey, { events });
+    expect(res.status).toBe(200);
+    // The 90-day-old events are past raw retention (30 days), so only the recent one is a raw event.
+    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1 });
+
+    const from = new Date(old - 3_600_000).toISOString();
+    const to = new Date(old + 2 * 3_600_000).toISOString();
+    const series = (await (await admin(`/v1/buckets/history/series?name=signup&interval=1h&from=${from}&to=${to}`)).json()) as {
+      summary: { total: number; ok: number; fail: number };
+    };
+    expect(series.summary).toMatchObject({ total: 2, ok: 1, fail: 1 });
+    const reasons = (await (await admin(`/v1/buckets/history/breakdown?name=signup&from=${from}&to=${to}`)).json()) as { rows: { key: string }[] };
+    expect(reasons.rows.map((r) => r.key)).toEqual(["email_taken"]);
+
+    // With daily counts kept a year, an event two years old is refused, and nothing is stored.
+    expect((await admin("/v1/buckets/history/retention", { method: "PUT", body: JSON.stringify({ "1d": 365 }) })).status).toBe(200);
+    const tooOld = await post(manageKey, [{ name: "late", ts: now - 730 * day }, { name: "late", ts: now - 10 * day }]);
+    expect(tooOld.status).toBe(400);
+    expect(((await tooOld.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([0]);
+    const names = (await (await admin(`/v1/buckets/history/names?from=${new Date(now - 800 * day).toISOString()}`)).json()) as { names: { name: string }[] };
+    expect(names.names.map((n) => n.name)).toEqual(["signup"]);
+  });
+
   it("serves the favicon as ICO and SVG", async () => {
     const ico = await fetch(`${base}/favicon.ico`);
     expect(ico.status).toBe(200);

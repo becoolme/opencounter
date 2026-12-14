@@ -737,6 +737,17 @@ async function bucketAction(
       const r = await stub.propKeys({ name, where, from, to, limit: intParam(q, "limit", 25, 1, 100) });
       return r ? json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), keys: r.keys }) : missing();
     }
+    case "POST /import": {
+      const body = await readImportBody(req);
+      const batch = parseBatch(body, now, "import");
+      if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
+      const result = await stub.importEvents(batch.events);
+      if (!result) return missing();
+      if ("tooOld" in result) {
+        return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
+      }
+      return json(200, { bucket, ...result });
+    }
     case "POST /marks": {
       const added = await stub.addMark(`mk_${randomHex(8)}`, await markBody(req, now));
       if (added === null) return missing();
@@ -1288,6 +1299,19 @@ async function statBody(req: Request, partial: boolean) {
 function markQuery(q: URLSearchParams, now: number) {
   const { from, to } = range(q, now, 90 * DAY);
   return { from, to, name: nameParam(q, false), limit: intParam(q, "limit", 200, 1, 1000) };
+}
+
+/** An import's body: JSON in the same shapes and size limit as `/v1/events`. */
+async function readImportBody(req: Request): Promise<unknown> {
+  const tooLarge = () => new HttpError(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`);
+  if (Number(req.headers.get("content-length") ?? "0") > LIMITS.maxBodyBytes) throw tooLarge();
+  const text = await req.text();
+  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) throw tooLarge();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "invalid_json", "The body is not valid JSON");
+  }
 }
 
 async function readJson(req: Request): Promise<Record<string, unknown>> {
