@@ -179,6 +179,9 @@ export interface CountRow {
 }
 
 /** Each tier of counts: its slot length and tables. The 5-minute tables keep their first names. */
+/** About how many steps a stat's trend has over its range. */
+export const STAT_TREND_POINTS = 24;
+
 const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string }> = {
   "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups" },
   "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h" },
@@ -898,39 +901,58 @@ export class Store {
    * stored counts, like the chart; one with filters reads raw events, so only within the retention
    * period. Queries that differ only in status are counted once.
    */
-  countStats(queries: StatQuery[], from: number, to: number): number[] {
-    const done = new Map<string, { total: number; ok: number; fail: number }>();
+  /**
+   * Each stat's count over [from, to), and the same count in equal steps of `step` ms from
+   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property
+   * filters counts raw events; one without counts the finest rollups that cover the range.
+   */
+  countStats(queries: StatQuery[], from: number, to: number): { value: number; trend: number[]; step: number }[] {
     const t = TIER_TABLES[this.tierFor(from)];
+    const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
+    const n = Math.max(1, Math.ceil((to - from) / step));
+    type Counts = { total: number[]; ok: number[]; fail: number[] };
+    const done = new Map<string, Counts>();
     return queries.map((q) => {
       const key = JSON.stringify([q.name, q.where]);
       let c = done.get(key);
       if (!c) {
-        const row = q.where.length
+        const rows = q.where.length
           ? (() => {
               const f = propWhere(q.where);
               return this.sql
-                .exec<{ total: number; ok: number | null; fail: number | null }>(
-                  `SELECT COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail FROM events
-                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql}`,
+                .exec<{ i: number; total: number; ok: number | null; fail: number | null }>(
+                  `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail FROM events
+                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
+                  from,
+                  step,
                   q.name,
                   from,
                   to,
                   ...f.bindings,
                 )
-                .toArray()[0];
+                .toArray();
             })()
           : this.sql
-              .exec<{ total: number | null; ok: number | null; fail: number | null }>(
-                `SELECT SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${t.rollups} WHERE name = ? AND slot >= ? AND slot < ?`,
+              .exec<{ slot: number; total: number | null; ok: number | null; fail: number | null }>(
+                `SELECT slot, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${t.rollups} WHERE name = ? AND slot >= ? AND slot < ? GROUP BY slot`,
                 q.name,
                 floorTo(from, t.size),
                 to,
               )
-              .toArray()[0];
-        c = { total: Number(row?.total ?? 0), ok: Number(row?.ok ?? 0), fail: Number(row?.fail ?? 0) };
+              .toArray()
+              .map((r) => ({ ...r, i: Math.floor((r.slot - from) / step) }));
+        c = { total: Array(n).fill(0), ok: Array(n).fill(0), fail: Array(n).fill(0) };
+        for (const r of rows) {
+          // A rollup slot that starts before `from` counts in the first step.
+          const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
+          c.total[i]! += Number(r.total ?? 0);
+          c.ok[i]! += Number(r.ok ?? 0);
+          c.fail[i]! += Number(r.fail ?? 0);
+        }
         done.set(key, c);
       }
-      return q.status === "ok" ? c.ok : q.status === "fail" ? c.fail : c.total;
+      const trend = q.status === "ok" ? c.ok : q.status === "fail" ? c.fail : c.total;
+      return { value: trend.reduce((a, b) => a + b, 0), trend, step };
     });
   }
 

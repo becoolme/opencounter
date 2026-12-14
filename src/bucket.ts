@@ -297,8 +297,17 @@ export class Bucket extends DurableObject<Env> {
   async listStats(q: { from: number; to: number }) {
     if (!this.store.isReady()) return null;
     const stats = this.stats.list();
-    const values = this.store.countStats(stats.map(statQuery), q.from, q.to);
-    return { stats: stats.map((s, i) => ({ ...s, value: values[i]! })), rawFrom: this.rawFrom(q.from, q.to) };
+    const counts = this.store.countStats(stats.map(statQuery), q.from, q.to);
+    const rawFrom = this.rawFrom(q.from, q.to);
+    return {
+      stats: stats.map((s, i) => {
+        const { value, trend, step } = counts[i]!;
+        // A stat with property filters has no count for steps that end before raw events start.
+        const raw = Object.keys(s.where).length > 0;
+        return { ...s, value, trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)), trendStep: step };
+      }),
+      rawFrom,
+    };
   }
 
   /** Null when the bucket does not exist; "full" when it has as many stats as it may. */

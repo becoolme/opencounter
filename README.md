@@ -260,7 +260,8 @@ A stat is a number pinned above a bucket's chart: how many events of one name fe
 only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
-project's view shows the stats of all its buckets, each marked with its bucket; click one to edit it there.
+project's view shows the stats of all its buckets, each marked with its bucket; click one to edit it there. Each stat draws a small trend line of its count across
+the range under the number.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -269,7 +270,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $
 
 `label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`. `GET /v1/buckets/:b/stats` (`range` or
-`from`/`to`, default 24 hours) returns each stat with its `value`, with the admin token or an API key;
+`from`/`to`, default 24 hours) returns each stat with its `value` and its `trend` (the same count in about 24 equal
+steps of `trendStep` ms from `from` on), with the admin token or an API key;
 `GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads them. A stat without
 `where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
 raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,

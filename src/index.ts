@@ -795,7 +795,7 @@ async function bucketAction(
       if (ok === null) return missing();
       if (!ok) return error(404, "stat_not_found", "No such stat");
       const r = await stub.listStats({ from: now, to: now });
-      return json(200, { stats: r!.stats.map(({ value: _v, ...st }) => st) });
+      return json(200, { stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, ...st }) => st) });
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;

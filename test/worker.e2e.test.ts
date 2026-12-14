@@ -746,7 +746,9 @@ describe("worker", () => {
     }
     expect((await admin("/v1/buckets/nope/stats", { method: "POST", body: JSON.stringify({ label: "x", name: "fetch" }) })).status).toBe(404);
 
-    type Listed = { stats: { id: string; label: string; value: number; where: Record<string, unknown>; status: string; since: string | null }[] };
+    type Listed = {
+      stats: { id: string; label: string; value: number; trend: (number | null)[]; trendStep: number; where: Record<string, unknown>; status: string; since: string | null }[];
+    };
     const read = async (token = ADMIN) => {
       const res = await fetch(`${base}/v1/buckets/stats/stats?range=24h`, { headers: { authorization: `Bearer ${token}` } });
       expect(res.status).toBe(200);
@@ -761,6 +763,12 @@ describe("worker", () => {
       ["Wrong type", 0],
     ]);
     expect(listed.stats[3]).toMatchObject({ where: { provider: "novproxy", port: 8080 }, status: "ok" });
+    // Each stat carries its count in steps over the range, which add up to its value.
+    for (const st of listed.stats) {
+      expect(st.trendStep).toBe(60 * 60 * 1000);
+      expect(st.trend).toHaveLength(24);
+      expect(st.trend.reduce<number>((a, v) => a + (v ?? 0), 0)).toBe(st.value);
+    }
 
     // Edit, move and delete; read-only keys can only read.
     const edited = await send("PATCH", `/stats/${webshare.id}`, { label: "Webshare failures", status: "fail" });

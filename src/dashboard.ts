@@ -257,6 +257,7 @@ button.ev:hover{background:var(--sel)}
 .st .v{font-weight:300;font-size:26px;line-height:1.2;letter-spacing:-.02em}
 .st .v.bad{color:var(--fail-ink)}
 .st .v.good{color:var(--green-ink)}
+.st .spark{height:28px;margin:4px 3px 4px 0}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;gap:8px;align-items:center}
 .msg{font-size:12.5px;color:var(--muted)}
@@ -1934,6 +1935,7 @@ function statsSection(root, data, eventNames, current, project) {
       onclick: () => project ? (location.hash = hashOf("bucket", st.bucket, "overview")) : editing && editing.id === st.id ? close() : open(st) },
       el("span", { class: "l", text: st.label }),
       el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
+      st.trend ? spark(st.trend.map((v) => ({ total: v })), "total", st.status === "fail" ? "var(--fail)" : "var(--green)") : null,
       el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))));
     grid.hidden = !list.length;
     sub.textContent = list.length ? RANGE_NAMES[prefs.range] : "";
