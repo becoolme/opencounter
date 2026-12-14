@@ -258,7 +258,8 @@ marks per bucket or project; retention never removes them.
 
 A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally
 only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
-**Add stat** opens the form, and **pin count** in an event's breakdown fills it in with the filters picked so far. A
+**Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
+offers **Add to stats**, which fills the form in. A
 project's view shows the stats of all its buckets, each marked with its bucket; click one to edit it there.
 
 ```bash

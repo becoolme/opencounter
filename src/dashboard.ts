@@ -53,6 +53,8 @@ button{cursor:pointer}
 .dd.open .dd-btn svg{transform:rotate(180deg)}
 .dd-menu{position:absolute;z-index:40;top:calc(100% + 4px);left:0;min-width:100%;max-height:min(320px,60vh);overflow-y:auto;padding:4px;border:1px solid var(--line);border-radius:4px;background:var(--panel);box-shadow:0 8px 24px rgba(0,0,0,.12)}
 .dd-menu.end{left:auto;right:0}
+.cmenu{position:fixed;z-index:60;min-width:180px;padding:4px;border:1px solid var(--line);border-radius:4px;background:var(--panel);box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.cmenu .dd-g{text-transform:none;letter-spacing:0;font-family:"IBM Plex Mono",monospace;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dd-g{padding:8px 8px 4px;color:var(--faint);font-size:11px;letter-spacing:.04em;text-transform:uppercase}
 .dd-o{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:32px;padding:0 8px;border:0;border-radius:3px;background:none;color:var(--ink2);text-align:left;white-space:nowrap;cursor:pointer}
 .dd-o:hover,.dd-o.act{background:var(--track);color:var(--ink)}
@@ -186,10 +188,6 @@ button.ev:hover{background:var(--sel)}
 .drow.go:hover .kl>span{text-decoration:underline}
 .drow .kl{display:flex;align-items:baseline;gap:10px;min-width:0}
 .drow .kl>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.drow .pin{flex:none;border:0;background:none;padding:0;font:inherit;font-size:11.5px;color:var(--faint);text-decoration:underline;cursor:pointer;opacity:0}
-.drow:hover .pin,.drow:focus-within .pin,.drow .pin:focus{opacity:1}
-.drow .pin:hover{color:var(--ink)}
-@media (hover:none){.drow .pin{opacity:1}}
 .drow .k{display:flex;flex-direction:column;gap:5px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
 .drow .k>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .drow .track{height:3px;background:var(--track);position:relative}
@@ -485,6 +483,55 @@ function dropdown({ cls, label, value, groups, onChange, disabled, title, align 
   });
   return box;
 }
+/**
+ * A right-click menu on node. items() returns [{ text, onClick }], or nothing to leave the
+ * browser's own menu. heading() names what the menu acts on. The context-menu key and
+ * Shift+F10 open it too, under the node; arrows move, Enter picks, Escape closes.
+ */
+let ctxClose = null;
+function onCtx(node, heading, items) {
+  node.addEventListener("contextmenu", (e) => {
+    const list = items();
+    if (!list || !list.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (ctxClose) ctxClose(false);
+    const opts = [];
+    const close = (focus) => {
+      menu.remove(); ctxClose = null;
+      document.removeEventListener("pointerdown", outside, true);
+      removeEventListener("scroll", gone, true); removeEventListener("blur", gone); removeEventListener("resize", gone);
+      if (focus && node.isConnected) node.focus();
+    };
+    const outside = (ev) => { if (!menu.contains(ev.target)) close(false); };
+    const gone = () => close(false);
+    const menu = el("div", { class: "cmenu", role: "menu", "aria-label": heading },
+      el("div", { class: "dd-g", role: "presentation", text: heading }),
+      list.map((it) => {
+        const o = el("button", { type: "button", class: "dd-o", role: "menuitem", tabindex: "-1", text: it.text,
+          onclick: () => { close(false); it.onClick(); }, onpointermove: () => o.focus() });
+        opts.push(o);
+        return o;
+      }));
+    menu.addEventListener("keydown", (ev) => {
+      const i = opts.indexOf(document.activeElement);
+      if (ev.key === "Escape" || ev.key === "Tab") { ev.preventDefault(); close(true); }
+      else if (ev.key === "ArrowDown") { ev.preventDefault(); opts[Math.min(opts.length - 1, i + 1)].focus(); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault(); opts[Math.max(0, i - 1)].focus(); }
+    });
+    document.body.append(menu);
+    // From the keyboard there is no pointer position: open under the node.
+    let x = e.clientX, y = e.clientY;
+    if (!x && !y) { const r = node.getBoundingClientRect(); x = r.left + 12; y = r.bottom; }
+    const r = menu.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + "px";
+    menu.style.top = Math.max(8, y + r.height > innerHeight - 8 ? y - r.height : y) + "px";
+    opts[0].focus();
+    ctxClose = close;
+    document.addEventListener("pointerdown", outside, true);
+    addEventListener("scroll", gone, true); addEventListener("blur", gone); addEventListener("resize", gone);
+  });
+}
 const SVG = "http://www.w3.org/2000/svg";
 function svg(tag, attrs, text) {
   const e = document.createElementNS(SVG, tag);
@@ -569,15 +616,17 @@ function drillPanel(root, event, origTools) {
     for (const p of drill.path) where[p.key] = p.value;
     const base = { name: event, range: prefs.range };
     if (drill.path.length) base.where = JSON.stringify(where);
-    const crumbs = el("div", { class: "crumbs" },
-      el("button", { type: "button", class: "linkbtn", text: event, disabled: !drill.path.length, onclick: () => { drill.path = []; go(); } }),
-      drill.path.map((p, i) => [el("span", { class: "muted", text: "›" }),
-        el("button", { type: "button", class: "linkbtn", text: p.key + " = " + label(p.value), disabled: i === drill.path.length - 1,
-          onclick: () => { drill.key = drill.path[i + 1].key; drill.path = drill.path.slice(0, i + 1); go(); } })]));
-    // Pins this count, with the filters picked so far, above the chart.
-    const pin = pinStat ? el("button", { type: "button", class: "linkbtn", text: "pin count", title: "Show this count above the chart",
-      onclick: () => pinStat({ name: event, where: drill.path.map((p) => ({ key: p.key, value: p.value })) }) }) : null;
-    tools = el("span", { class: "dtools" }, pin, origTools);
+    // Right-click a crumb to add the count up to it to the stats.
+    const crumbMenu = (node, path) => onCtx(node, whereText(event, path), () => pinStat ? [{ text: "Add to stats", onClick: () => pinStat({ name: event, where: path }) }] : null);
+    const first = el("button", { type: "button", class: "linkbtn", text: event, disabled: !drill.path.length, onclick: () => { drill.path = []; go(); } });
+    crumbMenu(first, []);
+    const crumbs = el("div", { class: "crumbs" }, first,
+      drill.path.map((p, i) => {
+        const b = el("button", { type: "button", class: "linkbtn", text: p.key + " = " + label(p.value), disabled: i === drill.path.length - 1,
+          onclick: () => { drill.key = drill.path[i + 1].key; drill.path = drill.path.slice(0, i + 1); go(); } });
+        crumbMenu(b, drill.path.slice(0, i + 1).map((q) => ({ key: q.key, value: q.value })));
+        return [el("span", { class: "muted", text: "›" }), b];
+      }));
     if (!quiet) box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: "Loading properties…" }));
     let keys;
     try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq && !quiet) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
@@ -611,18 +660,17 @@ function drillPanel(root, event, origTools) {
       const rated = r.ok + r.fail > 0;
       const attrs = { class: "drow" + (deeper ? " go" : "") };
       const narrow = () => { drill.path = drill.path.concat([{ key: drill.key, value: r.key }]); drill.key = ""; go(); };
-      // A row is a button-like div, so the pin button can sit inside it.
       if (deeper) Object.assign(attrs, { role: "button", tabindex: "0", title: "Keep only " + drill.key + " = " + label(r.key) + " and split further",
         onclick: narrow, onkeydown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); narrow(); } } });
       const where = drill.path.map((p) => ({ key: p.key, value: p.value })).concat([{ key: drill.key, value: r.key }]);
-      const pinRow = pinStat ? el("button", { type: "button", class: "pin", text: "pin", title: "Show this count above the chart",
-        "aria-label": "Pin the count of " + drill.key + " = " + label(r.key), onclick: (e) => { e.stopPropagation(); pinStat({ name: event, where }); } }) : null;
-      return el("div", attrs,
-        el("span", { class: "k" }, el("span", { class: "kl" }, el("span", { class: r.key === null ? "muted" : "", text: label(r.key) }), pinRow), el("span", { class: "track" }, fill)),
+      const node = el("div", attrs,
+        el("span", { class: "k" }, el("span", { class: "kl" }, el("span", { class: r.key === null ? "muted" : "", text: label(r.key) })), el("span", { class: "track" }, fill)),
         el("span", { class: "c", text: fmt(r.total, "total") }),
         vis === null ? null : el("span", { class: "c", text: r.uniques === null || r.uniques === undefined ? "—" : fmt(r.uniques, "uniques") }),
         el("span", { class: "c m", text: Math.round(share * 100) + "%" }),
         el("span", { class: "c" + (rated && r.successRate < 0.95 ? " bad" : "") + (rated ? "" : " m"), text: rated ? fmt(r.successRate, "successRate") : "—" }));
+      onCtx(node, whereText(event, where), () => pinStat ? [{ text: "Add to stats", onClick: () => pinStat({ name: event, where }) }] : null);
+      return node;
     });
     box.replaceChildren(head,
       rows.length ? el("div", { class: "drows" + (vis === null ? "" : " v") }, el("div", { class: "drow h" }, el("span", { text: drill.key }), el("span", { class: "c", text: "Events" }),
@@ -1724,6 +1772,7 @@ async function load(main, quiet, keepLive) {
               el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
         s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
         el("span", { class: "seen", "data-t": String(Date.parse(n.lastSeen)), text: ago(Date.parse(n.lastSeen)) }));
+      onCtx(row, n.name, () => pinStat && !g ? [{ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) }] : null);
       rowEls.set(n.name, row);
       return row;
     });
@@ -1859,6 +1908,8 @@ let pinStat = null;
 
 /** How a property value is typed into the stat form: strings as they are, other values as JSON. */
 function propText(x) { return typeof x === "string" ? x : JSON.stringify(x); }
+/** "event · key=value · …", naming what a stat would count. */
+function whereText(name, where) { return [name].concat(where.map((w) => w.key + "=" + (w.value === null ? "(not set)" : propText(w.value)))).join(" · "); }
 
 /**
  * Stats: counts pinned above a bucket's chart, each one event, optionally filtered by properties
@@ -2023,7 +2074,7 @@ function statsSection(root, data, eventNames, current, project) {
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
     el("span", { class: "msg", text: "Counts over the range picked above. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
   const addBtn = project ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
-  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: project ? "None of this project's buckets has stats. Add them on a bucket's view." : "Pin counts here: one event, filtered by properties and by ok or fail, under your own label. Or open an event below and choose \u201cpin count\u201d." });
+  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: project ? "None of this project's buckets has stats. Add them on a bucket's view." : "Show counts here: one event, filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose \u201cAdd to stats\u201d." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub),
       project ? el("span", { class: "s", text: "Edit a stat on its bucket's view" }) : addBtn),
