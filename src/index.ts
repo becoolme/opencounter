@@ -22,6 +22,7 @@ import {
 } from "./keys";
 import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "./archive";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries } from "./merge";
+import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { signTicket, verifyTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
 import { MAX_STATS, parseStat, type StatInput } from "./stats";
@@ -65,7 +66,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -73,7 +74,7 @@ const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", 
  */
 function publicRead(action: string, q: URLSearchParams): boolean {
   if (action === "GET /breakdown") return (q.get("by") ?? "reason") === "reason";
-  return action === "GET /names" || action === "GET /series" || action === "GET /marks";
+  return action === "GET /names" || action === "GET /series" || action === "GET /marks" || action === "GET /overview";
 }
 
 const MAX_POINTS = 2000;
@@ -284,7 +285,10 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
   const action = `${req.method} /${parts.slice(1).join("/")}`;
   const denied = bucketDenied(who, bucket, action);
   if (denied) return denied;
-  const res = await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
+  const res =
+    action === "GET /overview"
+      ? await overviewRead(env, [bucket], url, { bucket }, overviewMode(who))
+      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
   if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
   return res;
 }
@@ -840,7 +844,10 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   if (!as && !token && project !== undefined && BUCKET_RE.test(project) && publicRead(action, url.searchParams)) {
     const p = await registry.getProject(project);
     if (p?.public) {
-      const res = await projectRead(env, p.buckets, action, url, project);
+      const res =
+        action === "GET /overview"
+          ? await overviewRead(env, p.buckets, url, { project }, "public")
+          : await projectRead(env, p.buckets, action, url, project);
       for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
       return res;
     }
@@ -857,6 +864,15 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   }
   const denied = projectDenied(who, project, action);
   if (denied) return denied;
+  if (action === "GET /overview") {
+    // A project key reads the buckets it was looked up with.
+    const buckets = who.kind === "project" ? who.buckets : (await registry.getProject(project))?.buckets;
+    const res = buckets
+      ? await overviewRead(env, buckets, url, { project }, overviewMode(who))
+      : error(404, "project_not_found", `Project "${project}" does not exist`);
+    if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+    return res;
+  }
   if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url);
   // Reads through a project key use the buckets it was looked up with.
   if (who.kind === "project") {
@@ -1054,6 +1070,125 @@ async function projectRead(env: Env, buckets: string[], action: string, url: URL
     default:
       return error(404, "not_found", "No such route");
   }
+}
+
+/**
+ * What an overview may include: recent raw events need a key that may read them (`GET /events`),
+ * and a public page shows neither those nor stats, which it cannot read otherwise either.
+ */
+type OverviewMode = "full" | "read" | "public";
+
+function overviewMode(who: Principal): OverviewMode {
+  return who.kind === "admin" || who.access === "manage" ? "full" : "read";
+}
+
+/**
+ * `GET …/overview?range=24h&interval=15m&tz=+08:00[&name=…]`: what the dashboard shows for a
+ * bucket or project, in one request. Each bucket is called once; a project's buckets once more,
+ * for the charts of the names that rank highest across all of them.
+ */
+async function overviewRead(env: Env, buckets: string[], url: URL, scope: { bucket: string } | { project: string }, mode: OverviewMode): Promise<Response> {
+  const q = url.searchParams;
+  const now = Date.now();
+  const params = seriesParams(q, now, false);
+  const { name, from, to } = params;
+  const span = to - from;
+  const one = "bucket" in scope;
+  // Unique visitors are counted per UTC day: the last `uvDays` whole days, today included, and
+  // as many before them to compare with; the chart shows at least a week.
+  const uvDays = Math.max(1, Math.round(span / DAY));
+  const uvFrom = Math.floor(now / DAY) * DAY - (uvDays - 1) * DAY;
+  // Each bucket ranks its full list, so a name spread thin over many buckets still ranks right.
+  const nameLimit = one ? OVERVIEW_NAMES : 1000;
+  const stubs = buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)));
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const mq = { from, to, name, limit: OVERVIEW_MARKS };
+  const ask: OverviewAsk = {
+    series: params,
+    prev: { ...params, from: from - span, to: from },
+    names: { from, to, limit: nameLimit },
+    uv: { name, from: uvFrom - Math.max(uvDays, 6) * DAY, to: now + 1, interval: "1d", offsetMinutes: 0 },
+    uvNames: { from: uvFrom, to: now + 1, limit: nameLimit },
+    marks: mq,
+    ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
+    ...(mode !== "public" ? { stats: { from, to } } : {}),
+    ...(one ? { top: { count: OVERVIEW_EVENT_CHARTS, reasons: OVERVIEW_REASONS } } : {}),
+  };
+  // Marks pinned to a project are about each of its buckets, so a bucket shows its projects' too.
+  const projectMarks = async () => {
+    if (!one) return ((await registry.listProjectMarks(scope.project, mq)) ?? []).map((m) => ({ ...m, bucket: null as string | null }));
+    const holders = (await registry.listProjects()).filter((p) => p.buckets.includes(scope.bucket)).map((p) => p.name);
+    const lists = await Promise.all(holders.map((p) => registry.listProjectMarks(p, mq)));
+    return lists.flatMap((list, i) => (list ?? []).map((m) => ({ ...m, project: holders[i]! })));
+  };
+  const [parts, pinned] = await Promise.all([Promise.all(stubs.map((s) => s.overview(ask))), projectMarks()]);
+  const found = parts.flatMap((p, i) => (p ? [{ bucket: buckets[i]!, ...p }] : []));
+  if (one && !found.length) return error(404, "bucket_not_found", `Bucket "${scope.bucket}" does not exist`);
+
+  const seriesOf = (list: (SeriesResult | null)[], s: SeriesAsk) =>
+    mergeSeries(list.filter((r): r is SeriesResult => r !== null), { interval: s.interval, from: iso(s.from), to: iso(s.to) });
+  let series = seriesOf(found.map((p) => p.series), params);
+  const names = mergeNames(found.map((p) => p.names ?? []), OVERVIEW_NAMES);
+  let perEvent = found[0]?.each ?? [];
+  let reasons = found[0]?.reasons ?? null;
+  if (!one) {
+    // A bucket whose finer counts are gone answers at a coarser interval; then every bucket is
+    // asked at that one, so the points line up.
+    const coarsest = found.reduce<Interval>((acc, p) => (p.series && INTERVALS[p.series.interval] > INTERVALS[acc] ? p.series.interval : acc), params.interval);
+    const base = { ...params, interval: coarsest };
+    const failing = failingName(names, name);
+    const charted = chartNames(names);
+    const second = await Promise.all(
+      found.map((p) =>
+        env.BUCKET.get(env.BUCKET.idFromName(p.bucket)).overview({
+          ...(coarsest !== params.interval ? { series: base } : {}),
+          each: { base, names: charted },
+          ...(failing ? { reasons: { name: failing.name, from, to, limit: 500 } } : {}),
+        }),
+      ),
+    );
+    const again = second.filter((p) => p !== null);
+    if (coarsest !== params.interval) {
+      series = seriesOf(again.map((p) => p.series), base);
+      found.forEach((p, i) => (p.series = second[i]?.series ?? null));
+    }
+    perEvent = charted.map((n, i) => ({ name: n, series: seriesOf(again.map((p) => p.each[i]?.series ?? null), base) }));
+    reasons = failing ? { name: failing.name, rows: mergeBreakdown(again.map((p) => p.reasons?.rows ?? []), OVERVIEW_REASONS) } : null;
+  }
+  const failing = reasons ? names.find((n) => n.name === reasons!.name) : null;
+  const marks = [...pinned, ...found.flatMap((p) => (p.marks ?? []).map((m) => (one ? m : { ...m, bucket: p.bucket })))];
+  marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+  const statParts = found.filter((p) => p.stats);
+  return json(200, {
+    from: iso(from),
+    to: iso(to),
+    ...(one ? {} : { buckets }),
+    series: one
+      ? series
+      : { ...series, byBucket: found.flatMap((p) => (p.series ? [{ bucket: p.bucket, type: p.series.type, points: p.series.points, summary: p.series.summary }] : [])) },
+    prev: { summary: seriesOf(found.map((p) => p.prev), ask.prev!).summary },
+    names,
+    perEvent,
+    reasons: reasons && failing ? { name: reasons.name, fail: failing.fail, rows: reasons.rows } : null,
+    marks: marks.slice(-OVERVIEW_MARKS),
+    recent:
+      mode === "full"
+        ? found
+            .flatMap((p) => (p.recent ?? []).map((e) => ({ bucket: p.bucket, ...e })))
+            .sort((a, b) => b.ts.localeCompare(a.ts))
+            .slice(0, OVERVIEW_RECENT)
+        : null,
+    uv: seriesOf(found.map((p) => p.uv), ask.uv!),
+    uvFrom: iso(uvFrom),
+    uvNames: mergeNames(found.map((p) => p.uvNames ?? []), OVERVIEW_NAMES).map((n) => ({ name: n.name, uniques: n.uniques })),
+    stats:
+      mode === "public"
+        ? null
+        : {
+            stats: statParts.flatMap((p) => statRows(p.stats!, from).map((st) => (one ? st : { bucket: p.bucket, ...st }))),
+            rawFrom: iso(latestRawFrom(statParts.map((p) => p.stats!), from)),
+          },
+  });
 }
 
 /**

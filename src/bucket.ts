@@ -8,6 +8,7 @@ import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention }
 import { archiveKey, gzipLines } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
+import { chartNames, failingName, type OverviewAsk } from "./overview";
 
 const PURGE_BATCH = 10_000;
 const PURGE_EVERY = 6 * HOUR;
@@ -295,7 +296,10 @@ export class Bucket extends DurableObject<Env> {
    * kept, which is where counts of stats with property filters start.
    */
   async listStats(q: { from: number; to: number }) {
-    if (!this.store.isReady()) return null;
+    return this.store.isReady() ? this.statCounts(q) : null;
+  }
+
+  private statCounts(q: { from: number; to: number }) {
     const stats = this.stats.list();
     const counts = this.store.countStats(stats.map(statQuery), q.from, q.to);
     const rawFrom = this.rawFrom(q.from, q.to);
@@ -307,6 +311,33 @@ export class Bucket extends DurableObject<Env> {
         return { ...s, value, trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)), trendStep: step };
       }),
       rawFrom,
+    };
+  }
+
+  /** The parts of a dashboard page `a` asks for, in one call; see `OverviewAsk`. */
+  async overview(a: OverviewAsk) {
+    if (!this.store.isReady()) return null;
+    const s = this.store;
+    const names = a.names ? s.names(a.names) : null;
+    const series = a.series ? s.series(a.series) : null;
+    let each = a.each ?? null;
+    let reasons = a.reasons ?? null;
+    if (a.top && names && a.series) {
+      each = { base: a.series, names: chartNames(names, a.top.count) };
+      const failing = failingName(names, a.series.name);
+      reasons = failing ? { name: failing.name, from: a.series.from, to: a.series.to, limit: a.top.reasons } : null;
+    }
+    return {
+      series,
+      prev: a.prev ? s.series(a.prev) : null,
+      names,
+      uv: a.uv ? s.series(a.uv) : null,
+      uvNames: a.uvNames ? s.names(a.uvNames) : null,
+      marks: a.marks ? this.marks.list("", a.marks) : null,
+      recent: a.recent ? s.recent(a.recent) : null,
+      stats: a.stats ? this.statCounts(a.stats) : null,
+      each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
+      reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons) } : null,
     };
   }
 

@@ -316,6 +316,11 @@ const SCHEMA = [
   ) WITHOUT ROWID`,
 ];
 
+const ROLLUP_COLUMNS = "name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts";
+
+/** Rollup rows of one tier in [lo, hi). */
+type Span = { t: (typeof TIER_TABLES)[RollupTier]; lo: number; hi: number };
+
 const COUNT_COLUMNS =
   "SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail, SUM(value_sum) AS value_sum, SUM(value_count) AS value_count";
 
@@ -454,6 +459,47 @@ export class Store {
   /** Below this time a tier's counts may already be removed; 0 when nothing was removed. */
   private purgedBefore(tier: RollupTier): number {
     return Number(this.getMeta(`purged_${tier}`) ?? 0);
+  }
+
+  /**
+   * Which rollup rows hold [from, to) at the least cost when only whole pieces of `grain` ms are
+   * needed, starting at multiples of `grain` shifted by `offset` ms: the middle from the coarsest
+   * tier whose slots fit those pieces, and the ends, which only part of a coarse slot covers, from
+   * the finest tier that still covers `from`. Without a coarser tier that fits, all of it from
+   * that finest tier, as before.
+   */
+  private spans(from: number, to: number, grain: number, offset: number): Span[] {
+    const fineTier = this.tierFor(from);
+    const fine = TIER_TABLES[fineTier];
+    const all: Span[] = [{ t: fine, lo: floorTo(from, fine.size), hi: to }];
+    const coarseTier = [...ROLLUP_TIERS]
+      .reverse()
+      .find((tier) => {
+        const size = TIER_TABLES[tier].size;
+        return size <= grain && grain % size === 0 && offset % size === 0;
+      });
+    if (!coarseTier) return all;
+    const coarse = TIER_TABLES[coarseTier];
+    if (coarse.size <= fine.size) return all;
+    const lo = Math.ceil(from / coarse.size) * coarse.size;
+    const hi = floorTo(to, coarse.size);
+    if (lo >= hi || lo < this.purgedBefore(coarseTier)) return all;
+    return [
+      { t: fine, lo: all[0]!.lo, hi: lo },
+      { t: coarse, lo, hi },
+      { t: fine, lo: hi, hi: to },
+    ].filter((p) => p.lo < p.hi);
+  }
+
+  /** A subquery over the rollup rows of `spans`, optionally of one name, and its bindings. */
+  private rollupRows(spans: Span[], name: string | null): { sql: string; bindings: unknown[] } {
+    const bindings: unknown[] = [];
+    const parts = spans.map((p) => {
+      bindings.push(p.lo, p.hi);
+      if (name !== null) bindings.push(name);
+      return `SELECT ${ROLLUP_COLUMNS} FROM ${p.t.rollups} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
+    });
+    return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
   }
 
   /** The finest tier that still holds every count from `from` on, or the daily one when none does. */
@@ -746,13 +792,13 @@ export class Store {
 
   /** Event names seen in [from, to), most frequent first. */
   names(q: { from: number; to: number; limit: number }): NameSummary[] {
-    const t = TIER_TABLES[this.tierFor(q.from)];
+    // Hourly rows at most, so "last seen" stays within the hour.
+    const src = this.rollupRows(this.spans(q.from, q.to, HOUR, 0), null);
     const rows = this.sql
       .exec<CountRow & { name: string; last_seen: number }>(
-        `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${t.rollups}
-         WHERE slot >= ? AND slot < ? GROUP BY name ORDER BY total DESC, name LIMIT ?`,
-        floorTo(q.from, t.size),
-        q.to,
+        `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${src.sql}
+         GROUP BY name ORDER BY total DESC, name LIMIT ?`,
+        ...src.bindings,
         q.limit,
       )
       .toArray();
@@ -794,23 +840,18 @@ export class Store {
     const resolution = this.tierFor(q.from);
     const t = TIER_TABLES[resolution];
     const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
-    const where = ["slot >= ?", "slot < ?"];
-    const bindings: unknown[] = [floorTo(q.from, t.size), q.to];
-    if (q.name) {
-      where.push("name = ?");
-      bindings.push(q.name);
-    }
+    const size = INTERVALS[interval];
+    const offset = q.offsetMinutes * 60_000;
     const gauge = q.name !== null && this.typeOf(q.name) === "gauge";
+    const src = this.rollupRows(this.spans(q.from, q.to, size, offset), q.name);
     const rows = this.sql
       .exec<CountRow & { slot: number; value_last: number | null; value_last_ts: number | null }>(
         `SELECT slot, ${COUNT_COLUMNS}, ${gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts"}
-         FROM ${t.rollups} WHERE ${where.join(" AND ")} GROUP BY slot ORDER BY slot`,
-        ...bindings,
+         FROM ${src.sql} GROUP BY slot ORDER BY slot`,
+        ...src.bindings,
       )
       .toArray();
 
-    const size = INTERVALS[interval];
-    const offset = q.offsetMinutes * 60_000;
     const bucketOf = (at: number) => floorTo(at + offset, size) - offset;
 
     const raw = new Map<number, Record<keyof CountRow, number> & { last: number | null }>();
@@ -932,14 +973,17 @@ export class Store {
                 )
                 .toArray();
             })()
-          : this.sql
-              .exec<{ slot: number; total: number | null; ok: number | null; fail: number | null }>(
-                `SELECT slot, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${t.rollups} WHERE name = ? AND slot >= ? AND slot < ? GROUP BY slot`,
-                q.name,
-                floorTo(from, t.size),
-                to,
-              )
-              .toArray()
+          : (() => {
+              // Hourly or daily rows in the middle of a long range; a step that is not whole
+              // hours reads the finest rows. A coarse slot counts in the step it starts in.
+              const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name);
+              return this.sql
+                .exec<{ slot: number; total: number | null; ok: number | null; fail: number | null }>(
+                  `SELECT slot, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${src.sql} GROUP BY slot`,
+                  ...src.bindings,
+                )
+                .toArray();
+            })()
               .map((r) => ({ ...r, i: Math.floor((r.slot - from) / step) }));
         c = { total: Array(n).fill(0), ok: Array(n).fill(0), fail: Array(n).fill(0) };
         for (const r of rows) {

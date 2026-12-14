@@ -144,7 +144,7 @@ await counter.shutdown();</code></pre>
 ]'
 {"bucket":"myapp","accepted":2,"raw":0}</code></pre>
 <ul>
-<li>Each event is counted into every tier that still covers its time: 5-minute counts within their retention, hourly within theirs, daily as far back as they reach. Charts of older ranges read the coarser tier.</li>
+<li>Each event is counted into every tier that still covers its time: 5-minute counts within their retention, hourly within theirs, daily as far back as they reach. Charts of older ranges read the coarser tier, and hourly or daily intervals read the hourly or daily counts, with the partial hours at either end of the range taken from the finer counts.</li>
 <li>It is kept as a raw event, for breakdowns by property, only within raw retention. <code>raw</code> in the response is how many were.</li>
 <li>A <code>distinctId</code> counts as a <a href="#uniques">unique visitor</a> only within the last 7 days; older days get no visitor counts.</li>
 <li>An event older than the bucket's daily counts is refused with its <code>index</code>, and then nothing in the batch is stored.</li>
@@ -160,6 +160,9 @@ await counter.shutdown();</code></pre>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/series<span class="who">admin or API key</span></div>
 <p>Counts per interval. See <a href="#series">Series</a>.</p>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/overview<span class="who">admin or API key</span></div>
+<p>Everything the dashboard shows for a range, in one request: <code>series</code> (for <code>name</code>, or every event), <code>prev</code> (the summary of the same span just before), <code>names</code>, <code>perEvent</code> (the series of the 12 most frequent events), <code>reasons</code> (failure reasons of the event in <code>name</code>, or else of the event that failed most), <code>marks</code>, <code>uv</code> and <code>uvNames</code> (daily <a href="#uniques">unique visitors</a>), <code>stats</code> and <code>recent</code> (the 8 newest raw events). Takes <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code>, <code>tz</code> and <code>name</code> as <a href="#series">Series</a> does. An API key gets <code>recent: null</code>.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/breakdown<span class="who">admin or API key</span></div>
 <p><code>name</code> plus <code>by</code>:</p>
@@ -279,6 +282,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/names<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/series<span class="who">admin · project key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/overview<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/breakdown<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/props<span class="who">admin · project key</span></div>
 <p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>

@@ -319,6 +319,41 @@ describe("Store", () => {
     expect(older.summary.total).toBe(3);
   });
 
+  it("reads hourly and daily counts for long intervals, with exact edges", () => {
+    const db = new DatabaseSync(":memory:");
+    const inner = memorySql(db);
+    const queries: string[] = [];
+    const store = new Store({ exec: (q, ...b) => (queries.push(q), inner.exec(q, ...b)) }, (fn) => fn());
+    store.initialize("hash", T0);
+    const MIN = 60_000;
+    const times: number[] = [];
+    for (let at = T0 - DAY + 3 * MIN; at < T0 + 3 * DAY; at += 7 * MIN) times.push(at);
+    store.insert(times.map((at) => ev("a", at, { ok: at % 2 === 0 })), T0, false);
+    // On 5-minute boundaries, the finest counts kept, but not on hours or days.
+    const from = T0 + 15 * MIN;
+    const to = T0 + 2 * DAY + 40 * MIN;
+    const expected = (lo: number, hi: number) => times.filter((t) => t >= lo && t < hi).length;
+
+    for (const [interval, offsetMinutes, table] of [
+      ["1h", 0, "rollups_1h"],
+      ["1d", 0, "rollups_1d"],
+      ["1d", 480, "rollups_1h"],
+    ] as const) {
+      queries.length = 0;
+      const s = store.series({ name: "a", from, to, interval, offsetMinutes });
+      expect(queries.some((q) => q.includes(`FROM ${table} WHERE`))).toBe(true);
+      expect(s.summary.total).toBe(expected(from, to));
+      s.points.forEach((p, i) => {
+        const next = s.points[i + 1];
+        const hi = next ? Date.parse(next.start) : to;
+        expect(p.total).toBe(expected(Math.max(Date.parse(p.start), from), hi));
+      });
+    }
+    expect(store.names({ from, to, limit: 10 })).toMatchObject([{ name: "a", total: expected(from, to) }]);
+    const [stat] = store.countStats([{ name: "a", where: [], status: "all" }], from, to);
+    expect(stat!.value).toBe(expected(from, to));
+  });
+
   it("carries a gauge reading forward from a coarser tier", () => {
     const store = readyStore();
     const g = (ts: number, value: number) => ev("users", ts, { type: "gauge", value });

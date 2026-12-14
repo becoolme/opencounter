@@ -605,6 +605,67 @@ describe("worker", () => {
     expect((await as("ocg_" + "0".repeat(64))("/v1/buckets")).status).toBe(401);
   });
 
+  it("loads a whole dashboard view in one overview request", async () => {
+    const make = async (bucket: string, events: unknown[]) => {
+      const { ingestKey } = (await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };
+      expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) })).status).toBe(202);
+    };
+    await make("ov-a", [{ name: "pay", ok: true }, { name: "pay", ok: false, reason: "declined" }, { name: "visit", distinctId: "u1" }]);
+    await make("ov-b", [{ name: "pay", ok: false, reason: "declined" }, { name: "visit", distinctId: "u2" }]);
+    expect((await admin("/v1/buckets/ov-a/stats", { method: "POST", body: JSON.stringify({ label: "Pays", name: "pay", status: "all" }) })).status).toBe(201);
+    expect((await admin("/v1/projects/ov", { method: "PUT", body: JSON.stringify({ buckets: ["ov-a", "ov-b"] }) })).status).toBe(201);
+
+    type Overview = {
+      series: { summary: { total: number } }; prev: { summary: { total: number } };
+      names: { name: string; total: number }[]; perEvent: { name: string; series: { summary: { total: number } } }[];
+      reasons: { name: string; fail: number; rows: { key: string; total: number }[] } | null;
+      recent: { name: string }[] | null; stats: { stats: { label: string; value: number }[] } | null; uv: unknown; uvFrom: string;
+    };
+    const one = (await (await admin("/v1/buckets/ov-a/overview?range=24h")).json()) as Overview;
+    expect(one.series.summary.total).toBe(3);
+    expect(one.prev.summary.total).toBe(0);
+    expect(one.names.map((n) => [n.name, n.total])).toEqual([["pay", 2], ["visit", 1]]);
+    expect(one.perEvent.map((e) => [e.name, e.series.summary.total])).toEqual([["pay", 2], ["visit", 1]]);
+    expect(one.reasons).toMatchObject({ name: "pay", fail: 1, rows: [expect.objectContaining({ key: "declined", total: 1 })] });
+    expect(one.recent).toHaveLength(3);
+    expect(one.stats!.stats.map((st) => [st.label, st.value])).toEqual([["Pays", 2]]);
+    expect(one.uv).toBeDefined();
+    expect(Date.parse(one.uvFrom)).not.toBeNaN();
+    expect((await admin("/v1/buckets/nope/overview")).status).toBe(404);
+
+    // Gauges outside the 12 busiest events still come with their series, for their cards.
+    await make("ov-g", [...Array.from({ length: 13 }, (_, i) => Array(2).fill({ name: `e${i}` })).flat(), { name: "mem", type: "gauge", value: 7 }]);
+    const g = (await (await admin("/v1/buckets/ov-g/overview?range=24h")).json()) as Overview & { perEvent: { name: string; series: { summary: { lastValue: number } } }[] };
+    expect(g.perEvent).toHaveLength(13);
+    expect(g.perEvent.at(-1)).toMatchObject({ name: "mem", series: { summary: { lastValue: 7 } } });
+
+    const proj = (await (await admin("/v1/projects/ov/overview?range=24h&name=pay")).json()) as Overview;
+    expect(proj.series.summary.total).toBe(3);
+    expect(proj.perEvent.map((e) => [e.name, e.series.summary.total])).toEqual([["pay", 3], ["visit", 2]]);
+    expect(proj.reasons).toMatchObject({ name: "pay", fail: 2 });
+    expect((await admin("/v1/projects/nope/overview")).status).toBe(404);
+
+    // A read key gets the aggregates and stats, not raw recent events.
+    const key = ((await (await admin("/v1/buckets/ov-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const viaKey = await fetch(`${base}/v1/buckets/ov-a/overview?range=24h`, { headers: { authorization: `Bearer ${key}` } });
+    expect(viaKey.status).toBe(200);
+    expect(viaKey.headers.get("access-control-allow-origin")).toBe("*");
+    const read = (await viaKey.json()) as Overview;
+    expect(read.recent).toBeNull();
+    expect(read.stats!.stats).toHaveLength(1);
+    expect((await fetch(`${base}/v1/buckets/ov-a/overview`)).status).toBe(401);
+
+    // A public project answers without a token, with neither recent events nor stats.
+    expect((await fetch(`${base}/v1/projects/ov/overview`)).status).toBe(401);
+    expect((await admin("/v1/projects/ov/public", { method: "PUT", body: JSON.stringify({ public: true }) })).status).toBe(200);
+    const pub = await fetch(`${base}/v1/projects/ov/overview?range=24h`);
+    expect(pub.status).toBe(200);
+    const open = (await pub.json()) as Overview;
+    expect(open.series.summary.total).toBe(5);
+    expect(open.recent).toBeNull();
+    expect(open.stats).toBeNull();
+  });
+
   it("opens a public project's dashboard and reads to anyone", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/pub-web", { method: "PUT" })).json()) as { ingestKey: string };
     await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify([{ name: "signup", ok: true }]) });

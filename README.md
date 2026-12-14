@@ -120,6 +120,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b` | Bucket info |
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -140,6 +141,9 @@ counts back from `to`.
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
   back hourly or daily).
+- An hourly or daily interval reads the hourly or daily counts (daily ones only for UTC days; with another `tz`, the
+  hourly ones), so 30 days of one event read 30 or 720 rows instead of 8640. The partial
+  hours or days at either end of the range come from the finer counts, so totals match.
 
 ```bash
 curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%2B08:00" \
@@ -226,7 +230,7 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
-`/v1/projects/:project/names`, `/series`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
+`/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points. Every bucket must exist when the project is saved, and deleting a
 bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.

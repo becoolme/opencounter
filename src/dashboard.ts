@@ -257,6 +257,7 @@ button.ev:hover{background:var(--sel)}
 .st .v{font-weight:300;font-size:26px;line-height:1.2;letter-spacing:-.02em}
 .st .v.bad{color:var(--fail-ink)}
 .st .v.good{color:var(--green-ink)}
+.st .q .gq{color:var(--gauge)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;gap:8px;align-items:center}
@@ -375,9 +376,12 @@ const STORE = "opencounter.adminToken";
 const PUB = ${pubJson};
 /** How often a public page fetches again; it has no live sockets. */
 const PUBLIC_POLL_MS = 30000;
+/** At most how often live pushes fetch again: a gauge's series, stats with property filters, recent events. */
+const GAUGE_MS = 5000;
+const STATS_MS = 30000;
+const RECENT_MS = 5000;
 let pollTimer = 0;
 const PREFS = "opencounter.dashboard";
-const MAX_EVENT_CHARTS = 12;
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
@@ -1532,50 +1536,26 @@ async function load(main, quiet, keepLive) {
   const interval = RANGES[prefs.range];
   const span = RANGE_DAYS[prefs.range] * 864e5;
   const now = Date.now();
+  // The whole page in one request: see GET …/overview.
   const q = new URLSearchParams({ range: prefs.range, interval, tz: tz() });
   if (v.event) q.set("name", v.event);
-  if (v.kind === "project") q.set("by", "bucket");
-  const pq = new URLSearchParams({ from: isoT(now - 2 * span), to: isoT(now - span), interval, tz: tz() });
-  if (v.event) pq.set("name", v.event);
-  const nq = new URLSearchParams({ range: prefs.range, limit: "200" });
-  // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included,
-  // and as many before them to compare with. The chart shows at least a week.
-  const uvDays = Math.max(1, Math.round(RANGE_DAYS[prefs.range]));
-  const uvTo = now;
-  const uvFrom = Math.floor(now / 864e5) * 864e5 - (uvDays - 1) * 864e5;
-  const uvq = new URLSearchParams({ from: isoT(uvFrom - Math.max(uvDays, 6) * 864e5), to: isoT(uvTo), interval: "1d", tz: "Z" });
-  if (v.event) uvq.set("name", v.event);
-  const uvnq = new URLSearchParams({ from: isoT(uvFrom), to: isoT(uvTo), limit: "200" });
-  let series, names, prev, perEvent = [], reasons = null, marks = [], recent = [], uv = null, uvNames = null, stats = null;
+  let o;
   try {
-    [series, names, prev] = await Promise.all([api(root + "/series?" + q), api(root + "/names?" + nq), api(root + "/series?" + pq).catch(soft)]);
-    const top = names.names.slice(0, MAX_EVENT_CHARTS);
-    // Reasons for the event in focus, or else for the one that failed most.
-    const failing = v.event ? names.names.find((n) => n.name === v.event)
-      : names.names.filter((n) => n.type !== "gauge" && n.fail > 0).sort((a, b) => b.fail - a.fail)[0];
-    const mq = new URLSearchParams({ from: series.from, to: series.to, limit: "500" });
-    if (v.event) mq.set("name", v.event);
-    const [each, br, mk, rc, uvs, uvn, st] = await Promise.all([
-      Promise.all(top.map((n) => api(root + "/series?" + new URLSearchParams({ range: prefs.range, interval, tz: tz(), name: n.name })).catch(soft))),
-      failing && failing.fail > 0 ? api(root + "/breakdown?" + new URLSearchParams({ name: failing.name, by: "reason", range: prefs.range, limit: "6" })).catch(soft) : null,
-      api(root + "/marks?" + mq).catch(soft),
-      PUB ? [] : fetchRecent(buckets, v.event),
-      api(root + "/series?" + uvq).catch(soft),
-      api(root + "/names?" + uvnq).catch(soft),
-      !PUB ? api(root + "/stats?" + new URLSearchParams({ range: prefs.range })).catch(soft) : null,
-    ]);
-    stats = st;
-    uv = uvs;
-    uvNames = uvn ? new Map(uvn.names.map((n) => [n.name, n.uniques])) : null;
-    perEvent = top.map((n, i) => ({ name: n.name, series: each[i] })).filter((e) => e.series);
-    reasons = br ? { name: failing.name, fail: failing.fail, rows: br.rows } : null;
-    marks = mk ? mk.marks : [];
-    recent = rc;
+    o = await api(root + "/overview?" + q);
   } catch (x) {
     if (seq !== loadSeq) return;
     if (!fail(x)) main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "err empty", text: x.message })));
     return;
   }
+  const { series, prev, perEvent, reasons, marks, uv, stats } = o;
+  const names = { names: o.names };
+  const recent = o.recent || [];
+  const uvNames = new Map(o.uvNames.map((n) => [n.name, n.uniques]));
+  // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included,
+  // and as many before them to compare with.
+  const uvDays = Math.max(1, Math.round(RANGE_DAYS[prefs.range]));
+  const uvTo = now;
+  const uvFrom = Date.parse(o.uvFrom);
   if (seq !== loadSeq) return;
   const d = { series, prev, names: names.names, perEvent, reasons, marks, recent, updated: Date.now() };
   // Visitors over the last uvDays UTC days and the uvDays before; null where none were counted.
@@ -1597,7 +1577,13 @@ async function load(main, quiet, keepLive) {
   const canDrill = (n) => !PUB && n.type !== "gauge";
 
   // Before the breakdown below is built, so its pin button opens this bucket's form.
-  const statsUi = stats && (v.kind === "bucket" || stats.stats.length) ? statsSection(root, stats, () => d.names.map((n) => n.name), () => seq === loadSeq, v.kind === "project") : null;
+  // Gauges show their latest reading as cards next to the stats; a click charts the gauge.
+  const gaugeCards = () => {
+    const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
+    return d.names.filter((n) => n.type === "gauge").map((n) => ({ name: n.name, lastValue: n.lastValue, points: sparkOf.get(n.name)?.points || null, charted: v.event === n.name }));
+  };
+  const statsUi = stats && (v.kind === "bucket" || stats.stats.length) || gaugeCards().length
+    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, v.kind === "project" || !stats, gaugeCards, focus) : null;
   pinStat = statsUi && v.kind === "bucket" ? statsUi.pin : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "chart all events" : "chart only this event", onclick: () => focus(name) });
@@ -1676,7 +1662,7 @@ async function load(main, quiet, keepLive) {
     recentTimer = setTimeout(async () => {
       recentTimer = 0;
       try { const r = await fetchRecent(buckets, v.event); if (seq === loadSeq) { d.recent = r; drawRecent(); } } catch (x) { fail(x); }
-    }, 1500);
+    }, RECENT_MS);
   };
 
   const marksPanel = marksSection(v, root, d.marks, buckets, () => load(main, true, true));
@@ -1797,6 +1783,7 @@ async function load(main, quiet, keepLive) {
           el("span", { class: "r muted", text: gauge || !(b.summary.ok + b.summary.fail) ? "" : fmt(b.summary.successRate, "successRate") }),
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
     }
+    if (statsUi) statsUi.draw();
     box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, statsUi ? statsUi.panel : null, chartPanel, table), el("div", { class: "stack" }, right)));
     drawPulse();
     if (box.isConnected) flushNums();
@@ -1809,16 +1796,44 @@ async function load(main, quiet, keepLive) {
 
   // Live: counts pushed by each bucket go into the data above and the panels redraw.
   let frame = 0;
-  let refresh = 0;
+  // A gauge's latest reading is worked out by the server, and a project adds its buckets' readings
+  // up, which a push from one bucket cannot redo: fetch that gauge's series again, at most every
+  // GAUGE_MS, and the numbers roll to the new values.
+  const gaugesDue = new Set();
+  let gaugeTimer = 0, gaugeAt = 0;
+  const refreshGauges = () => {
+    if (gaugeTimer) return;
+    gaugeTimer = setTimeout(async () => {
+      gaugeTimer = 0;
+      gaugeAt = Date.now();
+      const due = [...gaugesDue];
+      gaugesDue.clear();
+      await Promise.all(due.map(async (name) => {
+        const gq = new URLSearchParams({ range: prefs.range, interval, tz: tz(), name });
+        if (v.kind === "project" && v.event === name) gq.set("by", "bucket");
+        const s = await api(root + "/series?" + gq).catch(soft);
+        if (!s || seq !== loadSeq) return;
+        const pe = d.perEvent.find((e) => e.name === name);
+        if (pe) pe.series = s;
+        else d.perEvent.push({ name, series: s });
+        if (v.event === name) d.series = s;
+        const row = d.names.find((n) => n.name === name);
+        if (row) Object.assign(row, { lastValue: s.summary.lastValue });
+        else d.names.push(Object.assign({ name, type: "gauge", lastSeen: new Date().toISOString() }, s.summary));
+      }));
+      if (seq === loadSeq && !frame) frame = requestAnimationFrame(() => whenReleased(() => { frame = 0; if (seq === loadSeq) render(); }));
+    }, Math.max(250, gaugeAt + GAUGE_MS - Date.now()));
+  };
   const isGauge = (it) => it.type === "gauge" || d.names.some((n) => n.name === it.name && n.type === "gauge");
   const onItems = (bucket, items) => {
     if (seq !== loadSeq) return;
     for (const it of items) {
       pulse[PULSE_BINS - 1] += it.total;
-      // A project adds its buckets' latest readings up, which a push from one bucket cannot redo
-      // on its own; fetch again, and the numbers roll to the new values.
       if (isGauge(it)) {
-        if (!refresh) refresh = setTimeout(() => { if (seq === loadSeq) load(main, true, true); }, 250);
+        const row = d.names.find((n) => n.name === it.name);
+        if (row && it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
+        gaugesDue.add(it.name);
+        refreshGauges();
         continue;
       }
       if (!v.event || v.event === it.name) {
@@ -1826,7 +1841,7 @@ async function load(main, quiet, keepLive) {
         const bb = d.series.byBucket && d.series.byBucket.find((x) => x.bucket === bucket);
         if (bb) addToSeries(bb, it, step);
       }
-      if (statsUi) statsUi.saw(it.name);
+      if (statsUi) statsUi.saw(it, bucket);
       if (openDrill && openDrill.name === it.name && openDrill.root === root) openDrill.el.refresh();
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
@@ -1921,7 +1936,7 @@ function whereText(name, where) { return [name].concat(where.map((w) => w.key + 
  * On a project's view the tiles are those of its buckets, each named, and a click opens that
  * bucket, where the stat is edited.
  */
-function statsSection(root, data, eventNames, current, project) {
+function statsSection(root, data, eventNames, current, project, gauges, chart) {
   let list = data.stats;
   const STATUS = { all: "all", ok: "ok", fail: "fail" };
   const grid = el("div", { class: "stats" });
@@ -1936,10 +1951,16 @@ function statsSection(root, data, eventNames, current, project) {
       el("span", { class: "l", text: st.label }),
       el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
       st.trend ? spark(st.trend.map((v) => ({ total: v })), "total", st.status === "fail" ? "var(--fail)" : "var(--green)") : null,
-      el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))));
-    grid.hidden = !list.length;
-    sub.textContent = list.length ? RANGE_NAMES[prefs.range] : "";
-    hint.hidden = !!list.length || !form.hidden;
+      el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))),
+      ...gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "chart it"), onclick: () => chart(g.name) },
+        el("span", { class: "l", text: g.name }),
+        el("span", { class: "v" }, num("sg:" + g.name, g.lastValue, "lastValue")),
+        g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,
+        el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), " · latest value"))));
+    const shown = grid.children.length;
+    grid.hidden = !shown;
+    sub.textContent = shown ? RANGE_NAMES[prefs.range] : "";
+    hint.hidden = !!shown || !form.hidden;
     if (panel.isConnected) flushNums();
   };
   let busy = false, again = false;
@@ -2082,21 +2103,32 @@ function statsSection(root, data, eventNames, current, project) {
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: project ? "None of this project's buckets has stats. Add them on a bucket's view." : "Show counts here: one event, filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose \u201cAdd to stats\u201d." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub),
-      project ? el("span", { class: "s", text: "Edit a stat on its bucket's view" }) : addBtn),
+      PUB ? null : project ? el("span", { class: "s", text: "Edit a stat on its bucket's view" }) : addBtn),
     hint, grid, form);
   draw();
 
-  // Live: counts that may have moved are fetched again, at most every few seconds.
-  let timer = 0;
-  const saw = (name) => {
-    if (timer || !list.some((st) => st.name === name)) return;
-    timer = setTimeout(() => { timer = 0; if (current()) refresh(); }, 3000);
+  // Live: a stat without property filters adds the pushed counts up right away. One with filters
+  // needs the raw events, so it is fetched again, at most every STATS_MS.
+  let timer = 0, frame = 0;
+  const saw = (it, bucket) => {
+    let moved = false, filtered = false;
+    for (const st of list) {
+      if (st.name !== it.name || (project && st.bucket !== bucket)) continue;
+      if (Object.keys(st.where).length) { filtered = true; continue; }
+      const n = st.status === "ok" ? it.ok : st.status === "fail" ? it.fail : it.total;
+      if (!n) continue;
+      st.value += n;
+      if (st.trend && st.trend.length) st.trend[st.trend.length - 1] = (st.trend[st.trend.length - 1] ?? 0) + n;
+      moved = true;
+    }
+    if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
+    if (filtered && !timer) timer = setTimeout(() => { timer = 0; if (current()) refresh(); }, STATS_MS);
   };
   const pin = ({ name, where }) => {
     open({ name, where, status: "all" });
     panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
-  return { panel, saw, pin };
+  return { panel, saw, pin, draw };
 }
 
 function marksSection(v, root, marks, buckets, reload) {
