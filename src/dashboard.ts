@@ -381,6 +381,8 @@ const GAUGE_MS = 5000;
 const STATS_MS = 30000;
 const RECENT_MS = 5000;
 let pollTimer = 0;
+/** How long a hidden tab keeps its live sockets, so a quick switch away and back costs nothing. */
+const HIDDEN_CLOSE_MS = 60000;
 const PREFS = "opencounter.dashboard";
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
@@ -413,6 +415,29 @@ for (const type of ["pointerup", "pointercancel"]) document.addEventListener(typ
   // The click follows pointerup in the same task; redraw once it has been delivered.
   setTimeout(() => { const fns = afterRelease; afterRelease = []; for (const fn of fns) fn(); });
 }, true);
+
+// A hidden tab fetches nothing. A fetch that comes due meanwhile is skipped and the view is marked
+// stale; after HIDDEN_CLOSE_MS the live sockets close too. Back on screen, a stale view loads once.
+let staleSeq = -1;
+let hideTimer = 0;
+/** True, and the current view marked stale, when the tab is hidden and a fetch should wait. */
+function holdWhileHidden() {
+  if (!document.hidden) return false;
+  staleSeq = loadSeq;
+  return true;
+}
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(hideTimer);
+  if (document.hidden) {
+    hideTimer = setTimeout(() => { if (document.hidden && live) { stopLive(); staleSeq = loadSeq; drawPulse(); } }, HIDDEN_CLOSE_MS);
+    return;
+  }
+  if (staleSeq === loadSeq && mainEl && mainEl.isConnected) {
+    staleSeq = -1;
+    load(mainEl, true, true);
+    if (openDrill && openDrill.el.refresh) openDrill.el.refresh();
+  }
+});
 
 function read(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function write(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
@@ -695,6 +720,7 @@ function drillPanel(root, event, origTools) {
     if (timer) return;
     timer = setTimeout(function again() {
       if (!box.isConnected) { timer = 0; return; }
+      if (holdWhileHidden()) { timer = 0; return; }
       if (box.querySelector('[aria-expanded="true"]')) { timer = setTimeout(again, 1000); return; }
       timer = 0;
       last = Date.now();
@@ -1470,6 +1496,8 @@ function startLive(buckets, onItems, onStatus, onResync) {
   };
   const connect = async (again) => {
     if (L.closed) return;
+    // Reconnecting can wait until the tab is on screen; the view loads again then.
+    if (again && holdWhileHidden()) { stopLive(); drawPulse(); return; }
     let ticket;
     try {
       const res = await fetch("/v1/live/tickets", { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
@@ -1661,6 +1689,7 @@ async function load(main, quiet, keepLive) {
     if (recentTimer) return;
     recentTimer = setTimeout(async () => {
       recentTimer = 0;
+      if (holdWhileHidden()) return;
       try { const r = await fetchRecent(buckets, v.event); if (seq === loadSeq) { d.recent = r; drawRecent(); } } catch (x) { fail(x); }
     }, RECENT_MS);
   };
@@ -1805,6 +1834,7 @@ async function load(main, quiet, keepLive) {
     if (gaugeTimer) return;
     gaugeTimer = setTimeout(async () => {
       gaugeTimer = 0;
+      if (holdWhileHidden()) { gaugesDue.clear(); return; }
       gaugeAt = Date.now();
       const due = [...gaugesDue];
       gaugesDue.clear();
@@ -1866,8 +1896,9 @@ async function load(main, quiet, keepLive) {
     // A gauge's latest reading is worked out by the server, so it fetches again on a new point.
     if (gauge || d.perEvent.some((e) => e.series && e.series.type === "gauge")) {
       const n = d.series.points.length;
-      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { load(main, true, true); return; }
+      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { if (!holdWhileHidden()) load(main, true, true); return; }
     } else {
+      if (document.hidden) { holdWhileHidden(); return; }
       const added = slideTo(d.series, t, step);
       if (added > 1) { load(main, true, true); return; }
       for (const b of d.series.byBucket || []) slideTo(b, t, step);
@@ -1885,7 +1916,7 @@ async function load(main, quiet, keepLive) {
   if (PUB) {
     // No live sockets on a public page: fetch again now and then.
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => { if (seq === loadSeq) load(main, true); }, PUBLIC_POLL_MS);
+    pollTimer = setTimeout(() => { if (seq === loadSeq && !holdWhileHidden()) load(main, true); }, PUBLIC_POLL_MS);
   } else if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
@@ -2122,7 +2153,7 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
       moved = true;
     }
     if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
-    if (filtered && !timer) timer = setTimeout(() => { timer = 0; if (current()) refresh(); }, STATS_MS);
+    if (filtered && !timer) timer = setTimeout(() => { timer = 0; if (current() && !holdWhileHidden()) refresh(); }, STATS_MS);
   };
   const pin = ({ name, where }) => {
     open({ name, where, status: "all" });
