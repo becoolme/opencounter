@@ -155,8 +155,12 @@ export interface StoredEvent {
   props: Record<string, PropValue> | null;
 }
 
+/** What a key may do: read counts, or also change settings within its scope. */
+export type Access = "read" | "manage";
+
 export interface ApiKey {
   id: string;
+  access: Access;
   label: string | null;
   /** The start of the key, to tell keys apart. */
   prefix: string;
@@ -255,6 +259,8 @@ const MIGRATIONS = [
   `ALTER TABLE events ADD COLUMN visitor TEXT`,
   // Counts pinned above the chart.
   ...STATS_SCHEMA,
+  // "manage" for keys that may also change the bucket; null reads only.
+  `ALTER TABLE api_keys ADD COLUMN access TEXT`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -320,6 +326,7 @@ function iso(t: number): string {
 
 export interface ApiKeyRow {
   id: string;
+  access: string | null;
   prefix: string;
   label: string | null;
   origins: string | null;
@@ -330,6 +337,7 @@ export interface ApiKeyRow {
 export function apiKey(row: ApiKeyRow): ApiKey {
   return {
     id: row.id,
+    access: row.access === "manage" ? "manage" : "read",
     label: row.label,
     prefix: row.prefix,
     origins: row.origins ? (JSON.parse(row.origins) as string[]) : null,
@@ -462,17 +470,18 @@ export class Store {
     this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, key, value);
   }
 
-  createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; now: number }): ApiKey {
+  createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; now: number }): ApiKey {
     this.sql.exec(
-      `INSERT INTO api_keys (id, hash, prefix, label, origins, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO api_keys (id, hash, prefix, label, origins, access, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       k.id,
       k.hash,
       k.prefix,
       k.label,
       k.origins ? JSON.stringify(k.origins) : null,
+      k.access === "manage" ? "manage" : null,
       k.now,
     );
-    return { id: k.id, label: k.label, prefix: k.prefix, origins: k.origins, createdAt: iso(k.now), lastUsedAt: null };
+    return { id: k.id, access: k.access, label: k.label, prefix: k.prefix, origins: k.origins, createdAt: iso(k.now), lastUsedAt: null };
   }
 
   countApiKeys(): number {
@@ -481,7 +490,7 @@ export class Store {
 
   listApiKeys(): ApiKey[] {
     return this.sql
-      .exec<ApiKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM api_keys ORDER BY created_at, id`)
+      .exec<ApiKeyRow>(`SELECT id, access, prefix, label, origins, created_at, last_used_at FROM api_keys ORDER BY created_at, id`)
       .toArray()
       .map(apiKey);
   }
@@ -495,7 +504,7 @@ export class Store {
   /** Looks a key up by its hash and records the use, at most once a minute per key. */
   useApiKey(hash: string, now: number): ApiKey | null {
     const row = this.sql
-      .exec<ApiKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM api_keys WHERE hash = ?`, hash)
+      .exec<ApiKeyRow>(`SELECT id, access, prefix, label, origins, created_at, last_used_at FROM api_keys WHERE hash = ?`, hash)
       .toArray()[0];
     if (!row) return null;
     if (row.last_used_at === null || now - Number(row.last_used_at) > 60_000) {

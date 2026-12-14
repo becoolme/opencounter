@@ -1,19 +1,38 @@
 /**
  * A Model Context Protocol server at `/mcp`: stateless JSON-RPC over HTTP POST (the streamable
- * HTTP transport, answering with plain JSON). It takes a read-only key, `ocr_…` for a bucket or
- * `ocp_…` for a project, and every tool reads through the same endpoints that key can call.
+ * HTTP transport, answering with plain JSON). It takes a key, `ocr_…` for a bucket, `ocp_…` for a
+ * project or `ocg_…` for everything, or an OAuth token standing for one, and every tool goes
+ * through the REST endpoints as that key, so it gets exactly the access, checks and errors they
+ * have. A read key gets the read tools; a manage key also adds and edits stats, marks, buckets,
+ * projects and retention. No tool deletes a bucket or project, rotates an ingest key or touches keys.
  */
 
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/** Reads one of the key's endpoints (`names`, `series`, `breakdown`, `props`, `marks`, `stats`) and returns its JSON body. */
-export type McpRead = (endpoint: "names" | "series" | "breakdown" | "props" | "marks" | "stats", params: Record<string, string>) => Promise<{ status: number; body: any }>;
+/** Calls `/v1/<path>` as the session's key and returns the status and JSON body. */
+export type McpCall = (method: string, path: string, query?: Record<string, string>, body?: unknown) => Promise<{ status: number; body: any }>;
 
-export interface McpScope {
-  kind: "bucket" | "project";
-  name: string;
+export type McpAccess = "read" | "manage";
+
+/** What the session's key reaches: one bucket, one project and its buckets, or everything. */
+export type McpScope =
+  | { kind: "bucket"; name: string; access: McpAccess }
+  | { kind: "project"; name: string; buckets: string[]; access: McpAccess }
+  | { kind: "all"; access: McpAccess };
+
+/**
+ * Where a tool acts: `any` a bucket or a project (the key's own when it has one), `bucket` or
+ * `project` only that kind, `none` nowhere in particular (it names its own paths).
+ */
+type Target = "any" | "bucket" | "project" | "none";
+
+interface Ctx {
+  scope: McpScope;
+  call: McpCall;
+  /** The resolved target as a path, such as `buckets/web` or `projects/shop`. */
+  at: string;
 }
 
 interface Tool {
@@ -22,7 +41,16 @@ interface Tool {
   inputSchema: Record<string, unknown>;
   /** Whether MCP Apps clients show the result as a chart. */
   chart?: boolean;
-  run(args: Record<string, unknown>, read: McpRead): Promise<unknown>;
+  target?: Target;
+  /** Only for manage keys. */
+  manage?: boolean;
+  /** Changes or removes something that cannot simply be added back. */
+  destructive?: boolean;
+  /** Only for these scopes. */
+  scopes?: McpScope["kind"][];
+  /** Takes `global: true` for all-scope keys, acting on `/v1/settings` instead of a target. */
+  global?: boolean;
+  run(args: Record<string, unknown>, ctx: Ctx): Promise<unknown>;
 }
 
 const RANGE = {
@@ -69,10 +97,91 @@ function params(p: Record<string, string | undefined>): Record<string, string> {
   return Object.fromEntries(Object.entries(p).filter((e): e is [string, string] => e[1] !== undefined));
 }
 
-async function ok(read: McpRead, endpoint: Parameters<McpRead>[0], p: Record<string, string>) {
-  const res = await read(endpoint, p);
+async function send(ctx: Ctx, method: string, path: string, query?: Record<string, string>, body?: unknown) {
+  const res = await ctx.call(method, path, query, body);
   if (res.status >= 400) throw new ToolError(res.body?.error?.message ?? `Request failed with status ${res.status}`);
   return res.body;
+}
+
+/** Reads one endpoint of the tool's target, such as `names` or `series`. */
+const ok = (ctx: Ctx, endpoint: string, p: Record<string, string>) => send(ctx, "GET", `${ctx.at}/${endpoint}`, p);
+
+const NAME_RE = /^[a-z0-9-]{1,63}$/;
+const ID_RE = /^[a-z0-9_]{1,64}$/;
+
+/** A bucket or project name, checked before it goes into a path. */
+function slug(args: Record<string, unknown>, key: string): string | undefined {
+  const v = str(args, key);
+  if (v !== undefined && !NAME_RE.test(v)) throw new ToolError(`${key} must be 1-63 lowercase letters, digits or dashes`);
+  return v;
+}
+
+function id(args: Record<string, unknown>, key = "id"): string {
+  const v = str(args, key);
+  if (!v || !ID_RE.test(v)) throw new ToolError(`${key} is required, such as st_1a2b3c4d`);
+  return v;
+}
+
+/** The path a tool acts on, from its `bucket` / `project` arguments and what the key reaches. */
+function resolve(args: Record<string, unknown>, scope: McpScope, target: Exclude<Target, "none">): string {
+  const bucket = slug(args, "bucket");
+  const project = slug(args, "project");
+  if (bucket && project) throw new ToolError("Pass bucket or project, not both");
+  if (scope.kind === "bucket") {
+    if (project || (bucket && bucket !== scope.name)) throw new ToolError(`This key covers bucket "${scope.name}" only`);
+    if (target === "project") throw new ToolError("This key covers a bucket, not a project");
+    return `buckets/${scope.name}`;
+  }
+  if (scope.kind === "project") {
+    if (project && project !== scope.name) throw new ToolError(`This key covers project "${scope.name}" only`);
+    if (bucket) {
+      if (target === "project") throw new ToolError("This acts on the project; leave bucket out");
+      return `buckets/${bucket}`;
+    }
+    if (target === "bucket") throw new ToolError(`Pass bucket, one of: ${scope.buckets.join(", ")}`);
+    return `projects/${scope.name}`;
+  }
+  if (bucket) {
+    if (target === "project") throw new ToolError("Pass project, not bucket");
+    return `buckets/${bucket}`;
+  }
+  if (project) {
+    if (target === "bucket") throw new ToolError("Pass bucket, not project");
+    return `projects/${project}`;
+  }
+  throw new ToolError(
+    `Pass ${target === "any" ? "bucket or project" : target}: this key covers every bucket and project (list_buckets and list_projects name them)`,
+  );
+}
+
+/** The target arguments a tool takes under a scope, merged into its schema. */
+function targetSchema(tool: Tool, scope: McpScope): { properties: Record<string, unknown>; required: string[] } {
+  const target = tool.target ?? "any";
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  if (target === "none" || scope.kind === "bucket") return { properties, required };
+  if (scope.kind === "project") {
+    if (target === "any" || target === "bucket") {
+      properties.bucket = {
+        type: "string",
+        enum: scope.buckets,
+        description: target === "bucket" ? "The project's bucket to act on." : "One of the project's buckets, instead of the whole project.",
+      };
+      if (target === "bucket") required.push("bucket");
+    }
+  } else {
+    if (target !== "project") properties.bucket = { type: "string", description: "The bucket to act on." };
+    if (target !== "bucket") properties.project = { type: "string", description: "The project to act on." };
+    if (target !== "any") required.push(target);
+    if (tool.global) properties.global = { type: "boolean", description: "Act on the global setting every bucket and project inherits, instead of one bucket or project." };
+  }
+  return { properties, required };
+}
+
+function offered(tool: Tool, scope: McpScope): boolean {
+  if (tool.manage && scope.access !== "manage") return false;
+  if (tool.scopes && !tool.scopes.includes(scope.kind)) return false;
+  return !(tool.target === "project" && scope.kind === "bucket");
 }
 
 function delta(a: number | null, b: number | null): number | null {
@@ -96,7 +205,7 @@ const TOOLS: Tool[] = [
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 100 } },
       additionalProperties: false,
     },
-    run: (args, read) => ok(read, "names", params({ range: str(args, "range", "7d"), limit: int(args, "limit") })),
+    run: (args, ctx) => ok(ctx, "names", params({ range: str(args, "range", "7d"), limit: int(args, "limit") })),
   },
   {
     name: "query_series",
@@ -113,9 +222,9 @@ const TOOLS: Tool[] = [
       },
       additionalProperties: false,
     },
-    run: (args, read) =>
+    run: (args, ctx) =>
       ok(
-        read,
+        ctx,
         "series",
         params({
           name: str(args, "name"),
@@ -135,10 +244,10 @@ const TOOLS: Tool[] = [
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 50 } },
       additionalProperties: false,
     },
-    async run(args, read) {
+    async run(args, ctx) {
       const limit = Number(int(args, "limit") ?? 50);
       if (limit < 1 || limit > 1000) throw new ToolError("limit must be from 1 to 1000");
-      const body = await ok(read, "names", params({ range: str(args, "range", "7d"), limit: "1000" }));
+      const body = await ok(ctx, "names", params({ range: str(args, "range", "7d"), limit: "1000" }));
       const events = (body.names as any[])
         .filter((n) => n.ok + n.fail > 0)
         .sort((a, b) => b.fail - a.fail || (a.successRate ?? 1) - (b.successRate ?? 1))
@@ -165,12 +274,12 @@ const TOOLS: Tool[] = [
       required: ["name"],
       additionalProperties: false,
     },
-    run(args, read) {
+    run(args, ctx) {
       const name = str(args, "name");
       if (!name) throw new ToolError("name is required");
       const source = str(args, "source");
       return ok(
-        read,
+        ctx,
         "breakdown",
         params({ name, by: str(args, "by", "reason"), where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit"), source: source === "archive" ? source : undefined }),
       );
@@ -186,10 +295,10 @@ const TOOLS: Tool[] = [
       required: ["name"],
       additionalProperties: false,
     },
-    run(args, read) {
+    run(args, ctx) {
       const name = str(args, "name");
       if (!name) throw new ToolError("name is required");
-      return ok(read, "props", params({ name, where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit") }));
+      return ok(ctx, "props", params({ name, where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit") }));
     },
   },
   {
@@ -205,8 +314,8 @@ const TOOLS: Tool[] = [
       },
       additionalProperties: false,
     },
-    run: (args, read) =>
-      ok(read, "marks", params({ name: str(args, "name"), range: str(args, "range", "30d"), limit: int(args, "limit") })),
+    run: (args, ctx) =>
+      ok(ctx, "marks", params({ name: str(args, "name"), range: str(args, "range", "30d"), limit: int(args, "limit") })),
   },
   {
     name: "list_stats",
@@ -217,7 +326,7 @@ const TOOLS: Tool[] = [
       properties: { range: { ...RANGE, default: "24h" } },
       additionalProperties: false,
     },
-    run: (args, read) => ok(read, "stats", params({ range: str(args, "range", "24h") })),
+    run: (args, ctx) => ok(ctx, "stats", params({ range: str(args, "range", "24h") })),
   },
   {
     name: "compare_ranges",
@@ -229,7 +338,7 @@ const TOOLS: Tool[] = [
       properties: { name: NAME, range: { ...RANGE, default: "7d" } },
       additionalProperties: false,
     },
-    async run(args, read) {
+    async run(args, ctx) {
       const range = str(args, "range", "7d")!;
       const m = /^(\d{1,4})([mhd])$/.exec(range);
       const span = m ? Number(m[1]) * UNITS[m[2]!]! : 0;
@@ -239,7 +348,7 @@ const TOOLS: Tool[] = [
       // The coarsest interval that still fits, so both summaries come from the same tier.
       const interval = span >= 2 * UNITS.d! ? "1d" : span >= 2 * UNITS.h! ? "1h" : "5m";
       const at = (from: number, to: number) =>
-        ok(read, "series", params({ name, from: new Date(from).toISOString(), to: new Date(to).toISOString(), interval }));
+        ok(ctx, "series", params({ name, from: new Date(from).toISOString(), to: new Date(to).toISOString(), interval }));
       const [current, previous] = await Promise.all([at(now - span, now), at(now - 2 * span, now - span)]);
       const a = current.summary;
       const b = previous.summary;
@@ -259,6 +368,223 @@ const TOOLS: Tool[] = [
       };
     },
   },
+  {
+    name: "list_buckets",
+    target: "none",
+    scopes: ["all"],
+    description: "Every bucket, by name. Pass one as bucket to the other tools.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    run: (_args, ctx) => send(ctx, "GET", "buckets"),
+  },
+  {
+    name: "list_projects",
+    target: "none",
+    scopes: ["all"],
+    description: "Every project with its buckets and whether it is public. Pass one as project to the other tools.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    run: (_args, ctx) => send(ctx, "GET", "projects"),
+  },
+  {
+    name: "create_stat",
+    target: "bucket",
+    manage: true,
+    description:
+      "Pins a stat on the dashboard: a label and the count it saves, an event name with optional property values (where) and status all, ok or fail. Shown last; reorder_stats moves it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        label: { type: "string", minLength: 1, maxLength: 60, description: "What the dashboard calls it, such as Failed checkouts." },
+        name: NAME,
+        where: WHERE,
+        status: { type: "string", enum: ["all", "ok", "fail"], default: "all" },
+      },
+      required: ["label", "name"],
+      additionalProperties: false,
+    },
+    run: (args, ctx) =>
+      send(ctx, "POST", `${ctx.at}/stats`, undefined, {
+        label: str(args, "label"),
+        name: str(args, "name"),
+        where: args.where ?? undefined,
+        status: str(args, "status"),
+      }),
+  },
+  {
+    name: "update_stat",
+    target: "bucket",
+    manage: true,
+    description: "Changes a pinned stat's label, event, where or status. Fields left out stay as they are; list_stats gives the ids.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The stat's id, such as st_1a2b3c4d." },
+        label: { type: "string", minLength: 1, maxLength: 60 },
+        name: NAME,
+        where: WHERE,
+        status: { type: "string", enum: ["all", "ok", "fail"] },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const { id: _id, bucket: _b, project: _p, ...fields } = args;
+      return send(ctx, "PATCH", `${ctx.at}/stats/${id(args)}`, undefined, fields);
+    },
+  },
+  {
+    name: "delete_stat",
+    target: "bucket",
+    manage: true,
+    destructive: true,
+    description: "Unpins a stat from the dashboard. The events it counted stay.",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
+    run: (args, ctx) => send(ctx, "DELETE", `${ctx.at}/stats/${id(args)}`),
+  },
+  {
+    name: "reorder_stats",
+    target: "bucket",
+    manage: true,
+    description: "Puts the pinned stats in this order: every stat id, first to last.",
+    inputSchema: {
+      type: "object",
+      properties: { ids: { type: "array", items: { type: "string" }, description: "Every stat id, in the new order." } },
+      required: ["ids"],
+      additionalProperties: false,
+    },
+    run: (args, ctx) => send(ctx, "PUT", `${ctx.at}/stats/order`, undefined, { ids: args.ids }),
+  },
+  {
+    name: "add_mark",
+    manage: true,
+    description:
+      "Pins a mark to a point in time, such as a release or a config change, so the charts show when it happened. A project's mark is about every bucket in it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", minLength: 1, maxLength: 200 },
+        at: { type: "string", description: "When, as an ISO 8601 time. Defaults to now." },
+        note: { type: "string", maxLength: 2000 },
+        name: { ...NAME, description: "The event it is about. Leave out for everything." },
+        url: { type: "string", description: "An http(s) link, such as the release notes." },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+    run: (args, ctx) =>
+      send(ctx, "POST", `${ctx.at}/marks`, undefined, {
+        title: str(args, "title"),
+        at: str(args, "at"),
+        note: str(args, "note"),
+        name: str(args, "name"),
+        url: str(args, "url"),
+      }),
+  },
+  {
+    name: "delete_mark",
+    manage: true,
+    destructive: true,
+    description: "Removes a mark; list_marks gives the ids. A project's mark is removed through the project, a bucket's through its bucket.",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
+    run: (args, ctx) => send(ctx, "DELETE", `${ctx.at}/marks/${id(args)}`),
+  },
+  {
+    name: "create_bucket",
+    target: "none",
+    scopes: ["all"],
+    manage: true,
+    description: "Creates a bucket and returns its ingest key, which apps send events with. Fails when the bucket exists.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "1-63 lowercase letters, digits or dashes, such as shop-web." } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const name = slug(args, "name");
+      if (!name) throw new ToolError("name is required");
+      return send(ctx, "PUT", `buckets/${name}`);
+    },
+  },
+  {
+    name: "create_project",
+    target: "none",
+    scopes: ["all"],
+    manage: true,
+    description: "Creates a project that reads several existing buckets together. Fails when the project exists; update_project changes its buckets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "1-63 lowercase letters, digits or dashes." },
+        buckets: { type: "array", items: { type: "string" }, minItems: 1 },
+      },
+      required: ["name", "buckets"],
+      additionalProperties: false,
+    },
+    async run(args, ctx) {
+      const name = slug(args, "name");
+      if (!name) throw new ToolError("name is required");
+      if ((await ctx.call("GET", `projects/${name}`)).status !== 404) throw new ToolError(`Project "${name}" already exists`);
+      return send(ctx, "PUT", `projects/${name}`, undefined, { buckets: args.buckets });
+    },
+  },
+  {
+    name: "update_project",
+    target: "project",
+    scopes: ["all"],
+    manage: true,
+    destructive: true,
+    description: "Replaces a project's buckets with this list. Buckets left out stay as they are, only no longer in the project.",
+    inputSchema: {
+      type: "object",
+      properties: { buckets: { type: "array", items: { type: "string" }, minItems: 1 } },
+      required: ["buckets"],
+      additionalProperties: false,
+    },
+    async run(args, ctx) {
+      await send(ctx, "GET", ctx.at);
+      return send(ctx, "PUT", ctx.at, undefined, { buckets: args.buckets });
+    },
+  },
+  {
+    name: "set_public",
+    target: "project",
+    manage: true,
+    destructive: true,
+    description: "Makes a project's dashboard and its event counts readable by anyone with the link (true), or private again (false).",
+    inputSchema: { type: "object", properties: { public: { type: "boolean" } }, required: ["public"], additionalProperties: false },
+    run(args, ctx) {
+      if (typeof args.public !== "boolean") throw new ToolError("public must be true or false");
+      return send(ctx, "PUT", `${ctx.at}/public`, undefined, { public: args.public });
+    },
+  },
+  {
+    name: "get_retention",
+    manage: true,
+    global: true,
+    description:
+      "How long each tier is kept (raw events, then 5m, 1h and 1d points), in days or null for forever: what is set here, and what applies after inheriting from the project and global settings.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    run: (_args, ctx) => send(ctx, "GET", `${ctx.at}/retention`),
+  },
+  {
+    name: "set_retention",
+    manage: true,
+    global: true,
+    destructive: true,
+    description:
+      "Sets how long each tier is kept, in whole days (raw from 0, the others from 1, at most 3650) or null for forever. Replaces what was set here; tiers left out inherit. Each tier must be kept at least as long as the one before. Shorter retention deletes older data.",
+    inputSchema: {
+      type: "object",
+      properties: Object.fromEntries(
+        ["raw", "5m", "1h", "1d"].map((t) => [t, { type: ["integer", "null"], minimum: t === "raw" ? 0 : 1, maximum: 3650 }]),
+      ),
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const { bucket: _b, project: _p, global: _g, ...tiers } = args;
+      return send(ctx, "PUT", `${ctx.at}/retention`, undefined, tiers);
+    },
+  },
 ];
 
 interface RpcRequest {
@@ -276,7 +602,22 @@ function rpcError(id: unknown, code: number, message: string) {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
-async function handle(msg: RpcRequest, scope: McpScope, read: McpRead): Promise<object | null> {
+function instructions(scope: McpScope): string {
+  const reach =
+    scope.kind === "bucket"
+      ? `the bucket "${scope.name}"`
+      : scope.kind === "project"
+        ? `the project "${scope.name}" (buckets: ${scope.buckets.join(", ")}); pass bucket to act on one of them`
+        : "every bucket and project, existing and new; list_buckets and list_projects name them, and each tool takes bucket or project";
+  const verb = scope.access === "manage" ? "Product metrics you can read and manage" : "Read-only product metrics";
+  const manage =
+    scope.access === "manage"
+      ? " To change what is watched, use create_stat, update_stat and reorder_stats; add_mark records a release or change; get_retention and set_retention control how long data is kept."
+      : "";
+  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.${manage}`;
+}
+
+async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<object | null> {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return rpcError(msg?.id, -32600, "Invalid request");
   }
@@ -290,20 +631,22 @@ async function handle(msg: RpcRequest, scope: McpScope, read: McpRead): Promise<
         protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
         serverInfo: { name: "opencounter", title: "OpenCounter", version: "0.1.0" },
-        instructions: `Read-only product metrics for the ${scope.kind} "${scope.name}". Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.`,
+        instructions: instructions(scope),
       });
     }
     case "ping":
       return reply(id, {});
     case "tools/list":
       return reply(id, {
-        tools: TOOLS.map(({ name, description, inputSchema, chart }) => ({
-          name,
-          description,
-          inputSchema,
-          annotations: { readOnlyHint: true, openWorldHint: false },
+        tools: TOOLS.filter((t) => offered(t, scope)).map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: withTarget(tool, scope),
+          annotations: tool.manage
+            ? { readOnlyHint: false, destructiveHint: Boolean(tool.destructive), openWorldHint: false }
+            : { readOnlyHint: true, openWorldHint: false },
           // MCP Apps; the flat key is the form older hosts read.
-          ...(chart ? { _meta: { ui: { resourceUri: CHART_URI }, "ui/resourceUri": CHART_URI } } : {}),
+          ...(tool.chart ? { _meta: { ui: { resourceUri: CHART_URI }, "ui/resourceUri": CHART_URI } } : {}),
         })),
       });
     case "resources/list":
@@ -319,12 +662,20 @@ async function handle(msg: RpcRequest, scope: McpScope, read: McpRead): Promise<
       });
     }
     case "tools/call": {
-      const tool = TOOLS.find((t) => t.name === msg.params?.name);
+      const tool = TOOLS.find((t) => t.name === msg.params?.name && offered(t, scope));
       if (!tool) return rpcError(id, -32602, `Unknown tool: ${String(msg.params?.name)}`);
       const args = msg.params?.arguments ?? {};
       if (typeof args !== "object" || Array.isArray(args)) return rpcError(id, -32602, "arguments must be an object");
       try {
-        const result = await tool.run(args, read);
+        const target = tool.target ?? "any";
+        let at = "";
+        if (tool.global && args.global === true) {
+          if (scope.kind !== "all") throw new ToolError("Only an all-scope key reaches the global setting");
+          at = "settings";
+        } else if (target !== "none") {
+          at = resolve(args, scope, target);
+        }
+        const result = await tool.run(args, { scope, call, at });
         return reply(id, { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
       } catch (err) {
         if (!(err instanceof ToolError)) throw err;
@@ -337,13 +688,21 @@ async function handle(msg: RpcRequest, scope: McpScope, read: McpRead): Promise<
 }
 
 /** Answers one POST body: a message or a batch. Returns null when nothing needs an answer (only notifications). */
-export async function handleMcp(body: unknown, scope: McpScope, read: McpRead): Promise<unknown> {
+export async function handleMcp(body: unknown, scope: McpScope, call: McpCall): Promise<unknown> {
   if (Array.isArray(body)) {
     if (body.length === 0) return rpcError(null, -32600, "Empty batch");
-    const out = (await Promise.all(body.map((m) => handle(m, scope, read)))).filter((r) => r !== null);
+    const out = (await Promise.all(body.map((m) => handle(m, scope, call)))).filter((r) => r !== null);
     return out.length ? out : null;
   }
-  return handle(body as RpcRequest, scope, read);
+  return handle(body as RpcRequest, scope, call);
+}
+
+/** A tool's schema with the target arguments the scope calls for. */
+function withTarget(tool: Tool, scope: McpScope): Record<string, unknown> {
+  const extra = targetSchema(tool, scope);
+  const schema = tool.inputSchema as { properties?: Record<string, unknown>; required?: string[] };
+  const required = [...(schema.required ?? []), ...extra.required];
+  return { ...schema, properties: { ...schema.properties, ...extra.properties }, ...(required.length ? { required } : {}) };
 }
 
 export const MCP_PARSE_ERROR = rpcError(null, -32700, "Parse error");

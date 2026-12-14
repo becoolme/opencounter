@@ -153,8 +153,10 @@ The dashboard shows them as the Visitors tile, the "Visitors / day" chart and a 
 
 ## API keys and embedded charts
 
-API keys are read-only and belong to one bucket. They can call `names`, `series` and `breakdown` (from a browser too:
-CORS is open), and they render charts for an `<iframe>`. They cannot list raw events, read bucket info or manage keys.
+API keys belong to one bucket and are read-only by default. A read key can call `names`, `series` and `breakdown` (from a
+browser too: CORS is open), and renders charts for an `<iframe>`. It cannot list raw events, read bucket info or manage
+keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention and keys (see
+[Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -251,15 +253,36 @@ raw events are kept, and its `since` says from when when that is later than `fro
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
 the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per bucket.
 
+## Key access
+
+API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
+`manage`:
+
+- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, and deleting it;
+- a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
+  retention and keys of its buckets, but does not create, delete or regroup them;
+- an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
+  what the admin token can, including creating buckets and projects and setting the global retention.
+
+Only the admin token creates all-scope keys:
+
+```bash
+curl -X POST https://<worker>/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Agent", "access": "manage"}'
+# {"id":"key_…","key":"ocg_…","access":"manage",…}
+```
+
+`GET /v1/keys` lists them and `DELETE /v1/keys/:id` revokes one, up to 100. Manage keys do not take `origins` and cannot
+embed charts.
+
 ## MCP
 
 `POST /mcp` is a Model Context Protocol server, so an agent can read your product's numbers and decide what to work on
-next. It only reads.
+next, and, with a manage key, keep stats, marks and settings up to date.
 
 **OAuth.** Add the URL alone and the client signs in. It finds the authorization server from the `401` on `/mcp`,
-registers itself and opens a page here. Paste a read-only key to grant its bucket or project, or the admin token to
-pick one; a browser signed in to the dashboard can continue as admin
-with one click. The client gets a one-hour access token and a 30-day refresh token, never the key itself.
+registers itself and opens a page here. Paste a key to grant its bucket, project or everything, or the admin token to
+pick one; a browser signed in to the dashboard can continue as admin with one click. The `manage` scope is granted only
+when the client asks for it and the key is a manage key, or the admin picks it. The client gets a one-hour access token and a 30-day refresh token, never the key itself.
 
 ```json
 {
@@ -271,8 +294,8 @@ with one click. The client gets a one-hour access token and a 30-day refresh tok
 
 Access granted with a key ends when the key is deleted; changing `ADMIN_TOKEN` ends every OAuth grant.
 
-**A key.** Clients without OAuth send a read-only key instead: an API key (`ocr_…`) for one bucket or a project key
-(`ocp_…`) for a project.
+**A key.** Clients without OAuth send a key instead: an API key (`ocr_…`) for one bucket, a project key (`ocp_…`) for a
+project, or an all-scope key (`ocg_…`) for everything.
 
 ```json
 {
@@ -287,8 +310,11 @@ Access granted with a key ends when the key is deleted; changing `ADMIN_TOKEN` e
 ```
 
 Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
-`list_properties`, `list_stats`, `list_marks` and `compare_ranges`. Each goes through
-the granted bucket's or project's read endpoints, so it can do no more than a read-only key.
+`list_properties`, `list_stats`, `list_marks` and `compare_ranges`, plus `list_buckets` and `list_projects` for an
+all-scope key. A manage key also gets `create_stat`, `update_stat`, `delete_stat`, `reorder_stats`, `add_mark`,
+`delete_mark`, `get_retention`, `set_retention` and `set_public`, and with an all-scope key `create_bucket`,
+`create_project` and `update_project`. Deleting buckets or projects, rotating ingest keys and managing keys are not MCP
+tools. Each tool goes through the key's own endpoints, so it can do no more than the key.
 
 **Charts.** Clients that support MCP Apps draw tool results as charts: the chart tools point at
 `ui://opencounter/chart.html`, a self-contained view with no network access. Other clients get the same data as JSON.

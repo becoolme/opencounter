@@ -50,7 +50,7 @@ describe("RegistryStore", () => {
   it("stores project keys by hash and deletes them with the project", () => {
     const reg = new RegistryStore(memorySql());
     reg.addBucket("web", T0);
-    const base = { id: "key_1", hash: "h1", prefix: "ocp_shop_abcdef", label: "Site", origins: ["https://a.com"], max: 1, now: T0 };
+    const base = { id: "key_1", hash: "h1", prefix: "ocp_shop_abcdef", label: "Site", origins: ["https://a.com"], access: "read" as const, max: 1, now: T0 };
     expect(reg.createKey({ ...base, project: "shop" })).toBeNull();
     reg.putProject("shop", ["web"], T0);
     expect(reg.createKey({ ...base, project: "shop" })).toMatchObject({ id: "key_1", origins: ["https://a.com"] });

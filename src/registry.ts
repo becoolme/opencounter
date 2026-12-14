@@ -3,7 +3,7 @@ import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { RegistryStore } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
-import type { SqlLike } from "./store";
+import type { Access, SqlLike } from "./store";
 
 /**
  * A single instance that remembers which buckets exist and which projects group them.
@@ -113,7 +113,7 @@ export class Registry extends DurableObject<Env> {
     return { ...(await this.getBucketRetention(name))!, push: this.push([name]) };
   }
 
-  async createProjectKey(k: { project: string; id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; max: number }) {
+  async createProjectKey(k: { project: string; id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; max: number }) {
     return this.store.createKey({ ...k, now: Date.now() });
   }
 
@@ -127,6 +127,22 @@ export class Registry extends DurableObject<Env> {
 
   async useProjectKey(project: string, hash: string) {
     return this.store.useKey(project, hash, Date.now());
+  }
+
+  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; max: number }) {
+    return this.store.createAllKey({ ...k, now: Date.now() });
+  }
+
+  async listAllKeys() {
+    return this.store.listAllKeys();
+  }
+
+  async deleteAllKey(id: string) {
+    return this.store.deleteAllKey(id);
+  }
+
+  async useAllKey(hash: string) {
+    return this.store.useAllKey(hash, Date.now());
   }
 
   /** Null when the project does not exist; "full" when it has as many marks as it may. */

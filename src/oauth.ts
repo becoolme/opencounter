@@ -7,29 +7,35 @@
  *   server, and `/.well-known/oauth-authorization-server` lists the endpoints below.
  * - `POST /oauth/register` (dynamic client registration). Nothing is stored: the client id is the
  *   signed registration itself, so it carries its redirect URIs.
- * - `GET /oauth/authorize` shows a consent page. The person pastes a read-only key, which grants
- *   that key's bucket or project, or the admin token, which then asks for a bucket or project.
- *   PKCE with S256 is required.
+ * - `GET /oauth/authorize` shows a consent page. The person pastes a key, which grants what that
+ *   key reaches with its access, or the admin token, which then asks for a bucket, a project or
+ *   everything, and whether to allow managing it. A client that asks for scope `read` alone never
+ *   gets more. PKCE with S256 is required.
  * - `POST /oauth/token` trades a code for a one-hour access token and a 30-day refresh token, and
  *   rotates refresh tokens.
  *
  * Every token is signed with a key derived from the admin token, so changing the admin token voids
- * all of them. A grant made with a read-only key also ends when that key is deleted. Codes and
+ * all of them. A grant made with a key also ends when that key is deleted. Codes and
  * refresh tokens work once; the registry remembers which ones were used until they expire.
  */
 import { safeEqual, sha256Hex } from "./keys";
 
 export const OAUTH_SCOPE = "read";
+export const OAUTH_SCOPES = ["read", "manage"] as const;
 export const CODE_TTL_MS = 5 * 60_000;
 export const ACCESS_TTL_MS = 60 * 60_000;
 export const REFRESH_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_REDIRECT_URIS = 10;
 
-/** What a token lets its holder read. `h` is the hash of the read-only key it was granted with, if any. */
+/**
+ * What a token reaches: a bucket, a project or (`all`, name `*`) everything. `h` is the hash of the
+ * key it was granted with, if any; `a: "manage"` lets it change things too, and tokens without it read.
+ */
 export interface Grant {
-  kind: "bucket" | "project";
+  kind: "bucket" | "project" | "all";
   name: string;
   h?: string;
+  a?: "manage";
 }
 
 interface ClientBody {
@@ -93,10 +99,12 @@ async function open<T>(secret: string, kind: Kind, token: string): Promise<T | n
 }
 
 function grantOf(b: Partial<Grant>): Grant | null {
-  if ((b.kind !== "bucket" && b.kind !== "project") || typeof b.name !== "string") return null;
+  if ((b.kind !== "bucket" && b.kind !== "project" && b.kind !== "all") || typeof b.name !== "string") return null;
   if (b.h !== undefined && typeof b.h !== "string") return null;
-  return { kind: b.kind, name: b.name, ...(b.h ? { h: b.h } : {}) };
+  return { kind: b.kind, name: b.name, ...(b.h ? { h: b.h } : {}), ...(b.a === "manage" ? { a: "manage" as const } : {}) };
 }
+
+const grantScope = (g: Grant) => (g.a === "manage" ? "read manage" : "read");
 
 const clientHash = async (clientId: string) => (await sha256Hex(clientId)).slice(0, 32);
 const jti = () => base64url(crypto.getRandomValues(new Uint8Array(12)));
@@ -166,7 +174,7 @@ export async function registerClient(secret: string, input: unknown, now: number
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
-      scope: OAUTH_SCOPE,
+      scope: OAUTH_SCOPES.join(" "),
     },
   };
 }
@@ -186,7 +194,12 @@ export interface AuthorizeRequest {
   state: string | null;
   codeChallenge: string;
   resource: string | null;
+  /** The scope the client asked for, if any. */
+  scope: string | null;
 }
+
+/** Whether the client allows a grant that can change things: it asked for `manage`, or for no scope. */
+export const mayManage = (req: AuthorizeRequest) => !req.scope || req.scope.split(/\s+/).includes("manage");
 
 /**
  * Checks `/oauth/authorize` parameters. `fatal` errors cannot go back to the client (unknown client or
@@ -211,10 +224,12 @@ export async function parseAuthorize(
     return fail("invalid_request", "PKCE with code_challenge_method=S256 is required");
   }
   const scope = p.get("scope");
-  if (scope && !scope.split(/\s+/).filter(Boolean).every((s) => s === OAUTH_SCOPE)) return fail("invalid_scope", `The only scope is ${OAUTH_SCOPE}`);
+  if (scope && !scope.split(/\s+/).filter(Boolean).every((s) => (OAUTH_SCOPES as readonly string[]).includes(s))) {
+    return fail("invalid_scope", `The scopes are ${OAUTH_SCOPES.join(" and ")}`);
+  }
   const res = p.get("resource");
   if (res && !sameResource(res, resource)) return fail("invalid_target", `The resource must be ${resource}`);
-  return { ok: true, req: { clientId, clientName: client.name, redirectUri, state, codeChallenge: challenge, resource: res } };
+  return { ok: true, req: { clientId, clientName: client.name, redirectUri, state, codeChallenge: challenge, resource: res, scope: scope?.trim() || null } };
 }
 
 function sameResource(given: string, resource: string): boolean {
@@ -297,7 +312,7 @@ async function issueTokens(secret: string, grant: Grant, c: string, now: number)
     token_type: "Bearer",
     expires_in: ACCESS_TTL_MS / 1000,
     refresh_token: await seal(secret, "refresh", { ...grant, c, e: now + REFRESH_TTL_MS, j: jti() } satisfies TokenBody),
-    scope: OAUTH_SCOPE,
+    scope: grantScope(grant),
   };
 }
 
@@ -319,7 +334,7 @@ export function protectedResourceMetadata(origin: string) {
   return {
     resource: `${origin}/mcp`,
     authorization_servers: [origin],
-    scopes_supported: [OAUTH_SCOPE],
+    scopes_supported: [...OAUTH_SCOPES],
     bearer_methods_supported: ["header"],
     resource_name: "OpenCounter",
     resource_documentation: `${origin}/docs#mcp`,
@@ -332,7 +347,7 @@ export function authorizationServerMetadata(origin: string) {
     authorization_endpoint: `${origin}/oauth/authorize`,
     token_endpoint: `${origin}/oauth/token`,
     registration_endpoint: `${origin}/oauth/register`,
-    scopes_supported: [OAUTH_SCOPE],
+    scopes_supported: [...OAUTH_SCOPES],
     response_types_supported: ["code"],
     response_modes_supported: ["query"],
     grant_types_supported: ["authorization_code", "refresh_token"],
@@ -359,6 +374,8 @@ export interface ConsentView {
   error?: string;
   /** Set once the admin token was accepted: what it may grant. The token rides along in a hidden field. */
   pick?: { adminToken: string; buckets: string[]; projects: { name: string; buckets: string[] }[] };
+  /** Whether the admin may pick managing access: the client did not limit itself to `read`. */
+  manage?: boolean;
 }
 
 export function renderConsent(v: ConsentView): string {
@@ -373,6 +390,7 @@ export function renderConsent(v: ConsentView): string {
       ["code_challenge_method", "S256"],
       ["response_type", "code"],
       ["resource", req.resource],
+      ["scope", req.scope],
     ] as const
   )
     .filter(([, value]) => value !== null)
@@ -381,6 +399,7 @@ export function renderConsent(v: ConsentView): string {
   const pick = v.pick;
   const options = pick
     ? [
+        ["all:*", "Everything", "all buckets and projects, now and later"],
         ...pick.projects.map((p) => [`project:${p.name}`, p.name, `project · ${p.buckets.length} bucket${p.buckets.length === 1 ? "" : "s"}`]),
         ...pick.buckets.map((b) => [`bucket:${b}`, b, "bucket"]),
       ]
@@ -388,16 +407,20 @@ export function renderConsent(v: ConsentView): string {
   const body = pick
     ? options.length
       ? `<input type="hidden" name="credential" value="${esc(pick.adminToken)}">
-<fieldset><legend>What may ${app} read?</legend>
-${options.map(([value, label, kind], i) => `<label class="opt"><input type="radio" name="target" value="${esc(value!)}"${i === 0 ? " checked" : ""}><span class="n">${esc(label!)}</span><span class="k">${esc(kind!)}</span></label>`).join("\n")}
+<fieldset><legend>What may ${app} use?</legend>
+${options.map(([value, label, kind], i) => `<label class="opt"><input type="radio" name="target" value="${esc(value!)}"${i === 1 || options.length === 1 ? " checked" : ""}><span class="n">${esc(label!)}</span><span class="k">${esc(kind!)}</span></label>`).join("\n")}
+</fieldset>
+<fieldset class="access"><legend>Access</legend>
+<label class="opt"><input type="radio" name="access" value="read" checked><span class="n">Read</span><span class="k">counts, stats and marks</span></label>
+${v.manage ? `<label class="opt"><input type="radio" name="access" value="manage"><span class="n">Manage</span><span class="k">also edit stats, marks, buckets, projects and retention</span></label>` : ""}
 </fieldset>`
       : `<p class="err">There are no buckets yet. Create one in the dashboard first.</p>`
     : `<div id="saved" class="saved" hidden><p>This browser is signed in to the dashboard.</p>
 <button class="primary wide" type="button" id="use-saved">Continue as admin</button>
 <p class="or">or paste a key</p></div>
-<label for="credential">Read-only key or admin token</label>
-<input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" required autofocus placeholder="ocr_… · ocp_… · admin token">
-<p class="hint">A read-only key grants its own bucket or project. With the admin token you choose one next. Find keys in the dashboard under Keys.</p>`;
+<label for="credential">Key or admin token</label>
+<input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" required autofocus placeholder="ocr_… · ocp_… · ocg_… · admin token">
+<p class="hint">A key grants what it reaches, with its own access. With the admin token you choose what and how next. Find keys in the dashboard under Keys.</p>`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>Connect ${app} · OpenCounter</title>
@@ -413,7 +436,7 @@ label{display:block;font-weight:500;margin-bottom:6px}input[type=password]{width
 .hint{font-size:12.5px;color:var(--muted);margin:8px 0 0}.err{color:var(--fail-ink);margin:0 0 14px}
 fieldset{border:0;margin:0;padding:0;display:grid;gap:6px;max-height:300px;overflow:auto}legend{font-weight:500;margin-bottom:8px;padding:0}
 .opt{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin:0;font-weight:400;cursor:pointer}.opt:has(input:checked){background:var(--sel);border-color:var(--green)}
-.opt .n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;flex:1;overflow-wrap:anywhere}.opt .k{font-size:12px;color:var(--muted)}
+.access{margin-top:14px}.opt .n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;flex:1;overflow-wrap:anywhere}.opt .k{font-size:12px;color:var(--muted)}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:22px}button{height:36px;padding:0 16px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;font-weight:500;cursor:pointer}
 button.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 ul{margin:0 0 18px;padding-left:18px;color:var(--ink2)}li{margin:2px 0}
@@ -422,7 +445,7 @@ ul{margin:0 0 18px;padding-left:18px;color:var(--ink2)}li{margin:2px 0}
 <div class="brand"><span class="dot"></span>OpenCounter</div>
 <h1>Connect ${app}</h1>
 <p class="meta">It will return to <code>${esc(destination(req.redirectUri))}</code>.</p>
-<ul><li>Read event counts, series, breakdowns and marks</li><li>Cannot send events or change settings</li></ul>
+<ul><li>Read event counts, series, breakdowns, stats and marks</li><li>With manage access, also edit stats, marks, buckets, projects and retention</li><li>Never sends events, deletes buckets or projects, or touches keys</li></ul>
 ${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">${hidden}
 ${body}

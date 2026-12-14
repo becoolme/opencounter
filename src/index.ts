@@ -3,14 +3,16 @@ import type { Env } from "./env";
 import { renderDashboard, type PublicView } from "./dashboard";
 import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
-import { MCP_PARSE_ERROR, handleMcp, type McpRead, type McpScope } from "./mcp";
+import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
+  generateAllKey,
   generateApiKey,
   generateIngestKey,
   generateProjectKey,
+  isAllKey,
   parseApiKey,
   parseIngestKey,
   parseProjectKey,
@@ -27,6 +29,7 @@ import {
   authorizationServerMetadata,
   exchangeToken,
   issueCode,
+  mayManage,
   oauthSecret,
   parseAuthorize,
   protectedResourceMetadata,
@@ -41,7 +44,7 @@ import {
 import type { ConsentView } from "./oauth";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
-import { DAY, INTERVALS, parseInterval, type Interval, type PropFilter, type SeriesResult } from "./store";
+import { DAY, INTERVALS, parseInterval, type Access, type Interval, type PropFilter, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -61,7 +64,7 @@ const READ_CORS: Record<string, string> = {
   "access-control-max-age": "86400",
 };
 
-/** What an API key may call; everything else needs the admin token. */
+/** What a read-only key may call within its scope; a manage key may call everything else there too. */
 const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats"]);
 
 /**
@@ -75,16 +78,28 @@ function publicRead(action: string, q: URLSearchParams): boolean {
 
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
+const MAX_ALL_KEYS = 100;
 const MAX_PROJECT_BUCKETS = 20;
 const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
-  fetch: handleRequest,
+  fetch: (request, env) => handleRequest(request, env),
 } satisfies ExportedHandler<Env>;
 
-async function handleRequest(request: Request, env: Env): Promise<Response> {
+/**
+ * Who is calling. The admin token can do everything. A key reads (`read`) or also changes
+ * (`manage`) its bucket, its project and that project's buckets, or, all-scope, everything.
+ */
+export type Principal =
+  | { kind: "admin" }
+  | { kind: "all"; access: Access }
+  | { kind: "bucket"; name: string; access: Access }
+  | { kind: "project"; name: string; buckets: string[]; access: Access };
+
+/** `as` answers for a caller already known, such as an MCP session, instead of reading the bearer token. */
+async function handleRequest(request: Request, env: Env, as?: Principal): Promise<Response> {
   try {
-    return await route(request, env);
+    return await route(request, env, as);
   } catch (err) {
     if (err instanceof HttpError) return error(err.status, err.code, err.message);
     console.error(err);
@@ -130,7 +145,7 @@ function error(status: number, code: string, message: string, extra: object = {}
   return json(status, { error: { code, message, ...extra } }, headers);
 }
 
-async function route(req: Request, env: Env): Promise<Response> {
+async function route(req: Request, env: Env, as?: Principal): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -217,14 +232,20 @@ async function route(req: Request, env: Env): Promise<Response> {
   const embedMatch = /^\/embed\/([^/]+)$/.exec(path);
   if (embedMatch) return embed(req, env, url, { bucket: embedMatch[1]! });
 
-  if (path === "/v1/projects" || path.startsWith("/v1/projects/")) return projects(req, env, url, path);
+  if (path === "/v1/projects" || path.startsWith("/v1/projects/")) return projects(req, env, url, path, as);
+
+  if (path === "/v1/keys" || path.startsWith("/v1/keys/")) return allKeys(req, env, path, as);
 
   if (path === "/v1/settings/retention") {
-    const denied = await checkAdmin(bearer(req), env);
-    if (denied) return denied;
+    const who = as ?? (await principal(bearer(req), env));
+    if (who instanceof Response) return who;
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    if (who.kind !== "admin" && who.kind !== "all") {
+      return error(403, "forbidden", "Only the admin token or an all-scope key can use the global retention");
+    }
     if (req.method === "GET") return json(200, await registry.getGlobalRetention());
     if (req.method !== "PUT") return error(405, "method_not_allowed", "Use GET or PUT");
+    if (who.kind === "all" && who.access !== "manage") return readOnly();
     const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req));
     await pushRetention(env, push);
     return json(200, saved);
@@ -237,8 +258,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const bucket = parts[0];
   const token = bearer(req);
-  const apiKey = token ? parseApiKey(token) : null;
-  const ingestKey = token ? parseIngestKey(token) : null;
+  const ingestKey = !as && token ? parseIngestKey(token) : null;
 
   if (ingestKey) {
     // A bucket's ingest key may also add marks to it, so a deploy script needs only that key.
@@ -250,12 +270,10 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (!(await stub.isIngestKey(await sha256Hex(token)))) return error(401, "unauthorized", "Unknown ingest key");
     return bucketAction(req, stub, registry, bucket, "POST /marks", url, env.ARCHIVE);
   }
-  if (!apiKey) {
-    const denied = await checkAdmin(token, env);
-    if (denied) return denied;
-  }
+  const who = as ?? (await principal(token, env));
+  if (who instanceof Response) return who;
   if (bucket === undefined) {
-    if (apiKey) return error(403, "forbidden", "API keys can only read their own bucket");
+    if (who.kind !== "admin" && who.kind !== "all") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
     return json(200, { buckets: await registry.list() });
   }
@@ -264,31 +282,101 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
   const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
   const action = `${req.method} /${parts.slice(1).join("/")}`;
+  const denied = bucketDenied(who, bucket, action);
+  if (denied) return denied;
+  const res = await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
+  if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+  return res;
+}
 
-  if (apiKey) {
-    if (apiKey.bucket !== bucket || !(await stub.useApiKey(await sha256Hex(token)))) {
-      return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
-    }
-    if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "API keys can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
-    }
-    const res = await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
-    for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
-    return res;
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
+
+/** Why a caller may not call `action` on a bucket, or null when it may. */
+function bucketDenied(who: Principal, bucket: string, action: string): Response | null {
+  if (who.kind === "admin") return null;
+  if (who.kind === "bucket" && who.name !== bucket) return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
+  if (who.kind === "project" && !who.buckets.includes(bucket)) {
+    return error(403, "forbidden", `Project "${who.name}" does not hold bucket "${bucket}"`, {}, READ_CORS);
   }
-  return bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
+  if (who.access === "read") return API_KEY_ACTIONS.has(action) ? null : readOnly();
+  // A bucket may sit in other projects too, so a project key does not create or delete one.
+  if (who.kind === "project" && (action === "PUT /" || action === "DELETE /")) {
+    return error(403, "forbidden", "A project key cannot create or delete buckets");
+  }
+  return null;
+}
+
+/** Why a caller may not call `action` on a project, or null when it may. */
+function projectDenied(who: Principal, project: string, action: string): Response | null {
+  if (who.kind === "admin") return null;
+  if (who.kind === "bucket") return error(403, "forbidden", "API keys can only use their own bucket", {}, READ_CORS);
+  if (who.kind === "project" && who.name !== project) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
+  if (who.access === "read") return API_KEY_ACTIONS.has(action) ? null : readOnly();
+  // Choosing the buckets would widen what the key reaches.
+  if (who.kind === "project" && action === "PUT /") {
+    return error(403, "forbidden", "Only the admin token or an all-scope key can create a project or change its buckets");
+  }
+  return null;
 }
 
 /**
- * `POST /mcp` with a read-only key. Each tool call goes through the key's own read endpoints,
- * so it gets exactly the access, checks and errors those endpoints have.
+ * The caller behind a bearer token: a key, looked up where it is kept, or else the admin token.
+ * An unknown key or wrong token is answered with the error to send.
+ */
+async function principal(token: string, env: Env): Promise<Principal | Response> {
+  const unknown = (what: string) => error(401, "unauthorized", `Unknown ${what}`, {}, READ_CORS);
+  if (token) {
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    if (isAllKey(token)) {
+      const key = await registry.useAllKey(await sha256Hex(token));
+      return key ? { kind: "all", access: key.access } : unknown("all-scope key");
+    }
+    const apiKey = parseApiKey(token);
+    if (apiKey) {
+      const key = await env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket)).useApiKey(await sha256Hex(token));
+      return key ? { kind: "bucket", name: apiKey.bucket, access: key.access } : unknown("API key");
+    }
+    const projectKey = parseProjectKey(token);
+    if (projectKey) {
+      const use = await registry.useProjectKey(projectKey.project, await sha256Hex(token));
+      return use ? { kind: "project", name: projectKey.project, buckets: use.buckets, access: use.key.access } : unknown("project key");
+    }
+  }
+  return (await checkAdmin(token, env)) ?? { kind: "admin" };
+}
+
+/** `/v1/keys[/:id]`: all-scope keys, which only the admin token can list, make or delete. */
+async function allKeys(req: Request, env: Env, path: string, as?: Principal): Promise<Response> {
+  const who = as ?? (await principal(bearer(req), env));
+  if (who instanceof Response) return who;
+  if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can manage all-scope keys");
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const id = /^\/v1\/keys\/([a-z0-9_]+)$/.exec(path)?.[1];
+  if (id) {
+    if (req.method !== "DELETE") return error(405, "method_not_allowed", "Use DELETE");
+    return (await registry.deleteAllKey(id)) ? json(200, { deleted: id }) : error(404, "key_not_found", "No such all-scope key");
+  }
+  if (path !== "/v1/keys") return error(404, "not_found", "No such route");
+  if (req.method === "GET") return json(200, { keys: await registry.listAllKeys() });
+  if (req.method !== "POST") return error(405, "method_not_allowed", "Use GET or POST");
+  const key = generateAllKey();
+  const { origins, ...k } = await keyRequest(req, key);
+  if (origins) throw bad("origins work with keys for one bucket or project only");
+  const created = await registry.createAllKey({ ...k, max: MAX_ALL_KEYS });
+  if (!created) return error(409, "too_many_keys", `There can be at most ${MAX_ALL_KEYS} all-scope keys`);
+  return json(201, { ...created, key });
+}
+
+/**
+ * `POST /mcp` with a key or an OAuth token. Each tool call goes through the REST endpoints as that
+ * key, so it gets exactly the access, checks and errors they have.
  */
 async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: MCP_CORS });
-  const auth = await mcpScope(bearer(req), env);
-  if (!auth) {
+  const scope = await mcpScope(bearer(req), env);
+  if (!scope) {
     // Points OAuth clients at the discovery document; key holders keep sending their key.
-    return error(401, "unauthorized", "Sign in with OAuth, or send a read-only key (ocr_… or ocp_…) as a Bearer token", {}, {
+    return error(401, "unauthorized", "Sign in with OAuth, or send a key (ocr_…, ocp_… or ocg_…) as a Bearer token", {}, {
       ...MCP_CORS,
       "www-authenticate": `Bearer realm="opencounter", resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp", scope="read"`,
     });
@@ -296,60 +384,58 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
   if (req.method !== "POST") {
     return error(405, "method_not_allowed", "Use POST; this server does not stream", {}, { ...MCP_CORS, allow: "POST" });
   }
-  const { scope, token } = auth;
   let body: unknown;
   try {
     body = JSON.parse(await req.text());
   } catch {
     return json(400, MCP_PARSE_ERROR, MCP_CORS);
   }
-  const base = `${url.origin}/v1/${scope.kind === "bucket" ? "buckets" : "projects"}/${scope.name}/`;
-  const read: McpRead = async (endpoint, params) => {
-    const res = await handleRequest(
-      new Request(`${base}${endpoint}?${new URLSearchParams(params)}`, { headers: { authorization: `Bearer ${token}` } }),
-      env,
-    );
+  const as: Principal = scope;
+  const call: McpCall = async (method, path, query, payload) => {
+    const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query)}` : "";
+    const init: RequestInit = { method, headers: { "content-type": "application/json" } };
+    if (payload !== undefined) init.body = JSON.stringify(payload);
+    const res = await handleRequest(new Request(`${url.origin}/v1/${path}${qs}`, init), env, as);
     return { status: res.status, body: await res.json() };
   };
-  const answer = await handleMcp(body, scope, read);
+  const answer = await handleMcp(body, scope, call);
   if (answer === null) return new Response(null, { status: 202, headers: MCP_CORS });
   return json(200, answer, { ...MCP_CORS, "cache-control": "no-store" });
 }
 
 /**
- * The bucket or project a bearer token may read, and the token to read it with: a read-only key reads
- * with itself; an OAuth access token reads with the admin token, limited to its grant's base path.
+ * What a bearer token reaches over MCP: a key's scope and access, or an OAuth token's grant.
+ * The admin token is not accepted here; over OAuth it grants a scope of its choosing instead.
  */
-async function mcpScope(token: string, env: Env): Promise<{ scope: McpScope; token: string } | null> {
+async function mcpScope(token: string, env: Env): Promise<McpScope | null> {
   if (!token) return null;
   if (token.startsWith("oca_")) {
     if (!env.ADMIN_TOKEN) return null;
     const grant = await verifyAccessToken(await oauthSecret(env.ADMIN_TOKEN), token, Date.now());
-    if (!grant || !(await grantAlive(grant, env))) return null;
-    return { scope: { kind: grant.kind, name: grant.name }, token: env.ADMIN_TOKEN };
+    return grant ? grantScope(grant, env) : null;
   }
-  const hash = await sha256Hex(token);
-  const apiKey = parseApiKey(token);
-  if (apiKey) {
-    const stub = env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket));
-    return (await stub.useApiKey(hash)) ? { scope: { kind: "bucket", name: apiKey.bucket }, token } : null;
-  }
-  const projectKey = parseProjectKey(token);
-  if (projectKey) {
-    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-    return (await registry.useProjectKey(projectKey.project, hash)) ? { scope: { kind: "project", name: projectKey.project }, token } : null;
-  }
-  return null;
+  if (!isAllKey(token) && !parseApiKey(token) && !parseProjectKey(token)) return null;
+  const who = await principal(token, env);
+  return who instanceof Response || who.kind === "admin" ? null : who;
 }
 
-/** A grant made with a read-only key lasts as long as the key; one made with the admin token, as long as its target. */
-async function grantAlive(grant: Grant, env: Env): Promise<boolean> {
+/**
+ * What a grant reaches now, or null when it lapsed: one made with a key lasts as long as the key,
+ * one made with the admin token as long as its bucket or project.
+ */
+async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const access = grant.a === "manage" ? "manage" : "read";
+  if (grant.kind === "all") {
+    return !grant.h || (await registry.useAllKey(grant.h)) ? { kind: "all", access } : null;
+  }
   if (grant.kind === "bucket") {
     const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
-    return grant.h ? Boolean(await stub.useApiKey(grant.h)) : (await stub.info()) !== null;
+    const alive = grant.h ? Boolean(await stub.useApiKey(grant.h)) : (await stub.info()) !== null;
+    return alive ? { kind: "bucket", name: grant.name, access } : null;
   }
-  return grant.h ? Boolean(await registry.useProjectKey(grant.name, grant.h)) : (await registry.getProject(grant.name)) !== null;
+  const buckets = grant.h ? (await registry.useProjectKey(grant.name, grant.h))?.buckets : (await registry.getProject(grant.name))?.buckets;
+  return buckets ? { kind: "project", name: grant.name, buckets, access } : null;
 }
 
 const OAUTH_CORS: Record<string, string> = {
@@ -420,7 +506,7 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
       resource: `${o}/mcp`,
       now,
       claim: (id, expiresAt) => registry.claimOnce(id, expiresAt),
-      alive: (grant) => grantAlive(grant, env),
+      alive: async (grant) => (await grantScope(grant, env)) !== null,
     });
     return result.ok ? oauthJson(200, result.body) : oauthError(result.status, result.error, result.description);
   }
@@ -446,21 +532,27 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
     return adminConsent(ar, params, env, registry, approve, (html) => page(html), consent);
   }
   const hash = await sha256Hex(credential);
+  // A key grants its own access, but never more than the client asked for.
+  const a = (access: Access) => (access === "manage" && mayManage(ar) ? { a: "manage" as const } : {});
+  if (isAllKey(credential)) {
+    const key = await registry.useAllKey(hash);
+    return key ? approve({ kind: "all", name: "*", h: hash, ...a(key.access) }) : retry("That key is not valid.");
+  }
   const apiKey = parseApiKey(credential);
   if (apiKey) {
-    const ok = await env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket)).useApiKey(hash);
-    return ok ? approve({ kind: "bucket", name: apiKey.bucket, h: hash }) : retry("That key is not valid.");
+    const key = await env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket)).useApiKey(hash);
+    return key ? approve({ kind: "bucket", name: apiKey.bucket, h: hash, ...a(key.access) }) : retry("That key is not valid.");
   }
   const projectKey = parseProjectKey(credential);
   if (projectKey) {
-    const ok = await registry.useProjectKey(projectKey.project, hash);
-    return ok ? approve({ kind: "project", name: projectKey.project, h: hash }) : retry("That key is not valid.");
+    const use = await registry.useProjectKey(projectKey.project, hash);
+    return use ? approve({ kind: "project", name: projectKey.project, h: hash, ...a(use.key.access) }) : retry("That key is not valid.");
   }
-  if (parseIngestKey(credential)) return retry("That is an ingest key, which can only send events. Use a read-only key (ocr_…) instead.");
-  return retry("Paste a read-only key (ocr_… or ocp_…) or the admin token.");
+  if (parseIngestKey(credential)) return retry("That is an ingest key, which can only send events. Use an API key (ocr_…) instead.");
+  return retry("Paste a key (ocr_…, ocp_… or ocg_…) or the admin token.");
 }
 
-/** With the admin token, the person picks the bucket or project to grant. */
+/** With the admin token, the person picks what to grant (a bucket, a project or everything) and with what access. */
 async function adminConsent(
   ar: AuthorizeRequest,
   params: URLSearchParams,
@@ -472,16 +564,20 @@ async function adminConsent(
 ): Promise<Response> {
   const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
   const target = params.get("target");
-  const m = target ? /^(bucket|project):(.+)$/.exec(target) : null;
+  const m = target ? /^(bucket|project|all):(.+)$/.exec(target) : null;
+  const manage = mayManage(ar);
+  const a = manage && params.get("access") === "manage" ? { a: "manage" as const } : {};
   if (m) {
-    const kind = m[1] as "bucket" | "project";
-    const exists = kind === "bucket" ? buckets.some((b) => b.name === m[2]) : projects.some((p) => p.name === m[2]);
-    if (exists) return approve({ kind, name: m[2]! });
+    const kind = m[1] as "bucket" | "project" | "all";
+    const exists =
+      kind === "all" ? m[2] === "*" : kind === "bucket" ? buckets.some((b) => b.name === m[2]) : projects.some((p) => p.name === m[2]);
+    if (exists) return approve({ kind, name: m[2]!, ...a });
   }
   return page(
     consent({
       req: ar,
-      error: target ? "Choose a bucket or project from the list." : undefined,
+      error: target ? "Choose a bucket, a project or everything from the list." : undefined,
+      manage,
       pick: { adminToken: env.ADMIN_TOKEN!, buckets: buckets.map((b) => b.name), projects: projects.map((p) => ({ name: p.name, buckets: p.buckets })) },
     }),
   );
@@ -700,63 +796,66 @@ async function bucketAction(
   }
 }
 
-/** The fields of a new read-only key, from a `POST …/keys` body. */
+/** The fields of a new key, from a `POST …/keys` body. `access` is "read" (the default) or "manage". */
 async function keyRequest(req: Request, key: string) {
   const body = await readJson(req);
   const label = body.label ?? null;
   if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
+  const access = body.access ?? "read";
+  if (access !== "read" && access !== "manage") throw bad('access must be "read" or "manage"');
+  const origins = parseOrigins(body.origins);
+  // Embeds carry their key in the page, so only read-only keys go there.
+  if (origins && access === "manage") throw bad("origins are for embedding, which takes read-only keys only");
   return {
     id: `key_${randomHex(8)}`,
     hash: await sha256Hex(key),
     prefix: key.slice(0, key.lastIndexOf("_") + 7),
     label: label as string | null,
-    origins: parseOrigins(body.origins),
+    origins,
+    access: access as Access,
   };
 }
 
-/** `/v1/projects[/:project[/…]]`: admin token, or a project key for the read endpoints. */
-async function projects(req: Request, env: Env, url: URL, path: string): Promise<Response> {
+/** `/v1/projects[/:project[/…]]`: the admin token, or a key whose scope covers the project. */
+async function projects(req: Request, env: Env, url: URL, path: string, as?: Principal): Promise<Response> {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: READ_CORS });
   const parts = path.split("/").slice(3);
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const project = parts[0];
   const token = bearer(req);
-  const projectKey = token ? parseProjectKey(token) : null;
   const action = `${req.method} /${parts.slice(1).join("/")}`;
 
-  if (!projectKey) {
-    // A public project answers the read endpoints without a token.
-    if (!token && project !== undefined && BUCKET_RE.test(project) && publicRead(action, url.searchParams)) {
-      const p = await registry.getProject(project);
-      if (p?.public) {
-        const res = await projectRead(env, p.buckets, action, url, project);
-        for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
-        return res;
-      }
+  // A public project answers the read endpoints without a token.
+  if (!as && !token && project !== undefined && BUCKET_RE.test(project) && publicRead(action, url.searchParams)) {
+    const p = await registry.getProject(project);
+    if (p?.public) {
+      const res = await projectRead(env, p.buckets, action, url, project);
+      for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+      return res;
     }
-    const denied = await checkAdmin(token, env);
-    if (denied) return denied;
   }
+  const who = as ?? (await principal(token, env));
+  if (who instanceof Response) return who;
   if (project === undefined) {
-    if (projectKey) return error(403, "forbidden", "Project keys can only read their own project");
+    if (who.kind !== "admin" && who.kind !== "all") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
     return json(200, { projects: await registry.listProjects() });
   }
   if (!BUCKET_RE.test(project)) {
     return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
   }
-
-  if (projectKey) {
-    const use = projectKey.project === project ? await registry.useProjectKey(project, await sha256Hex(token)) : null;
-    if (!use) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
-    if (!API_KEY_ACTIONS.has(action)) {
-      return error(403, "forbidden", "Project keys can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
-    }
-    const res = await projectRead(env, use.buckets, action, url, project);
+  const denied = projectDenied(who, project, action);
+  if (denied) return denied;
+  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url);
+  // Reads through a project key use the buckets it was looked up with.
+  if (who.kind === "project") {
+    const res = await projectRead(env, who.buckets, action, url, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  return projectAction(req, env, registry, project, action, url);
+  const res = await projectAction(req, env, registry, project, action, url);
+  for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+  return res;
 }
 
 async function projectAction(
@@ -1248,6 +1347,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     const stub = env.BUCKET.get(env.BUCKET.idFromName(target.bucket));
     const apiKey = await stub.useApiKey(await sha256Hex(key));
     if (!apiKey) return fail(401, "This chart's API key was revoked or does not exist.");
+    if (apiKey.access !== "read") return fail(403, "Embeds take a read-only key; this key can also manage the bucket.");
     origins = apiKey.origins;
     load = (params) => stub.series(params);
   } else {
@@ -1256,6 +1356,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
     const use = await registry.useProjectKey(target.project, await sha256Hex(key));
     if (!use) return fail(401, "This chart's project key was revoked or does not exist.");
+    if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also manage the project.");
     origins = use.key.origins;
     load = async (params) =>
       (await projectSeries(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;

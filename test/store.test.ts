@@ -429,8 +429,8 @@ describe("Store", () => {
 
   it("stores API keys by hash and records use at most once a minute", () => {
     const store = readyStore();
-    store.createApiKey({ id: "key_1", hash: "h1", prefix: "ocr_app_abc123", label: "Dashboard", origins: ["https://example.com"], now: T0 });
-    store.createApiKey({ id: "key_2", hash: "h2", prefix: "ocr_app_def456", label: null, origins: null, now: T0 + 1 });
+    store.createApiKey({ id: "key_1", hash: "h1", prefix: "ocr_app_abc123", label: "Dashboard", origins: ["https://example.com"], access: "read", now: T0 });
+    store.createApiKey({ id: "key_2", hash: "h2", prefix: "ocr_app_def456", label: null, origins: null, access: "read", now: T0 + 1 });
     expect(store.countApiKeys()).toBe(2);
 
     const used = store.useApiKey("h1", T0 + 10_000);

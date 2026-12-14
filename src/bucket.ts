@@ -6,7 +6,7 @@ import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Interval, type PropFilter, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 
 const PURGE_BATCH = 10_000;
@@ -184,7 +184,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** Null when the bucket does not exist or already has `max` keys. */
-  async createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; max: number }) {
+  async createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; max: number }) {
     if (!this.store.isReady() || this.store.countApiKeys() >= k.max) return null;
     return this.store.createApiKey({ ...k, now: Date.now() });
   }

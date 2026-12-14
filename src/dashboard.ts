@@ -260,12 +260,26 @@ button.ev:hover{background:var(--sel)}
 @media (max-width:760px){.drill{padding:4px 16px 12px}.drow{grid-template-columns:minmax(0,1fr) 52px 40px 56px;gap:8px;padding:6px 10px}.drow.h{padding:8px 10px}.drows.v .drow{grid-template-columns:minmax(0,1fr) 48px 48px 36px 52px}.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
 .pubtag{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:2px 6px}
 .share{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.krow{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 72px 96px 96px 56px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2);font-size:13px}
+.krow.h{border-top:0;font-size:11.5px;color:var(--faint);font-family:"IBM Plex Mono",monospace;text-transform:lowercase}
+.krow .lb{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.krow .px,.krow .d{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.krow .or{display:block;font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.krow .x{border:0;background:none;color:var(--faint);font-size:12px;padding:0;text-align:right}
+.krow .x:hover{color:var(--fail-ink)}
+.acc{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
+.acc.m{color:var(--ink);border-color:var(--ink2)}
+.knote{padding:12px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line2)}
+.fresh{display:grid;gap:8px;padding:14px 18px;border-top:1px solid var(--line);background:var(--sel)}
+.fresh[hidden]{display:none}
+.fresh code{font-family:"IBM Plex Mono",monospace;font-size:12.5px;word-break:break-all;color:var(--ink)}
+@media (max-width:760px){.krow{grid-template-columns:minmax(0,1fr) 64px 48px}.krow .px,.krow .d{display:none}}
 .share a{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink)}
 /* Retention */
 .rt{display:grid;grid-template-columns:300px minmax(0,1fr);gap:28px;align-items:start}
 .rt aside{display:flex;flex-direction:column;gap:20px;position:sticky;top:20px}
 .crumb{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
-.rt h1{font-size:24px;font-weight:400;letter-spacing:-.01em;margin:4px 0 6px}
+.rt h1,.kp h1{font-size:24px;font-weight:400;letter-spacing:-.01em;margin:4px 0 6px}
 .lede{color:var(--muted);margin:0;font-size:13.5px}
 .cap{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--faint);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}
 .tree{border:1px solid var(--line);border-radius:4px;background:var(--panel);overflow:hidden}
@@ -536,7 +550,8 @@ function drillPanel(root, event, origTools) {
   const box = el("div", { class: "drill", "aria-label": "Break down " + event });
   let seq = 0;
   const label = (x) => x === null ? "(not set)" : String(x);
-  const go = async () => {
+  // quiet: a live refresh, which keeps what is on screen until the new numbers arrive.
+  const go = async (quiet) => {
     const my = ++seq;
     const where = {};
     for (const p of drill.path) where[p.key] = p.value;
@@ -551,9 +566,9 @@ function drillPanel(root, event, origTools) {
     const pin = pinStat ? el("button", { type: "button", class: "linkbtn", text: "pin count", title: "Show this count above the chart",
       onclick: () => pinStat({ name: event, where: drill.path.map((p) => ({ key: p.key, value: p.value })) }) }) : null;
     tools = el("span", { class: "dtools" }, pin, origTools);
-    box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: "Loading properties…" }));
+    if (!quiet) box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: "Loading properties…" }));
     let keys;
-    try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
+    try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq && !quiet) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
     const used = new Set(drill.path.map((p) => p.key));
     const free = keys.keys.filter((k) => !used.has(k.key));
@@ -569,9 +584,9 @@ function drillPanel(root, event, origTools) {
     const pick = dropdown({ label: "Property", value: drill.key, align: "start",
       groups: [{ items: free.map((k) => ({ value: k.key, text: k.key })) }], onChange: (val) => { drill.key = val; go(); } });
     const head = el("div", { class: "dh" }, crumbs, el("span", { class: "by" }, el("span", { class: "muted", text: "by" }), pick, tools));
-    box.replaceChildren(head, el("p", { class: "dnote", text: "Loading…" }));
+    if (!quiet) box.replaceChildren(head, el("p", { class: "dnote", text: "Loading…" }));
     let br;
-    try { br = await api(root + "/breakdown?" + new URLSearchParams(Object.assign({ by: "prop:" + drill.key, limit: "20" }, base))); } catch (x) { if (my === seq) box.replaceChildren(head, el("p", { class: "dnote err", text: x.message })); soft(x); return; }
+    try { br = await api(root + "/breakdown?" + new URLSearchParams(Object.assign({ by: "prop:" + drill.key, limit: "20" }, base))); } catch (x) { if (my === seq && !quiet) box.replaceChildren(head, el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
     const total = br.rows.reduce((a, r) => a + r.total, 0);
     const deeper = drill.path.length < MAX_DRILL && free.length > 1;
@@ -605,6 +620,19 @@ function drillPanel(root, event, origTools) {
       el("p", { class: "dnote", text: note + (vis !== null && vis > Math.max(from, since) + 6e4 ? " Visitors counted since " + stamp(vis) + "." : "") + (br.rows.length >= 20 ? " Top 20 values." : "") }));
   };
   go();
+  // New events of this name: fetch the breakdown again, at most every 3 s, and not while its
+  // property menu is open or a pointer is pressed on it.
+  let last = 0, timer = 0;
+  box.refresh = () => {
+    if (timer) return;
+    timer = setTimeout(function again() {
+      if (!box.isConnected) { timer = 0; return; }
+      if (box.querySelector('[aria-expanded="true"]')) { timer = setTimeout(again, 1000); return; }
+      timer = 0;
+      last = Date.now();
+      whenReleased(() => go(true));
+    }, Math.max(0, last + 3000 - Date.now()));
+  };
   return box;
 }
 
@@ -905,20 +933,21 @@ async function start() {
   route();
 }
 
-/** #p/name, #b/name, either with /retention, and #retention for the global setting. */
+/** #p/name, #b/name, either with /retention or /keys; #retention and #keys for the global level. */
 function parseHash() {
   if (PUB) return { kind: "project", name: PUB.project, tab: "overview" };
   const h = location.hash;
   if (h === "#retention" || h === "#settings") return { kind: "global", name: "", tab: "retention" };
-  const m = /^#(p|b)[/]([^/]+)([/]retention)?$/.exec(h);
-  if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]), tab: m[3] ? "retention" : "overview" };
+  if (h === "#keys") return { kind: "global", name: "", tab: "keys" };
+  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys))?$/.exec(h);
+  if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]), tab: m[3] || "overview" };
   if (side.projects.length) return { kind: "project", name: side.projects[0].name, tab: "overview" };
   if (side.buckets.length) return { kind: "bucket", name: side.buckets[0].name, tab: "overview" };
   return null;
 }
 function hashOf(kind, name, tab) {
-  if (kind === "global") return tab === "retention" ? "#retention" : "#";
-  return "#" + kind[0] + "/" + encodeURIComponent(name) + (tab === "retention" ? "/retention" : "");
+  if (kind === "global") return tab === "overview" ? "#" : "#" + tab;
+  return "#" + kind[0] + "/" + encodeURIComponent(name) + (tab === "overview" ? "" : "/" + tab);
 }
 
 function renderBar() {
@@ -934,22 +963,23 @@ function renderBar() {
   const tab = v ? v.tab : "overview";
   const cur = v && v.kind !== "global" ? v.kind[0] + "/" + v.name : "";
   const groups = [];
-  if (tab === "retention") groups.push({ items: [{ value: "", text: "global" }] });
+  if (tab !== "overview") groups.push({ items: [{ value: "", text: tab === "keys" ? "everything" : "global" }] });
   if (side.projects.length) groups.push({ label: "Projects", items: side.projects.map((p) => ({ value: "p/" + p.name, text: p.name })) });
   if (side.buckets.length) groups.push({ label: "Buckets", items: side.buckets.map((b) => ({ value: "b/" + b.name, text: b.name })) });
   const scope = dropdown({ cls: "scope", label: "Project or bucket", value: cur, groups, onChange: (val) => {
-    if (!val) { location.hash = "#retention"; return; }
+    if (!val) { location.hash = "#" + tab; return; }
     const kind = val[0] === "p" ? "project" : "bucket";
     location.hash = hashOf(kind, val.slice(2), tab);
   } });
   const target = (t) => {
     if (v && v.kind !== "global") return hashOf(v.kind, v.name, t);
-    if (t === "retention") return "#retention";
+    if (t !== "overview") return "#" + t;
     return side.projects.length ? hashOf("project", side.projects[0].name, t) : side.buckets.length ? hashOf("bucket", side.buckets[0].name, t) : "#";
   };
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
     el("a", { href: target("overview"), "aria-current": tab === "overview" ? "page" : null, text: "Overview" }),
-    el("a", { href: target("retention"), "aria-current": tab === "retention" ? "page" : null, text: "Retention" }));
+    el("a", { href: target("retention"), "aria-current": tab === "retention" ? "page" : null, text: "Retention" }),
+    el("a", { href: target("keys"), "aria-current": tab === "keys" ? "page" : null, text: "Keys" }));
   const kids = [el("span", { class: "slash", "aria-hidden": "true", text: "/" })];
   if (side.projects.length || side.buckets.length) kids.push(scope);
   kids.push(tabs, el("span", { class: "sp" }));
@@ -984,7 +1014,116 @@ function route() {
     return;
   }
   if (view.tab === "retention") { stopLive(); loadSeq++; retentionPage(mainEl); return; }
+  if (view.tab === "keys") { stopLive(); loadSeq++; keysPage(mainEl); return; }
   load(mainEl);
+}
+
+/* ---------------- Keys ---------------- */
+
+/**
+ * Lists, issues and revokes the keys of one bucket or project, or the all-scope keys at the
+ * global level. A new key's secret is shown once, right after it is made.
+ */
+function keysPage(main) {
+  const v = view;
+  const url = v.kind === "global" ? "/v1/keys" : (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name) + "/keys";
+  const scope = v.kind === "global" ? "every bucket and project" : v.kind + " " + v.name;
+  const seq = loadSeq;
+  const lede = v.kind === "global"
+    ? "All-scope keys reach every bucket and project, today's and those made later. Read keys chart and count; manage keys can also create buckets and projects and change their stats, marks and retention."
+    : v.kind === "project"
+      ? "Project keys reach every bucket in the project. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and the project's keys."
+      : "Bucket keys reach this bucket only. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and the bucket's keys.";
+  const list = el("div", {}, el("p", { class: "empty", style: "padding:12px 18px", text: "Loading…" }));
+  const fresh = el("div", { class: "fresh", hidden: true });
+  const count = el("span", { class: "s", text: "" });
+
+  const label = el("input", { type: "text", maxlength: "100", placeholder: "Status page, deploy bot… (optional)" });
+  const access = el("select", { "aria-label": "Access" },
+    el("option", { value: "read", text: "read: charts and counts" }),
+    el("option", { value: "manage", text: "manage: also change settings" }));
+  const origins = el("textarea", { placeholder: "https://example.com, one per line (optional)" });
+  const originsRow = v.kind === "global" ? null : el("label", {}, "Embed on these origins (read keys only)", origins);
+  access.addEventListener("change", () => { if (originsRow) originsRow.hidden = access.value === "manage"; });
+  const msg = el("span", { class: "msg" });
+  const add = el("button", { class: "btn primary small", type: "submit", text: "Create key" });
+  const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    const body = { access: access.value };
+    if (label.value.trim()) body.label = label.value.trim();
+    const os = origins.value.split(/[\\s,]+/).filter(Boolean);
+    if (originsRow && access.value === "read" && os.length) body.origins = os;
+    if (access.value === "manage" && !confirm("A manage key can change " + scope + ". Create it?")) return;
+    add.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Creating…";
+    try {
+      const made = await api(url, "POST", body);
+      form.hidden = true;
+      toggle.hidden = false;
+      add.disabled = false;
+      msg.textContent = "";
+      label.value = "";
+      origins.value = "";
+      const code = el("code", { text: made.key });
+      const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
+        try { await navigator.clipboard.writeText(made.key); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
+      } });
+      fresh.replaceChildren(
+        el("span", { class: "msg", text: "New " + made.access + " key" + (made.label ? " “" + made.label + "”" : "") + ". Copy it now; it is not shown again." }),
+        code,
+        el("div", { class: "row", style: "display:flex;gap:10px" }, copy, el("button", { class: "btn small", type: "button", text: "Done", onclick: () => { fresh.hidden = true; fresh.replaceChildren(); } })));
+      fresh.hidden = false;
+      reload();
+    } catch (x) {
+      if (fail(x)) return;
+      add.disabled = false;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+  } },
+    el("div", { class: "two" }, el("label", {}, "Label", label), el("label", {}, "Access", access)),
+    originsRow,
+    el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg));
+  const toggle = el("button", { class: "btn small", type: "button", text: "New key", onclick: () => { form.hidden = false; toggle.hidden = true; label.focus(); } });
+
+  const day = (iso) => iso ? stamp(Date.parse(iso)) : "never";
+  const draw = (keys) => {
+    count.textContent = String(keys.length);
+    if (!keys.length) { list.replaceChildren(el("p", { class: "empty", style: "padding:12px 18px", text: "No keys yet." })); return; }
+    list.replaceChildren(
+      el("div", { class: "krow h" }, el("span", { text: "label" }), el("span", { text: "prefix" }), el("span", { text: "access" }), el("span", { text: "created" }), el("span", { text: "last used" }), el("span", {})),
+      ...keys.map((k) => {
+        const del = el("button", { class: "x", type: "button", text: "Revoke", "aria-label": "Revoke key " + (k.label || k.prefix), onclick: async () => {
+          if (!confirm("Revoke " + (k.label ? "“" + k.label + "”" : "this key") + "? Anything using it stops working.")) return;
+          del.disabled = true;
+          try { await api(url + "/" + encodeURIComponent(k.id), "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; alert(x.message); } }
+        } });
+        return el("div", { class: "krow" },
+          el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: "no label" }), k.origins && k.origins.length ? el("span", { class: "or", text: k.origins.join(" ") }) : null),
+          el("span", { class: "px", text: k.prefix + "…" }),
+          el("span", { class: "acc" + (k.access === "manage" ? " m" : ""), text: k.access }),
+          el("span", { class: "d", text: day(k.createdAt) }),
+          el("span", { class: "d", text: day(k.lastUsedAt) }),
+          del);
+      }));
+  };
+  const reload = async () => {
+    try {
+      const data = await api(url);
+      if (seq === loadSeq) draw(data.keys);
+    } catch (x) {
+      if (!fail(x) && seq === loadSeq) list.replaceChildren(el("p", { class: "empty err", style: "padding:12px 18px", text: x.message }));
+    }
+  };
+  main.replaceChildren(el("div", { class: "stack kp" },
+    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: v.kind === "global" ? "All-scope keys" : "API keys" }),
+      el("p", { class: "lede", text: lede })),
+    el("section", { class: "panel", "aria-label": "Keys" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Keys" }), el("span", { class: "s", text: scope }), count), toggle),
+      fresh, list, form,
+      el("p", { class: "knote", text: "Send a key as a Bearer token to the REST API or the MCP server at /mcp. The secret is stored hashed; revoking a key takes effect at once." }))));
+  reload();
 }
 
 /* ---------------- Retention ---------------- */
@@ -1623,6 +1762,7 @@ async function load(main, quiet, keepLive) {
         if (bb) addToSeries(bb, it, step);
       }
       if (statsUi) statsUi.saw(it.name);
+      if (openDrill && openDrill.name === it.name && openDrill.root === root) openDrill.el.refresh();
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
       let row = d.names.find((n) => n.name === it.name);

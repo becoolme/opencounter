@@ -66,15 +66,24 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <p>Base URL: <code>${o}</code>. Bodies and responses are JSON. Times are ISO 8601 strings or milliseconds since the epoch.</p>
 
 <h2 id="auth">Authentication</h2>
-<p>Send a key as <code>Authorization: Bearer &lt;key&gt;</code>. There are four kinds:</p>
+<p>Send a key as <code>Authorization: Bearer &lt;key&gt;</code>. There are five kinds:</p>
 <table>
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. One per bucket; rotating replaces it</td></tr>
 <tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
-<tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a></td></tr>
+<tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a>, and the same reads on each of those buckets</td></tr>
+<tr><td>All-scope key</td><td><code>ocg_&lt;64 hex&gt;</code></td><td>The same reads on every bucket and project, including ones created later; lists buckets and projects. See <a href="#all-keys">all-scope keys</a></td></tr>
 </table>
 <p>Keys are shown once when created and stored only as a hash.</p>
+<h3 id="access">Read and manage</h3>
+<p>API, project and all-scope keys are created with an <code>access</code> of <code>read</code> (the default) or <code>manage</code>. A read key does what the table says. A manage key can also change what its scope covers:</p>
+<ul>
+<li>a bucket key: the bucket's stats, marks, retention, keys and ingest key, and deleting the bucket;</li>
+<li>a project key: the project's marks, retention, keys and public switch, and the stats, marks, retention and keys of its buckets, but not creating, deleting or regrouping buckets or the project itself;</li>
+<li>an all-scope key: everything the admin token can do on buckets and projects, including creating them, and the global retention setting; but not all-scope keys themselves.</li>
+</ul>
+<p>Read keys answer cross-origin requests and can be embedded; manage keys cannot, and do not take <code>origins</code>.</p>
 
 <h2 id="buckets">Buckets</h2>
 <p>Bucket names are 1–63 lowercase letters, digits or <code>-</code>. All bucket endpoints need the admin token.</p>
@@ -111,7 +120,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
-<tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time</td></tr>
+<tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time.</td></tr>
 </table>
 <p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code>. Returns <code>202 {"accepted": n}</code>.</p>
 <p>The JavaScript SDK batches, retries on network errors, 429 and 5xx, and flushes on shutdown:</p>
@@ -195,17 +204,26 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 {"interval":"1d","points":[{"start":"…","total":1840,…,"uniques":312}, …],"summary":{"total":12040,…,"uniques":2105}}</code></pre>
 
 <h2 id="keys">API keys</h2>
-<p>Read-only keys for one bucket, for dashboards, scripts in the browser and embedded charts. They cannot read raw events or bucket info, or manage anything. Up to 100 per bucket.</p>
+<p>Keys for one bucket, for dashboards, scripts in the browser, embedded charts and agents. A read key cannot read raw events or bucket info, or change anything; a <a href="#access">manage key</a> can. Up to 100 per bucket. The dashboard's <b>Keys</b> tab makes and revokes them too.</p>
 
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/keys<span class="who">admin</span></div>
-<p>Body (all optional): <code>label</code> (up to 100 characters) and <code>origins</code>, up to 10 sites allowed to embed this key's charts, like <code>https://example.com</code> or <code>https://*.example.com</code>. Without <code>origins</code> any site may embed them.</p>
+<p>Body (all optional): <code>label</code> (up to 100 characters), <code>access</code> (<code>read</code> or <code>manage</code>, default <code>read</code>) and, for read keys, <code>origins</code>, up to 10 sites allowed to embed this key's charts, like <code>https://example.com</code> or <code>https://*.example.com</code>. Without <code>origins</code> any site may embed them.</p>
 <pre><code>curl -X POST ${o}/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \\
   -d '{"label": "Status page", "origins": ["https://example.com"]}'
 {"id":"key_…","key":"ocr_myapp_…","label":"Status page","prefix":"ocr_myapp_1a2b3c","origins":["https://example.com"],…}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/keys<span class="who">admin</span></div>
-<p>Lists keys with label, prefix, origins, creation and last use. The secret is not returned.</p>
+<p>Lists keys with label, prefix, access, origins, creation and last use. The secret is not returned.</p>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/keys/:id<span class="who">admin</span></div>
 <p>Revokes a key. Charts using it stop rendering.</p>
+
+<h3 id="all-keys">All-scope keys</h3>
+<p>One key for every bucket and project, today's and later ones, for an agent or a script that looks after all of them. Up to 100.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/keys<span class="who">admin</span></div>
+<p>Body (all optional): <code>label</code> and <code>access</code>. A manage key can create buckets and projects; neither kind takes <code>origins</code> or embeds charts.</p>
+<pre><code>curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Agent", "access": "manage"}'
+{"id":"key_…","key":"ocg_…","label":"Agent","access":"manage","prefix":"ocg_1a2b3c",…}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/keys<span class="who">admin</span></div>
+<p>Lists all-scope keys. <code>DELETE /v1/keys/:id</code> revokes one. Only the admin token reaches these, so no key can make another all-scope key.</p>
 
 <h2 id="embed">Embedded charts</h2>
 <div class="ep"><span class="m GET">GET</span>/embed/:bucket?key=ocr_…<span class="who">API key</span></div>
@@ -309,9 +327,9 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <p>Deletes one stat, or <code>404 stat_not_found</code>.</p>
 
 <h2 id="mcp">MCP</h2>
-<p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next. It only reads.</p>
+<p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next, and, with a manage key, keep stats, marks and settings up to date.</p>
 <h3>Sign in with OAuth</h3>
-<p>Add the URL alone and the client signs in: it finds the authorization server from the <code>401</code> on <code>/mcp</code>, registers itself and opens a page here. Paste a read-only key there to grant its bucket or project, or the admin token to pick one; a browser signed in to the dashboard offers to continue as admin. The client gets a one-hour access token and a 30-day refresh token; it never sees the key you pasted.</p>
+<p>Add the URL alone and the client signs in: it finds the authorization server from the <code>401</code> on <code>/mcp</code>, registers itself and opens a page here. Paste a key there to grant its bucket, project or everything, or the admin token to pick one; a browser signed in to the dashboard offers to continue as admin. The client asks for the <code>read</code> scope, or <code>read manage</code>; manage is granted only when the client asked for it and the pasted key is a manage key, or the admin chooses it. The client gets a one-hour access token and a 30-day refresh token; it never sees the key you pasted.</p>
 <pre><code>{
   "mcpServers": {
     "opencounter": { "type": "http", "url": "${o}/mcp" }
@@ -319,7 +337,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 }</code></pre>
 <p>Access granted with a key ends when that key is deleted. Changing <code>ADMIN_TOKEN</code> ends every OAuth grant. Discovery lives at <code>/.well-known/oauth-protected-resource/mcp</code> and <code>/.well-known/oauth-authorization-server</code>; PKCE (S256) is required, and redirect URIs must use https, http on localhost, or an app's own scheme.</p>
 <h3>Or send a key</h3>
-<p>Clients without OAuth send a read-only key as a Bearer token: an API key (<code>ocr_…</code>) reads its bucket, a project key (<code>ocp_…</code>) its project. Each tool goes through that key's own read endpoints, so it can do no more than the key.</p>
+<p>Clients without OAuth send a key as a Bearer token: an API key (<code>ocr_…</code>) for its bucket, a project key (<code>ocp_…</code>) for its project, an all-scope key (<code>ocg_…</code>) for everything. Each tool goes through that key's own endpoints, so it can do no more than the key. With a project key, tools take a <code>bucket</code> to work on one of its buckets; with an all-scope key, they take a <code>bucket</code> or a <code>project</code>.</p>
 <pre><code>{
   "mcpServers": {
     "opencounter": {
@@ -341,6 +359,18 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label and value over the range</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
+<tr><td><code>list_buckets</code>, <code>list_projects</code></td><td>Every bucket or project (all-scope keys)</td><td>—</td></tr>
+</table>
+<h3>Management tools</h3>
+<p>A manage key, or an OAuth grant with the <code>manage</code> scope, also gets these. They are marked as not read-only, and those that remove or replace something as destructive, so a client can ask before calling them. Deleting buckets or projects, rotating ingest keys and managing keys stay in the REST API and the dashboard.</p>
+<table>
+<tr><th>Tool</th><th>What it does</th><th>Scope</th></tr>
+<tr><td><code>create_stat</code>, <code>update_stat</code>, <code>delete_stat</code>, <code>reorder_stats</code></td><td>Edit a bucket's <a href="#stats">stats</a></td><td>a bucket</td></tr>
+<tr><td><code>add_mark</code>, <code>delete_mark</code></td><td>Add or remove a <a href="#marks">mark</a></td><td>a bucket or project</td></tr>
+<tr><td><code>get_retention</code>, <code>set_retention</code></td><td>Read or replace a level's <a href="#retention">retention</a>; <code>global: true</code> for the global setting</td><td>any; global with an all-scope key</td></tr>
+<tr><td><code>set_public</code></td><td>Open or close a project's public dashboard</td><td>a project</td></tr>
+<tr><td><code>create_bucket</code></td><td>Create a bucket and return its ingest key</td><td>all-scope keys</td></tr>
+<tr><td><code>create_project</code>, <code>update_project</code></td><td>Create a project, or change its buckets</td><td>all-scope keys</td></tr>
 </table>
 
 <h2 id="retention">Data retention</h2>

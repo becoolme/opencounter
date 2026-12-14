@@ -343,6 +343,86 @@ describe("worker", () => {
     expect(unknown.error.code).toBe(-32602);
   });
 
+  it("lets a manage key change stats, marks and retention over MCP, and an all-scope key reach everything", async () => {
+    await admin("/v1/buckets/mcp-m", { method: "PUT" });
+    await admin("/v1/buckets/mcp-n", { method: "PUT" });
+    await admin("/v1/projects/mcp-p", { method: "PUT", body: JSON.stringify({ buckets: ["mcp-m", "mcp-n"] }) });
+    const keyFor = async (path: string, access: string) =>
+      ((await (await admin(path, { method: "POST", body: JSON.stringify({ access }) })).json()) as { key: string }).key;
+    let id = 0;
+    const rpc = async (token: string, method: string, params?: unknown) =>
+      ((await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+        })
+      ).json()) as any);
+    const tools = async (token: string) => ((await rpc(token, "tools/list")).result.tools as any[]);
+    const call = async (token: string, name: string, args: unknown = {}) => (await rpc(token, "tools/call", { name, arguments: args })).result;
+
+    // A read key sees no management tools and cannot call them.
+    const reader = await keyFor("/v1/buckets/mcp-m/keys", "read");
+    expect((await tools(reader)).map((t) => t.name)).not.toContain("create_stat");
+    expect((await rpc(reader, "tools/call", { name: "create_stat", arguments: { label: "x", name: "y" } })).error.code).toBe(-32602);
+
+    const bucketKey = await keyFor("/v1/buckets/mcp-m/keys", "manage");
+    const bucketTools = await tools(bucketKey);
+    const byName = Object.fromEntries(bucketTools.map((t) => [t.name, t]));
+    expect(byName.create_stat.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
+    expect(byName.delete_stat.annotations.destructiveHint).toBe(true);
+    expect(byName.create_bucket).toBeUndefined();
+    expect(byName.set_public).toBeUndefined();
+    expect(byName.create_stat.inputSchema.properties.bucket).toBeUndefined();
+    const st = await call(bucketKey, "create_stat", { label: "Runs", name: "run", status: "fail" });
+    expect(st.isError).toBeFalsy();
+    const statId = st.structuredContent.id as string;
+    expect((await call(bucketKey, "update_stat", { id: statId, label: "Failed runs" })).structuredContent.label).toBe("Failed runs");
+    expect((await call(bucketKey, "list_stats")).structuredContent.stats.map((x: any) => x.label)).toEqual(["Failed runs"]);
+    const mark = await call(bucketKey, "add_mark", { title: "Release 2.1", name: "run" });
+    expect(mark.structuredContent.title).toBe("Release 2.1");
+    expect((await call(bucketKey, "delete_mark", { id: mark.structuredContent.id })).isError).toBeFalsy();
+    const kept = await call(bucketKey, "set_retention", { raw: 7, "5m": 30 });
+    expect(kept.isError).toBeFalsy();
+    expect((await call(bucketKey, "get_retention")).structuredContent).toMatchObject({ bucket: "mcp-m" });
+    expect((await call(bucketKey, "set_retention", { raw: 30, "5m": 7 })).isError).toBe(true);
+    expect((await call(bucketKey, "create_stat", { bucket: "mcp-n", label: "x", name: "y" })).isError).toBe(true);
+    expect((await call(bucketKey, "delete_stat", { id: statId })).isError).toBeFalsy();
+
+    // A project key picks one of its buckets for stats, and acts on the project otherwise.
+    const projectKey = await keyFor("/v1/projects/mcp-p/keys", "manage");
+    const pTools = Object.fromEntries((await tools(projectKey)).map((t) => [t.name, t]));
+    expect(pTools.create_stat.inputSchema.properties.bucket.enum).toEqual(["mcp-m", "mcp-n"]);
+    expect(pTools.create_stat.inputSchema.required).toContain("bucket");
+    expect(pTools.set_public).toBeDefined();
+    expect(pTools.update_project).toBeUndefined();
+    expect((await call(projectKey, "create_stat", { label: "x", name: "y" })).isError).toBe(true);
+    expect((await call(projectKey, "create_stat", { bucket: "mcp-n", label: "N runs", name: "run" })).isError).toBeFalsy();
+    expect((await call(projectKey, "create_stat", { bucket: "stats", label: "x", name: "y" })).isError).toBe(true);
+    expect((await call(projectKey, "add_mark", { title: "Project deploy" })).structuredContent.title).toBe("Project deploy");
+    expect((await call(projectKey, "set_public", { public: true })).structuredContent.public).toBe(true);
+    expect((await call(projectKey, "set_public", { public: false })).structuredContent.public).toBe(false);
+
+    // An all-scope key names a target, makes buckets and projects, and sets the global retention.
+    const all = ((await (await admin("/v1/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const init = await rpc(all, "initialize", { protocolVersion: "2025-06-18" });
+    expect(init.result.instructions).toContain("every bucket and project");
+    expect((await call(all, "list_events")).isError).toBe(true);
+    expect((await call(all, "list_events", { bucket: "mcp-m" })).isError).toBeFalsy();
+    expect((await call(all, "list_events", { bucket: "../keys" })).isError).toBe(true);
+    expect((await call(all, "list_buckets")).structuredContent.buckets.map((b: any) => b.name)).toContain("mcp-n");
+    const made = await call(all, "create_bucket", { name: "mcp-new" });
+    expect(made.structuredContent.ingestKey).toMatch(/^oc_mcp-new_/);
+    expect((await call(all, "create_project", { name: "mcp-q", buckets: ["mcp-new"] })).isError).toBeFalsy();
+    expect((await call(all, "create_project", { name: "mcp-q", buckets: ["mcp-new"] })).isError).toBe(true);
+    expect((await call(all, "update_project", { project: "mcp-q", buckets: ["mcp-new", "mcp-m"] })).structuredContent.buckets).toEqual(["mcp-new", "mcp-m"]);
+    expect((await call(all, "update_project", { project: "mcp-none", buckets: ["mcp-m"] })).isError).toBe(true);
+    expect((await call(all, "get_retention", { global: true })).isError).toBeFalsy();
+    expect((await call(bucketKey, "get_retention", { global: true })).isError).toBe(true);
+    // Nothing over MCP deletes buckets or touches keys.
+    expect((await tools(all)).map((t) => t.name).filter((n) => /delete_(bucket|project)|key/.test(n))).toEqual([]);
+  });
+
   it("groups buckets into a project that reads and charts them together", async () => {
     const ingestTo = async (bucket: string, events: unknown[]) => {
       const { ingestKey } = (await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };
@@ -361,7 +441,7 @@ describe("worker", () => {
     expect((await put({ buckets: ["shop-web"] })).status).toBe(201);
     expect((await put({ buckets: ["shop-web", "shop-ios"] })).status).toBe(200);
     const list = (await (await admin("/v1/projects")).json()) as { projects: { name: string; buckets: string[] }[] };
-    expect(list.projects).toEqual([expect.objectContaining({ name: "shop", buckets: ["shop-web", "shop-ios"] })]);
+    expect(list.projects.filter((p) => p.name === "shop")).toEqual([expect.objectContaining({ name: "shop", buckets: ["shop-web", "shop-ios"] })]);
 
     const series = (await (await admin("/v1/projects/shop/series?name=checkout&range=6h&by=bucket")).json()) as {
       summary: { total: number; ok: number; fail: number; successRate: number; valueAvg: number };
@@ -391,7 +471,9 @@ describe("worker", () => {
     expect(viaKey.headers.get("access-control-allow-origin")).toBe("*");
     expect((await read("/v1/projects/shop")).status).toBe(403);
     expect((await read("/v1/projects")).status).toBe(403);
-    expect((await read("/v1/buckets/shop-web/names")).status).toBe(401);
+    // A project key reaches its buckets directly too, read-only, and no other bucket.
+    expect((await read("/v1/buckets/shop-web/names")).status).toBe(200);
+    expect((await read("/v1/buckets/shop-web/events")).status).toBe(403);
 
     const page = await fetch(`${base}/embed/p/shop?key=${key.key}&name=checkout&title=Checkout`);
     expect(page.status).toBe(200);
@@ -407,6 +489,72 @@ describe("worker", () => {
     expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/projects/shop")).status).toBe(404);
   });
+  it("lets manage keys change their scope and all-scope keys reach everything", async () => {
+    await admin("/v1/buckets/acc-a", { method: "PUT" });
+    await admin("/v1/buckets/acc-b", { method: "PUT" });
+    await admin("/v1/projects/acc", { method: "PUT", body: JSON.stringify({ buckets: ["acc-a"] }) });
+    const as = (key: string) => (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const make = async (path: string, body: unknown) => {
+      const res = await admin(path, { method: "POST", body: JSON.stringify(body) });
+      expect(res.status).toBe(201);
+      return (await res.json()) as { id: string; key: string; access: string };
+    };
+    const stat = { method: "POST", body: JSON.stringify({ label: "Runs", name: "run" }) };
+
+    // Manage keys go nowhere near embeds and take no origins.
+    expect((await admin("/v1/buckets/acc-a/keys", { method: "POST", body: JSON.stringify({ access: "write" }) })).status).toBe(400);
+    expect((await admin("/v1/buckets/acc-a/keys", { method: "POST", body: JSON.stringify({ access: "manage", origins: ["https://example.com"] }) })).status).toBe(400);
+
+    const bucketKey = await make("/v1/buckets/acc-a/keys", { access: "manage" });
+    expect(bucketKey.access).toBe("manage");
+    const bk = as(bucketKey.key);
+    expect((await bk("/v1/buckets/acc-a/stats", stat)).status).toBe(201);
+    expect((await bk("/v1/buckets/acc-a/events")).status).toBe(200);
+    expect((await bk("/v1/buckets/acc-b/stats", stat)).status).toBe(401);
+    expect((await bk("/v1/buckets")).status).toBe(403);
+    expect((await bk("/v1/projects/acc/names")).status).toBe(403);
+    expect((await bk("/v1/settings/retention")).status).toBe(403);
+    const embed = await fetch(`${base}/embed/acc-a?key=${bucketKey.key}&name=run`);
+    expect(embed.status).toBe(403);
+
+    const projectKey = as((await make("/v1/projects/acc/keys", { access: "manage" })).key);
+    expect((await projectKey("/v1/buckets/acc-a/stats", stat)).status).toBe(201);
+    expect((await projectKey("/v1/buckets/acc-b/stats", stat)).status).toBe(403);
+    expect((await projectKey("/v1/buckets/acc-a", { method: "DELETE" })).status).toBe(403);
+    expect((await projectKey("/v1/projects/acc", { method: "PUT", body: JSON.stringify({ buckets: ["acc-a", "acc-b"] }) })).status).toBe(403);
+    expect((await projectKey("/v1/projects/acc/marks", { method: "POST", body: JSON.stringify({ title: "Deploy" }) })).status).toBe(201);
+    expect((await projectKey("/v1/projects")).status).toBe(403);
+
+    // Only the admin token makes all-scope keys.
+    expect((await bk("/v1/keys")).status).toBe(403);
+    const reader = await make("/v1/keys", { label: "Reader" });
+    expect(reader.key).toMatch(/^ocg_[0-9a-f]{64}$/);
+    const manager = await make("/v1/keys", { label: "Agent", access: "manage" });
+    const listed = (await (await admin("/v1/keys")).json()) as { keys: { id: string; label: string; access: string }[] };
+    expect(listed.keys.filter((k) => k.label === "Reader" || k.label === "Agent").map((k) => k.access).sort()).toEqual(["manage", "read"]);
+    expect(JSON.stringify(listed)).not.toContain(manager.key);
+    expect((await as(manager.key)("/v1/keys")).status).toBe(403);
+
+    const r = as(reader.key);
+    expect((await r("/v1/buckets")).status).toBe(200);
+    expect((await r("/v1/buckets/acc-b/names")).status).toBe(200);
+    expect((await r("/v1/buckets/acc-b/stats", stat)).status).toBe(403);
+    expect((await r("/v1/settings/retention")).status).toBe(200);
+    expect((await r("/v1/settings/retention", { method: "PUT", body: "{}" })).status).toBe(403);
+
+    // A manage key reaches buckets and projects made after it, and makes them.
+    const m = as(manager.key);
+    expect((await m("/v1/buckets/acc-new", { method: "PUT" })).status).toBe(201);
+    expect((await m("/v1/buckets/acc-new/stats", stat)).status).toBe(201);
+    expect((await m("/v1/projects/acc-new", { method: "PUT", body: JSON.stringify({ buckets: ["acc-new", "acc-b"] }) })).status).toBe(201);
+    expect((await m("/v1/projects/acc-new/names")).status).toBe(200);
+
+    expect((await admin(`/v1/keys/${manager.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await m("/v1/buckets")).status).toBe(401);
+    expect((await as("ocg_" + "0".repeat(64))("/v1/buckets")).status).toBe(401);
+  });
+
   it("opens a public project's dashboard and reads to anyone", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/pub-web", { method: "PUT" })).json()) as { ingestKey: string };
     await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify([{ name: "signup", ok: true }]) });
@@ -885,5 +1033,28 @@ describe("worker", () => {
     const events = (await (await rpc("tools/call", { name: "list_events", arguments: {} }, t3.access_token)).json()) as any;
     expect(events.result.structuredContent.names.map((n: { name: string }) => n.name)).toEqual(["sync"]);
     expect((await submit({ decision: "allow", credential: ADMIN, target: "bucket:missing" })).status).toBe(200);
+
+    // A client that asked for read alone gets read, whatever the admin picks.
+    expect(pickHtml).toContain('value="all:*"');
+    expect(pickHtml).not.toContain('value="manage"');
+    const grantFor = async (extra: Record<string, string>) => {
+      const res = await submit({ decision: "allow", credential: ADMIN, ...extra });
+      const c = new URL(res.headers.get("location")!).searchParams.get("code")!;
+      return (await (await token({ grant_type: "authorization_code", code: c, redirect_uri: redirect, code_verifier: verifier })).json()) as { access_token: string; scope: string };
+    };
+    const capped = await grantFor({ target: "all:*", access: "manage" });
+    expect(capped.scope).toBe("read");
+    const names = async (t: string) => (((await (await rpc("tools/list", {}, t)).json()) as any).result.tools as { name: string }[]).map((x) => x.name);
+    expect(await names(capped.access_token)).toContain("list_buckets");
+    expect(await names(capped.access_token)).not.toContain("create_bucket");
+
+    // Asking for manage lets the admin grant it, over everything.
+    const managePage = await submit({ decision: "allow", credential: ADMIN, scope: "read manage" });
+    expect(await managePage.text()).toContain('value="manage"');
+    const full = await grantFor({ scope: "read manage", target: "all:*", access: "manage" });
+    expect(full.scope).toBe("read manage");
+    expect(await names(full.access_token)).toContain("create_bucket");
+    const made2 = (await (await rpc("tools/call", { name: "create_bucket", arguments: { name: "oauth-new" } }, full.access_token)).json()) as any;
+    expect(made2.result.structuredContent.ingestKey).toMatch(/^oc_oauth-new_/);
   });
 });
