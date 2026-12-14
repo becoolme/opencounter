@@ -236,7 +236,19 @@ button.ev:hover{background:var(--sel)}
 .mform .row{display:flex;gap:10px;align-items:center}
 .mform select{padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
 .mform .wh{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
-.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));border-top:1px solid var(--line2)}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));overflow:hidden}
+.stats[hidden]{display:none}
+.statp .mform{border-top:0}
+.statp .stats:not([hidden])+.mform{border-top:1px solid var(--line)}
+.mform .sfields{display:grid;gap:12px}
+.mform .fl{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);min-width:0}
+.mform .fl>.msg{font-size:12.5px}
+.mform .dd.sel{display:flex;width:100%;font-size:13px}
+.mform .dd.sel .dd-btn{border-color:var(--field)}
+.mform .whr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:10px;align-items:center}
+.mform .fl .wh{display:flex;flex-direction:column;gap:6px}
+.mform .fl .linkbtn{align-self:flex-start;font-size:12.5px}
+.st .q b{font-weight:500;color:var(--muted)}
 .st{display:flex;flex-direction:column;gap:2px;padding:12px 18px 14px;border:0;border-right:1px solid var(--line2);border-bottom:1px solid var(--line2);margin:0 -1px -1px 0;background:none;text-align:left;color:var(--ink);font:inherit;min-width:0;cursor:pointer}
 .st:hover{background:var(--sel)}
 .st[aria-pressed=true]{background:var(--sel);box-shadow:inset 0 -2px 0 var(--green)}
@@ -1498,7 +1510,7 @@ async function load(main, quiet, keepLive) {
       PUB ? [] : fetchRecent(buckets, v.event),
       api(root + "/series?" + uvq).catch(soft),
       api(root + "/names?" + uvnq).catch(soft),
-      v.kind === "bucket" && !PUB ? api(root + "/stats?" + new URLSearchParams({ range: prefs.range })).catch(soft) : null,
+      !PUB ? api(root + "/stats?" + new URLSearchParams({ range: prefs.range })).catch(soft) : null,
     ]);
     stats = st;
     uv = uvs;
@@ -1533,8 +1545,8 @@ async function load(main, quiet, keepLive) {
   const canDrill = (n) => !PUB && n.type !== "gauge";
 
   // Before the breakdown below is built, so its pin button opens this bucket's form.
-  const statsUi = stats ? statsSection(root, stats, () => d.names.map((n) => n.name), () => seq === loadSeq) : null;
-  pinStat = statsUi ? statsUi.pin : null;
+  const statsUi = stats && (v.kind === "bucket" || stats.stats.length) ? statsSection(root, stats, () => d.names.map((n) => n.name), () => seq === loadSeq, v.kind === "project") : null;
+  pinStat = statsUi && v.kind === "bucket" ? statsUi.pin : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "chart all events" : "chart only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -1847,18 +1859,14 @@ let pinStat = null;
 
 /** How a property value is typed into the stat form: strings as they are, other values as JSON. */
 function propText(x) { return typeof x === "string" ? x : JSON.stringify(x); }
-/** The other way: numbers, true, false and null become those; anything else, or text in quotes, is a string. */
-function propValue(t) {
-  if (/^-?[0-9]+([.][0-9]+)?$/.test(t) || t === "true" || t === "false" || t === "null") return JSON.parse(t);
-  if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') { try { return JSON.parse(t); } catch { return t; } }
-  return t;
-}
 
 /**
  * Stats: counts pinned above a bucket's chart, each one event, optionally filtered by properties
  * and by ok or fail, under a label the owner picks. Click a tile to edit, move or delete it.
+ * On a project's view the tiles are those of its buckets, each named, and a click opens that
+ * bucket, where the stat is edited.
  */
-function statsSection(root, data, eventNames, current) {
+function statsSection(root, data, eventNames, current, project) {
   let list = data.stats;
   const STATUS = { all: "all", ok: "ok", fail: "fail" };
   const grid = el("div", { class: "stats" });
@@ -1867,12 +1875,12 @@ function statsSection(root, data, eventNames, current) {
 
   const query = (st) => [st.name].concat(Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" ? [] : [st.status]).join(" · ");
   const draw = () => {
-    grid.replaceChildren(...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": String(!!editing && editing.id === st.id),
-      title: query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + " · click to edit",
-      onclick: () => editing && editing.id === st.id ? close() : open(st) },
+    grid.replaceChildren(...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": project ? null : String(!!editing && editing.id === st.id),
+      title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (project ? " · click to open the bucket" : " · click to edit"),
+      onclick: () => project ? (location.hash = hashOf("bucket", st.bucket, "overview")) : editing && editing.id === st.id ? close() : open(st) },
       el("span", { class: "l", text: st.label }),
-      el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + st.id, st.value, "total")),
-      el("span", { class: "q", text: query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "") }))));
+      el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
+      el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))));
     grid.hidden = !list.length;
     sub.textContent = list.length ? RANGE_NAMES[prefs.range] : "";
     hint.hidden = !!list.length || !form.hidden;
@@ -1890,13 +1898,68 @@ function statsSection(root, data, eventNames, current) {
     if (again) { again = false; refresh(); }
   };
 
-  // The form, for a new stat or the one being edited.
-  const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures" });
-  const event = el("input", { type: "text", required: true, list: "stat-events", placeholder: "event name", autocomplete: "off" });
-  const names = el("datalist", { id: "stat-events" });
-  const keys = [0, 1, 2].map(() => el("input", { type: "text", maxlength: "50", placeholder: "property", autocomplete: "off" }));
-  const vals = [0, 1, 2].map(() => el("input", { type: "text", placeholder: "value", autocomplete: "off" }));
-  const status = el("select", {}, Object.entries({ all: "All events", ok: "Succeeded only", fail: "Failed only" }).map(([value, text]) => el("option", { value, text })));
+  // The form, for a new stat or the one being edited. The event, each property and each value are
+  // picked from what the bucket has seen in the range on screen.
+  const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); } });
+  let autoLabel = true, ev = "", filters = [], status = "all", propSeq = 0;
+  const keyCache = new Map(), valCache = new Map();
+  const fields = el("div", { class: "sfields" });
+  const MAX_FILTERS = 3;
+  const autoText = () => [ev].concat(filters.filter((f) => f.key && f.has).map((f) => propText(f.value)), status === "all" ? [] : [status === "ok" ? "succeeded" : "failed"]).join(" · ").slice(0, 60);
+  const syncLabel = () => { if (autoLabel) label.value = autoText(); };
+  // Known properties of the event, and the values seen for one of them; cached while the form is open.
+  const propKeys = (name) => {
+    if (!keyCache.has(name)) keyCache.set(name, api(root + "/props?" + new URLSearchParams({ name, range: prefs.range })).then((r) => r.keys.map((k) => k.key), (x) => { soft(x); return null; }));
+    return keyCache.get(name);
+  };
+  const propVals = (name, key) => {
+    const id = name + "\u0000" + key;
+    if (!valCache.has(id)) valCache.set(id, api(root + "/breakdown?" + new URLSearchParams({ name, by: "prop:" + key, range: prefs.range, limit: "50" })).then((r) => r.rows.map((x) => x.key), (x) => { soft(x); return null; }));
+    return valCache.get(id);
+  };
+  const pickOne = (opts) => dropdown(Object.assign({ cls: "sel", align: "start" }, opts));
+  const renderFields = async () => {
+    const my = ++propSeq;
+    const names = eventNames().slice();
+    if (ev && !names.includes(ev)) names.unshift(ev);
+    const evPick = pickOne({ label: "Event", value: ev, groups: [{ items: [{ value: "", text: names.length ? "Pick an event" : "No events in this range" }].concat(names.map((n) => ({ value: n, text: n }))) }],
+      onChange: (val) => { ev = val; filters = []; syncLabel(); renderFields(); } });
+    const statusPick = pickOne({ label: "Count", value: status, groups: [{ items: [{ value: "all", text: "All events" }, { value: "ok", text: "Succeeded only" }, { value: "fail", text: "Failed only" }] }],
+      onChange: (val) => { status = val; syncLabel(); renderFields(); } });
+    const top = el("div", { class: "two" }, el("div", { class: "fl" }, el("span", { text: "Event" }), evPick), el("div", { class: "fl" }, el("span", { text: "Count" }), statusPick));
+    const where = el("div", { class: "fl" }, el("span", { text: "Only where (optional)" }));
+    fields.replaceChildren(top, ev ? where : null);
+    if (!ev) return;
+    const known = await propKeys(ev);
+    if (my !== propSeq) return;
+    if (known === null) { where.append(el("span", { class: "msg bad", text: "Could not load this event's properties." })); return; }
+    const rows = el("div", { class: "wh" });
+    for (const [i, f] of filters.entries()) {
+      const used = new Set(filters.filter((g, j) => j !== i && g.key).map((g) => g.key));
+      const keysHere = known.filter((k) => !used.has(k));
+      if (f.key && !keysHere.includes(f.key)) keysHere.unshift(f.key);
+      const keyPick = pickOne({ label: "Property", value: f.key, groups: [{ items: [{ value: "", text: "Pick a property" }].concat(keysHere.map((k) => ({ value: k, text: k }))) }],
+        onChange: (val) => { f.key = val; f.has = false; f.value = null; syncLabel(); renderFields(); } });
+      let valPick = pickOne({ label: "Value", value: "", disabled: true, groups: [{ items: [{ value: "", text: f.key ? "Loading values…" : "Pick a property first" }] }], onChange: () => {} });
+      const drop = el("button", { type: "button", class: "btn small", text: "Remove", "aria-label": "Remove this filter", onclick: () => { filters.splice(i, 1); syncLabel(); renderFields(); } });
+      const row = el("div", { class: "whr" }, keyPick, valPick, drop);
+      rows.append(row);
+      if (!f.key) continue;
+      propVals(ev, f.key).then((vals) => {
+        if (my !== propSeq) return;
+        const list = (vals || []).slice();
+        if (f.has && !list.some((x) => JSON.stringify(x) === JSON.stringify(f.value))) list.unshift(f.value);
+        const next = pickOne({ label: "Value", value: f.has ? JSON.stringify(f.value) : "", disabled: !list.length,
+          groups: [{ items: [{ value: "", text: list.length ? "Pick a value" : vals === null ? "Could not load values" : "No values in this range" }].concat(list.map((x) => ({ value: JSON.stringify(x), text: propText(x) }))) }],
+          onChange: (val) => { f.has = val !== ""; f.value = val === "" ? null : JSON.parse(val); syncLabel(); renderFields(); } });
+        row.replaceChild(next, valPick);
+        valPick = next;
+      });
+    }
+    const add = el("button", { type: "button", class: "linkbtn", text: "+ Add a filter", disabled: filters.length >= MAX_FILTERS || filters.length >= known.length,
+      onclick: () => { filters.push({ key: "", value: null, has: false }); renderFields(); } });
+    where.append(filters.length ? rows : null, known.length ? add : el("span", { class: "msg", text: "No properties on this event in this range, so it can only be counted whole." }));
+  };
   const msg = el("span", { class: "msg" });
   const save = el("button", { class: "btn primary small", type: "submit", text: "Add stat" });
   const moveL = el("button", { class: "btn small", type: "button", text: "Move left", onclick: () => move(-1) });
@@ -1906,12 +1969,14 @@ function statsSection(root, data, eventNames, current) {
     await send(() => api(root + "/stats/" + editing.id, "DELETE"));
   } });
   const fill = (st) => {
+    keyCache.clear(); valCache.clear();
+    ev = st.name || "";
+    filters = (st.where || []).map((w) => ({ key: w.key, value: w.value, has: true }));
+    status = st.status || "all";
     label.value = st.label || "";
-    event.value = st.name || "";
-    const w = st.where || [];
-    keys.forEach((k, i) => { k.value = w[i] ? w[i].key : ""; vals[i].value = w[i] ? propText(w[i].value) : ""; });
-    status.value = st.status || "all";
-    names.replaceChildren(...eventNames().map((n) => el("option", { value: n })));
+    autoLabel = !st.id && (!label.value || label.value === autoText());
+    syncLabel();
+    renderFields();
   };
   const open = (st) => {
     editing = st && st.id ? st : null;
@@ -1946,21 +2011,22 @@ function statsSection(root, data, eventNames, current) {
   };
   const form = el("form", { class: "mform", hidden: true, onsubmit: (e) => {
     e.preventDefault();
+    if (!ev) { msg.className = "msg bad"; msg.textContent = "Pick an event."; return; }
+    if (filters.some((f) => f.key && !f.has)) { msg.className = "msg bad"; msg.textContent = "Pick a value for each property, or remove the filter."; return; }
     const where = {};
-    keys.forEach((k, i) => { if (k.value.trim()) where[k.value.trim()] = propValue(vals[i].value); });
-    const body = { label: label.value.trim(), name: event.value.trim(), where, status: status.value };
+    for (const f of filters) if (f.key) where[f.key] = f.value;
+    const body = { label: label.value.trim(), name: ev, where, status };
     send(() => editing ? api(root + "/stats/" + editing.id, "PATCH", body) : api(root + "/stats", "POST", body));
   } },
-    names,
-    el("div", { class: "two" }, el("label", {}, "Label", label), el("label", {}, "Event", event)),
-    el("label", {}, "Only where (optional)", el("div", { class: "wh" }, keys.map((k, i) => [k, vals[i]]))),
-    el("div", { class: "two" }, el("label", {}, "Count", status), el("span", {})),
+    fields,
+    el("label", {}, "Label", label),
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
-    el("span", { class: "msg", text: "Counts over the range picked above. Filters on properties count raw events, so only as far back as raw events are kept. A value of 42, true or null matches that JSON value; put it in quotes to match text." }));
-  const addBtn = el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
-  const hint = el("p", { class: "empty", style: "padding:0 18px 12px", text: "Pin counts here: one event, filtered by properties and by ok or fail, under your own label. Or open an event below and choose \u201cpin count\u201d." });
+    el("span", { class: "msg", text: "Counts over the range picked above. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
+  const addBtn = project ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
+  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: project ? "None of this project's buckets has stats. Add them on a bucket's view." : "Pin counts here: one event, filtered by properties and by ok or fail, under your own label. Or open an event below and choose \u201cpin count\u201d." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), addBtn),
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub),
+      project ? el("span", { class: "s", text: "Edit a stat on its bucket's view" }) : addBtn),
     hint, grid, form);
   draw();
 
@@ -1971,8 +2037,7 @@ function statsSection(root, data, eventNames, current) {
     timer = setTimeout(() => { timer = 0; if (current()) refresh(); }, 3000);
   };
   const pin = ({ name, where }) => {
-    const lbl = where.length ? where.map((w) => propText(w.value)).join(" · ") : name;
-    open({ label: lbl.slice(0, 60), name, where, status: "all" });
+    open({ name, where, status: "all" });
     panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
   return { panel, saw, pin };

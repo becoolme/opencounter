@@ -320,7 +320,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
 
 <h2 id="stats">Stats</h2>
-<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and <b>pin</b> in an event's breakdown fills it in with the filters picked so far. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
+<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and <b>pin</b> in an event's breakdown fills it in with the filters picked so far. A project's view shows the stats of all its buckets, each marked with its bucket. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/stats<span class="who">admin</span></div>
 <p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>.</p>
 <table>
