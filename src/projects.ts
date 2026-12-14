@@ -1,6 +1,6 @@
 import { MARKS_SCHEMA } from "./marks";
 import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
-import { apiKey, type Access, type ApiKey, type ApiKeyRow, type SqlLike } from "./store";
+import { apiKey, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike } from "./store";
 
 /** A named group of buckets whose counts are read together, e.g. one product's web, iOS and API buckets. */
 export interface Project {
@@ -64,7 +64,32 @@ const COLUMNS: [string, string, string][] = [
   ["projects", "public", "INTEGER"],
   // "manage" for keys that may also change the project; null reads only.
   ["project_keys", "access", "TEXT"],
+  // An all-scope key limited to some projects and buckets, as JSON; null reaches everything.
+  ["all_keys", "scope", "TEXT"],
 ];
+
+function parseScope(v: string | null | undefined): KeyScope | null {
+  if (!v) return null;
+  try {
+    const o = JSON.parse(v) as Partial<KeyScope>;
+    return { projects: Array.isArray(o.projects) ? o.projects : [], buckets: Array.isArray(o.buckets) ? o.buckets : [] };
+  } catch {
+    return null;
+  }
+}
+
+/** The key as it is listed, with its scope. */
+function allKey(row: ApiKeyRow & { scope: string | null }): ApiKey {
+  return { ...apiKey(row), scope: parseScope(row.scope) };
+}
+
+const ALL_KEY_COLUMNS = `id, access, prefix, label, NULL AS origins, scope, created_at, last_used_at`;
+
+/** An all-scope key after a lookup, with the buckets it reaches now; null reach means every bucket. */
+export interface AllKeyUse {
+  key: ApiKey;
+  reach: string[] | null;
+}
 
 function parseOverride(v: string | null | undefined): RetentionOverride {
   if (!v) return {};
@@ -299,26 +324,28 @@ export class RegistryStore {
   }
 
   /** Null when there are already `max` all-scope keys. */
-  createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; max: number; now: number }): ApiKey | null {
+  createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; max: number; now: number }): ApiKey | null {
     const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM all_keys`).toArray()[0];
     if (Number(n?.n ?? 0) >= k.max) return null;
+    const scope = k.scope ? JSON.stringify({ projects: k.scope.projects, buckets: k.scope.buckets }) : null;
     this.sql.exec(
-      `INSERT INTO all_keys (id, hash, prefix, label, access, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO all_keys (id, hash, prefix, label, access, scope, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       k.id,
       k.hash,
       k.prefix,
       k.label,
       k.access === "manage" ? "manage" : null,
+      scope,
       k.now,
     );
-    return apiKey({ id: k.id, access: k.access, prefix: k.prefix, label: k.label, origins: null, created_at: k.now, last_used_at: null });
+    return allKey({ id: k.id, access: k.access, prefix: k.prefix, label: k.label, origins: null, scope, created_at: k.now, last_used_at: null });
   }
 
   listAllKeys(): ApiKey[] {
     return this.sql
-      .exec<ApiKeyRow>(`SELECT id, access, prefix, label, NULL AS origins, created_at, last_used_at FROM all_keys ORDER BY created_at, id`)
+      .exec<ApiKeyRow & { scope: string | null }>(`SELECT ${ALL_KEY_COLUMNS} FROM all_keys ORDER BY created_at, id`)
       .toArray()
-      .map(apiKey);
+      .map(allKey);
   }
 
   deleteAllKey(id: string): boolean {
@@ -327,16 +354,24 @@ export class RegistryStore {
     return found;
   }
 
-  /** Looks an all-scope key up by hash, recording its use at most once a minute. */
-  useAllKey(hash: string, now: number): ApiKey | null {
+  /**
+   * Looks an all-scope key up by hash, recording its use at most once a minute. A limited key
+   * reaches its buckets and the buckets its projects hold now, so a bucket added to one of its
+   * projects later is covered too; projects deleted since are skipped.
+   */
+  useAllKey(hash: string, now: number): AllKeyUse | null {
     const row = this.sql
-      .exec<ApiKeyRow>(`SELECT id, access, prefix, label, NULL AS origins, created_at, last_used_at FROM all_keys WHERE hash = ?`, hash)
+      .exec<ApiKeyRow & { scope: string | null }>(`SELECT ${ALL_KEY_COLUMNS} FROM all_keys WHERE hash = ?`, hash)
       .toArray()[0];
     if (!row) return null;
     if (row.last_used_at === null || now - Number(row.last_used_at) >= 60_000) {
       this.sql.exec(`UPDATE all_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
       row.last_used_at = now;
     }
-    return apiKey(row);
+    const key = allKey(row);
+    if (!key.scope) return { key, reach: null };
+    const reach = new Set(key.scope.buckets);
+    for (const name of key.scope.projects) for (const b of this.getProject(name)?.buckets ?? []) reach.add(b);
+    return { key, reach: [...reach] };
   }
 }

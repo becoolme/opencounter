@@ -236,6 +236,13 @@ button.ev:hover{background:var(--sel)}
 .mform .chk input{width:auto}
 .mform .row{display:flex;gap:10px;align-items:center}
 .mform select{padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
+.mform .pick{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mform .pick[hidden]{display:none}
+.mform .pick .grp{display:flex;flex-direction:column;gap:2px;max-height:220px;overflow:auto;padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
+.mform .pick .grp .chk{padding:3px 0}
+.mform .pick .grp .chk small{color:var(--faint);font-family:"IBM Plex Mono",monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mform .scopes{display:flex;gap:18px;flex-wrap:wrap}
+@media (max-width:760px){.mform .pick{grid-template-columns:1fr}}
 .mform .wh{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
 .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));overflow:hidden}
 .stats[hidden]{display:none}
@@ -1121,10 +1128,10 @@ function route() {
 function keysPage(main) {
   const v = view;
   const url = v.kind === "global" ? "/v1/keys" : (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name) + "/keys";
-  const scope = v.kind === "global" ? "every bucket and project" : v.kind + " " + v.name;
+  const scope = v.kind === "global" ? "every bucket and project, or the ones you pick" : v.kind + " " + v.name;
   const seq = loadSeq;
   const lede = v.kind === "global"
-    ? "All-scope keys reach every bucket and project, today's and those made later. Read keys chart and count; manage keys can also create buckets and projects and change their stats, marks and retention."
+    ? "A key here reaches every bucket and project, today's and those made later, or only the projects and buckets you pick. A picked project also covers buckets added to it later. Read keys chart and count; manage keys can also change stats, marks and retention, and an all-buckets manage key can create buckets and projects."
     : v.kind === "project"
       ? "Project keys reach every bucket in the project. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and the project's keys."
       : "Bucket keys reach this bucket only. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and the bucket's keys.";
@@ -1138,6 +1145,23 @@ function keysPage(main) {
     el("option", { value: "manage", text: "manage: also change settings" }));
   const origins = el("textarea", { placeholder: "https://example.com, one per line (optional)" });
   const originsRow = v.kind === "global" ? null : el("label", {}, "Embed on these origins (read keys only)", origins);
+  // Global keys reach everything, or only the projects and buckets picked here.
+  const global = v.kind === "global";
+  const allRadio = el("input", { type: "radio", name: "kscope", value: "all", checked: true });
+  const pickRadio = el("input", { type: "radio", name: "kscope", value: "pick" });
+  const box = (kind, name, note) => el("label", { class: "chk" }, el("input", { type: "checkbox", "data-kind": kind, value: name }), el("span", { text: name }), note ? el("small", { text: note }) : null);
+  const pick = global ? el("div", { class: "pick", hidden: true },
+    el("div", { class: "fl" }, "Projects, with buckets added to them later",
+      el("div", { class: "grp" }, side.projects.length ? side.projects.map((p) => box("project", p.name, p.buckets.join(" "))) : el("span", { class: "msg", text: "No projects yet." }))),
+    el("div", { class: "fl" }, "Buckets",
+      el("div", { class: "grp" }, side.buckets.length ? side.buckets.map((b) => box("bucket", b.name)) : el("span", { class: "msg", text: "No buckets yet." })))) : null;
+  const scopeRow = global ? el("div", { class: "fl" }, "Reaches",
+    el("div", { class: "scopes" },
+      el("label", { class: "chk" }, allRadio, "All buckets and projects, including ones made later"),
+      el("label", { class: "chk" }, pickRadio, "Only the projects and buckets I pick"))) : null;
+  for (const r of [allRadio, pickRadio]) r.addEventListener("change", () => { if (pick) pick.hidden = !pickRadio.checked; });
+  const picked = (kind) => pick ? [...pick.querySelectorAll('input[data-kind="' + kind + '"]:checked')].map((i) => i.value) : [];
+  const reachText = (k) => !k.scope ? "all buckets and projects" : [k.scope.projects.length ? "projects " + k.scope.projects.join(", ") : "", k.scope.buckets.length ? "buckets " + k.scope.buckets.join(", ") : ""].filter(Boolean).join(" · ");
   access.addEventListener("change", () => { if (originsRow) originsRow.hidden = access.value === "manage"; });
   const msg = el("span", { class: "msg" });
   const add = el("button", { class: "btn primary small", type: "submit", text: "Create key" });
@@ -1147,7 +1171,14 @@ function keysPage(main) {
     if (label.value.trim()) body.label = label.value.trim();
     const os = origins.value.split(/[\\s,]+/).filter(Boolean);
     if (originsRow && access.value === "read" && os.length) body.origins = os;
-    if (access.value === "manage" && !confirm("A manage key can change " + scope + ". Create it?")) return;
+    let reach = global ? "every bucket and project" : scope;
+    if (global && pickRadio.checked) {
+      body.projects = picked("project");
+      body.buckets = picked("bucket");
+      if (!body.projects.length && !body.buckets.length) { msg.className = "msg bad"; msg.textContent = "Pick at least one project or bucket."; return; }
+      reach = reachText({ scope: body });
+    }
+    if (access.value === "manage" && !confirm("A manage key can change " + reach + ". Create it?")) return;
     add.disabled = true;
     msg.className = "msg";
     msg.textContent = "Creating…";
@@ -1159,6 +1190,7 @@ function keysPage(main) {
       msg.textContent = "";
       label.value = "";
       origins.value = "";
+      if (pick) { allRadio.checked = true; pick.hidden = true; for (const i of pick.querySelectorAll("input:checked")) i.checked = false; }
       const code = el("code", { text: made.key });
       const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
         try { await navigator.clipboard.writeText(made.key); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
@@ -1177,6 +1209,7 @@ function keysPage(main) {
     }
   } },
     el("div", { class: "two" }, el("label", {}, "Label", label), el("label", {}, "Access", access)),
+    scopeRow, pick,
     originsRow,
     el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg));
   const toggle = el("button", { class: "btn small", type: "button", text: "New key", onclick: () => { form.hidden = false; toggle.hidden = true; label.focus(); } });
@@ -1194,7 +1227,9 @@ function keysPage(main) {
           try { await api(url + "/" + encodeURIComponent(k.id), "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; alert(x.message); } }
         } });
         return el("div", { class: "krow" },
-          el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: "no label" }), k.origins && k.origins.length ? el("span", { class: "or", text: k.origins.join(" ") }) : null),
+          el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: "no label" }),
+            k.origins && k.origins.length ? el("span", { class: "or", text: k.origins.join(" ") }) : null,
+            global ? el("span", { class: "or", title: reachText(k), text: reachText(k) }) : null),
           el("span", { class: "px", text: k.prefix + "…" }),
           el("span", { class: "acc" + (k.access === "manage" ? " m" : ""), text: k.access }),
           el("span", { class: "d", text: day(k.createdAt) }),
@@ -1211,7 +1246,7 @@ function keysPage(main) {
     }
   };
   main.replaceChildren(el("div", { class: "stack kp" },
-    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: v.kind === "global" ? "All-scope keys" : "API keys" }),
+    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: v.kind === "global" ? "Workspace keys" : "API keys" }),
       el("p", { class: "lede", text: lede })),
     el("section", { class: "panel", "aria-label": "Keys" },
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Keys" }), el("span", { class: "s", text: scope }), count), toggle),

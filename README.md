@@ -291,14 +291,21 @@ API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) ea
 - a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
   retention and keys of its buckets, but does not create, delete or regroup them;
 - an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
-  what the admin token can, including creating buckets and projects and setting the global retention.
+  what the admin token can, including creating buckets and projects and setting the global retention;
+- an all-scope key made with `projects` and/or `buckets` reaches only those. A listed project's buckets are resolved on
+  every request, so a bucket added to that project later is covered. With `manage` it changes what it reaches like a
+  project manage key does; it cannot create, delete or regroup buckets and projects or read the global retention.
 
 Only the admin token creates all-scope keys:
 
 ```bash
 curl -X POST https://<worker>/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Agent", "access": "manage"}'
-# {"id":"key_…","key":"ocg_…","access":"manage",…}
+# {"id":"key_…","key":"ocg_…","access":"manage","scope":null,…}
+curl -X POST https://<worker>/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Shop", "projects": ["shop"], "buckets": ["blog"]}'
+# {"id":"key_…","key":"ocg_…","scope":{"projects":["shop"],"buckets":["blog"]},…}
 ```
+
+Each list holds up to 100 existing names; at least one name is needed when either is given.
 
 `GET /v1/keys` lists them and `DELETE /v1/keys/:id` revokes one, up to 100. Manage keys do not take `origins` and cannot
 embed charts.

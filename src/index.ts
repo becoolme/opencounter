@@ -45,7 +45,7 @@ import {
 import type { ConsentView } from "./oauth";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
-import { DAY, INTERVALS, parseInterval, type Access, type Interval, type PropFilter, type SeriesResult } from "./store";
+import { DAY, INTERVALS, parseInterval, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -80,6 +80,8 @@ function publicRead(action: string, q: URLSearchParams): boolean {
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
 const MAX_ALL_KEYS = 100;
+/** At most this many projects, and this many buckets, in one limited key's scope. */
+const MAX_KEY_SCOPE = 100;
 const MAX_PROJECT_BUCKETS = 20;
 const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
@@ -90,10 +92,13 @@ export default {
 /**
  * Who is calling. The admin token can do everything. A key reads (`read`) or also changes
  * (`manage`) its bucket, its project and that project's buckets, or, all-scope, everything.
+ * An all-scope key limited to some projects and buckets is `multi`: `buckets` is what it reaches
+ * now, its own buckets and those its projects hold.
  */
 export type Principal =
   | { kind: "admin" }
   | { kind: "all"; access: Access }
+  | { kind: "multi"; projects: string[]; buckets: string[]; access: Access }
   | { kind: "bucket"; name: string; access: Access }
   | { kind: "project"; name: string; buckets: string[]; access: Access };
 
@@ -274,9 +279,10 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
   const who = as ?? (await principal(token, env));
   if (who instanceof Response) return who;
   if (bucket === undefined) {
-    if (who.kind !== "admin" && who.kind !== "all") return error(403, "forbidden", "This key can only use its own bucket or project");
+    if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    return json(200, { buckets: await registry.list() });
+    const all = await registry.list();
+    return json(200, { buckets: who.kind === "multi" ? all.filter((b) => who.buckets.includes(b.name)) : all });
   }
   if (!BUCKET_RE.test(bucket)) {
     return error(400, "invalid_bucket", "Bucket names are 1-63 lowercase letters, digits or dashes");
@@ -302,10 +308,13 @@ function bucketDenied(who: Principal, bucket: string, action: string): Response 
   if (who.kind === "project" && !who.buckets.includes(bucket)) {
     return error(403, "forbidden", `Project "${who.name}" does not hold bucket "${bucket}"`, {}, READ_CORS);
   }
+  if (who.kind === "multi" && !who.buckets.includes(bucket)) {
+    return error(403, "forbidden", `This key does not cover bucket "${bucket}"`, {}, READ_CORS);
+  }
   if (who.access === "read") return API_KEY_ACTIONS.has(action) ? null : readOnly();
   // A bucket may sit in other projects too, so a project key does not create or delete one.
-  if (who.kind === "project" && (action === "PUT /" || action === "DELETE /")) {
-    return error(403, "forbidden", "A project key cannot create or delete buckets");
+  if ((who.kind === "project" || who.kind === "multi") && (action === "PUT /" || action === "DELETE /")) {
+    return error(403, "forbidden", `A ${who.kind === "project" ? "project" : "limited"} key cannot create or delete buckets`);
   }
   return null;
 }
@@ -315,9 +324,12 @@ function projectDenied(who: Principal, project: string, action: string): Respons
   if (who.kind === "admin") return null;
   if (who.kind === "bucket") return error(403, "forbidden", "API keys can only use their own bucket", {}, READ_CORS);
   if (who.kind === "project" && who.name !== project) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
+  if (who.kind === "multi" && !who.projects.includes(project)) {
+    return error(403, "forbidden", `This key does not cover project "${project}"`, {}, READ_CORS);
+  }
   if (who.access === "read") return API_KEY_ACTIONS.has(action) ? null : readOnly();
   // Choosing the buckets would widen what the key reaches.
-  if (who.kind === "project" && action === "PUT /") {
+  if ((who.kind === "project" || who.kind === "multi") && action === "PUT /") {
     return error(403, "forbidden", "Only the admin token or an all-scope key can create a project or change its buckets");
   }
   return null;
@@ -332,8 +344,11 @@ async function principal(token: string, env: Env): Promise<Principal | Response>
   if (token) {
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
     if (isAllKey(token)) {
-      const key = await registry.useAllKey(await sha256Hex(token));
-      return key ? { kind: "all", access: key.access } : unknown("all-scope key");
+      const use = await registry.useAllKey(await sha256Hex(token));
+      if (!use) return unknown("all-scope key");
+      return use.key.scope && use.reach
+        ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access: use.key.access }
+        : { kind: "all", access: use.key.access };
     }
     const apiKey = parseApiKey(token);
     if (apiKey) {
@@ -364,9 +379,16 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
   if (req.method === "GET") return json(200, { keys: await registry.listAllKeys() });
   if (req.method !== "POST") return error(405, "method_not_allowed", "Use GET or POST");
   const key = generateAllKey();
-  const { origins, ...k } = await keyRequest(req, key);
+  const { origins, scope, ...k } = await keyRequest(req, key, true);
   if (origins) throw bad("origins work with keys for one bucket or project only");
-  const created = await registry.createAllKey({ ...k, max: MAX_ALL_KEYS });
+  if (scope) {
+    const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
+    const missingP = scope.projects.filter((p) => !projects.some((x) => x.name === p));
+    if (missingP.length) return error(404, "project_not_found", `No such project: ${missingP.join(", ")}`);
+    const missingB = scope.buckets.filter((b) => !buckets.some((x) => x.name === b));
+    if (missingB.length) return error(404, "bucket_not_found", `No such bucket: ${missingB.join(", ")}`);
+  }
+  const created = await registry.createAllKey({ ...k, scope, max: MAX_ALL_KEYS });
   if (!created) return error(409, "too_many_keys", `There can be at most ${MAX_ALL_KEYS} all-scope keys`);
   return json(201, { ...created, key });
 }
@@ -431,7 +453,10 @@ async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const access = grant.a === "manage" ? "manage" : "read";
   if (grant.kind === "all") {
-    return !grant.h || (await registry.useAllKey(grant.h)) ? { kind: "all", access } : null;
+    if (!grant.h) return { kind: "all", access };
+    const use = await registry.useAllKey(grant.h);
+    if (!use) return null;
+    return use.key.scope && use.reach ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access } : { kind: "all", access };
   }
   if (grant.kind === "bucket") {
     const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
@@ -539,8 +564,8 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
   // A key grants its own access, but never more than the client asked for.
   const a = (access: Access) => (access === "manage" && mayManage(ar) ? { a: "manage" as const } : {});
   if (isAllKey(credential)) {
-    const key = await registry.useAllKey(hash);
-    return key ? approve({ kind: "all", name: "*", h: hash, ...a(key.access) }) : retry("That key is not valid.");
+    const use = await registry.useAllKey(hash);
+    return use ? approve({ kind: "all", name: "*", h: hash, ...a(use.key.access) }) : retry("That key is not valid.");
   }
   const apiKey = parseApiKey(credential);
   if (apiKey) {
@@ -675,7 +700,8 @@ async function bucketAction(
     }
     case "POST /keys": {
       const key = generateApiKey(bucket);
-      const created = await stub.createApiKey({ ...(await keyRequest(req, key)), max: MAX_API_KEYS });
+      const { scope: _s, ...k } = await keyRequest(req, key);
+      const created = await stub.createApiKey({ ...k, max: MAX_API_KEYS });
       if (!created) {
         if (!(await stub.info())) return missing();
         return error(409, "too_many_keys", `A bucket can have at most ${MAX_API_KEYS} API keys`);
@@ -812,7 +838,7 @@ async function bucketAction(
 }
 
 /** The fields of a new key, from a `POST …/keys` body. `access` is "read" (the default) or "manage". */
-async function keyRequest(req: Request, key: string) {
+async function keyRequest(req: Request, key: string, scoped = false) {
   const body = await readJson(req);
   const label = body.label ?? null;
   if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
@@ -821,7 +847,10 @@ async function keyRequest(req: Request, key: string) {
   const origins = parseOrigins(body.origins);
   // Embeds carry their key in the page, so only read-only keys go there.
   if (origins && access === "manage") throw bad("origins are for embedding, which takes read-only keys only");
+  const scope = parseKeyScope(body);
+  if (scope && !scoped) throw bad("projects and buckets limit keys made at /v1/keys; this key already covers one bucket or project");
   return {
+    scope,
     id: `key_${randomHex(8)}`,
     hash: await sha256Hex(key),
     prefix: key.slice(0, key.lastIndexOf("_") + 7),
@@ -829,6 +858,23 @@ async function keyRequest(req: Request, key: string) {
     origins,
     access: access as Access,
   };
+}
+
+/**
+ * `projects` and `buckets` limit an all-scope key; leaving both out reaches everything, now and later.
+ * Null when neither is given.
+ */
+function parseKeyScope(body: Record<string, unknown>): KeyScope | null {
+  if (body.projects === undefined && body.buckets === undefined) return null;
+  const list = (v: unknown, what: string): string[] => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v) || v.length > MAX_KEY_SCOPE) throw bad(`${what} must be a list of at most ${MAX_KEY_SCOPE} names`);
+    for (const n of v) if (typeof n !== "string" || !BUCKET_RE.test(n)) throw bad(`${JSON.stringify(n)} is not a ${what.slice(0, -1)} name`);
+    return [...new Set(v as string[])];
+  };
+  const scope = { projects: list(body.projects, "projects"), buckets: list(body.buckets, "buckets") };
+  if (!scope.projects.length && !scope.buckets.length) throw bad("Pick at least one project or bucket, or leave projects and buckets out to reach everything");
+  return scope;
 }
 
 /** `/v1/projects[/:project[/…]]`: the admin token, or a key whose scope covers the project. */
@@ -855,9 +901,10 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   const who = as ?? (await principal(token, env));
   if (who instanceof Response) return who;
   if (project === undefined) {
-    if (who.kind !== "admin" && who.kind !== "all") return error(403, "forbidden", "This key can only use its own bucket or project");
+    if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    return json(200, { projects: await registry.listProjects() });
+    const all = await registry.listProjects();
+    return json(200, { projects: who.kind === "multi" ? all.filter((p) => who.projects.includes(p.name)) : all });
   }
   if (!BUCKET_RE.test(project)) {
     return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
@@ -958,7 +1005,8 @@ async function projectAction(
     }
     case "POST /keys": {
       const key = generateProjectKey(project);
-      const created = await registry.createProjectKey({ project, ...(await keyRequest(req, key)), max: MAX_API_KEYS });
+      const { scope: _s, ...k } = await keyRequest(req, key);
+      const created = await registry.createProjectKey({ project, ...k, max: MAX_API_KEYS });
       if (!created) {
         if (!(await registry.getProject(project))) return missing();
         return error(409, "too_many_keys", `A project can have at most ${MAX_API_KEYS} keys`);

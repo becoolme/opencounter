@@ -3,7 +3,7 @@ import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { RegistryStore } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
-import type { Access, SqlLike } from "./store";
+import type { Access, KeyScope, SqlLike } from "./store";
 
 /**
  * A single instance that remembers which buckets exist and which projects group them.
@@ -129,7 +129,7 @@ export class Registry extends DurableObject<Env> {
     return this.store.useKey(project, hash, Date.now());
   }
 
-  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; max: number }) {
+  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; max: number }) {
     return this.store.createAllKey({ ...k, now: Date.now() });
   }
 

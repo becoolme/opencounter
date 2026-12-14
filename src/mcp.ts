@@ -20,7 +20,9 @@ export type McpAccess = "read" | "manage";
 export type McpScope =
   | { kind: "bucket"; name: string; access: McpAccess }
   | { kind: "project"; name: string; buckets: string[]; access: McpAccess }
-  | { kind: "all"; access: McpAccess };
+  | { kind: "all"; access: McpAccess }
+  /** An all-scope key limited to some projects and buckets; `buckets` includes those its projects hold. */
+  | { kind: "multi"; projects: string[]; buckets: string[]; access: McpAccess };
 
 /**
  * Where a tool acts: `any` a bucket or a project (the key's own when it has one), `bucket` or
@@ -150,8 +152,17 @@ function resolve(args: Record<string, unknown>, scope: McpScope, target: Exclude
     return `projects/${project}`;
   }
   throw new ToolError(
-    `Pass ${target === "any" ? "bucket or project" : target}: this key covers every bucket and project (list_buckets and list_projects name them)`,
+    `Pass ${target === "any" ? "bucket or project" : target}: ${
+      scope.kind === "multi" ? `this key covers ${reachOf(scope)}` : "this key covers every bucket and project (list_buckets and list_projects name them)"
+    }`,
   );
+}
+
+function reachOf(scope: Extract<McpScope, { kind: "multi" }>): string {
+  const parts: string[] = [];
+  if (scope.projects.length) parts.push(`projects ${scope.projects.join(", ")}`);
+  if (scope.buckets.length) parts.push(`buckets ${scope.buckets.join(", ")}`);
+  return parts.join("; ");
 }
 
 /** The target arguments a tool takes under a scope, merged into its schema. */
@@ -170,10 +181,13 @@ function targetSchema(tool: Tool, scope: McpScope): { properties: Record<string,
       if (target === "bucket") required.push("bucket");
     }
   } else {
-    if (target !== "project") properties.bucket = { type: "string", description: "The bucket to act on." };
-    if (target !== "bucket") properties.project = { type: "string", description: "The project to act on." };
+    const multi = scope.kind === "multi";
+    if (target !== "project") properties.bucket = { type: "string", description: "The bucket to act on.", ...(multi && scope.buckets.length ? { enum: scope.buckets } : {}) };
+    if (target !== "bucket" && !(multi && !scope.projects.length)) {
+      properties.project = { type: "string", description: "The project to act on.", ...(multi ? { enum: scope.projects } : {}) };
+    }
     if (target !== "any") required.push(target);
-    if (tool.global) properties.global = { type: "boolean", description: "Act on the global setting every bucket and project inherits, instead of one bucket or project." };
+    if (tool.global && !multi) properties.global = { type: "boolean", description: "Act on the global setting every bucket and project inherits, instead of one bucket or project." };
   }
   return { properties, required };
 }
@@ -181,6 +195,7 @@ function targetSchema(tool: Tool, scope: McpScope): { properties: Record<string,
 function offered(tool: Tool, scope: McpScope): boolean {
   if (tool.manage && scope.access !== "manage") return false;
   if (tool.scopes && !tool.scopes.includes(scope.kind)) return false;
+  if (tool.target === "project" && scope.kind === "multi" && !scope.projects.length) return false;
   return !(tool.target === "project" && scope.kind === "bucket");
 }
 
@@ -371,16 +386,16 @@ const TOOLS: Tool[] = [
   {
     name: "list_buckets",
     target: "none",
-    scopes: ["all"],
-    description: "Every bucket, by name. Pass one as bucket to the other tools.",
+    scopes: ["all", "multi"],
+    description: "Every bucket the key reaches, by name. Pass one as bucket to the other tools.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: (_args, ctx) => send(ctx, "GET", "buckets"),
   },
   {
     name: "list_projects",
     target: "none",
-    scopes: ["all"],
-    description: "Every project with its buckets and whether it is public. Pass one as project to the other tools.",
+    scopes: ["all", "multi"],
+    description: "Every project the key reaches, with its buckets and whether it is public. Pass one as project to the other tools.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: (_args, ctx) => send(ctx, "GET", "projects"),
   },
@@ -608,7 +623,9 @@ function instructions(scope: McpScope): string {
       ? `the bucket "${scope.name}"`
       : scope.kind === "project"
         ? `the project "${scope.name}" (buckets: ${scope.buckets.join(", ")}); pass bucket to act on one of them`
-        : "every bucket and project, existing and new; list_buckets and list_projects name them, and each tool takes bucket or project";
+        : scope.kind === "multi"
+          ? `${reachOf(scope)}; each tool takes bucket or project`
+          : "every bucket and project, existing and new; list_buckets and list_projects name them, and each tool takes bucket or project";
   const verb = scope.access === "manage" ? "Product metrics you can read and manage" : "Read-only product metrics";
   const manage =
     scope.access === "manage"

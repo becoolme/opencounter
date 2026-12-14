@@ -166,8 +166,16 @@ export interface ApiKey {
   prefix: string;
   /** Sites allowed to embed charts with this key; null allows any. */
   origins: string[] | null;
+  /** For an all-scope key: the projects and buckets it is limited to; null or absent reaches everything. */
+  scope?: KeyScope | null;
   createdAt: string;
   lastUsedAt: string | null;
+}
+
+/** Projects and buckets a key is limited to. A project covers the buckets it holds when the key is used. */
+export interface KeyScope {
+  projects: string[];
+  buckets: string[];
 }
 
 export interface CountRow {

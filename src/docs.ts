@@ -237,11 +237,13 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <p>Revokes a key. Charts using it stop rendering.</p>
 
 <h3 id="all-keys">All-scope keys</h3>
-<p>One key for every bucket and project, today's and later ones, for an agent or a script that looks after all of them. Up to 100.</p>
+<p>One key for every bucket and project, today's and later ones, or for only the projects and buckets you name, for an agent or a script that looks after several of them. Up to 100.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/keys<span class="who">admin</span></div>
-<p>Body (all optional): <code>label</code> and <code>access</code>. A manage key can create buckets and projects; neither kind takes <code>origins</code> or embeds charts.</p>
+<p>Body (all optional): <code>label</code>, <code>access</code>, and <code>projects</code> and <code>buckets</code> to limit the key. Without them the key reaches everything, and a manage key can create buckets and projects. With them it reaches only those names (up to 100 each, all existing); a listed project's buckets are resolved on every request, so buckets added to it later are covered. A limited manage key changes what it reaches but cannot create, delete or regroup buckets and projects. No kind takes <code>origins</code> or embeds charts.</p>
 <pre><code>curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Agent", "access": "manage"}'
-{"id":"key_…","key":"ocg_…","label":"Agent","access":"manage","prefix":"ocg_1a2b3c",…}</code></pre>
+{"id":"key_…","key":"ocg_…","label":"Agent","access":"manage","prefix":"ocg_1a2b3c","scope":null,…}
+curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Shop", "projects": ["shop"], "buckets": ["blog"]}'
+{"id":"key_…","key":"ocg_…","scope":{"projects":["shop"],"buckets":["blog"]},…}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/keys<span class="who">admin</span></div>
 <p>Lists all-scope keys. <code>DELETE /v1/keys/:id</code> revokes one. Only the admin token reaches these, so no key can make another all-scope key.</p>
 
@@ -380,7 +382,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label and value over the range</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
-<tr><td><code>list_buckets</code>, <code>list_projects</code></td><td>Every bucket or project (all-scope keys)</td><td>—</td></tr>
+<tr><td><code>list_buckets</code>, <code>list_projects</code></td><td>Every bucket or project the key reaches (all-scope keys)</td><td>—</td></tr>
 </table>
 <h3>Management tools</h3>
 <p>A manage key, or an OAuth grant with the <code>manage</code> scope, also gets these. They are marked as not read-only, and those that remove or replace something as destructive, so a client can ask before calling them. Deleting buckets or projects, rotating ingest keys and managing keys stay in the REST API and the dashboard.</p>
@@ -390,8 +392,8 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>add_mark</code>, <code>delete_mark</code></td><td>Add or remove a <a href="#marks">mark</a></td><td>a bucket or project</td></tr>
 <tr><td><code>get_retention</code>, <code>set_retention</code></td><td>Read or replace a level's <a href="#retention">retention</a>; <code>global: true</code> for the global setting</td><td>any; global with an all-scope key</td></tr>
 <tr><td><code>set_public</code></td><td>Open or close a project's public dashboard</td><td>a project</td></tr>
-<tr><td><code>create_bucket</code></td><td>Create a bucket and return its ingest key</td><td>all-scope keys</td></tr>
-<tr><td><code>create_project</code>, <code>update_project</code></td><td>Create a project, or change its buckets</td><td>all-scope keys</td></tr>
+<tr><td><code>create_bucket</code></td><td>Create a bucket and return its ingest key</td><td>all-scope keys without a limit</td></tr>
+<tr><td><code>create_project</code>, <code>update_project</code></td><td>Create a project, or change its buckets</td><td>all-scope keys without a limit</td></tr>
 </table>
 
 <h2 id="retention">Data retention</h2>

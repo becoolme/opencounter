@@ -605,6 +605,73 @@ describe("worker", () => {
     expect((await as("ocg_" + "0".repeat(64))("/v1/buckets")).status).toBe(401);
   });
 
+  it("limits a workspace key to the projects and buckets picked for it", async () => {
+    for (const b of ["lim-a", "lim-b", "lim-c", "lim-d"]) await admin(`/v1/buckets/${b}`, { method: "PUT" });
+    await admin("/v1/projects/lim-p", { method: "PUT", body: JSON.stringify({ buckets: ["lim-a"] }) });
+    await admin("/v1/projects/lim-q", { method: "PUT", body: JSON.stringify({ buckets: ["lim-d"] }) });
+    const post = (body: unknown) => admin("/v1/keys", { method: "POST", body: JSON.stringify(body) });
+    const as = (key: string) => (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+
+    // Names must exist, at least one is needed, and bucket and project keys take no scope.
+    expect((await post({ projects: ["lim-nope"] })).status).toBe(404);
+    expect((await post({ buckets: ["lim-nope"] })).status).toBe(404);
+    expect((await post({ projects: [], buckets: [] })).status).toBe(400);
+    expect((await post({ buckets: ["Bad Name"] })).status).toBe(400);
+    expect((await admin("/v1/buckets/lim-a/keys", { method: "POST", body: JSON.stringify({ buckets: ["lim-b"] }) })).status).toBe(400);
+
+    const res = await post({ label: "Picked", access: "manage", projects: ["lim-p"], buckets: ["lim-b"] });
+    expect(res.status).toBe(201);
+    const made = (await res.json()) as { id: string; key: string; scope: { projects: string[]; buckets: string[] } };
+    expect(made.key).toMatch(/^ocg_[0-9a-f]{64}$/);
+    expect(made.scope).toEqual({ projects: ["lim-p"], buckets: ["lim-b"] });
+    const listed = (await (await admin("/v1/keys")).json()) as { keys: { id: string; scope: unknown }[] };
+    expect(listed.keys.find((k) => k.id === made.id)?.scope).toEqual({ projects: ["lim-p"], buckets: ["lim-b"] });
+
+    const k = as(made.key);
+    const stat = { method: "POST", body: JSON.stringify({ label: "Runs", name: "run" }) };
+    // Its bucket, its project, and the project's buckets.
+    expect((await k("/v1/buckets/lim-b/names")).status).toBe(200);
+    expect((await k("/v1/buckets/lim-a/stats", stat)).status).toBe(201);
+    expect((await k("/v1/projects/lim-p/overview?range=24h")).status).toBe(200);
+    // Nothing else, and nothing that widens its reach.
+    expect((await k("/v1/buckets/lim-c/names")).status).toBe(403);
+    expect((await k("/v1/buckets/lim-d/names")).status).toBe(403);
+    expect((await k("/v1/projects/lim-q/names")).status).toBe(403);
+    expect((await k("/v1/buckets/lim-new", { method: "PUT" })).status).toBe(403);
+    expect((await k("/v1/buckets/lim-b", { method: "DELETE" })).status).toBe(403);
+    expect((await k("/v1/projects/lim-p", { method: "PUT", body: JSON.stringify({ buckets: ["lim-a", "lim-c"] }) })).status).toBe(403);
+    expect((await k("/v1/settings/retention")).status).toBe(403);
+    expect((await k("/v1/keys")).status).toBe(403);
+    // Lists show only what it reaches.
+    const buckets = ((await (await k("/v1/buckets")).json()) as { buckets: { name: string }[] }).buckets.map((b) => b.name).sort();
+    expect(buckets).toEqual(["lim-a", "lim-b"]);
+    const projects = ((await (await k("/v1/projects")).json()) as { projects: { name: string }[] }).projects.map((p) => p.name);
+    expect(projects).toEqual(["lim-p"]);
+
+    // A bucket added to its project later is covered at once.
+    await admin("/v1/projects/lim-p", { method: "PUT", body: JSON.stringify({ buckets: ["lim-a", "lim-c"] }) });
+    expect((await k("/v1/buckets/lim-c/names")).status).toBe(200);
+
+    // Over MCP it takes a bucket or project from its scope, and cannot make buckets.
+    const rpc = async (method: string, params?: unknown) =>
+      ((await (await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${made.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      })).json()) as any);
+    const names = ((await rpc("tools/list")).result.tools as { name: string }[]).map((t) => t.name);
+    expect(names).toContain("list_buckets");
+    expect(names).not.toContain("create_bucket");
+    const ok = (await rpc("tools/call", { name: "list_events", arguments: { bucket: "lim-b" } })).result;
+    expect(ok.isError).toBeFalsy();
+    const no = (await rpc("tools/call", { name: "list_events", arguments: { bucket: "lim-d" } })).result;
+    expect(no.isError).toBe(true);
+
+    expect((await admin(`/v1/keys/${made.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await k("/v1/buckets/lim-b/names")).status).toBe(401);
+  });
+
   it("loads a whole dashboard view in one overview request", async () => {
     const make = async (bucket: string, events: unknown[]) => {
       const { ingestKey } = (await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };
