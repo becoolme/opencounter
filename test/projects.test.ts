@@ -19,18 +19,44 @@ function bucket(events: NormalizedEvent[]) {
 }
 
 describe("RegistryStore", () => {
-  it("groups existing buckets into projects and drops deleted buckets from them", () => {
+  it("keeps every bucket in exactly one project", () => {
     const reg = new RegistryStore(memorySql());
-    reg.addBucket("web", T0);
-    reg.addBucket("ios", T0);
-    expect(reg.putProject("shop", ["web", "nope"], T0)).toEqual({ unknownBuckets: ["nope"] });
-    expect(reg.putProject("shop", ["web", "ios"], T0)).toMatchObject({ created: true, project: { buckets: ["web", "ios"] } });
-    expect(reg.putProject("shop", ["web"], T0 + 1)).toMatchObject({ created: false, project: { buckets: ["web"] } });
-    reg.putProject("shop", ["web", "ios"], T0 + 2);
+    // A new bucket gets a project of its own name, or the one named.
+    expect(reg.addBucket("web", T0)).toBe("web");
+    expect(reg.addBucket("ios", T0, "shop")).toBe("shop");
+    expect(reg.addBucket("ios", T0, "other")).toBe("shop");
+    expect(reg.listProjects().map((p) => [p.name, p.buckets])).toEqual([["shop", ["ios"]], ["web", ["web"]]]);
 
-    reg.removeBucket("ios", T0 + 3);
+    expect(reg.putProject("shop", ["web", "nope"], T0)).toEqual({ unknownBuckets: ["nope"] });
+    // Listing a bucket moves it; the project it left, now empty and with nothing of its own, goes.
+    expect(reg.putProject("shop", ["web", "ios"], T0)).toMatchObject({ created: false, project: { buckets: ["web", "ios"] } });
+    expect(reg.listProjects().map((p) => p.name)).toEqual(["shop"]);
+    // Dropping a bucket would leave it without a project.
+    expect(reg.putProject("shop", ["web"], T0 + 1)).toEqual({ orphanBuckets: ["ios"] });
+    expect(reg.putProject("apps", ["ios"], T0 + 1)).toMatchObject({ created: true, project: { buckets: ["ios"] } });
     expect(reg.getProject("shop")?.buckets).toEqual(["web"]);
+    expect(reg.projectOf("ios")).toBe("apps");
+
+    expect(reg.deleteProject("shop")).toBe("has_buckets");
+    reg.removeBucket("ios", T0 + 3);
+    expect(reg.getProject("apps")).toBeNull();
     expect(reg.listBuckets().map((b) => b.name)).toEqual(["web"]);
+  });
+
+  it("keeps an emptied project that has keys, and settles old data on start", () => {
+    const sql = memorySql();
+    const reg = new RegistryStore(sql);
+    reg.addBucket("a", T0, "p");
+    reg.createKey({ project: "p", id: "key_1", hash: "h1", prefix: "ocp_p_abcdef", label: null, origins: null, access: "read", max: 1, now: T0 });
+    reg.removeBucket("a", T0);
+    expect(reg.getProject("p")?.buckets).toEqual([]);
+    expect(reg.deleteProject("p")).toBe(true);
+
+    // Rows written before the rule: one bucket in no project, one in two.
+    sql.exec(`INSERT INTO buckets (name, created_at) VALUES ('loose', ?), ('shared', ?)`, T0, T0);
+    sql.exec(`INSERT INTO projects (name, buckets, created_at, updated_at) VALUES ('x', '["shared"]', ?, ?), ('y', '["shared"]', ?, ?)`, T0, T0, T0, T0);
+    const again = new RegistryStore(sql);
+    expect(again.listProjects().map((p) => [p.name, p.buckets])).toEqual([["loose", ["loose"]], ["x", ["shared"]], ["y", []]]);
   });
 
   it("keeps projects private until made public", () => {
@@ -60,6 +86,7 @@ describe("RegistryStore", () => {
     expect(reg.useKey("shop", "h1", T0 + 120_000)).toMatchObject({ buckets: ["web"], key: { id: "key_1" } });
     expect(reg.listKeys("shop")?.[0]?.lastUsedAt).toBe(new Date(T0 + 120_000).toISOString());
 
+    reg.putProject("other", ["web"], T0);
     expect(reg.deleteProject("shop")).toBe(true);
     reg.putProject("shop", ["web"], T0);
     expect(reg.useKey("shop", "h1", T0)).toBeNull();
@@ -70,13 +97,11 @@ describe("RegistryStore", () => {
 describe("RegistryStore retention", () => {
   const defaults = { raw: 30, "5m": 30, "1h": 400, "1d": null };
 
-  it("resolves bucket over project over global, and the longest of shared projects", () => {
+  it("resolves bucket over project over global", () => {
     const reg = new RegistryStore(memorySql());
-    reg.addBucket("web", T0);
-    reg.addBucket("ios", T0);
+    reg.addBucket("web", T0, "shop");
+    reg.addBucket("ios", T0, "mobile");
     reg.addBucket("api", T0);
-    reg.putProject("shop", ["web", "ios"], T0);
-    reg.putProject("mobile", ["ios"], T0);
 
     expect(reg.bucketRetention(defaults).web!.effective).toEqual(defaults);
 
@@ -89,12 +114,11 @@ describe("RegistryStore retention", () => {
     const all = reg.bucketRetention(defaults);
     expect(all.api!.effective).toEqual({ ...defaults, raw: 7 });
     expect(all.web!.effective).toEqual({ raw: 7, "5m": 30, "1h": 90, "1d": null });
-    // ios is in both projects: the longest of each tier.
-    expect(all.ios!.inherited).toEqual({ raw: 14, "5m": 30, "1h": 90, "1d": null });
+    expect(all.ios!.inherited).toEqual({ raw: 14, "5m": 30, "1h": 60, "1d": null });
 
     reg.setRetention("buckets", "ios", { "5m": 3 });
     expect(reg.bucketRetention(defaults, ["ios"])).toEqual({
-      ios: { inherited: { raw: 14, "5m": 30, "1h": 90, "1d": null }, effective: { raw: 14, "5m": 14, "1h": 90, "1d": null } },
+      ios: { inherited: { raw: 14, "5m": 30, "1h": 60, "1d": null }, effective: { raw: 14, "5m": 14, "1h": 60, "1d": null } },
     });
     expect(reg.getRetention("buckets", "ios")).toEqual({ "5m": 3 });
 

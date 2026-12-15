@@ -26,9 +26,12 @@ dashboard at `/dashboard`. `GET /health` returns JSON.
 ## Create a bucket
 
 ```bash
-curl -X PUT https://<worker>/v1/buckets/myapp -H "authorization: Bearer $ADMIN_TOKEN"
-# {"bucket":"myapp","ingestKey":"oc_myapp_…"}
+curl -X PUT "https://<worker>/v1/buckets/myapp?project=myproduct" -H "authorization: Bearer $ADMIN_TOKEN"
+# {"bucket":"myapp","project":"myproduct","ingestKey":"oc_myapp_…"}
 ```
+
+Every bucket is in one [project](#projects); without `project` it gets a project of its own name. The dashboard can
+create both too.
 
 The ingest key is shown once. `POST /v1/buckets/myapp/rotate-key` issues a new one and invalidates the old one.
 Bucket names: lowercase letters, digits and `-`, up to 63 characters.
@@ -250,8 +253,11 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 ```
 
 `/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
-`series?by=bucket` adds each bucket's own points. Every bucket must exist when the project is saved, and deleting a
-bucket takes it out of its projects. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
+`series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
+buckets. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
+(made if missing; without `project` the bucket gets a project of its own name). Every bucket must exist when the project
+is saved, a bucket listed in a project moves out of its old one, and a project that still has buckets cannot be
+deleted. The dashboard picks a project, shows all its buckets or the ones you pick, and creates projects and buckets. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
 works like an API key, and `/embed/p/shop?key=ocp_shop_…` charts the project with the same parameters as bucket embeds.
 
 A project can be made public: `PUT /v1/projects/shop/public` with `{"public": true}` (or the switch on its dashboard)
@@ -283,7 +289,7 @@ A stat is a number pinned above a bucket's chart: how many events of one name fe
 only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
-project's view shows the stats of all its buckets, each marked with its bucket; click one to edit it there. Each stat draws a small trend line of its count across
+project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. Each stat draws a small trend line of its count across
 the range under the number.
 
 ```bash

@@ -86,6 +86,11 @@ main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-dir
 .chips{display:flex;flex-wrap:wrap;gap:6px}
 .chip{display:inline-flex;align-items:center;gap:10px;height:30px;padding:0 10px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-family:"IBM Plex Mono",monospace;font-size:12.5px;color:var(--ink);text-decoration:none}
 .chip:hover{border-color:var(--faint2)}
+button.chip{cursor:pointer}
+.chip[aria-pressed=true]{border-color:var(--ink2);background:var(--track)}
+.chip.add{color:var(--muted);border-style:dashed}
+.cform{max-width:560px}
+.cform .lede{margin:0 0 4px}.cform a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--ink)}.cform .mform{border-top:0;background:var(--panel)}.cform .fresh{border-top:0}
 .metatext{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
 .note{color:var(--muted);font-size:12.5px;margin:-8px 0 0}
 .panel{border:1px solid var(--line);border-radius:4px;background:var(--panel);min-width:0}
@@ -622,7 +627,13 @@ document.addEventListener("click", (e) => { if (!tipTarget(e.target)) ttHide(); 
 addEventListener("scroll", () => { if (ttOn && matchMedia("(hover:hover)").matches) ttHide(); }, { passive: true });
 
 class Unauthorized extends Error {}
+/**
+ * Set while a project is shown with only some of its buckets picked: { root, buckets }. Reads
+ * under the project then ask for those buckets only.
+ */
+let narrow = null;
 async function api(path, method, data) {
+  if (!method && narrow && path.startsWith(narrow.root + "/")) path += (path.includes("?") ? "&" : "?") + "buckets=" + narrow.buckets;
   const init = { headers: token ? { authorization: "Bearer " + token } : {} };
   if (method) {
     init.method = method;
@@ -1034,21 +1045,57 @@ async function start() {
   route();
 }
 
-/** #p/name, #b/name, either with /retention or /keys; #retention and #keys for the global level. */
+/** The project a bucket belongs to; every bucket is in exactly one. */
+function projectOf(bucket) { return side.projects.find((p) => p.buckets.includes(bucket)) || null; }
+
+/**
+ * #p/name, with /retention or /keys, and ?b=a,b to show only some of the project's buckets;
+ * #retention and #keys for the global level; #new and #new/project to create a project or a
+ * bucket. The older #b/name opens the bucket's project with that bucket picked.
+ */
 function parseHash() {
-  if (PUB) return { kind: "project", name: PUB.project, tab: "overview" };
-  const h = location.hash;
-  if (h === "#retention" || h === "#settings") return { kind: "global", name: "", tab: "retention" };
-  if (h === "#keys") return { kind: "global", name: "", tab: "keys" };
+  if (PUB) return { kind: "project", name: PUB.project, tab: "overview", sel: [] };
+  const [h, qs] = location.hash.split("?");
+  if (h === "#retention" || h === "#settings") return { kind: "global", name: "", tab: "retention", sel: [] };
+  if (h === "#keys") return { kind: "global", name: "", tab: "keys", sel: [] };
+  const n = /^#new(?:[/]([^/]+))?$/.exec(h);
+  if (n) {
+    const p = n[1] && side.projects.find((x) => x.name === decodeURIComponent(n[1]));
+    return { kind: "new", name: p ? p.name : "", tab: "overview", sel: [] };
+  }
   const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys))?$/.exec(h);
-  if (m) return { kind: m[1] === "p" ? "project" : "bucket", name: decodeURIComponent(m[2]), tab: m[3] || "overview" };
-  if (side.projects.length) return { kind: "project", name: side.projects[0].name, tab: "overview" };
-  if (side.buckets.length) return { kind: "bucket", name: side.buckets[0].name, tab: "overview" };
+  if (m) {
+    const name = decodeURIComponent(m[2]);
+    const tab = m[3] || "overview";
+    if (m[1] === "b") {
+      const p = projectOf(name);
+      if (p) return { kind: "project", name: p.name, tab, sel: p.buckets.length > 1 ? [name] : [], moved: true };
+    } else {
+      const p = side.projects.find((x) => x.name === name);
+      if (p) {
+        const want = new URLSearchParams(qs || "").get("b");
+        const sel = want ? p.buckets.filter((b) => want.split(",").includes(b)) : [];
+        return { kind: "project", name, tab, sel: sel.length === p.buckets.length ? [] : sel };
+      }
+    }
+  }
+  if (side.projects.length) return { kind: "project", name: side.projects[0].name, tab: "overview", sel: [] };
   return null;
 }
-function hashOf(kind, name, tab) {
+function hashOf(kind, name, tab, sel) {
   if (kind === "global") return tab === "overview" ? "#" : "#" + tab;
-  return "#" + kind[0] + "/" + encodeURIComponent(name) + (tab === "overview" ? "" : "/" + tab);
+  if (kind === "new") return name ? "#new/" + encodeURIComponent(name) : "#new";
+  return "#p/" + encodeURIComponent(name) + (tab === "overview" ? "" : "/" + tab) + (sel && sel.length ? "?b=" + sel.join(",") : "");
+}
+/** The view of one bucket: its project, with only that bucket picked. */
+function bucketHash(bucket, tab) {
+  const p = projectOf(bucket);
+  return p ? hashOf("project", p.name, tab || "overview", p.buckets.length > 1 ? [bucket] : []) : "#";
+}
+/** The buckets a project view shows: the picked ones, or all of them. */
+function shownBuckets(v) {
+  const p = v && v.kind === "project" ? side.projects.find((x) => x.name === v.name) : null;
+  return p ? (v.sel.length ? v.sel : p.buckets) : [];
 }
 
 function renderBar() {
@@ -1061,30 +1108,32 @@ function renderBar() {
   }
   if (!token || !side) { bar.replaceChildren(el("span", { class: "sp" }), el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }))); return; }
   const v = view;
-  const tab = v ? v.tab : "overview";
-  const cur = v && v.kind !== "global" ? v.kind[0] + "/" + v.name : "";
+  const making = v && v.kind === "new";
+  const tab = v && !making ? v.tab : "overview";
+  const cur = v && (v.kind === "project" || making && v.name) ? "p/" + v.name : making ? "+new" : "";
   const groups = [];
   if (tab !== "overview") groups.push({ items: [{ value: "", text: tab === "keys" ? "everything" : "global" }] });
   if (side.projects.length) groups.push({ label: "Projects", items: side.projects.map((p) => ({ value: "p/" + p.name, text: p.name })) });
-  if (side.buckets.length) groups.push({ label: "Buckets", items: side.buckets.map((b) => ({ value: "b/" + b.name, text: b.name })) });
-  const scope = dropdown({ cls: "scope", label: "Project or bucket", value: cur, groups, onChange: (val) => {
+  groups.push({ items: [{ value: "+new", text: "+ New project" }] });
+  const scope = dropdown({ cls: "scope", label: "Project", value: cur, groups, onChange: (val) => {
+    if (val === "+new") { location.hash = "#new"; return; }
     if (!val) { location.hash = "#" + tab; return; }
-    const kind = val[0] === "p" ? "project" : "bucket";
-    location.hash = hashOf(kind, val.slice(2), tab);
+    location.hash = hashOf("project", val.slice(2), tab);
   } });
   const target = (t) => {
-    if (v && v.kind !== "global") return hashOf(v.kind, v.name, t);
+    if (v && (v.kind === "project" || making && v.name)) return hashOf("project", v.name, t, v.sel);
     if (t !== "overview") return "#" + t;
-    return side.projects.length ? hashOf("project", side.projects[0].name, t) : side.buckets.length ? hashOf("bucket", side.buckets[0].name, t) : "#";
+    return side.projects.length ? hashOf("project", side.projects[0].name, t) : "#";
   };
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
-    el("a", { href: target("overview"), "aria-current": tab === "overview" ? "page" : null, text: "Overview" }),
-    el("a", { href: target("retention"), "aria-current": tab === "retention" ? "page" : null, text: "Retention" }),
-    el("a", { href: target("keys"), "aria-current": tab === "keys" ? "page" : null, text: "Keys" }));
+    el("a", { href: target("overview"), "aria-current": !making && tab === "overview" ? "page" : null, text: "Overview" }),
+    el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
+    el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }));
   const kids = [el("span", { class: "slash", "aria-hidden": "true", text: "/" })];
-  if (side.projects.length || side.buckets.length) kids.push(scope);
-  kids.push(tabs, el("span", { class: "sp" }));
-  if (v && tab === "overview") kids.push(rangeSeg());
+  kids.push(scope);
+  if (side.projects.length) kids.push(tabs);
+  kids.push(el("span", { class: "sp" }));
+  if (v && v.kind === "project" && tab === "overview") kids.push(rangeSeg());
   kids.push(el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }),
     el("button", { class: "btn", type: "button", text: "Sign out", onclick: () => { stopLive(); write(STORE, null); token = null; showLogin(""); } })));
   bar.replaceChildren(...kids);
@@ -1101,40 +1150,153 @@ function rangeSeg() {
     } })));
 }
 
+/**
+ * The buckets of the project on screen, as chips: all of them by default; a click on one shows
+ * only it, further clicks add or remove buckets. The last chip makes a new bucket in the project.
+ */
+function bucketChips(v) {
+  const p = side.projects.find((x) => x.name === v.name);
+  if (!p) return el("div", { class: "chips" });
+  if (PUB) return el("div", { class: "chips", role: "group", "aria-label": "Buckets" }, p.buckets.map((b) => el("span", { class: "chip", style: "cursor:default" }, el("span", { text: b }))));
+  const go = (sel) => { location.hash = hashOf("project", p.name, v.tab, sel.length === p.buckets.length ? [] : sel); };
+  const toggle = (b) => {
+    if (!v.sel.length) return go([b]);
+    const sel = v.sel.includes(b) ? v.sel.filter((x) => x !== b) : p.buckets.filter((x) => x === b || v.sel.includes(x));
+    go(sel);
+  };
+  const chips = p.buckets.length > 1 ? [el("button", { type: "button", class: "chip", "aria-pressed": String(!v.sel.length), title: "Show every bucket of " + p.name, text: "All buckets", onclick: () => go([]) })] : [];
+  for (const b of p.buckets) {
+    chips.push(el("button", { type: "button", class: "chip", "aria-pressed": String(v.sel.includes(b) || p.buckets.length === 1),
+      title: p.buckets.length === 1 ? b : v.sel.includes(b) ? (v.sel.length > 1 ? "Stop showing " + b : "Show every bucket") : v.sel.length ? "Show " + b + " too" : "Show only " + b,
+      onclick: () => { if (p.buckets.length > 1) toggle(b); } }, el("span", { text: b })));
+  }
+  chips.push(el("a", { class: "chip add", href: hashOf("new", p.name), title: "Create a bucket in " + p.name, text: "+ New bucket" }));
+  return el("div", { class: "chips", role: "group", "aria-label": "Buckets" }, chips);
+}
+
 function route() {
   if ((!token && !PUB) || !side) return;
   const target = parseHash();
-  if (!view || !target || view.kind !== target.kind || view.name !== target.name) view = target ? Object.assign({ event: "" }, target) : null;
+  if (target && target.moved) { delete target.moved; history.replaceState(null, "", hashOf(target.kind, target.name, target.tab, target.sel)); }
+  // A new pick of buckets in the same project keeps the event being charted.
+  const event = view && target && view.kind === target.kind && view.name === target.name ? view.event : "";
+  if (!view || !target || view.kind !== target.kind || view.name !== target.name || view.sel.join() !== target.sel.join()) view = target ? Object.assign({ event }, target) : null;
   else view.tab = target.tab;
+  narrow = null;
   renderBar();
   mainEl = el("main", {});
   app.replaceChildren(mainEl);
-  if (!view) {
+  if (!view || view.kind === "new") {
     stopLive();
-    mainEl.append(el("div", { class: "panel" }, el("p", { class: "empty", text: "No buckets yet. Create one with the API, send it an event, and its counts show up here." })));
+    loadSeq++;
+    mainEl.append(createPanel(view ? view.name : ""));
     return;
   }
-  if (view.tab === "retention") { stopLive(); loadSeq++; retentionPage(mainEl); return; }
-  if (view.tab === "keys") { stopLive(); loadSeq++; keysPage(mainEl); return; }
+  if (view.tab !== "overview") {
+    stopLive();
+    loadSeq++;
+    const page = el("div", {});
+    if (view.kind === "project") mainEl.append(el("div", { class: "meta" }, bucketChips(view)));
+    mainEl.append(page);
+    (view.tab === "retention" ? retentionPage : keysPage)(page);
+    return;
+  }
   load(mainEl);
+}
+
+/* ---------------- Create ---------------- */
+
+/**
+ * Makes a project with its first bucket, or, given a project, another bucket in it, and shows the
+ * new bucket's ingest key once.
+ */
+function createPanel(project) {
+  const known = side.projects.find((p) => p.name === project);
+  const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+  const pName = known ? null : el("input", { name: "project", required: true, maxlength: "63", autocomplete: "off", spellcheck: "false", placeholder: "my-app", value: project || "" });
+  const bName = el("input", { name: "bucket", required: true, maxlength: "63", autocomplete: "off", spellcheck: "false", placeholder: known ? known.name + "-api" : "web" });
+  const msg = el("span", { class: "msg" });
+  const go = el("button", { class: "btn small", type: "submit", text: known ? "Create bucket" : "Create project" });
+  const out = el("div", { class: "fresh", hidden: true });
+  const form = el("form", { class: "mform", onsubmit: async (e) => {
+    e.preventDefault();
+    const p = known ? known.name : pName.value.trim();
+    const b = bName.value.trim();
+    for (const [what, n] of [["Project", p], ["Bucket", b]]) {
+      if (!NAME.test(n)) { msg.className = "msg bad"; msg.textContent = what + " names use 1 to 63 lowercase letters, digits and dashes, starting with a letter or digit."; return; }
+    }
+    if (!known && side.projects.some((x) => x.name === p)) { msg.className = "msg bad"; msg.textContent = "There is a project " + p + " already; open it and add the bucket there."; return; }
+    if (side.buckets.some((x) => x.name === b)) { msg.className = "msg bad"; msg.textContent = "There is a bucket " + b + " already."; return; }
+    go.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Creating…";
+    try {
+      const made = await api("/v1/buckets/" + encodeURIComponent(b) + "?project=" + encodeURIComponent(p), "PUT");
+      const [pr, bu] = await Promise.all([api("/v1/projects"), api("/v1/buckets")]);
+      side = { projects: pr.projects, buckets: bu.buckets };
+      renderBar();
+      form.hidden = true;
+      const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
+        try { await navigator.clipboard.writeText(made.ingestKey); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
+      } });
+      out.replaceChildren(
+        el("span", { class: "msg", text: "Bucket " + made.bucket + " is ready in project " + made.project + ". Send events to it with this ingest key; copy it now, it is not shown again." }),
+        el("code", { text: made.ingestKey }),
+        el("div", { style: "display:flex;gap:10px;flex-wrap:wrap" }, copy,
+          el("a", { class: "btn small", href: hashOf("project", made.project, "overview"), text: "Open " + made.project }),
+          el("a", { class: "btn small", href: bucketHash(made.bucket), text: "Open " + made.bucket }),
+          el("a", { class: "navlink", href: "/docs", text: "How to send events" })));
+      out.hidden = false;
+    } catch (x) {
+      go.disabled = false;
+      if (fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+  } },
+    pName ? el("label", {}, "Project name", pName) : null,
+    el("label", {}, known ? "Bucket name" : "First bucket", bName),
+    el("div", { style: "display:flex;gap:10px;align-items:center" }, go,
+      side.projects.length ? el("a", { class: "navlink", href: known ? hashOf("project", known.name, "overview") : hashOf("project", side.projects[0].name, "overview"), text: "Cancel" }) : null, msg));
+  const lede = known
+    ? "A bucket holds the events of one app or site in " + known.name + ". It gets its own ingest key; the project's view adds it to the others."
+    : side.projects.length
+      ? "A project groups the buckets of one product. Every bucket is in one project; start it with its first bucket, and add more from the project's view."
+      : "Start with a project and its first bucket. A bucket holds the events of one app or site and gets its own ingest key.";
+  return el("div", { class: "stack cform" },
+    el("div", {}, el("div", { class: "crumb", text: known ? "Projects / " + known.name + " / New bucket" : "Projects / New" }),
+      el("h1", { text: known ? "New bucket" : side.projects.length ? "New project" : "Create your first project" }),
+      el("p", { class: "lede", text: lede })),
+    el("section", { class: "panel" }, form, out));
 }
 
 /* ---------------- Keys ---------------- */
 
 /**
- * Lists, issues and revokes the keys of one bucket or project, or the all-scope keys at the
- * global level. A new key's secret is shown once, right after it is made.
+ * The keys of a project and of each bucket shown in it, or the all-scope keys at the global
+ * level.
  */
 function keysPage(main) {
   const v = view;
+  const lede = v.kind === "global"
+    ? "A key here reaches every bucket and project, today's and those made later, or only the projects and buckets you pick. A picked project also covers buckets added to it later. Read keys chart and count; manage keys can also change stats, marks and retention, and an all-buckets manage key can create buckets and projects."
+    : "Project keys reach every bucket in the project; bucket keys reach that bucket only. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and keys.";
+  const panels = v.kind === "global" ? [keysPanel({ kind: "global", name: "" })]
+    : [keysPanel({ kind: "project", name: v.name })].concat(shownBuckets(v).map((b) => keysPanel({ kind: "bucket", name: b })));
+  main.replaceChildren(el("div", { class: "stack kp" },
+    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: v.kind === "global" ? "Workspace keys" : "API keys" }),
+      el("p", { class: "lede", text: lede })),
+    panels));
+}
+
+/**
+ * Lists, issues and revokes the keys of one bucket or project, or the all-scope keys at the
+ * global level. A new key's secret is shown once, right after it is made.
+ */
+function keysPanel(v) {
   const url = v.kind === "global" ? "/v1/keys" : (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name) + "/keys";
   const scope = v.kind === "global" ? "every bucket and project, or the ones you pick" : v.kind + " " + v.name;
   const seq = loadSeq;
-  const lede = v.kind === "global"
-    ? "A key here reaches every bucket and project, today's and those made later, or only the projects and buckets you pick. A picked project also covers buckets added to it later. Read keys chart and count; manage keys can also change stats, marks and retention, and an all-buckets manage key can create buckets and projects."
-    : v.kind === "project"
-      ? "Project keys reach every bucket in the project. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and the project's keys."
-      : "Bucket keys reach this bucket only. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and the bucket's keys.";
   const list = el("div", {}, el("p", { class: "empty", style: "padding:12px 18px", text: "Loading…" }));
   const fresh = el("div", { class: "fresh", hidden: true });
   const count = el("span", { class: "s", text: "" });
@@ -1245,14 +1407,11 @@ function keysPage(main) {
       if (!fail(x) && seq === loadSeq) list.replaceChildren(el("p", { class: "empty err", style: "padding:12px 18px", text: x.message }));
     }
   };
-  main.replaceChildren(el("div", { class: "stack kp" },
-    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: v.kind === "global" ? "Workspace keys" : "API keys" }),
-      el("p", { class: "lede", text: lede })),
-    el("section", { class: "panel", "aria-label": "Keys" },
-      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Keys" }), el("span", { class: "s", text: scope }), count), toggle),
-      fresh, list, form,
-      el("p", { class: "knote", text: "Send a key as a Bearer token to the REST API or the MCP server at /mcp. The secret is stored hashed; revoking a key takes effect at once." }))));
   reload();
+  return el("section", { class: "panel", "aria-label": "Keys of " + scope },
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: v.kind === "bucket" ? "Bucket keys" : v.kind === "project" ? "Project keys" : "Keys" }), el("span", { class: "s", text: scope }), count), toggle),
+    fresh, list, form,
+    el("p", { class: "knote", text: "Send a key as a Bearer token to the REST API or the MCP server at /mcp. The secret is stored hashed; revoking a key takes effect at once." }));
 }
 
 /* ---------------- Retention ---------------- */
@@ -1265,19 +1424,27 @@ const SCALE = [[1, "1d"], [7, "7d"], [30, "30d"], [90, "90d"], [365, "1y"], [730
 function logX(d) { if (d === null) return 100; if (d <= 0) return 0; return Math.max(2, Math.min(90, (Math.log10(d) / 3) * 90)); }
 function dd(d) { return d === null ? "forever" : d === 0 ? "not kept" : d + "d"; }
 
+/**
+ * The level retention is edited on: a bucket when exactly one is picked in its project, else the
+ * project, or the global defaults.
+ */
+function retentionLevel(v) {
+  if (v.kind !== "project") return { kind: "global", name: "" };
+  if (v.sel.length === 1) return { kind: "bucket", name: v.sel[0] };
+  return { kind: "project", name: v.name };
+}
+
 function scopeTree() {
-  const v = view;
-  const item = (kind, name, branch, kd) => el("a", {
-    href: hashOf(kind, name, "retention"),
+  const v = retentionLevel(view);
+  const item = (kind, name, href, branch, kd) => el("a", {
+    href,
     "aria-current": v.kind === kind && (kind === "global" || v.name === name) ? "page" : null,
   }, branch ? el("span", { class: "br", text: branch }) : null, el("span", { class: "nm", text: name || "global" }), el("span", { class: "kd", text: kd }));
-  const inProject = new Set();
-  const rows = [item("global", "", "", "defaults")];
+  const rows = [item("global", "", "#retention", "", "defaults")];
   for (const p of side.projects) {
-    rows.push(item("project", p.name, "└─ ", "project"));
-    for (const b of p.buckets) { inProject.add(b); rows.push(item("bucket", b, "   └─ ", "bucket")); }
+    rows.push(item("project", p.name, hashOf("project", p.name, "retention"), "└─ ", "project"));
+    for (const b of p.buckets) rows.push(item("bucket", b, hashOf("project", p.name, "retention", [b]), "   └─ ", "bucket"));
   }
-  for (const b of side.buckets) if (!inProject.has(b.name)) rows.push(item("bucket", b.name, "└─ ", "bucket"));
   return el("nav", { "aria-label": "Scope" }, el("div", { class: "cap", text: "scope" }), el("div", { class: "tree" }, rows));
 }
 
@@ -1286,7 +1453,7 @@ function scopeTree() {
  * (built-in default, then global, then project, then bucket).
  */
 function retentionPage(main) {
-  const v = view;
+  const v = retentionLevel(view);
   const url = v.kind === "global" ? "/v1/settings/retention" : (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name) + "/retention";
   const aside = el("aside", {},
     el("div", {}, el("div", { class: "crumb", text: "Settings / Retention" }), el("h1", { text: "Data retention" }),
@@ -1306,7 +1473,7 @@ function retentionPage(main) {
     const saved = data.retention || {};
     const above = data.inherited;
     const eff = data.effective;
-    const from = v.kind === "bucket" && data.projects && data.projects.length ? data.projects.join(", ") : "global";
+    const from = v.kind === "bucket" && data.project ? data.project : "global";
     const state = {};
     for (const t of TIERS) state[t] = { forever: saved[t] === null, days: typeof saved[t] === "number" ? String(saved[t]) : "", dirty: false };
     const setHere = (t) => state[t].forever || state[t].days !== "";
@@ -1427,8 +1594,8 @@ function retentionPage(main) {
       return el("div", { class: "rg" }, el("span", { text: r }), el("span", { class: "tr" }, sw, t + " · " + TIER_WHAT[t]), el("span", { class: "pt", text: Math.round((RANGE_DAYS[r] * 864e5) / Math.max(STEP_MS[RANGES[r]], TIER_MS[t])) + " pts" }));
     });
     const notes = [];
-    if (v.kind === "bucket" && data.projects && data.projects.length > 1) {
-      notes.push(el("p", { class: "note", style: "margin:0", text: "This bucket is in " + data.projects.length + " projects (" + data.projects.join(", ") + "); it inherits the longest setting of each tier." }));
+    if (view.kind === "project" && v.kind === "project") {
+      notes.push(el("p", { class: "note", style: "margin:0", text: "Pick a single bucket above, or in the tree, to give it settings of its own." }));
     }
     right.replaceChildren(form, ...notes,
       el("div", { class: "two-up" },
@@ -1591,10 +1758,14 @@ function pct(a, b, vs) {
 async function load(main, quiet, keepLive) {
   const seq = ++loadSeq;
   const v = view;
-  const root = (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name);
-  const meta = v.kind === "project" ? side.projects.find((p) => p.name === v.name) : null;
+  const meta = side.projects.find((p) => p.name === v.name) || null;
   const known = new Set(side.buckets.map((b) => b.name));
-  const buckets = (meta ? meta.buckets : [v.name]).filter((b) => known.has(b));
+  const buckets = shownBuckets(v).filter((b) => known.has(b));
+  // One bucket on screen reads it directly, with everything a bucket offers; several read the
+  // project, narrowed to the picked buckets when not all of them are.
+  const single = buckets.length === 1 && !PUB;
+  const root = single ? "/v1/buckets/" + encodeURIComponent(buckets[0]) : "/v1/projects/" + encodeURIComponent(v.name);
+  narrow = !single && v.sel.length ? { root, buckets: v.sel.join(",") } : null;
   if (!quiet) { stopLive(); nums = new Map(); main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "Loading…" }))); }
   const interval = RANGES[prefs.range];
   const span = RANGE_DAYS[prefs.range] * 864e5;
@@ -1645,9 +1816,10 @@ async function load(main, quiet, keepLive) {
     const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
     return d.names.filter((n) => n.type === "gauge").map((n) => ({ name: n.name, lastValue: n.lastValue, points: sparkOf.get(n.name)?.points || null, charted: v.event === n.name }));
   };
-  const statsUi = stats && (v.kind === "bucket" || stats.stats.length) || gaugeCards().length
-    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, v.kind === "project" || !stats, gaugeCards, focus) : null;
-  pinStat = statsUi && v.kind === "bucket" ? statsUi.pin : null;
+  const readOnly = PUB || !stats;
+  const statsUi = !readOnly || gaugeCards().length
+    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus) : null;
+  pinStat = statsUi && !readOnly ? statsUi.pin : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "chart all events" : "chart only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -1683,9 +1855,7 @@ async function load(main, quiet, keepLive) {
   const setUpdated = () => { updated.textContent = RANGE_NAMES[prefs.range] + " · " + series.interval + " points · updated " + hms(d.updated); };
   setUpdated();
   const top = el("div", { class: "meta" },
-    el("div", { class: "chips", role: "group", "aria-label": "Buckets" },
-      meta ? (meta.buckets.length ? meta.buckets.map((b) => PUB ? el("span", { class: "chip", style: "cursor:default" }, el("span", { text: b })) : el("a", { class: "chip", href: hashOf("bucket", b, "overview") }, el("span", { text: b }))) : el("span", { class: "metatext", text: "This project has no buckets." }))
-        : el("span", { class: "chip", style: "cursor:default" }, el("span", { text: v.name }), el("span", { class: "muted", text: "bucket" }))),
+    bucketChips(v),
     el("div", { class: "share" }, meta && !PUB ? shareControl(meta) : null, updated));
   const head = [top];
   if (series.interval !== interval) {
@@ -1712,7 +1882,7 @@ async function load(main, quiet, keepLive) {
       const o = e.ok === false ? "fail" + (e.reason ? " · " + e.reason : "") : e.ok === true ? "ok" : e.value !== null ? "= " + fmt(e.value, "valueAvg") : "";
       return el("div", { class: "rc" },
         el("span", { class: "t", text: hms(Date.parse(e.ts)) }),
-        el("span", { class: "w" }, el("span", { text: e.name }), el("span", { text: [meta ? e.bucket : null, props || null].filter(Boolean).join(" · ") || " " })),
+        el("span", { class: "w" }, el("span", { text: e.name }), el("span", { text: [single ? null : e.bucket, props || null].filter(Boolean).join(" · ") || " " })),
         el("span", { class: "o" + (e.ok === false ? " bad" : e.ok === true ? " ok" : ""), text: o }));
     }) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No raw events kept for this view." })]));
   };
@@ -1794,7 +1964,7 @@ async function load(main, quiet, keepLive) {
     const chartPanel = el("section", { class: "panel", "aria-label": "Events over time" },
       el("div", { class: "phead" },
         el("span", { class: "ctitle" }, el("span", { class: "n", text: what }),
-          el("span", { class: "s", text: (gauge ? "gauge · latest value" : mode === "outcomes" ? "ok · no status · fail" : mode === "uniques" ? "unique visitors per UTC day · last " + uvChart.length + " days" : LABELS[mode].toLowerCase()) + (v.kind === "project" ? " · all buckets" : "") }),
+          el("span", { class: "s", text: (gauge ? "gauge · latest value" : mode === "outcomes" ? "ok · no status · fail" : mode === "uniques" ? "unique visitors per UTC day · last " + uvChart.length + " days" : LABELS[mode].toLowerCase()) + (single ? "" : v.sel.length ? " · " + buckets.length + " buckets" : " · all buckets") }),
           v.event ? el("button", { class: "linkbtn", type: "button", text: "show all events", onclick: () => focus(v.event) }) : null),
         legend),
       el("div", { class: "plotbox" }, mode === "uniques"
@@ -1842,7 +2012,7 @@ async function load(main, quiet, keepLive) {
       right.push(el("section", { class: "panel", "aria-label": "By bucket" },
         el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
         d.series.byBucket.map((b) => el("div", { class: "brow" },
-          PUB ? el("span", { text: b.bucket }) : el("a", { href: hashOf("bucket", b.bucket, "overview"), text: b.bucket }),
+          PUB ? el("span", { text: b.bucket }) : el("a", { href: bucketHash(b.bucket), text: b.bucket }),
           el("span", { class: "r" }, gauge ? num("bk:" + b.bucket, b.summary.lastValue, "lastValue") : num("bk:" + b.bucket, b.summary.total, "total")),
           el("span", { class: "r muted", text: gauge || !(b.summary.ok + b.summary.fail) ? "" : fmt(b.summary.successRate, "successRate") }),
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
@@ -1875,7 +2045,7 @@ async function load(main, quiet, keepLive) {
       gaugesDue.clear();
       await Promise.all(due.map(async (name) => {
         const gq = new URLSearchParams({ range: prefs.range, interval, tz: tz(), name });
-        if (v.kind === "project" && v.event === name) gq.set("by", "bucket");
+        if (!single && v.event === name) gq.set("by", "bucket");
         const s = await api(root + "/series?" + gq).catch(soft);
         if (!s || seq !== loadSeq) return;
         const pe = d.perEvent.find((e) => e.name === name);
@@ -1997,13 +2167,17 @@ function propText(x) { return typeof x === "string" ? x : JSON.stringify(x); }
 function whereText(name, where) { return [name].concat(where.map((w) => w.key + "=" + (w.value === null ? "(not set)" : propText(w.value)))).join(" · "); }
 
 /**
- * Stats: counts pinned above a bucket's chart, each one event, optionally filtered by properties
- * and by ok or fail, under a label the owner picks. Click a tile to edit, move or delete it.
- * On a project's view the tiles are those of its buckets, each named, and a click opens that
- * bucket, where the stat is edited.
+ * Stats: counts pinned above the chart, each one event of one bucket, optionally filtered by
+ * properties and by ok or fail, under a label the owner picks. Click a tile to edit, move or
+ * delete it. With several buckets on screen (multi lists them) each tile names its bucket, and a
+ * new stat is added to the bucket picked in the form.
  */
-function statsSection(root, data, eventNames, current, project, gauges, chart) {
+function statsSection(root, data, eventNames, current, multi, readOnly, gauges, chart) {
+  const project = !!multi;
   let list = data.stats;
+  /** Where a stat lives: its own bucket. */
+  const home = (b) => project ? "/v1/buckets/" + encodeURIComponent(b) : root;
+  const same = (a, b) => !!a && !!b && a.id === b.id && (a.bucket || "") === (b.bucket || "");
   const STATUS = { all: "all", ok: "ok", fail: "fail" };
   const grid = el("div", { class: "stats" });
   const sub = el("span", { class: "s" });
@@ -2011,9 +2185,9 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
 
   const query = (st) => [st.name].concat(Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" ? [] : [st.status]).join(" · ");
   const draw = () => {
-    grid.replaceChildren(...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": project ? null : String(!!editing && editing.id === st.id),
-      title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (project ? " · click to open the bucket" : " · click to edit"),
-      onclick: () => project ? (location.hash = hashOf("bucket", st.bucket, "overview")) : editing && editing.id === st.id ? close() : open(st) },
+    grid.replaceChildren(...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
+      title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
+      onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
       el("span", { class: "l", text: st.label }),
       el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
       st.trend ? spark(st.trend.map((v) => ({ total: v })), "total", st.status === "fail" ? "var(--fail)" : "var(--green)") : null,
@@ -2044,7 +2218,7 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
   // The form, for a new stat or the one being edited. The event, each property and each value are
   // picked from what the bucket has seen in the range on screen.
   const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); } });
-  let autoLabel = true, ev = "", filters = [], status = "all", propSeq = 0;
+  let autoLabel = true, ev = "", filters = [], status = "all", propSeq = 0, bucket = multi ? multi[0] : "";
   const keyCache = new Map(), valCache = new Map();
   const fields = el("div", { class: "sfields" });
   const MAX_FILTERS = 3;
@@ -2052,12 +2226,12 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
   const syncLabel = () => { if (autoLabel) label.value = autoText(); };
   // Known properties of the event, and the values seen for one of them; cached while the form is open.
   const propKeys = (name) => {
-    if (!keyCache.has(name)) keyCache.set(name, api(root + "/props?" + new URLSearchParams({ name, range: prefs.range })).then((r) => r.keys.map((k) => k.key), (x) => { soft(x); return null; }));
+    if (!keyCache.has(name)) keyCache.set(name, api(home(bucket) + "/props?" + new URLSearchParams({ name, range: prefs.range })).then((r) => r.keys.map((k) => k.key), (x) => { soft(x); return null; }));
     return keyCache.get(name);
   };
   const propVals = (name, key) => {
     const id = name + "\u0000" + key;
-    if (!valCache.has(id)) valCache.set(id, api(root + "/breakdown?" + new URLSearchParams({ name, by: "prop:" + key, range: prefs.range, limit: "50" })).then((r) => r.rows.map((x) => x.key), (x) => { soft(x); return null; }));
+    if (!valCache.has(id)) valCache.set(id, api(home(bucket) + "/breakdown?" + new URLSearchParams({ name, by: "prop:" + key, range: prefs.range, limit: "50" })).then((r) => r.rows.map((x) => x.key), (x) => { soft(x); return null; }));
     return valCache.get(id);
   };
   const pickOne = (opts) => dropdown(Object.assign({ cls: "sel", align: "start" }, opts));
@@ -2070,8 +2244,12 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
     const statusPick = pickOne({ label: "Count", value: status, groups: [{ items: [{ value: "all", text: "All events" }, { value: "ok", text: "Succeeded only" }, { value: "fail", text: "Failed only" }] }],
       onChange: (val) => { status = val; syncLabel(); renderFields(); } });
     const top = el("div", { class: "two" }, el("div", { class: "fl" }, el("span", { text: "Event" }), evPick), el("div", { class: "fl" }, el("span", { text: "Count" }), statusPick));
+    // With several buckets on screen, the stat goes to one of them; an existing stat stays where it is.
+    const bucketRow = project ? el("div", { class: "fl" }, el("span", { text: "Bucket" }),
+      pickOne({ label: "Bucket", value: bucket, disabled: !!editing, title: editing ? "A stat stays in its bucket" : null, groups: [{ items: multi.map((b) => ({ value: b, text: b })) }],
+        onChange: (val) => { bucket = val; keyCache.clear(); valCache.clear(); filters = []; syncLabel(); renderFields(); } })) : null;
     const where = el("div", { class: "fl" }, el("span", { text: "Only where (optional)" }));
-    fields.replaceChildren(top, ev ? where : null);
+    fields.replaceChildren(...[bucketRow, top, ev ? where : null].filter(Boolean));
     if (!ev) return;
     const known = await propKeys(ev);
     if (my !== propSeq) return;
@@ -2101,7 +2279,7 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
     }
     const add = el("button", { type: "button", class: "linkbtn", text: "+ Add a filter", disabled: filters.length >= MAX_FILTERS || filters.length >= known.length,
       onclick: () => { filters.push({ key: "", value: null, has: false }); renderFields(); } });
-    where.append(filters.length ? rows : null, known.length ? add : el("span", { class: "msg", text: "No properties on this event in this range, so it can only be counted whole." }));
+    where.append(...(filters.length ? [rows] : []), known.length ? add : el("span", { class: "msg", text: "No properties on this event in this range, so it can only be counted whole." }));
   };
   const msg = el("span", { class: "msg" });
   const save = el("button", { class: "btn primary small", type: "submit", text: "Add stat" });
@@ -2109,10 +2287,11 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
   const moveR = el("button", { class: "btn small", type: "button", text: "Move right", onclick: () => move(1) });
   const del = el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
     if (!editing || !confirm("Delete the stat \u201c" + editing.label + "\u201d?")) return;
-    await send(() => api(root + "/stats/" + editing.id, "DELETE"));
+    await send(() => api(home(editing.bucket) + "/stats/" + editing.id, "DELETE"));
   } });
   const fill = (st) => {
     keyCache.clear(); valCache.clear();
+    if (project) bucket = st.bucket && multi.includes(st.bucket) ? st.bucket : bucket && multi.includes(bucket) ? bucket : multi[0];
     ev = st.name || "";
     filters = (st.where || []).map((w) => ({ key: w.key, value: w.value, has: true }));
     status = st.status || "all";
@@ -2126,7 +2305,7 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
     fill(st && st.id ? Object.assign({}, st, { where: Object.entries(st.where).map(([key, value]) => ({ key, value })) }) : st || {});
     save.textContent = editing ? "Save" : "Add stat";
     for (const b of [moveL, moveR, del]) b.hidden = !editing;
-    if (editing) { const i = list.findIndex((x) => x.id === editing.id); moveL.disabled = i <= 0; moveR.disabled = i >= list.length - 1; }
+    if (editing) { const g = group(); const i = g.findIndex((x) => same(x, editing)); moveL.disabled = i <= 0; moveR.disabled = i >= g.length - 1; }
     msg.className = "msg"; msg.textContent = "";
     form.hidden = false; addBtn.hidden = true;
     draw();
@@ -2141,16 +2320,19 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
     catch (x) { if (fail(x)) return; msg.className = "msg bad"; msg.textContent = x.message; }
     save.disabled = false;
   };
+  // Stats are ordered within their bucket, so a move swaps places with the next stat of the same bucket.
+  const group = () => list.filter((x) => (x.bucket || "") === (editing.bucket || ""));
   const move = (by) => {
-    const ids = list.map((x) => x.id);
-    const i = ids.indexOf(editing.id);
+    const g = group();
+    const i = g.findIndex((x) => same(x, editing));
     const j = i + by;
-    if (j < 0 || j >= ids.length) return;
-    [ids[i], ids[j]] = [ids[j], ids[i]];
-    list = ids.map((id) => list.find((x) => x.id === id));
-    moveL.disabled = j <= 0; moveR.disabled = j >= ids.length - 1;
+    if (j < 0 || j >= g.length) return;
+    const a = list.indexOf(g[i]), b = list.indexOf(g[j]);
+    [list[a], list[b]] = [list[b], list[a]];
+    [g[i], g[j]] = [g[j], g[i]];
+    moveL.disabled = j <= 0; moveR.disabled = j >= g.length - 1;
     draw();
-    api(root + "/stats/order", "PUT", { ids }).catch((x) => { if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; } });
+    api(home(editing.bucket) + "/stats/order", "PUT", { ids: g.map((x) => x.id) }).catch((x) => { if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; } });
   };
   const form = el("form", { class: "mform", hidden: true, onsubmit: (e) => {
     e.preventDefault();
@@ -2159,17 +2341,16 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
     const where = {};
     for (const f of filters) if (f.key) where[f.key] = f.value;
     const body = { label: label.value.trim(), name: ev, where, status };
-    send(() => editing ? api(root + "/stats/" + editing.id, "PATCH", body) : api(root + "/stats", "POST", body));
+    send(() => editing ? api(home(editing.bucket) + "/stats/" + editing.id, "PATCH", body) : api(home(bucket) + "/stats", "POST", body));
   } },
     fields,
     el("label", {}, "Label", label),
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
     el("span", { class: "msg", text: "Counts over the range picked above. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
-  const addBtn = project ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
-  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: project ? "None of this project's buckets has stats. Add them on a bucket's view." : "Show counts here: one event, filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose \u201cAdd to stats\u201d." });
+  const addBtn = readOnly ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
+  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show counts here: one event, filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub),
-      PUB ? null : project ? el("span", { class: "s", text: "Edit a stat on its bucket's view" }) : addBtn),
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), addBtn),
     hint, grid, form);
   draw();
 
@@ -2198,10 +2379,11 @@ function statsSection(root, data, eventNames, current, project, gauges, chart) {
 }
 
 function marksSection(v, root, marks, buckets, reload) {
+  const onProject = root.startsWith("/v1/projects/");
   const list = el("div", {});
   const rows = marks.slice().reverse().map((m) => {
     const t = Date.parse(m.at);
-    const where = v.kind === "project" ? (m.bucket ? "bucket " + m.bucket : "project") : (m.project ? "project " + m.project : "");
+    const where = onProject ? (m.bucket ? "bucket " + m.bucket : "project") : (m.project ? "project " + m.project : "");
     const scope = [m.name ? "about " + m.name : "", where].filter(Boolean).join(" · ");
     const del = PUB ? null : el("button", { class: "x", type: "button", title: "Delete this mark", "aria-label": "Delete mark " + m.title, text: "Delete", onclick: async () => {
       if (!confirm("Delete the mark \\u201c" + m.title + "\\u201d? This cannot be undone.")) return;
@@ -2231,6 +2413,10 @@ function marksSection(v, root, marks, buckets, reload) {
   const note = el("textarea", { maxlength: "2000", placeholder: "What changed, and why (optional)" });
   const link = el("input", { type: "url", maxlength: "500", placeholder: "https://… (optional)" });
   const about = v.event ? el("input", { type: "checkbox" }) : null;
+  // On a project a mark is pinned to the project, so every bucket shows it, or to one bucket.
+  const pinTo = onProject ? el("select", { "aria-label": "Pin to" },
+    el("option", { value: root, text: "the project, " + v.name }),
+    buckets.map((b) => el("option", { value: "/v1/buckets/" + encodeURIComponent(b), text: "bucket " + b }))) : null;
   const msg = el("span", { class: "msg" });
   const add = el("button", { class: "btn primary small", type: "submit", text: "Add mark" });
   const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
@@ -2244,7 +2430,7 @@ function marksSection(v, root, marks, buckets, reload) {
     msg.className = "msg";
     msg.textContent = "Saving…";
     try {
-      await api(root + "/marks", "POST", body);
+      await api((pinTo ? pinTo.value : root) + "/marks", "POST", body);
       reload();
     } catch (x) {
       if (fail(x)) return;
@@ -2256,9 +2442,10 @@ function marksSection(v, root, marks, buckets, reload) {
     el("label", {}, "Title", title),
     el("div", { class: "two" }, el("label", {}, "Time (empty: now)", at), el("label", {}, "Link", link)),
     el("label", {}, "Note", note),
+    pinTo ? el("label", {}, "Pin to", pinTo) : null,
     about ? el("label", { class: "chk" }, about, "Only about " + v.event) : null,
     el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg),
-    el("span", { class: "msg", text: v.kind === "project" ? "Pinned to the project; it shows on every bucket's view in it." : "Pinned to this bucket. Deploy scripts can add marks with the bucket's ingest key." }));
+    el("span", { class: "msg", text: onProject ? "A mark on the project shows with every bucket in it." : "Pinned to this bucket. Deploy scripts can add marks with the bucket's ingest key." }));
   const toggle = el("button", { class: "btn small", type: "button", text: "Add mark", onclick: () => { form.hidden = false; toggle.hidden = true; title.focus(); } });
   return el("section", { class: "panel", "aria-label": "Marks" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Marks" }), el("span", { class: "s", text: String(marks.length) })), toggle),

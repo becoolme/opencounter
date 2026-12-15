@@ -507,17 +507,22 @@ const TOOLS: Tool[] = [
     target: "none",
     scopes: ["all"],
     manage: true,
-    description: "Creates a bucket and returns its ingest key, which apps send events with. Fails when the bucket exists.",
+    description:
+      "Creates a bucket and returns its ingest key, which apps send events with. Every bucket belongs to one project: the one named, created when missing, or else a new project of the bucket's own name. Fails when the bucket exists.",
     inputSchema: {
       type: "object",
-      properties: { name: { type: "string", description: "1-63 lowercase letters, digits or dashes, such as shop-web." } },
+      properties: {
+        name: { type: "string", description: "1-63 lowercase letters, digits or dashes, such as shop-web." },
+        project: { type: "string", description: "The project to put it in. Left out, the bucket gets a project of its own name." },
+      },
       required: ["name"],
       additionalProperties: false,
     },
     run(args, ctx) {
       const name = slug(args, "name");
       if (!name) throw new ToolError("name is required");
-      return send(ctx, "PUT", `buckets/${name}`);
+      const project = slug(args, "project");
+      return send(ctx, "PUT", `buckets/${name}`, undefined, project ? { project } : undefined);
     },
   },
   {
@@ -525,7 +530,8 @@ const TOOLS: Tool[] = [
     target: "none",
     scopes: ["all"],
     manage: true,
-    description: "Creates a project that reads several existing buckets together. Fails when the project exists; update_project changes its buckets.",
+    description:
+      "Creates a project from existing buckets, which move out of the project they were in (every bucket belongs to exactly one). Fails when the project exists; update_project changes its buckets.",
     inputSchema: {
       type: "object",
       properties: {
@@ -548,7 +554,8 @@ const TOOLS: Tool[] = [
     scopes: ["all"],
     manage: true,
     destructive: true,
-    description: "Replaces a project's buckets with this list. Buckets left out stay as they are, only no longer in the project.",
+    description:
+      "Replaces a project's buckets with this list. Listed buckets move here from their current project. Every bucket belongs to a project, so this fails if it would drop one of the project's buckets: move that bucket to another project first.",
     inputSchema: {
       type: "object",
       properties: { buckets: { type: "array", items: { type: "string" }, minItems: 1 } },

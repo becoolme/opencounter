@@ -89,9 +89,9 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <p>Bucket names are 1–63 lowercase letters, digits or <code>-</code>. All bucket endpoints need the admin token.</p>
 
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket<span class="who">admin</span></div>
-<p>Creates a bucket. Returns <code>201</code> with the ingest key, or <code>409</code> if it exists.</p>
-<pre><code>curl -X PUT ${o}/v1/buckets/myapp -H "authorization: Bearer $ADMIN_TOKEN"
-{"bucket":"myapp","ingestKey":"oc_myapp_…"}</code></pre>
+<p>Creates a bucket. Returns <code>201</code> with the ingest key and the <a href="#projects">project</a> it is in, or <code>409</code> if it exists. Every bucket belongs to one project: pass <code>?project=shop</code> (or <code>{"project": "shop"}</code> in the body) to add it to that project, created if it does not exist yet. Without it the bucket gets a project of its own name. A full project answers <code>409 project_full</code>.</p>
+<pre><code>curl -X PUT "${o}/v1/buckets/shop-web?project=shop" -H "authorization: Bearer $ADMIN_TOKEN"
+{"bucket":"shop-web","project":"shop","ingestKey":"oc_shop-web_…"}</code></pre>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets<span class="who">admin</span></div>
 <p>Lists buckets.</p>
@@ -282,10 +282,10 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Anyone who can see the page can see the key, and with it the counts of its bucket. Give each site its own key so it can be revoked alone.</p>
 
 <h2 id="projects">Projects</h2>
-<p>A project groups up to 20 buckets, for example one product's <code>shop-web</code>, <code>shop-ios</code> and <code>shop-api</code>, so they can be read and charted as one. Events stay in their buckets; each query asks every bucket and adds the answers up. Totals, <code>ok</code>, <code>fail</code> and <code>valueSum</code> are summed; <code>successRate</code> and <code>valueAvg</code> are worked out again from the sums. Project names follow the bucket name rules and are separate from bucket names.</p>
+<p>A project groups up to 20 buckets, for example one product's <code>shop-web</code>, <code>shop-ios</code> and <code>shop-api</code>, so they can be read and charted as one. Events stay in their buckets; each query asks every bucket and adds the answers up. Totals, <code>ok</code>, <code>fail</code> and <code>valueSum</code> are summed; <code>successRate</code> and <code>valueAvg</code> are worked out again from the sums. Project names follow the bucket name rules and are separate from bucket names. Every bucket is in exactly one project; the <a href="/dashboard">dashboard</a> picks a project and shows all its buckets, or the ones you pick.</p>
 
 <div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project<span class="who">admin</span></div>
-<p>Creates the project (<code>201</code>) or replaces its bucket list (<code>200</code>). Every bucket must exist, otherwise <code>400 unknown_buckets</code> lists the missing ones. Deleting a bucket takes it out of its projects.</p>
+<p>Creates the project (<code>201</code>) or replaces its bucket list (<code>200</code>). Every bucket must exist, otherwise <code>400 unknown_buckets</code> lists the missing ones. A bucket listed here moves from its old project, and a project left with no buckets is removed unless it has keys, marks, retention settings or a public dashboard. A bucket dropped from the list must have somewhere to go, so <code>409 buckets_need_project</code> lists those to move first. Deleting a bucket takes it out of its project.</p>
 <pre><code>curl -X PUT ${o}/v1/projects/shop -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"buckets": ["shop-web", "shop-ios"]}'
 {"name":"shop","buckets":["shop-web","shop-ios"],"createdAt":"…","updatedAt":"…"}</code></pre>
@@ -293,14 +293,14 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Lists projects.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project<span class="who">admin</span></div>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project<span class="who">admin</span></div>
-<p>Deletes the project and its keys. The buckets and their events stay.</p>
+<p>Deletes the project and its keys. A project that still has buckets answers <code>409 project_has_buckets</code>: move or delete them first.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/names<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/series<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/overview<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/breakdown<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/props<span class="who">admin · project key</span></div>
-<p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
+<p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. <code>buckets=shop-web,shop-ios</code> reads only those of the project's buckets; a list naming none of them is <code>400</code>. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
 <pre><code>curl "${o}/v1/projects/shop/series?name=checkout&amp;range=7d&amp;interval=1d&amp;by=bucket" -H "authorization: Bearer ocp_shop_…"
 {"interval":"1d","points":[…],"summary":{…},"buckets":["shop-web","shop-ios"],
  "byBucket":[{"bucket":"shop-web","points":[…],"summary":{…}}, …]}</code></pre>
@@ -339,7 +339,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
 
 <h2 id="stats">Stats</h2>
-<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path offers <b>Add to stats</b>, which fills the form in. A project's view shows the stats of all its buckets, each marked with its bucket. Each stat shows a small trend line of its count across the range. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
+<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path offers <b>Add to stats</b>, which fills the form in. A project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there; a new stat is added to the bucket picked in the form. Each stat shows a small trend line of its count across the range. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/stats<span class="who">admin</span></div>
 <p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>.</p>
 <table>

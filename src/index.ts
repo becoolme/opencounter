@@ -43,6 +43,7 @@ import {
   type Grant,
 } from "./oauth";
 import type { ConsentView } from "./oauth";
+import { MAX_PROJECT_BUCKETS } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
@@ -82,7 +83,6 @@ const MAX_API_KEYS = 100;
 const MAX_ALL_KEYS = 100;
 /** At most this many projects, and this many buckets, in one limited key's scope. */
 const MAX_KEY_SCOPE = 100;
-const MAX_PROJECT_BUCKETS = 20;
 const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
@@ -660,15 +660,25 @@ async function bucketAction(
 
   switch (action) {
     case "PUT /": {
+      // Every bucket sits in a project: the one named here, or else one of the bucket's own name.
+      const body = await readJson(req);
+      const named = q.get("project") ?? (typeof body.project === "string" ? body.project : null);
+      if (named !== null && !BUCKET_RE.test(named)) {
+        return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
+      }
+      const project = named ?? undefined;
+      if (project && (await registry.roomIn(project)) === "full") {
+        return error(409, "project_full", `Project "${project}" already holds ${MAX_PROJECT_BUCKETS} buckets`);
+      }
       const key = generateIngestKey(bucket);
       if (!(await stub.create(await sha256Hex(key), bucket))) {
         // The bucket keeps its data even if the list lost it; asking again puts it back in the list.
-        await registry.add(bucket);
+        await registry.add(bucket, project);
         return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
       }
-      const push = await registry.add(bucket);
-      if (push[bucket]) await stub.setRetention(push[bucket]);
-      return json(201, { bucket, ingestKey: key });
+      const added = await registry.add(bucket, project);
+      if (added.push[bucket]) await stub.setRetention(added.push[bucket]);
+      return json(201, { bucket, project: added.project, ingestKey: key });
     }
     case "GET /": {
       const info = await stub.info();
@@ -969,6 +979,12 @@ async function projectAction(
       if ("unknownBuckets" in result) {
         return error(400, "unknown_buckets", "Some buckets do not exist", { buckets: result.unknownBuckets });
       }
+      if ("orphanBuckets" in result) {
+        return error(409, "buckets_need_project", "Every bucket belongs to a project: move these into another project, or delete them, instead of dropping them", {
+          buckets: result.orphanBuckets,
+        });
+      }
+      if ("tooMany" in result) throw bad(`A project holds at most ${MAX_PROJECT_BUCKETS} buckets`);
       await pushRetention(env, result.push);
       return json(result.created ? 201 : 200, result.project);
     }
@@ -979,6 +995,9 @@ async function projectAction(
     case "DELETE /": {
       const result = await registry.deleteProject(project);
       if (!result) return missing();
+      if (result === "has_buckets") {
+        return error(409, "project_has_buckets", "Delete or move the project's buckets first; every bucket belongs to a project");
+      }
       await pushRetention(env, result.push);
       return json(200, { deleted: project });
     }
@@ -1038,9 +1057,23 @@ function statRows<T extends { where: Record<string, unknown> }>(r: { stats: T[];
   return r.stats.map((st) => ({ ...st, since: Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null }));
 }
 
+/**
+ * `buckets=a,b` narrows a project read to some of its buckets; names outside the project are
+ * ignored, and leaving it out reads them all.
+ */
+function pickBuckets(buckets: string[], q: URLSearchParams): string[] {
+  const raw = q.get("buckets");
+  if (raw === null || raw === "") return buckets;
+  const want = new Set(raw.split(","));
+  const picked = buckets.filter((b) => want.has(b));
+  if (!picked.length) throw bad("buckets names none of this project's buckets");
+  return picked;
+}
+
 /** Asks every bucket of a project the same question at once and adds the answers up. */
-async function projectRead(env: Env, buckets: string[], action: string, url: URL, project: string): Promise<Response> {
+async function projectRead(env: Env, inProject: string[], action: string, url: URL, project: string): Promise<Response> {
   const q = url.searchParams;
+  const buckets = pickBuckets(inProject, q);
   const now = Date.now();
   const stubs = buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)));
   const all = async <T>(ask: (stub: BucketStub) => Promise<T | null>) =>
@@ -1135,8 +1168,9 @@ function overviewMode(who: Principal): OverviewMode {
  * bucket or project, in one request. Each bucket is called once; a project's buckets once more,
  * for the charts of the names that rank highest across all of them.
  */
-async function overviewRead(env: Env, buckets: string[], url: URL, scope: { bucket: string } | { project: string }, mode: OverviewMode): Promise<Response> {
+async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bucket: string } | { project: string }, mode: OverviewMode): Promise<Response> {
   const q = url.searchParams;
+  const buckets = "project" in scope ? pickBuckets(inProject, q) : inProject;
   const now = Date.now();
   const params = seriesParams(q, now, false);
   const { name, from, to } = params;

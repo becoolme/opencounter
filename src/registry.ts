@@ -38,10 +38,15 @@ export class Registry extends DurableObject<Env> {
     return Object.fromEntries(Object.entries(this.store.bucketRetention(this.defaults(), names)).map(([b, r]) => [b, r.effective]));
   }
 
-  /** Records a new bucket and returns what it keeps. */
-  async add(name: string) {
-    this.store.addBucket(name, Date.now());
-    return this.push([name]);
+  /** Whether `project` has room for another bucket; a missing project has. */
+  async roomIn(project: string) {
+    return this.store.roomIn(project);
+  }
+
+  /** Records a bucket, in `project` (or one of its own name) when it is new; returns that and what it keeps. */
+  async add(name: string, project?: string) {
+    const holder = this.store.addBucket(name, Date.now(), project);
+    return { project: holder, push: this.push([name]) };
   }
 
   async remove(name: string) {
@@ -56,7 +61,7 @@ export class Registry extends DurableObject<Env> {
   async putProject(name: string, buckets: string[]) {
     const before = this.store.getProject(name)?.buckets ?? [];
     const result = this.store.putProject(name, buckets, Date.now());
-    return { ...result, push: "unknownBuckets" in result ? {} : this.push([...new Set([...before, ...buckets])]) };
+    return { ...result, push: "project" in result ? this.push([...new Set([...before, ...buckets])]) : {} };
   }
 
   async getProject(name: string) {
@@ -71,11 +76,11 @@ export class Registry extends DurableObject<Env> {
     return this.store.listProjects();
   }
 
-  /** Null when there was no such project; otherwise what its buckets keep now. */
+  /** Null when there was no such project, "has_buckets" while it holds any; otherwise done. */
   async deleteProject(name: string) {
-    const p = this.store.getProject(name);
-    if (!p || !this.store.deleteProject(name)) return null;
-    return { push: this.push(p.buckets) };
+    const done = this.store.deleteProject(name);
+    if (done === "has_buckets") return done;
+    return done ? { push: {} } : null;
   }
 
   async getGlobalRetention() {
@@ -104,8 +109,8 @@ export class Registry extends DurableObject<Env> {
     const retention = this.store.getRetention("buckets", name);
     if (retention === null) return null;
     const r = this.store.bucketRetention(this.defaults(), [name])[name]!;
-    const projects = this.store.listProjects().filter((p) => p.buckets.includes(name)).map((p) => p.name);
-    return { retention, ...r, projects };
+    const project = this.store.projectOf(name);
+    return { retention, ...r, project, projects: project ? [project] : [] };
   }
 
   async setBucketRetention(name: string, o: RetentionOverride) {

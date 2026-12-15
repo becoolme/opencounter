@@ -530,13 +530,24 @@ describe("worker", () => {
     expect(await page.text()).toContain("<svg");
     expect((await fetch(`${base}/embed/p/other?key=${key.key}`)).status).toBe(401);
 
+    // A bucket made inside a project; dropping one from the list would leave it without a project.
+    const inside = await admin("/v1/buckets/shop-api?project=shop", { method: "PUT" });
+    expect(inside.status).toBe(201);
+    expect(((await inside.json()) as { project: string }).project).toBe("shop");
+    const dropped = await put({ buckets: ["shop-web", "shop-ios"] });
+    expect(dropped.status).toBe(409);
+    expect(((await dropped.json()) as { error: { code: string; buckets: string[] } }).error).toMatchObject({ code: "buckets_need_project", buckets: ["shop-api"] });
+
     // Deleting a bucket takes it out of the project.
     expect((await admin("/v1/buckets/shop-ios", { method: "DELETE" })).status).toBe(200);
+    expect((await admin("/v1/buckets/shop-api", { method: "DELETE" })).status).toBe(200);
     expect(((await (await admin("/v1/projects/shop")).json()) as { buckets: string[] }).buckets).toEqual(["shop-web"]);
 
     expect((await admin(`/v1/projects/shop/keys/${key.id}`, { method: "DELETE" })).status).toBe(200);
     expect((await read("/v1/projects/shop/names")).status).toBe(401);
-    expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(200);
+    // A project goes with its last bucket, and not before.
+    expect((await admin("/v1/projects/shop", { method: "DELETE" })).status).toBe(409);
+    expect((await admin("/v1/buckets/shop-web", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/projects/shop")).status).toBe(404);
   });
   it("lets manage keys change their scope and all-scope keys reach everything", async () => {
@@ -597,7 +608,8 @@ describe("worker", () => {
     const m = as(manager.key);
     expect((await m("/v1/buckets/acc-new", { method: "PUT" })).status).toBe(201);
     expect((await m("/v1/buckets/acc-new/stats", stat)).status).toBe(201);
-    expect((await m("/v1/projects/acc-new", { method: "PUT", body: JSON.stringify({ buckets: ["acc-new", "acc-b"] }) })).status).toBe(201);
+    // The new bucket came with a project of its own name.
+    expect((await m("/v1/projects/acc-new", { method: "PUT", body: JSON.stringify({ buckets: ["acc-new", "acc-b"] }) })).status).toBe(200);
     expect((await m("/v1/projects/acc-new/names")).status).toBe(200);
 
     expect((await admin(`/v1/keys/${manager.id}`, { method: "DELETE" })).status).toBe(200);
@@ -711,6 +723,16 @@ describe("worker", () => {
     expect(proj.perEvent.map((e) => [e.name, e.series.summary.total])).toEqual([["pay", 3], ["visit", 2]]);
     expect(proj.reasons).toMatchObject({ name: "pay", fail: 2 });
     expect((await admin("/v1/projects/nope/overview")).status).toBe(404);
+
+    // buckets= narrows a project's reads to some of its buckets.
+    const narrow = (await (await admin("/v1/projects/ov/overview?range=24h&name=pay&buckets=ov-b")).json()) as Overview;
+    expect(narrow.series.summary.total).toBe(1);
+    expect(narrow.perEvent.map((e) => [e.name, e.series.summary.total])).toEqual([["pay", 1], ["visit", 1]]);
+    const both = (await (await admin("/v1/projects/ov/overview?range=24h&name=pay&buckets=ov-a,ov-b")).json()) as Overview;
+    expect(both.series.summary.total).toBe(3);
+    const names = (await (await admin("/v1/projects/ov/names?buckets=ov-a")).json()) as { names: { name: string; total: number }[] };
+    expect(names.names.map((n) => [n.name, n.total])).toEqual([["pay", 2], ["visit", 1]]);
+    expect((await admin("/v1/projects/ov/overview?buckets=ov-g")).status).toBe(400);
 
     // A read key gets the aggregates and stats, not raw recent events.
     const key = ((await (await admin("/v1/buckets/ov-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
@@ -1082,6 +1104,7 @@ describe("worker", () => {
       retention: { "5m": 14 },
       inherited: { raw: 7, "5m": 30, "1h": 90, "1d": null },
       effective: { raw: 7, "5m": 14, "1h": 90, "1d": null },
+      project: "keep",
       projects: ["keep"],
     });
     // Each bucket's Durable Object holds its own effective settings.
@@ -1089,8 +1112,8 @@ describe("worker", () => {
     expect(await read("/v1/buckets/keep-b")).toMatchObject({ rawRetentionDays: 7, retention: { raw: 7, "5m": 30, "1h": 90, "1d": null } });
     expect(await read("/v1/projects/keep/retention")).toMatchObject({ retention: { "1h": 90 }, effective: { raw: 7, "5m": 30, "1h": 90, "1d": null } });
 
-    // Leaving the project brings the global setting back.
-    await put("/v1/projects/keep", { buckets: ["keep-a"] });
+    // Moving to a project with no setting of its own brings the global setting back.
+    expect((await put("/v1/projects/keep-other", { buckets: ["keep-b"] })).status).toBe(201);
     expect((await read("/v1/buckets/keep-b")).retention).toEqual({ ...defaults, raw: 7 });
     expect((await admin("/v1/projects/nope/retention")).status).toBe(404);
 

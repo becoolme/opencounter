@@ -18,7 +18,14 @@ export interface ProjectKeyUse {
   buckets: string[];
 }
 
-export type PutProjectResult = { created: boolean; project: Project } | { unknownBuckets: string[] };
+export type PutProjectResult =
+  | { created: boolean; project: Project }
+  | { unknownBuckets: string[] }
+  | { orphanBuckets: string[] }
+  | { tooMany: true };
+
+/** The most buckets one project holds. */
+export const MAX_PROJECT_BUCKETS = 20;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`,
@@ -129,6 +136,58 @@ export class RegistryStore {
       const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
       if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
+    this.settleBuckets(Date.now());
+  }
+
+  /**
+   * Every bucket sits in exactly one project. Older data may have a bucket in none, which then gets
+   * a project of its own name, or in several, which keeps it in the first by name only.
+   */
+  private settleBuckets(now: number): void {
+    const seen = new Set<string>();
+    for (const p of this.listProjects()) {
+      const kept = p.buckets.filter((b) => !seen.has(b));
+      for (const b of kept) seen.add(b);
+      if (kept.length !== p.buckets.length) this.setBuckets(p.name, kept, now);
+    }
+    for (const b of this.listBuckets()) if (!seen.has(b.name)) this.placeBucket(b.name, b.name, now);
+  }
+
+  private setBuckets(project: string, buckets: string[], now: number): void {
+    this.sql.exec(`UPDATE projects SET buckets = ?, updated_at = ? WHERE name = ?`, JSON.stringify(buckets), now, project);
+  }
+
+  /** Appends a bucket to a project, creating the project when there is none of that name. */
+  private placeBucket(bucket: string, project: string, now: number): void {
+    const p = this.getProject(project);
+    if (p) this.setBuckets(project, [...p.buckets, bucket], now);
+    else {
+      this.sql.exec(
+        `INSERT INTO projects (name, buckets, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+        project,
+        JSON.stringify([bucket]),
+        now,
+        now,
+      );
+    }
+  }
+
+  /** The project holding a bucket; null when it is in none (or does not exist). */
+  projectOf(bucket: string): string | null {
+    return this.listProjects().find((p) => p.buckets.includes(bucket))?.name ?? null;
+  }
+
+  /**
+   * Deletes a project left without buckets when nothing of its own would go with it: no keys,
+   * marks, retention setting or public page.
+   */
+  private dropIfBare(project: string): void {
+    const p = this.getProject(project);
+    if (!p || p.buckets.length || p.public) return;
+    const has = (q: string) => this.sql.exec(q, project).toArray().length > 0;
+    if (has(`SELECT 1 FROM project_keys WHERE project = ? LIMIT 1`) || has(`SELECT 1 FROM marks WHERE scope = ? LIMIT 1`)) return;
+    if (Object.keys(this.getRetention("projects", project) ?? {}).length) return;
+    this.sql.exec(`DELETE FROM projects WHERE name = ?`, project);
   }
 
   getGlobalRetention(): RetentionOverride {
@@ -188,21 +247,33 @@ export class RegistryStore {
     return out;
   }
 
-  addBucket(name: string, now: number): void {
-    this.sql.exec(`INSERT OR IGNORE INTO buckets (name, created_at) VALUES (?, ?)`, name, now);
+  /**
+   * Whether a bucket could be added to `project`: "full" when it already holds the most buckets.
+   * A project that does not exist yet is created by adding its first bucket.
+   */
+  roomIn(project: string): "ok" | "full" {
+    return (this.getProject(project)?.buckets.length ?? 0) >= MAX_PROJECT_BUCKETS ? "full" : "ok";
   }
 
-  /** Forgets a bucket and takes it out of every project that listed it. */
+  /**
+   * Records a bucket and returns the project it sits in. A new bucket goes into `project`, or into a
+   * project of its own name when none is given; a bucket already in a project stays where it is.
+   */
+  addBucket(name: string, now: number, project?: string): string {
+    this.sql.exec(`INSERT OR IGNORE INTO buckets (name, created_at) VALUES (?, ?)`, name, now);
+    const holder = this.projectOf(name);
+    if (holder) return holder;
+    this.placeBucket(name, project ?? name, now);
+    return project ?? name;
+  }
+
+  /** Forgets a bucket and takes it out of its project, which goes too if nothing else is left in it. */
   removeBucket(name: string, now: number): void {
     this.sql.exec(`DELETE FROM buckets WHERE name = ?`, name);
     for (const p of this.listProjects()) {
       if (!p.buckets.includes(name)) continue;
-      this.sql.exec(
-        `UPDATE projects SET buckets = ?, updated_at = ? WHERE name = ?`,
-        JSON.stringify(p.buckets.filter((b) => b !== name)),
-        now,
-        p.name,
-      );
+      this.setBuckets(p.name, p.buckets.filter((b) => b !== name), now);
+      this.dropIfBare(p.name);
     }
   }
 
@@ -213,15 +284,27 @@ export class RegistryStore {
       .map((r) => ({ name: r.name, createdAt: new Date(Number(r.created_at)).toISOString() }));
   }
 
-  /** Creates or replaces a project. Every bucket must exist. */
+  /**
+   * Creates a project or replaces its buckets. Every bucket must exist. A bucket listed here moves
+   * out of the project it was in; one dropped from this project must have somewhere else to go, so
+   * dropping a bucket is refused (move it into another project, or delete it, instead).
+   */
   putProject(name: string, buckets: string[], now: number): PutProjectResult {
     const known = new Set(this.listBuckets().map((b) => b.name));
     const unknownBuckets = buckets.filter((b) => !known.has(b));
     if (unknownBuckets.length) return { unknownBuckets };
+    if (buckets.length > MAX_PROJECT_BUCKETS) return { tooMany: true };
     const existing = this.getProject(name);
-    if (existing) {
-      this.sql.exec(`UPDATE projects SET buckets = ?, updated_at = ? WHERE name = ?`, JSON.stringify(buckets), now, name);
-    } else {
+    const orphanBuckets = (existing?.buckets ?? []).filter((b) => !buckets.includes(b));
+    if (orphanBuckets.length) return { orphanBuckets };
+    const emptied: string[] = [];
+    for (const p of this.listProjects()) {
+      if (p.name === name || !p.buckets.some((b) => buckets.includes(b))) continue;
+      this.setBuckets(p.name, p.buckets.filter((b) => !buckets.includes(b)), now);
+      emptied.push(p.name);
+    }
+    if (existing) this.setBuckets(name, buckets, now);
+    else {
       this.sql.exec(
         `INSERT INTO projects (name, buckets, created_at, updated_at) VALUES (?, ?, ?, ?)`,
         name,
@@ -230,6 +313,7 @@ export class RegistryStore {
         now,
       );
     }
+    for (const p of emptied) this.dropIfBare(p);
     return { created: !existing, project: this.getProject(name)! };
   }
 
@@ -254,9 +338,14 @@ export class RegistryStore {
     return this.getProject(name);
   }
 
-  /** Deletes the project and its keys. False when there was no such project. */
-  deleteProject(name: string): boolean {
-    if (!this.getProject(name)) return false;
+  /**
+   * Deletes the project and its keys. False when there was no such project; "has_buckets" while it
+   * still holds buckets, which would be left without a project.
+   */
+  deleteProject(name: string): boolean | "has_buckets" {
+    const p = this.getProject(name);
+    if (!p) return false;
+    if (p.buckets.length) return "has_buckets";
     this.sql.exec(`DELETE FROM project_keys WHERE project = ?`, name);
     this.sql.exec(`DELETE FROM marks WHERE scope = ?`, name);
     this.sql.exec(`DELETE FROM projects WHERE name = ?`, name);
