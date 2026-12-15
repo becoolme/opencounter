@@ -17,13 +17,16 @@ export type PublicView = { project: string; buckets: string[] } | { missing: tru
 
 /**
  * A person signed in by the server with a cookie, for a front end that signs people in itself.
- * `limit` is how many events a month the account includes; the page warns at 80% and over it.
+ * `limit` is how many events a month the account includes; the page warns at 80% and over it,
+ * and the account menu shows this month's events against it (against ∞ when there is none).
  */
 export interface DashboardSession {
   who: string;
   signIn: string;
   signOut: string;
   limit?: number;
+  /** An https URL of the person's picture; without one the menu shows their initial. */
+  avatar?: string;
 }
 
 export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
@@ -97,7 +100,27 @@ main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-dir
 .login input{width:100%;height:36px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel);margin-bottom:10px}
 .err{color:var(--fail-ink);min-height:20px;margin-top:8px}
 .quota{max-width:1376px;margin:16px auto 0;padding:10px 14px;border:1px solid var(--warn-line);border-radius:4px;background:var(--warn-bg);color:var(--ink2)}
-.quota[hidden]{display:none}.acts .who{color:var(--muted);font-size:13px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.quota[hidden]{display:none}
+.acct{position:relative;display:inline-flex}
+.avbtn{display:flex;padding:0;border:0;border-radius:50%;background:none;cursor:pointer}
+.avbtn:focus-visible{outline:2px solid var(--ink2);outline-offset:2px}
+.acct.open .avbtn .av{box-shadow:0 0 0 2px var(--field)}
+.av{display:inline-flex;align-items:center;justify-content:center;flex:none;border-radius:50%;overflow:hidden;background:var(--track);color:var(--ink2);font-weight:600;line-height:1;box-shadow:inset 0 0 0 1px var(--line);user-select:none}
+.av img{width:100%;height:100%;object-fit:cover}
+.av svg{width:62%;height:62%;color:var(--faint)}
+.acct-menu{min-width:264px;max-height:none;padding:0}
+.acct-id{display:flex;gap:10px;align-items:center;padding:12px}
+.acct-txt{display:flex;flex-direction:column;min-width:0}
+.acct-txt b{font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-txt small{color:var(--muted);font-size:12px}
+.acct-use{padding:10px 12px 12px;border-top:1px solid var(--line2)}
+.acct-use[hidden]{display:none}
+.acct-use .row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;color:var(--muted);font-size:12.5px}
+.acct-use .row b{color:var(--ink);font-weight:500;font-family:"IBM Plex Mono",monospace;font-size:12.5px;white-space:nowrap}
+.acct-use .bar{height:4px;margin-top:8px;border-radius:2px;background:var(--track);overflow:hidden}
+.acct-use .bar i{display:block;height:100%;background:var(--green)}
+.acct-use .bar.warn i{background:var(--fail)}
+.acct-out{padding:4px;border-top:1px solid var(--line2)}
 @media (max-width:1440px){.quota{margin:16px 32px 0}}@media (max-width:760px){.quota{margin:16px 16px 0}}
 .empty{color:var(--muted);padding:24px 18px;margin:0}
 .meta{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
@@ -387,7 +410,7 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 const STORE = "opencounter.adminToken";
 /** Set on a public project's page: { project, buckets }, or { missing: true }. */
 const PUB = ${pubJson};
-/** Set when the server signed the person in with a cookie: { who, signIn, signOut, limit }. */
+/** Set when the server signed the person in with a cookie: { who, signIn, signOut, limit, avatar }. */
 const SESSION = ${sessionJson};
 /** How often a public page fetches again; it has no live sockets. */
 const PUBLIC_POLL_MS = 30000;
@@ -985,17 +1008,90 @@ function renderBar() {
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
     el("a", { href: target("overview"), "aria-current": !making && tab === "overview" ? "page" : null, text: "Overview" }),
     el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
-    el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }));
+    el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }),
+    el("a", { href: "/docs", text: "Docs" }));
   const kids = [el("span", { class: "slash", "aria-hidden": "true", text: "/" })];
   // Keys belong to no project, so the keys page has no project picker.
   if (tab !== "keys") kids.push(scope);
-  if (side.projects.length) kids.push(tabs);
+  // Without projects there are no tabs, so Docs stands on its own.
+  kids.push(side.projects.length ? tabs : el("nav", { class: "tabs", "aria-label": "Dashboard" }, el("a", { href: "/docs", text: "Docs" })));
   kids.push(el("span", { class: "sp" }));
   if (v && v.kind === "project" && tab === "overview") kids.push(rangeSeg());
-  kids.push(el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }),
-    SESSION ? el("span", { class: "who", title: SESSION.who, text: SESSION.who }) : null,
-    el("button", { class: "btn", type: "button", text: "Sign out", onclick: signOut })));
+  kids.push(el("span", { class: "acts" }, accountMenu()));
   bar.replaceChildren(...kids);
+}
+
+/** The signed-in person's picture; without one, their initial, or an outline when there is no email. */
+function avatar(size) {
+  const who = SESSION ? SESSION.who : "";
+  const box = el("span", { class: "av", "aria-hidden": "true", style: "width:" + size + "px;height:" + size + "px;font-size:" + Math.round(size * 0.42) + "px" });
+  const fallback = () => {
+    box.replaceChildren();
+    const ch = who && who.trim()[0];
+    if (ch) { box.textContent = ch.toUpperCase(); return; }
+    const icon = svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+    icon.append(svg("circle", { cx: 12, cy: 8.5, r: 4, fill: "currentColor" }), svg("path", { d: "M4 21c0-4.4 3.6-7.5 8-7.5s8 3.1 8 7.5", fill: "currentColor" }));
+    box.append(icon);
+  };
+  if (SESSION && SESSION.avatar) box.append(el("img", { src: SESSION.avatar, alt: "", referrerpolicy: "no-referrer", onerror: fallback }));
+  else fallback();
+  return box;
+}
+
+/** This month's stored events, from GET /v1/usage; kept a minute. Null for a key that may not read it. */
+let usageSeen = null;
+async function monthEvents() {
+  if (usageSeen && Date.now() - usageSeen.at < 60000) return usageSeen.events;
+  const events = (await api("/v1/usage")).events;
+  usageSeen = { events, at: Date.now() };
+  return events;
+}
+
+/**
+ * The avatar in the top bar, and the menu it opens: who is signed in, this month's events against
+ * the monthly limit (∞ when the install sets none), and Sign out.
+ */
+function accountMenu() {
+  const who = SESSION ? SESSION.who : "";
+  const btn = el("button", { type: "button", class: "avbtn", "aria-haspopup": "menu", "aria-expanded": "false", "aria-label": who ? "Account, " + who : "Account", title: who || "Account" }, avatar(28));
+  const box = el("span", { class: "acct" }, btn);
+  let menu = null;
+  const close = (focus) => {
+    if (!menu) return;
+    menu.remove(); menu = null;
+    box.classList.remove("open"); btn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", outside, true);
+    if (focus) btn.focus();
+  };
+  const outside = (e) => { if (!box.contains(e.target)) close(false); };
+  const open = () => {
+    const count = el("b", { text: "…" });
+    const fill = el("i", { style: "width:0" });
+    const meter = el("div", { class: "bar" }, fill);
+    const limit = SESSION && SESSION.limit ? SESSION.limit : 0;
+    const use = el("div", { class: "acct-use" }, el("div", { class: "row" }, el("span", { text: "Events this month" }), count), limit ? meter : null);
+    const out = el("button", { type: "button", class: "dd-o", role: "menuitem", text: "Sign out", onclick: () => { close(false); signOut(); } });
+    menu = el("div", { class: "dd-menu end acct-menu", role: "menu", "aria-label": "Account" },
+      el("div", { class: "acct-id" }, avatar(36), el("div", { class: "acct-txt" },
+        el("b", { title: who || null, text: who || "Signed in" }),
+        el("small", { text: SESSION ? "Google account" : "With an API token" }))),
+      use, el("div", { class: "acct-out" }, out));
+    box.append(menu);
+    box.classList.add("open"); btn.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", outside, true);
+    out.focus();
+    monthEvents().then((n) => {
+      count.textContent = n.toLocaleString() + " / " + (limit ? limit.toLocaleString() : "∞");
+      if (limit) { fill.style.width = Math.min(100, (n / limit) * 100) + "%"; meter.classList.toggle("warn", n >= limit * 0.8); }
+    }, () => { use.hidden = true; });
+  };
+  btn.addEventListener("click", () => (menu ? close(true) : open()));
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && menu) { e.preventDefault(); close(true); }
+    else if (e.key === "Tab") close(false);
+    else if (!menu && e.key === "ArrowDown") { e.preventDefault(); open(); }
+  });
+  return box;
 }
 
 async function signOut() {
@@ -1015,7 +1111,7 @@ async function checkQuota() {
   if (!SESSION || !SESSION.limit) return;
   const box = document.getElementById("quota");
   let used;
-  try { used = (await api("/v1/usage")).events; } catch { return; }
+  try { used = await monthEvents(); } catch { return; }
   const limit = SESSION.limit;
   const pct = Math.floor((used / limit) * 100);
   box.hidden = used < limit * 0.8;

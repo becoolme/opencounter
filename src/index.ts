@@ -1477,11 +1477,18 @@ function dashboardPage(url: URL, pub: PublicView | null, session: DashboardSessi
   const nonce = randomHex(16);
   // 'self' covers same-host WebSockets in current browsers; name the ws(s) origin for older ones.
   const ws = (url.protocol === "https:" ? "wss://" : "ws://") + url.host;
+  // The signed-in person's picture may live on another host; allow that one and drop anything else.
+  let img = "'self'";
+  if (session?.avatar) {
+    const at = URL.canParse(session.avatar) ? new URL(session.avatar) : null;
+    if (at && at.protocol === "https:") img += " " + at.origin;
+    else session = { ...session, avatar: undefined };
+  }
   return new Response(renderDashboard(nonce, pub, session), {
     status: pub && "missing" in pub ? 404 : 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src ${img}; connect-src 'self' ${ws}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",
       "cache-control": "no-store",
