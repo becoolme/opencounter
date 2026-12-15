@@ -27,6 +27,10 @@ export interface DashboardSession {
   limit?: number;
   /** An https URL of the person's picture; without one the menu shows their initial. */
   avatar?: string;
+  /** Under the name in the account menu, e.g. "Google account"; "Signed in" without one. */
+  via?: string;
+  /** Extra same-site links in the account menu, above Sign out. */
+  links?: { label: string; href: string }[];
 }
 
 export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
@@ -121,6 +125,7 @@ main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-dir
 .acct-use .bar i{display:block;height:100%;background:var(--green)}
 .acct-use .bar.warn i{background:var(--fail)}
 .acct-out{padding:4px;border-top:1px solid var(--line2)}
+a.dd-o{text-decoration:none}
 @media (max-width:1440px){.quota{margin:16px 32px 0}}@media (max-width:760px){.quota{margin:16px 16px 0}}
 .empty{color:var(--muted);padding:24px 18px;margin:0}
 .meta{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
@@ -1072,8 +1077,12 @@ function accountMenu() {
     menu = el("div", { class: "dd-menu end acct-menu", role: "menu", "aria-label": "Account" },
       el("div", { class: "acct-id" }, avatar(36), el("div", { class: "acct-txt" },
         el("b", { title: who || null, text: who || "Signed in" }),
-        el("small", { text: SESSION ? "Google account" : "With an API token" }))),
-      use, el("div", { class: "acct-out" }, out));
+        el("small", { text: SESSION ? SESSION.via || "Signed in" : "With an API token" }))),
+      use,
+      SESSION && SESSION.links && SESSION.links.length
+        ? el("div", { class: "acct-out" }, ...SESSION.links.map((l) => el("a", { class: "dd-o", role: "menuitem", href: l.href, text: l.label })))
+        : null,
+      el("div", { class: "acct-out" }, out));
     box.append(menu);
     box.classList.add("open"); btn.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", outside, true);
