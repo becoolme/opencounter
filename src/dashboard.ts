@@ -788,6 +788,8 @@ function flushNums() {
 }
 
 
+const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
+
 /** A small line of one value over the range; it stretches to its box. */
 function spark(points, key, color) {
   const vals = points.map((p) => p[key] ?? null);
@@ -1485,7 +1487,12 @@ function drawPulse() {
     return s;
   }));
   const rate = document.getElementById("pulse-rate");
-  if (rate) rate.textContent = live ? pulse.reduce((a, b) => a + b, 0) + " /min" : "";
+  if (rate) {
+    // The same rolling number as the tiles; it animates once it is in the page.
+    if (live) rate.replaceChildren(num("pulse:rate", pulse.reduce((a, b) => a + b, 0), "total"), " /min");
+    else rate.replaceChildren();
+    if (rate.isConnected) flushNums();
+  }
   const st = document.getElementById("pulse-state");
   if (st) {
     const s = live ? live.state : "off";
@@ -1623,6 +1630,7 @@ async function load(main, quiet, keepLive) {
   const uvChart = uvPts.slice(-Math.max(uvDays, 7));
   const uvColumn = !!uvNames && [...uvNames.values()].some((n) => n);
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
+  const step = STEP_MS[series.interval] || STEP_MS[interval];
   const gauge = series.type === "gauge";
   // Showing one event fetches again, but keeps the page on screen until the new numbers are in.
   const focus = (name) => { v.event = name === v.event ? "" : name; load(main, true, true); };
@@ -1708,7 +1716,7 @@ async function load(main, quiet, keepLive) {
   };
   drawRecent();
   const recentPanel = el("section", { class: "panel", "aria-label": "Recent events" },
-    el("div", { class: "phead" }, el("span", { class: "t", text: "Recent" }), el("span", { class: "s", text: buckets.length ? "tail · websocket" : "tail" })), recentBox);
+    el("div", { class: "phead" }, el("span", { class: "t", text: "Recent" })), recentBox);
   let recentTimer = 0;
   const refreshRecent = () => {
     if (recentTimer) return;
