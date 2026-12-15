@@ -372,9 +372,9 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 </style>
 </head>
 <body>
-<header class="top"><div class="in"><a class="brand" href="/">${LOGO}<span>OpenCounter</span></a><div id="bar"></div></div></header>
+<header class="top"><div class="in"><a class="brand" href="${pub ? "/" : "/dashboard"}" title="${pub ? "OpenCounter" : "Dashboard home"}">${LOGO}<span>OpenCounter</span></a><div id="bar"></div></div></header>
 <div id="app"></div>
-<footer class="sfoot"><div class="in mono"><span>OpenCounter · MIT License</span><span><a href="/">Home</a><a href="/docs">Docs</a><a href="${REPO}">GitHub</a></span></div></footer>
+<footer class="sfoot"><div class="in mono"><span>OpenCounter · MIT License</span><span><a href="/">Website</a><a href="/docs">Docs</a><a href="${REPO}">GitHub</a></span></div></footer>
 <script nonce="${nonce}" src="/dashboard/number-flow.js?v=${NUMBER_FLOW_VERSION}"></script>
 <script nonce="${nonce}">
 "use strict";
@@ -2266,6 +2266,13 @@ function marksSection(v, root, marks, buckets, reload) {
 }
 
 addEventListener("hashchange", route);
+// In the dashboard the logo goes to its first view without reloading; the footer links to the website.
+if (!PUB) document.querySelector(".top .brand").addEventListener("click", (e) => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !token || !side) return;
+  e.preventDefault();
+  if (location.hash) history.pushState(null, "", "/dashboard");
+  route();
+});
 if (PUB) startPublic(); else if (token) start(); else showLogin("");
 </script>
 </body>
