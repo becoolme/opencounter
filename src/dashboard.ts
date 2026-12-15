@@ -108,14 +108,14 @@ main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-dir
 .av{display:inline-flex;align-items:center;justify-content:center;flex:none;border-radius:50%;overflow:hidden;background:var(--track);color:var(--ink2);font-weight:600;line-height:1;box-shadow:inset 0 0 0 1px var(--line);user-select:none}
 .av img{width:100%;height:100%;object-fit:cover}
 .av svg{width:62%;height:62%;color:var(--faint)}
-.acct-menu{min-width:264px;max-height:none;padding:0}
+.acct-menu{min-width:300px;max-height:none;padding:0}
 .acct-id{display:flex;gap:10px;align-items:center;padding:12px}
 .acct-txt{display:flex;flex-direction:column;min-width:0}
 .acct-txt b{font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .acct-txt small{color:var(--muted);font-size:12px}
 .acct-use{padding:10px 12px 12px;border-top:1px solid var(--line2)}
 .acct-use[hidden]{display:none}
-.acct-use .row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;color:var(--muted);font-size:12.5px}
+.acct-use .row{display:flex;justify-content:space-between;align-items:baseline;gap:16px;color:var(--muted);font-size:12.5px;white-space:nowrap}
 .acct-use .row b{color:var(--ink);font-weight:500;font-family:"IBM Plex Mono",monospace;font-size:12.5px;white-space:nowrap}
 .acct-use .bar{height:4px;margin-top:8px;border-radius:2px;background:var(--track);overflow:hidden}
 .acct-use .bar i{display:block;height:100%;background:var(--green)}
@@ -1038,13 +1038,11 @@ function avatar(size) {
   return box;
 }
 
-/** This month's stored events, from GET /v1/usage; kept a minute. Null for a key that may not read it. */
+/** This month's stored events, from GET /v1/usage; throws for a key that may not read it. */
 let usageSeen = null;
 async function monthEvents() {
-  if (usageSeen && Date.now() - usageSeen.at < 60000) return usageSeen.events;
-  const events = (await api("/v1/usage")).events;
-  usageSeen = { events, at: Date.now() };
-  return events;
+  usageSeen = (await api("/v1/usage")).events;
+  return usageSeen;
 }
 
 /**
@@ -1065,7 +1063,7 @@ function accountMenu() {
   };
   const outside = (e) => { if (!box.contains(e.target)) close(false); };
   const open = () => {
-    const count = el("b", { text: "…" });
+    const count = el("b");
     const fill = el("i", { style: "width:0" });
     const meter = el("div", { class: "bar" }, fill);
     const limit = SESSION && SESSION.limit ? SESSION.limit : 0;
@@ -1080,10 +1078,13 @@ function accountMenu() {
     box.classList.add("open"); btn.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", outside, true);
     out.focus();
-    monthEvents().then((n) => {
+    const show = (n) => {
       count.textContent = n.toLocaleString() + " / " + (limit ? limit.toLocaleString() : "∞");
       if (limit) { fill.style.width = Math.min(100, (n / limit) * 100) + "%"; meter.classList.toggle("warn", n >= limit * 0.8); }
-    }, () => { use.hidden = true; });
+    };
+    // Show the last count at once, then fetch it again: each opening reads the current month.
+    if (usageSeen === null) count.textContent = "…"; else show(usageSeen);
+    monthEvents().then(show, () => { if (usageSeen === null) use.hidden = true; });
   };
   btn.addEventListener("click", () => (menu ? close(true) : open()));
   box.addEventListener("keydown", (e) => {
