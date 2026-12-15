@@ -457,6 +457,15 @@ async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
     if (!use) return null;
     return use.key.scope && use.reach ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access } : { kind: "all", access };
   }
+  if (grant.kind === "multi") {
+    // Projects resolve to the buckets they hold now; names deleted since drop out, and with none left the grant lapses.
+    const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
+    const ps = projects.filter((p) => grant.pj!.includes(p.name));
+    const reach = new Set(grant.bk!.filter((b) => buckets.some((x) => x.name === b)));
+    for (const p of ps) for (const b of p.buckets) reach.add(b);
+    if (!ps.length && !reach.size) return null;
+    return { kind: "multi", projects: ps.map((p) => p.name), buckets: [...reach], access };
+  }
   if (grant.kind === "bucket") {
     const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
     const alive = grant.h ? Boolean(await stub.useApiKey(grant.h)) : (await stub.info()) !== null;
@@ -580,7 +589,10 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
   return retry("Paste a key (ocr_…, ocp_… or ocg_…) or the admin token.");
 }
 
-/** With the admin token, the person picks what to grant (a bucket, a project or everything) and with what access. */
+/**
+ * With the admin token, the person picks what to grant, as on the Keys page: all projects, or some
+ * projects (with buckets added to them later) and buckets, and with what access.
+ */
 async function adminConsent(
   ar: AuthorizeRequest,
   params: URLSearchParams,
@@ -591,20 +603,23 @@ async function adminConsent(
   consent: (v: Omit<ConsentView, "nonce">) => string,
 ): Promise<Response> {
   const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
-  const target = params.get("target");
-  const m = target ? /^(bucket|project|all):(.+)$/.exec(target) : null;
   const manage = mayManage(ar);
   const a = manage && params.get("access") === "manage" ? { a: "manage" as const } : {};
-  if (m) {
-    const kind = m[1] as "bucket" | "project" | "all";
-    const exists =
-      kind === "all" ? m[2] === "*" : kind === "bucket" ? buckets.some((b) => b.name === m[2]) : projects.some((p) => p.name === m[2]);
-    if (exists) return approve({ kind, name: m[2]!, ...a });
+  let error: string | undefined;
+  if (params.get("step") === "pick") {
+    if (params.get("all") === "1") return approve({ kind: "all", name: "*", ...a });
+    const ps = [...new Set(params.getAll("project"))].filter((p) => projects.some((x) => x.name === p));
+    const covered = new Set(projects.filter((p) => ps.includes(p.name)).flatMap((p) => p.buckets));
+    const bs = [...new Set(params.getAll("bucket"))].filter((b) => buckets.some((x) => x.name === b) && !covered.has(b));
+    if (ps.length === 1 && !bs.length) return approve({ kind: "project", name: ps[0]!, ...a });
+    if (!ps.length && bs.length === 1) return approve({ kind: "bucket", name: bs[0]!, ...a });
+    if (ps.length || bs.length) return approve({ kind: "multi", name: "*", pj: ps, bk: bs, ...a });
+    error = "Pick all projects, or at least one project or bucket.";
   }
   return page(
     consent({
       req: ar,
-      error: target ? "Choose a bucket, a project or everything from the list." : undefined,
+      error,
       manage,
       pick: { adminToken: env.ADMIN_TOKEN!, buckets: buckets.map((b) => b.name), projects: projects.map((p) => ({ name: p.name, buckets: p.buckets })) },
     }),

@@ -28,14 +28,18 @@ export const REFRESH_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_REDIRECT_URIS = 10;
 
 /**
- * What a token reaches: a bucket, a project or (`all`, name `*`) everything. `h` is the hash of the
- * key it was granted with, if any; `a: "manage"` lets it change things too, and tokens without it read.
+ * What a token reaches: a bucket, a project, (`all`, name `*`) everything, or (`multi`) the projects
+ * `p` and buckets `b` picked on the consent page; a picked project covers buckets added to it later.
+ * `h` is the hash of the key it was granted with, if any; `a: "manage"` lets it change things too,
+ * and tokens without it read.
  */
 export interface Grant {
-  kind: "bucket" | "project" | "all";
+  kind: "bucket" | "project" | "all" | "multi";
   name: string;
   h?: string;
   a?: "manage";
+  pj?: string[];
+  bk?: string[];
 }
 
 interface ClientBody {
@@ -98,10 +102,19 @@ async function open<T>(secret: string, kind: Kind, token: string): Promise<T | n
   }
 }
 
+const names = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+
 function grantOf(b: Partial<Grant>): Grant | null {
-  if ((b.kind !== "bucket" && b.kind !== "project" && b.kind !== "all") || typeof b.name !== "string") return null;
+  if ((b.kind !== "bucket" && b.kind !== "project" && b.kind !== "all" && b.kind !== "multi") || typeof b.name !== "string") return null;
   if (b.h !== undefined && typeof b.h !== "string") return null;
-  return { kind: b.kind, name: b.name, ...(b.h ? { h: b.h } : {}), ...(b.a === "manage" ? { a: "manage" as const } : {}) };
+  if (b.kind === "multi" && (!names(b.pj) || !names(b.bk))) return null;
+  return {
+    kind: b.kind,
+    name: b.name,
+    ...(b.h ? { h: b.h } : {}),
+    ...(b.a === "manage" ? { a: "manage" as const } : {}),
+    ...(b.kind === "multi" ? { pj: b.pj, bk: b.bk } : {}),
+  };
 }
 
 const grantScope = (g: Grant) => (g.a === "manage" ? "read manage" : "read");
@@ -397,18 +410,25 @@ export function renderConsent(v: ConsentView): string {
     .map(([k, value]) => `<input type="hidden" name="${k}" value="${esc(value!)}">`)
     .join("");
   const pick = v.pick;
-  const options = pick
-    ? [
-        ["all:*", "Everything", "all buckets and projects, now and later"],
-        ...pick.projects.map((p) => [`project:${p.name}`, p.name, `project · ${p.buckets.length} bucket${p.buckets.length === 1 ? "" : "s"}`]),
-        ...pick.buckets.map((b) => [`bucket:${b}`, b, "bucket"]),
-      ]
-    : [];
+  const any = pick ? pick.buckets.length > 0 : false;
+  const box = (name: string, value: string, attrs = "") => `<input type="checkbox" name="${name}" value="${esc(value)}"${attrs}>`;
+  const inProject = new Set(pick ? pick.projects.flatMap((p) => p.buckets) : []);
+  const loose = pick ? pick.buckets.filter((b) => !inProject.has(b)) : [];
+  const chip = (b: string, of: string) => `<label class="chip">${box("bucket", b, of ? ` data-of="${esc(of)}"` : "")}<span>${esc(b)}</span></label>`;
   const body = pick
-    ? options.length
-      ? `<input type="hidden" name="credential" value="${esc(pick.adminToken)}">
-<fieldset><legend>What may ${app} use?</legend>
-${options.map(([value, label, kind], i) => `<label class="opt"><input type="radio" name="target" value="${esc(value!)}"${i === 1 || options.length === 1 ? " checked" : ""}><span class="n">${esc(label!)}</span><span class="k">${esc(kind!)}</span></label>`).join("\n")}
+    ? any
+      ? `<input type="hidden" name="credential" value="${esc(pick.adminToken)}"><input type="hidden" name="step" value="pick">
+<fieldset class="reach"><legend>What may ${app} use?</legend>
+<label class="opt">${box("all", "1", ' id="all"')}<span class="n">All projects</span><span class="k">every project and bucket, now and later</span></label>
+<div id="tree">
+${pick.projects
+  .map(
+    (p) => `<div class="proj"><label class="opt">${box("project", p.name, ` data-p="${esc(p.name)}"`)}<span class="n">${esc(p.name)}</span><span class="k">all buckets, now and later</span></label>
+<div class="kids">${p.buckets.map((b) => chip(b, p.name)).join("")}</div></div>`,
+  )
+  .join("\n")}
+${loose.length ? `<div class="proj"><p class="k">Buckets in no project</p><div class="kids">${loose.map((b) => chip(b, "")).join("")}</div></div>` : ""}
+</div>
 </fieldset>
 <fieldset class="access"><legend>Access</legend>
 <label class="opt"><input type="radio" name="access" value="read" checked><span class="n">Read</span><span class="k">counts, stats and marks</span></label>
@@ -419,8 +439,8 @@ ${v.manage ? `<label class="opt"><input type="radio" name="access" value="manage
 <button class="primary wide" type="button" id="use-saved">Continue as admin</button>
 <p class="or">or paste a key</p></div>
 <label for="credential">Key or admin token</label>
-<input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" required autofocus placeholder="ocr_… · ocp_… · ocg_… · admin token">
-<p class="hint">A key grants what it reaches, with its own access. With the admin token you choose what and how next. Find keys in the dashboard under Keys.</p>`;
+<input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" required autofocus placeholder="ocg_… key or admin token">
+<p class="hint">A key grants what it reaches, with its own access; make one in the dashboard under Keys. With the admin token you pick the projects and buckets, and the access, next.</p>`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>Connect ${app} · OpenCounter</title>
@@ -436,10 +456,13 @@ label{display:block;font-weight:500;margin-bottom:6px}input[type=password]{width
 .hint{font-size:12.5px;color:var(--muted);margin:8px 0 0}.err{color:var(--fail-ink);margin:0 0 14px}
 fieldset{border:0;margin:0;padding:0;display:grid;gap:6px;max-height:300px;overflow:auto}legend{font-weight:500;margin-bottom:8px;padding:0}
 .opt{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin:0;font-weight:400;cursor:pointer}.opt:has(input:checked){background:var(--sel);border-color:var(--green)}
-.access{margin-top:14px}.opt .n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;flex:1;overflow-wrap:anywhere}.opt .k{font-size:12px;color:var(--muted)}
+.access{margin-top:14px}.opt .n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;flex:1 1 auto;min-width:5em;overflow-wrap:anywhere}.opt .k{font-size:12px;color:var(--muted);flex:0 1 auto;text-align:right}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:22px}button{height:36px;padding:0 16px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;font-weight:500;cursor:pointer}
 button.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 ul{margin:0 0 18px;padding-left:18px;color:var(--ink2)}li{margin:2px 0}
+.reach{max-height:380px}#tree{display:grid;gap:8px;margin-top:4px}#tree.off{opacity:.45}
+.proj .kids{display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0 0 30px}.proj>.k{margin:0;font-size:12px;color:var(--muted)}
+.chip{display:flex;align-items:center;gap:6px;margin:0;font-weight:400;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer}
 .saved p{margin:0 0 10px}button.wide{width:100%}.saved .or{margin:14px 0 10px;font-size:12.5px;color:var(--muted);text-align:center}
 </style></head><body><main>
 <div class="brand"><span class="dot"></span>OpenCounter</div>
@@ -449,10 +472,31 @@ ul{margin:0 0 18px;padding-left:18px;color:var(--ink2)}li{margin:2px 0}
 ${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">${hidden}
 ${body}
-<div class="row"><button type="submit" name="decision" value="deny" formnovalidate>Cancel</button>${pick && !options.length ? "" : `<button class="primary" type="submit" name="decision" value="allow">${pick ? "Allow access" : "Continue"}</button>`}</div>
+<div class="row"><button type="submit" name="decision" value="deny" formnovalidate>Cancel</button>${pick && !any ? "" : `<button class="primary" type="submit" name="decision" value="allow">${pick ? "Allow access" : "Continue"}</button>`}</div>
 </form></main>${
     pick
-      ? ""
+      ? `<script nonce="${esc(v.nonce)}">
+// "All projects" covers everything; a project's "all buckets" covers its buckets. Covered boxes are
+// ticked and disabled, so they are not sent.
+const all = document.getElementById("all"), tree = document.getElementById("tree");
+const sync = () => {
+  if (!all) return;
+  tree.classList.toggle("off", all.checked);
+  for (const i of tree.querySelectorAll("input")) i.disabled = all.checked;
+  if (all.checked) return;
+  for (const p of tree.querySelectorAll("input[data-p]")) for (const b of tree.querySelectorAll("input[data-of]")) {
+    if (b.dataset.of !== p.dataset.p) continue;
+    b.disabled = p.checked;
+    if (p.checked) b.checked = true;
+  }
+};
+if (tree) tree.addEventListener("change", (e) => {
+  const t = e.target;
+  if (t.dataset.p && !t.checked) for (const b of tree.querySelectorAll("input[data-of]")) if (b.dataset.of === t.dataset.p) b.checked = false;
+  sync();
+});
+if (all) all.addEventListener("change", sync);
+</script>`
       : `<script nonce="${esc(v.nonce)}">
 // The dashboard keeps the admin token in this origin's storage. Offer it, but only send it on a click:
 // this page is opened by another app, so it must never grant access by itself.

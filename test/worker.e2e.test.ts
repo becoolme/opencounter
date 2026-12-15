@@ -1205,8 +1205,14 @@ describe("worker", () => {
     expect(html).toContain(`<script nonce="${nonce}">`);
     expect(html).toContain("Continue as admin");
 
-    const submit = (extra: Record<string, string>) =>
-      fetch(as.authorization_endpoint, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ ...Object.fromEntries(q), ...extra }) });
+    const submit = (extra: Record<string, string | string[]>) => {
+      const body = new URLSearchParams(Object.fromEntries(q));
+      for (const [k, v] of Object.entries(extra)) {
+        body.delete(k);
+        for (const x of [v].flat()) body.append(k, x);
+      }
+      return fetch(as.authorization_endpoint, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body });
+    };
     expect((await submit({ decision: "allow", credential: ingest })).status).toBe(401);
     expect((await submit({ decision: "allow", credential: "ocr_oauthb_" + "0".repeat(64) })).status).toBe(401);
     const denied = new URL((await submit({ decision: "deny" })).headers.get("location")!);
@@ -1266,27 +1272,42 @@ describe("worker", () => {
     expect((await rpc("ping", {}, t2.access_token)).status).toBe(401);
     expect((await token({ grant_type: "refresh_token", refresh_token: t2.refresh_token })).status).toBe(400);
 
-    // With the admin token, the person picks what to grant.
+    // With the admin token, the person picks what to grant, as on the Keys page.
     const picker = await submit({ decision: "allow", credential: ADMIN });
     expect(picker.status).toBe(200);
     const pickHtml = await picker.text();
-    expect(pickHtml).toContain('value="bucket:oauthb"');
-    const picked = await submit({ decision: "allow", credential: ADMIN, target: "bucket:oauthb" });
-    const code2 = new URL(picked.headers.get("location")!).searchParams.get("code")!;
-    const t3 = (await (await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier })).json()) as { access_token: string };
-    const events = (await (await rpc("tools/call", { name: "list_events", arguments: {} }, t3.access_token)).json()) as any;
-    expect(events.result.structuredContent.names.map((n: { name: string }) => n.name)).toEqual(["sync"]);
-    expect((await submit({ decision: "allow", credential: ADMIN, target: "bucket:missing" })).status).toBe(200);
-
-    // A client that asked for read alone gets read, whatever the admin picks.
-    expect(pickHtml).toContain('value="all:*"');
-    expect(pickHtml).not.toContain('value="manage"');
-    const grantFor = async (extra: Record<string, string>) => {
-      const res = await submit({ decision: "allow", credential: ADMIN, ...extra });
+    expect(pickHtml).toContain('name="bucket" value="oauthb"');
+    expect(pickHtml).toContain("All projects");
+    const pick = { decision: "allow", credential: ADMIN, step: "pick" };
+    const codeOf = async (res: Response) => {
       const c = new URL(res.headers.get("location")!).searchParams.get("code")!;
       return (await (await token({ grant_type: "authorization_code", code: c, redirect_uri: redirect, code_verifier: verifier })).json()) as { access_token: string; scope: string };
     };
-    const capped = await grantFor({ target: "all:*", access: "manage" });
+    const t3 = await codeOf(await submit({ ...pick, bucket: "oauthb" }));
+    const events = (await (await rpc("tools/call", { name: "list_events", arguments: {} }, t3.access_token)).json()) as any;
+    expect(events.result.structuredContent.names.map((n: { name: string }) => n.name)).toEqual(["sync"]);
+    // Nothing picked, or only names that do not exist, shows the picker again.
+    expect((await submit(pick)).status).toBe(200);
+    expect((await submit({ ...pick, bucket: "missing" })).status).toBe(200);
+
+    // Several picks: a project covers buckets added to it later, a bucket stays itself.
+    for (const b of ["oauth-p1", "oauth-x"]) await admin(`/v1/buckets/${b}`, { method: "PUT" });
+    expect((await admin("/v1/projects/oauthp", { method: "PUT", body: JSON.stringify({ buckets: ["oauth-p1"] }) })).status).toBeLessThan(300);
+    const tm = await codeOf(await submit({ ...pick, project: "oauthp", bucket: ["oauthb", "oauth-p1"] }));
+    const init2 = (await (await rpc("initialize", { protocolVersion: "2025-06-18" }, tm.access_token)).json()) as any;
+    expect(init2.result.instructions).toContain("projects oauthp");
+    const listOf = async (bucket: string) => (await (await rpc("tools/call", { name: "list_events", arguments: { bucket } }, tm.access_token)).json()) as any;
+    expect((await listOf("oauthb")).result.isError).toBeFalsy();
+    expect((await listOf("oauth-x")).result.isError).toBe(true);
+    await admin("/v1/buckets/oauth-p2", { method: "PUT" });
+    expect((await admin("/v1/projects/oauthp", { method: "PUT", body: JSON.stringify({ buckets: ["oauth-p1", "oauth-p2"] }) })).status).toBeLessThan(300);
+    expect((await listOf("oauth-p2")).result.isError).toBeFalsy();
+
+    // A client that asked for read alone gets read, whatever the admin picks.
+    expect(pickHtml).toContain('name="all" value="1"');
+    expect(pickHtml).not.toContain('value="manage"');
+    const grantFor = async (extra: Record<string, string>) => codeOf(await submit({ ...pick, ...extra }));
+    const capped = await grantFor({ all: "1", access: "manage" });
     expect(capped.scope).toBe("read");
     const names = async (t: string) => (((await (await rpc("tools/list", {}, t)).json()) as any).result.tools as { name: string }[]).map((x) => x.name);
     expect(await names(capped.access_token)).toContain("list_buckets");
@@ -1295,7 +1316,7 @@ describe("worker", () => {
     // Asking for manage lets the admin grant it, over everything.
     const managePage = await submit({ decision: "allow", credential: ADMIN, scope: "read manage" });
     expect(await managePage.text()).toContain('value="manage"');
-    const full = await grantFor({ scope: "read manage", target: "all:*", access: "manage" });
+    const full = await grantFor({ scope: "read manage", all: "1", access: "manage" });
     expect(full.scope).toBe("read manage");
     expect(await names(full.access_token)).toContain("create_bucket");
     const made2 = (await (await rpc("tools/call", { name: "create_bucket", arguments: { name: "oauth-new" } }, full.access_token)).json()) as any;

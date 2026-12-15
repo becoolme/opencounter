@@ -345,8 +345,9 @@ every bucket in it; manage keys do not take `origins` and cannot embed charts.
 next, and, with a manage key, keep stats, marks and settings up to date.
 
 **OAuth.** Add the URL alone and the client signs in. It finds the authorization server from the `401` on `/mcp`,
-registers itself and opens a page here. Paste a key to grant its bucket, project or everything, or the admin token to
-pick one; a browser signed in to the dashboard can continue as admin with one click. The `manage` scope is granted only
+registers itself and opens a page here. Paste a key to grant what it reaches, or the admin token to pick, as on the
+Keys page: all projects, or any mix of projects and buckets (a picked project covers buckets added to it later). A
+browser signed in to the dashboard can continue as admin with one click. The `manage` scope is granted only
 when the client asks for it and the key is a manage key, or the admin picks it. The client gets a one-hour access token and a 30-day refresh token, never the key itself.
 
 ```json
