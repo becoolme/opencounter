@@ -104,7 +104,8 @@ button.chip{cursor:pointer}
 .kpi .v{font-weight:300;font-size:32px;line-height:1.15;letter-spacing:-.02em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .kpi .v.word{font-family:"IBM Plex Mono",monospace;font-size:20px;line-height:1.85;letter-spacing:0}
 .kpi .v.bad{color:var(--fail-ink)}
-.kpi .spark{height:28px;margin-top:8px}
+.kpi .kt{margin-top:auto;padding-top:10px}
+.kpi .spark{height:28px}
 .kpi .d{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
 .d.good{color:var(--green-ink)}
 .d.bad{color:var(--fail-ink)}
@@ -790,15 +791,21 @@ function flushNums() {
 
 const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
 
-/** A small line of one value over the range; it stretches to its box. */
-function spark(points, key, color) {
+/**
+ * A small line of one value over the range; it stretches to its box. A relative line spans its own
+ * lowest to highest value, for numbers such as a success rate that move little against zero.
+ */
+function spark(points, key, color, relative) {
   const vals = points.map((p) => p[key] ?? null);
   const real = vals.filter((v) => v !== null);
   if (real.length < 2) return el("span", { class: "spark" });
-  const top = Math.max(...real, 0) || 1;
+  const low = relative ? Math.min(...real) : 0;
+  const span = Math.max(...real, 0) - low;
   const n = vals.length;
   const pts = [];
-  vals.forEach((v, i) => { if (v !== null) pts.push([(i / (n - 1)) * 120, 22 - (20 * v) / top]); });
+  // A relative line that never moves sits in the middle rather than on the floor.
+  const y = (v) => relative && !span ? 12 : 22 - (20 * (v - low)) / (span || 1);
+  vals.forEach((v, i) => { if (v !== null) pts.push([(i / (n - 1)) * 120, y(v)]); });
   const line = pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
   const s = svg("svg", { viewBox: "0 0 120 24", preserveAspectRatio: "none", "aria-hidden": "true" });
   s.append(svg("polygon", { points: line + " " + pts[pts.length - 1][0].toFixed(1) + ",24 " + pts[0][0].toFixed(1) + ",24", fill: color, opacity: "0.1" }));
@@ -1740,11 +1747,12 @@ async function load(main, quiet, keepLive) {
         el("span", { class: "l", text: label }),
         el("span", { class: "v" + (cls ? " " + cls : "") }, value),
         el("span", { class: "d" + (tone ? " " + tone : "") }, d),
-        trend || null);
+        // Pinned to the bottom, so the lines line up however long the text above them is.
+        trend ? el("div", { class: "kt" }, trend) : null);
     };
     const pts = d.series.points;
     // Nothing to draw when every point is empty or zero.
-    const line = (key, color, from) => (from || pts).some((x) => x[key]) ? spark(from || pts, key, color || "var(--green)") : null;
+    const line = (key, color, from, relative) => (from || pts).some((x) => x[key]) ? spark(from || pts, key, color || "var(--green)", relative) : null;
     let tiles;
     if (gauge) {
       const dv = p && sum.lastValue !== null && p.lastValue !== null ? sum.lastValue - p.lastValue : null;
@@ -1762,7 +1770,7 @@ async function load(main, quiet, keepLive) {
       const top = d.reasons && d.reasons.rows[0];
       tiles = [
         k("Events", num("k:total", sum.total, "total"), ct === null ? (p ? "none in previous " + prefs.range : " ") : pct(sum.total, p.total, vs), "", "", line("total")),
-        k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad", "", rated ? line("successRate") : null),
+        k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad", "", rated ? line("successRate", "", null, true) : null),
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : "", sum.fail || (p && p.fail) ? line("fail", "var(--fail)") : null),
         k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
