@@ -419,6 +419,18 @@ curl -X PUT https://<worker>/v1/projects/shop/retention -H "authorization: Beare
 
 The dashboard edits the same settings under **Settings → Data retention** and in each project and bucket.
 
+### Usage
+
+`GET /v1/usage` returns how many events were received in a UTC month, this one by default or `?month=2026-12`.
+Events are counted one by one, so a batch of 50 counts 50; imported events count too. `buckets` lists each bucket's
+events, `deleted` holds the events of buckets deleted during the month, which stay in `events`. It needs the admin
+token.
+
+```bash
+curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
+{"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],"owners":[{"owner":"","events":120431}]}
+```
+
 **Upgrading** from a version that kept 5-minute counts forever: the bucket fills its hourly and daily counts from the
 5-minute ones the first time it is opened, then removes 5-minute counts older than 30 days, unless a setting keeps
 them longer. Set the `5m` tier to `null` first to keep them all.

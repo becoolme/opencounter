@@ -31,7 +31,7 @@ const MAX_REDIRECT_URIS = 10;
  * What a token reaches: a bucket, a project, (`all`, name `*`) everything, or (`multi`) the projects
  * `p` and buckets `b` picked on the consent page; a picked project covers buckets added to it later.
  * `h` is the hash of the key it was granted with, if any; `a: "manage"` lets it change things too,
- * and tokens without it read.
+ * and tokens without it read. `o` is the owner it was granted by when that is not the admin token.
  */
 export interface Grant {
   kind: "bucket" | "project" | "all" | "multi";
@@ -40,6 +40,7 @@ export interface Grant {
   a?: "manage";
   pj?: string[];
   bk?: string[];
+  o?: string;
 }
 
 interface ClientBody {
@@ -108,12 +109,14 @@ function grantOf(b: Partial<Grant>): Grant | null {
   if ((b.kind !== "bucket" && b.kind !== "project" && b.kind !== "all" && b.kind !== "multi") || typeof b.name !== "string") return null;
   if (b.h !== undefined && typeof b.h !== "string") return null;
   if (b.kind === "multi" && (!names(b.pj) || !names(b.bk))) return null;
+  if (b.o !== undefined && typeof b.o !== "string") return null;
   return {
     kind: b.kind,
     name: b.name,
     ...(b.h ? { h: b.h } : {}),
     ...(b.a === "manage" ? { a: "manage" as const } : {}),
     ...(b.kind === "multi" ? { pj: b.pj, bk: b.bk } : {}),
+    ...(b.o ? { o: b.o } : {}),
   };
 }
 

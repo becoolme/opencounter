@@ -27,6 +27,7 @@ export function renderDocs(origin: string): string {
     ["stats", "Stats"],
     ["mcp", "MCP"],
     ["retention", "Data retention"],
+    ["usage", "Usage"],
     ["archive", "Archive"],
     ["live", "Live updates"],
     ["errors", "Errors"],
@@ -432,6 +433,13 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
   -d '{"raw": 90, "1h": null}'
 {"project":"shop","retention":{"raw":90,"1h":null},"inherited":{"raw":30,"5m":30,"1h":400,"1d":null},
  "effective":{"raw":90,"5m":90,"1h":null,"1d":null}}</code></pre>
+
+<h2 id="usage">Usage</h2>
+<div class="ep"><span class="m GET">GET</span>/v1/usage<span class="who">admin</span></div>
+<p>How many events were received in a UTC month: this one by default, or <code>?month=2026-12</code>. Events are counted one by one, so a batch of 50 counts 50; imported events count too. <code>buckets</code> lists each bucket's events; <code>deleted</code> holds the events of buckets deleted during the month, which stay in <code>events</code>.</p>
+<pre><code>curl ${o}/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
+{"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],
+ "owners":[{"owner":"","events":120431}]}</code></pre>
 
 <h2 id="archive">Archive</h2>
 <p>Raw events past retention can be kept in R2 instead of being lost. Bind an R2 bucket as <code>ARCHIVE</code>; every few hours each bucket writes the events about to be removed as gzipped NDJSON, one object per UTC day and batch, at <code>&lt;bucket&gt;/&lt;YYYY-MM-DD&gt;/&lt;first id&gt;-&lt;last id&gt;.ndjson.gz</code>, and removes only what was written. If a write fails, the events stay until the next run. Buckets whose raw tier is kept forever write nothing.</p>

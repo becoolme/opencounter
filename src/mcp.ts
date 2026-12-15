@@ -20,9 +20,9 @@ export type McpAccess = "read" | "manage";
 export type McpScope =
   | { kind: "bucket"; name: string; access: McpAccess }
   | { kind: "project"; name: string; buckets: string[]; access: McpAccess }
-  | { kind: "all"; access: McpAccess }
+  | { kind: "all"; access: McpAccess; owner?: string }
   /** An all-scope key limited to some projects and buckets; `buckets` includes those its projects hold. */
-  | { kind: "multi"; projects: string[]; buckets: string[]; access: McpAccess };
+  | { kind: "multi"; projects: string[]; buckets: string[]; access: McpAccess; owner?: string };
 
 /**
  * Where a tool acts: `any` a bucket or a project (the key's own when it has one), `bucket` or

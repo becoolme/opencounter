@@ -6,7 +6,7 @@ import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, usageMonth, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
@@ -143,6 +143,7 @@ export class Bucket extends DurableObject<Env> {
     const now = Date.now();
     const visitors = await this.visitors(events, anon, now);
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors);
+    this.store.addUsage(usageMonth(now), events.length);
     if (this.ctx.getWebSockets(LIVE_TAG).length) {
       this.live.add(events);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
@@ -170,6 +171,7 @@ export class Bucket extends DurableObject<Env> {
     if (tooOld.length) return { tooOld: tooOld.slice(0, 20) };
     const visitors = await this.visitors(events, null, now);
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from);
+    this.store.addUsage(usageMonth(now), events.length);
     if ((hasLimit(retention) || counted) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
@@ -372,15 +374,25 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() && this.stats.delete(id);
   }
 
-  /** Deletes everything in the bucket. False when it did not exist. */
-  async destroy(): Promise<boolean> {
+  /** Events received in a UTC month ("2026-12"); null when the bucket does not exist. */
+  async usage(month: string): Promise<number | null> {
+    return this.store.isReady() ? this.store.usage(month) : null;
+  }
+
+  /**
+   * Deletes everything in the bucket and returns what it had received this month, which still
+   * counts towards its owner's usage. False when it did not exist.
+   */
+  async destroy(): Promise<{ month: string; events: number } | false> {
     if (!this.store.isReady()) return false;
+    const month = usageMonth(Date.now());
+    const events = this.store.usage(month);
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     for (const ws of this.ctx.getWebSockets(LIVE_TAG)) ws.close(1000, "bucket deleted");
     this.store.forget();
     this.alarmSet = false;
-    return true;
+    return { month, events };
   }
 
   /**

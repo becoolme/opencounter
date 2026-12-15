@@ -43,24 +43,40 @@ export class Registry extends DurableObject<Env> {
     return this.store.roomIn(project);
   }
 
-  /** Records a bucket, in `project` (or one of its own name) when it is new; returns that and what it keeps. */
-  async add(name: string, project?: string) {
-    const holder = this.store.addBucket(name, Date.now(), project);
+  /**
+   * Records a bucket for `owner`, in `project` (or one of its own name) when it is new; returns that
+   * and what it keeps, or which name another owner holds.
+   */
+  async add(name: string, project?: string, owner = "") {
+    const holder = this.store.addBucket(name, Date.now(), project, owner);
+    if (typeof holder !== "string") return holder;
     return { project: holder, push: this.push([name]) };
   }
 
-  async remove(name: string) {
-    this.store.removeBucket(name, Date.now());
+  /** `retired` is what the bucket received this month, which stays in its owner's usage. */
+  async remove(name: string, retired?: { month: string; events: number }) {
+    this.store.removeBucket(name, Date.now(), retired);
   }
 
-  async list() {
-    return this.store.listBuckets();
+  /** Every bucket, or with `owner` only that owner's. */
+  async list(owner?: string) {
+    return this.store.listBuckets(owner);
   }
 
-  /** Also returns what the buckets it adds or drops keep now. */
-  async putProject(name: string, buckets: string[]) {
+  /** Who owns a bucket and a project of the same name; null for one that does not exist. */
+  async ownerOf(name: string) {
+    return { bucket: this.store.bucketOwner(name), project: this.store.projectOwner(name) };
+  }
+
+  /** Each bucket's owner, and what deleted buckets received in `month`, by owner. */
+  async usageOwners(month: string) {
+    return { buckets: Object.fromEntries(this.store.bucketOwners()), retired: Object.fromEntries(this.store.retiredUsage(month)) };
+  }
+
+  /** Also returns what the buckets it adds or drops keep now. A new project is `owner`'s. */
+  async putProject(name: string, buckets: string[], owner = "") {
     const before = this.store.getProject(name)?.buckets ?? [];
-    const result = this.store.putProject(name, buckets, Date.now());
+    const result = this.store.putProject(name, buckets, Date.now(), owner);
     return { ...result, push: "project" in result ? this.push([...new Set([...before, ...buckets])]) : {} };
   }
 
@@ -72,8 +88,9 @@ export class Registry extends DurableObject<Env> {
     return this.store.setPublic(name, on, Date.now());
   }
 
-  async listProjects() {
-    return this.store.listProjects();
+  /** Every project, or with `owner` only that owner's. */
+  async listProjects(owner?: string) {
+    return this.store.listProjects(owner);
   }
 
   /** Null when there was no such project, "has_buckets" while it holds any; otherwise done. */
@@ -83,21 +100,22 @@ export class Registry extends DurableObject<Env> {
     return done ? { push: {} } : null;
   }
 
-  async getGlobalRetention() {
+  /** The setting for all of an owner's buckets. */
+  async getGlobalRetention(owner = "") {
     const defaults = this.defaults();
-    return { retention: this.store.getGlobalRetention(), inherited: defaults, effective: this.store.globalRetention(defaults) };
+    return { retention: this.store.getGlobalRetention(owner), inherited: defaults, effective: this.store.globalRetention(defaults, owner) };
   }
 
-  async setGlobalRetention(o: RetentionOverride) {
-    this.store.setGlobalRetention(o);
-    return { ...(await this.getGlobalRetention()), push: this.push() };
+  async setGlobalRetention(o: RetentionOverride, owner = "") {
+    this.store.setGlobalRetention(o, owner);
+    return { ...(await this.getGlobalRetention(owner)), push: this.push(this.store.listBuckets(owner).map((b) => b.name)) };
   }
 
   async getProjectRetention(name: string) {
     const retention = this.store.getRetention("projects", name);
     if (retention === null) return null;
     const defaults = this.defaults();
-    return { retention, inherited: this.store.globalRetention(defaults), effective: this.store.projectRetention(name, defaults)! };
+    return { retention, inherited: this.store.globalRetention(defaults, this.store.projectOwner(name) ?? ""), effective: this.store.projectRetention(name, defaults)! };
   }
 
   async setProjectRetention(name: string, o: RetentionOverride) {
@@ -134,16 +152,16 @@ export class Registry extends DurableObject<Env> {
     return this.store.useKey(project, hash, Date.now());
   }
 
-  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; origins: string[] | null; max: number }) {
+  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; origins: string[] | null; owner: string; max: number }) {
     return this.store.createAllKey({ ...k, now: Date.now() });
   }
 
-  async listAllKeys() {
-    return this.store.listAllKeys();
+  async listAllKeys(owner = "") {
+    return this.store.listAllKeys(owner);
   }
 
-  async deleteAllKey(id: string) {
-    return this.store.deleteAllKey(id);
+  async deleteAllKey(id: string, owner = "") {
+    return this.store.deleteAllKey(id, owner);
   }
 
   async useAllKey(hash: string) {

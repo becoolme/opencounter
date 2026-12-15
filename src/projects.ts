@@ -60,6 +60,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   // Marks made for a whole project; `scope` is the project name.
   ...MARKS_SCHEMA,
+  // Events received this month by buckets since deleted, so deleting a bucket does not reset its owner's usage.
+  `CREATE TABLE IF NOT EXISTS retired_usage (owner TEXT NOT NULL, month TEXT NOT NULL, events INTEGER NOT NULL, PRIMARY KEY (owner, month))`,
 ];
 
 /** Columns added after the first release: [table, column, definition]. */
@@ -75,7 +77,14 @@ const COLUMNS: [string, string, string][] = [
   ["all_keys", "scope", "TEXT"],
   // Sites a read-only all-scope key may embed charts on, as JSON; null allows any.
   ["all_keys", "origins", "TEXT"],
+  // Who owns a bucket, project or all-scope key; null (and "") is the admin token's, the only
+  // owner a self-hosted server has. Names are unique across owners.
+  ["buckets", "owner", "TEXT"],
+  ["projects", "owner", "TEXT"],
+  ["all_keys", "owner", "TEXT"],
 ];
+
+const retentionSetting = (owner: string) => (owner ? `retention:${owner}` : "retention");
 
 function parseScope(v: string | null | undefined): KeyScope | null {
   if (!v) return null;
@@ -98,7 +107,11 @@ const ALL_KEY_COLUMNS = `id, access, prefix, label, origins, scope, created_at, 
 export interface AllKeyUse {
   key: ApiKey;
   reach: string[] | null;
+  owner: string;
 }
+
+/** Why a bucket could not be recorded: its name, or its project's, belongs to another owner. */
+export type Taken = { taken: "bucket" | "project" };
 
 function parseOverride(v: string | null | undefined): RetentionOverride {
   if (!v) return {};
@@ -152,26 +165,39 @@ export class RegistryStore {
       for (const b of kept) seen.add(b);
       if (kept.length !== p.buckets.length) this.setBuckets(p.name, kept, now);
     }
-    for (const b of this.listBuckets()) if (!seen.has(b.name)) this.placeBucket(b.name, b.name, now);
+    for (const b of this.listBuckets()) if (!seen.has(b.name)) this.placeBucket(b.name, b.name, now, this.bucketOwner(b.name) ?? "");
   }
 
   private setBuckets(project: string, buckets: string[], now: number): void {
     this.sql.exec(`UPDATE projects SET buckets = ?, updated_at = ? WHERE name = ?`, JSON.stringify(buckets), now, project);
   }
 
-  /** Appends a bucket to a project, creating the project when there is none of that name. */
-  private placeBucket(bucket: string, project: string, now: number): void {
+  /** Appends a bucket to a project, creating the project for `owner` when there is none of that name. */
+  private placeBucket(bucket: string, project: string, now: number, owner: string): void {
     const p = this.getProject(project);
     if (p) this.setBuckets(project, [...p.buckets, bucket], now);
     else {
       this.sql.exec(
-        `INSERT INTO projects (name, buckets, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+        `INSERT INTO projects (name, buckets, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
         project,
         JSON.stringify([bucket]),
+        owner || null,
         now,
         now,
       );
     }
+  }
+
+  /** Who owns a bucket; null when there is no such bucket. */
+  bucketOwner(name: string): string | null {
+    const row = this.sql.exec<{ owner: string | null }>(`SELECT owner FROM buckets WHERE name = ?`, name).toArray()[0];
+    return row ? (row.owner ?? "") : null;
+  }
+
+  /** Who owns a project; null when there is no such project. */
+  projectOwner(name: string): string | null {
+    const row = this.sql.exec<{ owner: string | null }>(`SELECT owner FROM projects WHERE name = ?`, name).toArray()[0];
+    return row ? (row.owner ?? "") : null;
   }
 
   /** The project holding a bucket; null when it is in none (or does not exist). */
@@ -192,14 +218,16 @@ export class RegistryStore {
     this.sql.exec(`DELETE FROM projects WHERE name = ?`, project);
   }
 
-  getGlobalRetention(): RetentionOverride {
-    const row = this.sql.exec<{ v: string }>(`SELECT v FROM settings WHERE k = 'retention'`).toArray()[0];
+  /** The retention setting for all of an owner's buckets. */
+  getGlobalRetention(owner = ""): RetentionOverride {
+    const row = this.sql.exec<{ v: string }>(`SELECT v FROM settings WHERE k = ?`, retentionSetting(owner)).toArray()[0];
     return parseOverride(row?.v);
   }
 
-  setGlobalRetention(o: RetentionOverride): void {
+  setGlobalRetention(o: RetentionOverride, owner = ""): void {
     this.sql.exec(
-      `INSERT INTO settings (k, v) VALUES ('retention', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
+      `INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
+      retentionSetting(owner),
       JSON.stringify(o),
     );
   }
@@ -217,15 +245,15 @@ export class RegistryStore {
     return true;
   }
 
-  /** The global setting over the built-in defaults. */
-  globalRetention(defaults: Retention): Retention {
-    return applyRetention(defaults, this.getGlobalRetention());
+  /** An owner's global setting over the built-in defaults. */
+  globalRetention(defaults: Retention, owner = ""): Retention {
+    return applyRetention(defaults, this.getGlobalRetention(owner));
   }
 
-  /** A project's setting over the global one. Null when there is no such project. */
+  /** A project's setting over its owner's global one. Null when there is no such project. */
   projectRetention(name: string, defaults: Retention): Retention | null {
     const o = this.getRetention("projects", name);
-    return o === null ? null : applyRetention(this.globalRetention(defaults), o);
+    return o === null ? null : applyRetention(this.globalRetention(defaults, this.projectOwner(name) ?? ""), o);
   }
 
   /**
@@ -233,17 +261,22 @@ export class RegistryStore {
    * the global one when no project lists it. `names` defaults to every bucket.
    */
   bucketRetention(defaults: Retention, names?: string[]): Record<string, { inherited: Retention; effective: Retention }> {
-    const global = this.globalRetention(defaults);
-    const rows = this.sql.exec<{ name: string; retention: string | null }>(`SELECT name, retention FROM buckets`).toArray();
+    const globals = new Map<string, Retention>();
+    const global = (owner: string | null) => {
+      const o = owner ?? "";
+      if (!globals.has(o)) globals.set(o, this.globalRetention(defaults, o));
+      return globals.get(o)!;
+    };
+    const rows = this.sql.exec<{ name: string; retention: string | null; owner: string | null }>(`SELECT name, retention, owner FROM buckets`).toArray();
     const wanted = names ? new Set(names) : null;
     const projects = this.sql
-      .exec<{ buckets: string; retention: string | null }>(`SELECT buckets, retention FROM projects`)
+      .exec<{ buckets: string; retention: string | null; owner: string | null }>(`SELECT buckets, retention, owner FROM projects`)
       .toArray()
-      .map((p) => ({ buckets: JSON.parse(p.buckets) as string[], retention: applyRetention(global, parseOverride(p.retention)) }));
+      .map((p) => ({ buckets: JSON.parse(p.buckets) as string[], retention: applyRetention(global(p.owner), parseOverride(p.retention)) }));
     const out: Record<string, { inherited: Retention; effective: Retention }> = {};
     for (const row of rows) {
       if (wanted && !wanted.has(row.name)) continue;
-      const inherited = longestRetention(projects.filter((p) => p.buckets.includes(row.name)).map((p) => p.retention)) ?? global;
+      const inherited = longestRetention(projects.filter((p) => p.buckets.includes(row.name)).map((p) => p.retention)) ?? global(row.owner);
       out[row.name] = { inherited, effective: applyRetention(inherited, parseOverride(row.retention)) };
     }
     return out;
@@ -261,16 +294,33 @@ export class RegistryStore {
    * Records a bucket and returns the project it sits in. A new bucket goes into `project`, or into a
    * project of its own name when none is given; a bucket already in a project stays where it is.
    */
-  addBucket(name: string, now: number, project?: string): string {
-    this.sql.exec(`INSERT OR IGNORE INTO buckets (name, created_at) VALUES (?, ?)`, name, now);
-    const holder = this.projectOf(name);
+  addBucket(name: string, now: number, project?: string, owner = ""): string | Taken {
+    const had = this.bucketOwner(name);
+    if (had !== null && had !== owner) return { taken: "bucket" };
+    const holder = had === null ? null : this.projectOf(name);
     if (holder) return holder;
-    this.placeBucket(name, project ?? name, now);
-    return project ?? name;
+    const target = project ?? name;
+    const projectOwner = this.projectOwner(target);
+    if (projectOwner !== null && projectOwner !== owner) return { taken: "project" };
+    if (had === null) this.sql.exec(`INSERT INTO buckets (name, owner, created_at) VALUES (?, ?, ?)`, name, owner || null, now);
+    this.placeBucket(name, target, now, owner);
+    return target;
   }
 
-  /** Forgets a bucket and takes it out of its project, which goes too if nothing else is left in it. */
-  removeBucket(name: string, now: number): void {
+  /**
+   * Forgets a bucket and takes it out of its project, which goes too if nothing else is left in it.
+   * `retired` is what the bucket received this month, kept in its owner's usage.
+   */
+  removeBucket(name: string, now: number, retired?: { month: string; events: number }): void {
+    const owner = this.bucketOwner(name);
+    if (owner !== null && retired && retired.events > 0) {
+      this.sql.exec(
+        `INSERT INTO retired_usage (owner, month, events) VALUES (?, ?, ?) ON CONFLICT (owner, month) DO UPDATE SET events = events + excluded.events`,
+        owner,
+        retired.month,
+        retired.events,
+      );
+    }
     this.sql.exec(`DELETE FROM buckets WHERE name = ?`, name);
     for (const p of this.listProjects()) {
       if (!p.buckets.includes(name)) continue;
@@ -279,11 +329,30 @@ export class RegistryStore {
     }
   }
 
-  listBuckets(): { name: string; createdAt: string }[] {
+  /** Every bucket, or with `owner` only that owner's. */
+  listBuckets(owner?: string): { name: string; createdAt: string }[] {
     return this.sql
-      .exec<{ name: string; created_at: number }>(`SELECT name, created_at FROM buckets ORDER BY name`)
+      .exec<{ name: string; created_at: number; owner: string | null }>(`SELECT name, created_at, owner FROM buckets ORDER BY name`)
       .toArray()
+      .filter((r) => owner === undefined || (r.owner ?? "") === owner)
       .map((r) => ({ name: r.name, createdAt: new Date(Number(r.created_at)).toISOString() }));
+  }
+
+  /** Every bucket's owner, by bucket name. */
+  bucketOwners(): Map<string, string> {
+    return new Map(
+      this.sql.exec<{ name: string; owner: string | null }>(`SELECT name, owner FROM buckets`).toArray().map((r) => [r.name, r.owner ?? ""]),
+    );
+  }
+
+  /** What deleted buckets received in `month`, by owner. */
+  retiredUsage(month: string): Map<string, number> {
+    return new Map(
+      this.sql
+        .exec<{ owner: string; events: number }>(`SELECT owner, events FROM retired_usage WHERE month = ?`, month)
+        .toArray()
+        .map((r) => [r.owner, Number(r.events)]),
+    );
   }
 
   /**
@@ -291,8 +360,10 @@ export class RegistryStore {
    * out of the project it was in; one dropped from this project must have somewhere else to go, so
    * dropping a bucket is refused (move it into another project, or delete it, instead).
    */
-  putProject(name: string, buckets: string[], now: number): PutProjectResult {
-    const known = new Set(this.listBuckets().map((b) => b.name));
+  putProject(name: string, buckets: string[], now: number, owner = ""): PutProjectResult {
+    // A project holds only its owner's buckets; a new one is `owner`'s.
+    const own = this.projectOwner(name) ?? owner;
+    const known = new Set(this.listBuckets(own).map((b) => b.name));
     const unknownBuckets = buckets.filter((b) => !known.has(b));
     if (unknownBuckets.length) return { unknownBuckets };
     if (buckets.length > MAX_PROJECT_BUCKETS) return { tooMany: true };
@@ -308,9 +379,10 @@ export class RegistryStore {
     if (existing) this.setBuckets(name, buckets, now);
     else {
       this.sql.exec(
-        `INSERT INTO projects (name, buckets, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+        `INSERT INTO projects (name, buckets, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
         name,
         JSON.stringify(buckets),
+        own || null,
         now,
         now,
       );
@@ -326,10 +398,12 @@ export class RegistryStore {
     return row ? project(row) : null;
   }
 
-  listProjects(): Project[] {
+  /** Every project, or with `owner` only that owner's. */
+  listProjects(owner?: string): Project[] {
     return this.sql
-      .exec<ProjectRow>(`SELECT name, buckets, public, created_at, updated_at FROM projects ORDER BY name`)
+      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, owner, created_at, updated_at FROM projects ORDER BY name`)
       .toArray()
+      .filter((r) => owner === undefined || (r.owner ?? "") === owner)
       .map(project);
   }
 
@@ -423,15 +497,16 @@ export class RegistryStore {
     access: Access;
     scope: KeyScope | null;
     origins: string[] | null;
+    owner: string;
     max: number;
     now: number;
   }): ApiKey | null {
-    const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM all_keys`).toArray()[0];
+    const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM all_keys WHERE COALESCE(owner, '') = ?`, k.owner).toArray()[0];
     if (Number(n?.n ?? 0) >= k.max) return null;
     const scope = k.scope ? JSON.stringify({ projects: k.scope.projects, buckets: k.scope.buckets }) : null;
     const origins = k.origins ? JSON.stringify(k.origins) : null;
     this.sql.exec(
-      `INSERT INTO all_keys (id, hash, prefix, label, access, scope, origins, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO all_keys (id, hash, prefix, label, access, scope, origins, owner, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       k.id,
       k.hash,
       k.prefix,
@@ -439,20 +514,22 @@ export class RegistryStore {
       k.access === "manage" ? "manage" : null,
       scope,
       origins,
+      k.owner || null,
       k.now,
     );
     return allKey({ id: k.id, access: k.access, prefix: k.prefix, label: k.label, origins, scope, created_at: k.now, last_used_at: null });
   }
 
-  listAllKeys(): ApiKey[] {
+  /** An owner's all-scope keys. */
+  listAllKeys(owner = ""): ApiKey[] {
     return this.sql
-      .exec<ApiKeyRow & { scope: string | null }>(`SELECT ${ALL_KEY_COLUMNS} FROM all_keys ORDER BY created_at, id`)
+      .exec<ApiKeyRow & { scope: string | null }>(`SELECT ${ALL_KEY_COLUMNS} FROM all_keys WHERE COALESCE(owner, '') = ? ORDER BY created_at, id`, owner)
       .toArray()
       .map(allKey);
   }
 
-  deleteAllKey(id: string): boolean {
-    const found = this.sql.exec(`SELECT 1 AS x FROM all_keys WHERE id = ?`, id).toArray().length > 0;
+  deleteAllKey(id: string, owner = ""): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM all_keys WHERE id = ? AND COALESCE(owner, '') = ?`, id, owner).toArray().length > 0;
     if (found) this.sql.exec(`DELETE FROM all_keys WHERE id = ?`, id);
     return found;
   }
@@ -464,17 +541,18 @@ export class RegistryStore {
    */
   useAllKey(hash: string, now: number): AllKeyUse | null {
     const row = this.sql
-      .exec<ApiKeyRow & { scope: string | null }>(`SELECT ${ALL_KEY_COLUMNS} FROM all_keys WHERE hash = ?`, hash)
+      .exec<ApiKeyRow & { scope: string | null; owner: string | null }>(`SELECT ${ALL_KEY_COLUMNS}, owner FROM all_keys WHERE hash = ?`, hash)
       .toArray()[0];
     if (!row) return null;
+    const owner = row.owner ?? "";
     if (row.last_used_at === null || now - Number(row.last_used_at) >= 60_000) {
       this.sql.exec(`UPDATE all_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
       row.last_used_at = now;
     }
     const key = allKey(row);
-    if (!key.scope) return { key, reach: null };
+    if (!key.scope) return { key, reach: null, owner };
     const reach = new Set(key.scope.buckets);
     for (const name of key.scope.projects) for (const b of this.getProject(name)?.buckets ?? []) reach.add(b);
-    return { key, reach: [...reach] };
+    return { key, reach: [...reach], owner };
   }
 }

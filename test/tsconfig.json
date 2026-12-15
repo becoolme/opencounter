@@ -4,5 +4,7 @@
     "lib": ["ES2022", "DOM"],
     "types": ["node"]
   },
-  "include": ["."]
+  "include": ["."],
+  // A worker entry, checked with the Workers types by the main config.
+  "exclude": ["tenant-worker.ts"]
 }

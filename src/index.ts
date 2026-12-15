@@ -46,7 +46,7 @@ import type { ConsentView } from "./oauth";
 import { MAX_PROJECT_BUCKETS } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
-import { DAY, INTERVALS, parseInterval, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
+import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -96,14 +96,28 @@ export default {
  * now, its own buckets and those its projects hold.
  */
 export type Principal =
-  | { kind: "admin" }
-  | { kind: "all"; access: Access }
-  | { kind: "multi"; projects: string[]; buckets: string[]; access: Access }
+  | { kind: "admin"; owner?: string }
+  | { kind: "all"; access: Access; owner?: string }
+  | { kind: "multi"; projects: string[]; buckets: string[]; access: Access; owner?: string }
   | { kind: "bucket"; name: string; access: Access }
   | { kind: "project"; name: string; buckets: string[]; access: Access };
 
+/**
+ * The owner a caller is confined to: buckets, projects and all-scope keys belong to an owner, and
+ * names are unique across owners. Null for the admin token and the keys it made (owner ""), which
+ * reach everything, and for keys of one bucket or project, which are confined by their name.
+ * A self-hosted server has only owner "", so nothing here ever narrows what a caller reaches.
+ */
+function tenant(who: Principal): string | null {
+  return (who.kind === "admin" || who.kind === "all" || who.kind === "multi") && who.owner ? who.owner : null;
+}
+
+/** The owner what a caller creates belongs to. */
+const ownerFor = (who: Principal) => tenant(who) ?? "";
+
 /** `as` answers for a caller already known, such as an MCP session, instead of reading the bearer token. */
-async function handleRequest(request: Request, env: Env, as?: Principal): Promise<Response> {
+/** Answers a request; `as`, when given, is who is calling instead of what the request carries. */
+export async function handleRequest(request: Request, env: Env, as?: Principal): Promise<Response> {
   try {
     return await route(request, env, as);
   } catch (err) {
@@ -216,8 +230,9 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
 
   if (path === "/v1/live/tickets") {
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST");
-    const denied = await checkAdmin(bearer(req), env);
-    if (denied) return denied;
+    const who: Principal | Response = as ?? (await checkAdmin(bearer(req), env)) ?? { kind: "admin" };
+    if (who instanceof Response) return who;
+    if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can open live views");
     const body = await readJson(req);
     const raw = body.buckets;
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PROJECT_BUCKETS) {
@@ -225,6 +240,12 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
     }
     for (const b of raw) {
       if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
+    }
+    const owner = tenant(who);
+    if (owner !== null) {
+      const mine = new Set((await env.REGISTRY.get(env.REGISTRY.idFromName("registry")).list(owner)).map((b) => b.name));
+      const other = (raw as string[]).find((b) => !mine.has(b));
+      if (other) return error(404, "bucket_not_found", `Bucket "${other}" does not exist`);
     }
     const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now());
     return json(201, { ticket: t.ticket, expiresAt: iso(t.expiresAt) }, { "cache-control": "no-store" });
@@ -249,13 +270,15 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
     if (who.kind !== "admin" && who.kind !== "all") {
       return error(403, "forbidden", "Only the admin token or an all-scope key can use the global retention");
     }
-    if (req.method === "GET") return json(200, await registry.getGlobalRetention());
+    if (req.method === "GET") return json(200, await registry.getGlobalRetention(ownerFor(who)));
     if (req.method !== "PUT") return error(405, "method_not_allowed", "Use GET or PUT");
     if (who.kind === "all" && who.access !== "manage") return readOnly();
-    const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req));
+    const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req), ownerFor(who));
     await pushRetention(env, push);
     return json(200, saved);
   }
+
+  if (path === "/v1/usage") return usage(req, env, url, as);
 
   if (path !== "/v1/buckets" && !path.startsWith("/v1/buckets/")) return error(404, "not_found", "No such route");
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: READ_CORS });
@@ -281,7 +304,7 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
   if (bucket === undefined) {
     if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    const all = await registry.list();
+    const all = await registry.list(tenant(who) ?? undefined);
     return json(200, { buckets: who.kind === "multi" ? all.filter((b) => who.buckets.includes(b.name)) : all });
   }
   if (!BUCKET_RE.test(bucket)) {
@@ -291,10 +314,20 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
   const action = `${req.method} /${parts.slice(1).join("/")}`;
   const denied = bucketDenied(who, bucket, action);
   if (denied) return denied;
+  const owner = tenant(who);
+  if (owner !== null) {
+    // Another owner's bucket is answered as if it did not exist, except that its name is taken.
+    const held = (await registry.ownerOf(bucket)).bucket;
+    if (held !== owner && (held !== null || action !== "PUT /")) {
+      return held !== null && action === "PUT /"
+        ? error(409, "bucket_taken", `The name "${bucket}" is taken; pick another`)
+        : error(404, "bucket_not_found", `Bucket "${bucket}" does not exist`);
+    }
+  }
   const res =
     action === "GET /overview"
       ? await overviewRead(env, [bucket], url, { bucket }, overviewMode(who))
-      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE);
+      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE, owner);
   if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
   return res;
 }
@@ -346,9 +379,10 @@ async function principal(token: string, env: Env): Promise<Principal | Response>
     if (isAllKey(token)) {
       const use = await registry.useAllKey(await sha256Hex(token));
       if (!use) return unknown("all-scope key");
+      const owner = use.owner ? { owner: use.owner } : {};
       return use.key.scope && use.reach
-        ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access: use.key.access }
-        : { kind: "all", access: use.key.access };
+        ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access: use.key.access, ...owner }
+        : { kind: "all", access: use.key.access, ...owner };
     }
     const apiKey = parseApiKey(token);
     if (apiKey) {
@@ -370,26 +404,59 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
   if (who instanceof Response) return who;
   if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can manage all-scope keys");
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const owner = ownerFor(who);
   const id = /^\/v1\/keys\/([a-z0-9_]+)$/.exec(path)?.[1];
   if (id) {
     if (req.method !== "DELETE") return error(405, "method_not_allowed", "Use DELETE");
-    return (await registry.deleteAllKey(id)) ? json(200, { deleted: id }) : error(404, "key_not_found", "No such all-scope key");
+    return (await registry.deleteAllKey(id, owner)) ? json(200, { deleted: id }) : error(404, "key_not_found", "No such all-scope key");
   }
   if (path !== "/v1/keys") return error(404, "not_found", "No such route");
-  if (req.method === "GET") return json(200, { keys: await registry.listAllKeys() });
+  if (req.method === "GET") return json(200, { keys: await registry.listAllKeys(owner) });
   if (req.method !== "POST") return error(405, "method_not_allowed", "Use GET or POST");
   const key = generateAllKey();
   const { scope, ...k } = await keyRequest(req, key, true);
   if (scope) {
-    const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
+    const [buckets, projects] = await Promise.all([registry.list(tenant(who) ?? undefined), registry.listProjects(tenant(who) ?? undefined)]);
     const missingP = scope.projects.filter((p) => !projects.some((x) => x.name === p));
     if (missingP.length) return error(404, "project_not_found", `No such project: ${missingP.join(", ")}`);
     const missingB = scope.buckets.filter((b) => !buckets.some((x) => x.name === b));
     if (missingB.length) return error(404, "bucket_not_found", `No such bucket: ${missingB.join(", ")}`);
   }
-  const created = await registry.createAllKey({ ...k, scope, max: MAX_ALL_KEYS });
+  const created = await registry.createAllKey({ ...k, scope, owner, max: MAX_ALL_KEYS });
   if (!created) return error(409, "too_many_keys", `There can be at most ${MAX_ALL_KEYS} all-scope keys`);
   return json(201, { ...created, key });
+}
+
+/**
+ * `GET /v1/usage[?month=2026-12]`: events received in a UTC month (this one by default), counted
+ * per event, so a batch of 50 counts 50; imports count too. Buckets deleted during the month still
+ * count, under `deleted`. The admin token also gets every owner's total under `owners`.
+ */
+async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<Response> {
+  const who = as ?? (await principal(bearer(req), env));
+  if (who instanceof Response) return who;
+  if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can read usage");
+  if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
+  const month = url.searchParams.get("month") ?? usageMonth(Date.now());
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad("month must look like 2026-12");
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const { buckets: owners, retired } = await registry.usageOwners(month);
+  const all = tenant(who) === null;
+  const own = ownerFor(who);
+  const names = Object.keys(owners).filter((b) => all || owners[b] === own).sort();
+  const counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
+  const total = (owner: string) => names.reduce((n, b, i) => n + (owners[b] === owner ? counts[i]! : 0), 0) + (retired[owner] ?? 0);
+  const body: Record<string, unknown> = {
+    month,
+    events: total(own),
+    deleted: retired[own] ?? 0,
+    buckets: names.flatMap((b, i) => (owners[b] === own ? [{ bucket: b, events: counts[i]! }] : [])),
+  };
+  if (all) {
+    const everyone = [...new Set([...Object.values(owners), ...Object.keys(retired)])];
+    body.owners = everyone.map((owner) => ({ owner, events: total(owner) })).sort((x, y) => y.events - x.events || x.owner.localeCompare(y.owner));
+  }
+  return json(200, body, { "cache-control": "no-store" });
 }
 
 /**
@@ -451,20 +518,22 @@ async function mcpScope(token: string, env: Env): Promise<McpScope | null> {
 async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const access = grant.a === "manage" ? "manage" : "read";
+  const owned = grant.o ? { owner: grant.o } : {};
   if (grant.kind === "all") {
-    if (!grant.h) return { kind: "all", access };
+    if (!grant.h) return { kind: "all", access, ...owned };
     const use = await registry.useAllKey(grant.h);
     if (!use) return null;
-    return use.key.scope && use.reach ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access } : { kind: "all", access };
+    const owner = use.owner ? { owner: use.owner } : {};
+    return use.key.scope && use.reach ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access, ...owner } : { kind: "all", access, ...owner };
   }
   if (grant.kind === "multi") {
     // Projects resolve to the buckets they hold now; names deleted since drop out, and with none left the grant lapses.
-    const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
+    const [buckets, projects] = await Promise.all([registry.list(grant.o), registry.listProjects(grant.o)]);
     const ps = projects.filter((p) => grant.pj!.includes(p.name));
     const reach = new Set(grant.bk!.filter((b) => buckets.some((x) => x.name === b)));
     for (const p of ps) for (const b of p.buckets) reach.add(b);
     if (!ps.length && !reach.size) return null;
-    return { kind: "multi", projects: ps.map((p) => p.name), buckets: [...reach], access };
+    return { kind: "multi", projects: ps.map((p) => p.name), buckets: [...reach], access, ...owned };
   }
   if (grant.kind === "bucket") {
     const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
@@ -649,6 +718,8 @@ async function bucketAction(
   action: string,
   url: URL,
   archive: R2Bucket | undefined,
+  /** The caller's owner when it is confined to one; see `tenant`. */
+  owner: string | null = null,
 ): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
@@ -681,16 +752,26 @@ async function bucketAction(
         return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
       }
       const project = named ?? undefined;
+      const own = owner ?? "";
+      const projectTaken = () => error(409, "project_taken", `The project name "${project ?? bucket}" is taken; pick another project`);
+      const holder = (await registry.ownerOf(project ?? bucket)).project;
+      if (holder !== null && holder !== own) return projectTaken();
       if (project && (await registry.roomIn(project)) === "full") {
         return error(409, "project_full", `Project "${project}" already holds ${MAX_PROJECT_BUCKETS} buckets`);
       }
       const key = generateIngestKey(bucket);
       if (!(await stub.create(await sha256Hex(key), bucket))) {
         // The bucket keeps its data even if the list lost it; asking again puts it back in the list.
-        await registry.add(bucket, project);
+        // Only the admin token may claim a bucket the list does not have.
+        if (owner === null || (await registry.ownerOf(bucket)).bucket === owner) await registry.add(bucket, project, own);
         return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
       }
-      const added = await registry.add(bucket, project);
+      const added = await registry.add(bucket, project, own);
+      if ("taken" in added) {
+        // Someone else took the name meanwhile.
+        await stub.destroy();
+        return added.taken === "project" ? projectTaken() : error(409, "bucket_taken", `The name "${bucket}" is taken; pick another`);
+      }
       if (added.push[bucket]) await stub.setRetention(added.push[bucket]);
       return json(201, { bucket, project: added.project, ingestKey: key });
     }
@@ -699,8 +780,9 @@ async function bucketAction(
       return info ? json(200, { bucket, ...info }) : missing();
     }
     case "DELETE /": {
-      if (!(await stub.destroy())) return missing();
-      await registry.remove(bucket);
+      const gone = await stub.destroy();
+      if (!gone) return missing();
+      await registry.remove(bucket, gone);
       return json(200, { deleted: bucket });
     }
     case "GET /retention": {
@@ -927,7 +1009,7 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   if (project === undefined) {
     if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    const all = await registry.listProjects();
+    const all = await registry.listProjects(tenant(who) ?? undefined);
     return json(200, { projects: who.kind === "multi" ? all.filter((p) => who.projects.includes(p.name)) : all });
   }
   if (!BUCKET_RE.test(project)) {
@@ -935,6 +1017,16 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   }
   const denied = projectDenied(who, project, action);
   if (denied) return denied;
+  const owner = tenant(who);
+  if (owner !== null) {
+    // Another owner's project is answered as if it did not exist, except that its name is taken.
+    const held = (await registry.ownerOf(project)).project;
+    if (held !== null && held !== owner) {
+      return action === "PUT /"
+        ? error(409, "project_taken", `The project name "${project}" is taken; pick another`)
+        : error(404, "project_not_found", `Project "${project}" does not exist`);
+    }
+  }
   if (action === "GET /overview") {
     // A project key reads the buckets it was looked up with.
     const buckets = who.kind === "project" ? who.buckets : (await registry.getProject(project))?.buckets;
@@ -944,7 +1036,7 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url);
+  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, ownerFor(who));
   // Reads through a project key use the buckets it was looked up with.
   if (who.kind === "project") {
     const res = await projectRead(env, who.buckets, action, url, project);
@@ -963,6 +1055,8 @@ async function projectAction(
   project: string,
   action: string,
   url: URL,
+  /** Who a new project belongs to. */
+  owner = "",
 ): Promise<Response> {
   const missing = () => error(404, "project_not_found", `Project "${project}" does not exist`);
 
@@ -989,7 +1083,7 @@ async function projectAction(
       for (const b of raw) {
         if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
       }
-      const result = await registry.putProject(project, [...new Set(raw as string[])]);
+      const result = await registry.putProject(project, [...new Set(raw as string[])], owner);
       if ("unknownBuckets" in result) {
         return error(400, "unknown_buckets", "Some buckets do not exist", { buckets: result.unknownBuckets });
       }
@@ -1606,7 +1700,9 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     const use = await registry.useAllKey(await sha256Hex(key));
     if (!use) return fail(401, "This chart's key was revoked or does not exist.");
     if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also change settings.");
-    const reaches = (b: string) => use.reach === null || use.reach.includes(b);
+    // A key with an owner reaches only that owner's buckets.
+    const owned = use.owner && use.reach === null ? new Set((await registry.list(use.owner)).map((b) => b.name)) : null;
+    const reaches = (b: string) => (use.reach === null || use.reach.includes(b)) && (owned === null || owned.has(b));
     origins = use.key.origins;
     if ("bucket" in target) {
       if (!reaches(target.bucket)) return fail(403, "This key does not reach this bucket.");

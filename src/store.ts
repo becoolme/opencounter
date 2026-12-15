@@ -48,6 +48,11 @@ export interface Counts {
  * numbers remain.
  */
 export const UNIQUE_DAYS = 8;
+
+/** The UTC month a time falls in, as "2026-12": the period usage is counted over. */
+export function usageMonth(t: number): string {
+  return new Date(t).toISOString().slice(0, 7);
+}
 /** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
 const ALL = "";
 /** Who a raw event counts as: its distinctId over any range, or else its visitor hash, which changes daily. */
@@ -272,6 +277,8 @@ const MIGRATIONS = [
   ...STATS_SCHEMA,
   // "manage" for keys that may also change the bucket; null reads only.
   `ALTER TABLE api_keys ADD COLUMN access TEXT`,
+  // Events received per UTC month ("2026-12"), for usage limits; an import counts too.
+  `CREATE TABLE IF NOT EXISTS usage (month TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -397,6 +404,17 @@ export class Store {
       }
     }
     return this.ready;
+  }
+
+  /** Counts `n` more events received in `month`. */
+  addUsage(month: string, n: number): void {
+    if (n <= 0) return;
+    this.sql.exec(`INSERT INTO usage (month, events) VALUES (?, ?) ON CONFLICT (month) DO UPDATE SET events = events + excluded.events`, month, n);
+  }
+
+  /** Events received in `month`. */
+  usage(month: string): number {
+    return Number(this.sql.exec<{ events: number }>(`SELECT events FROM usage WHERE month = ?`, month).toArray()[0]?.events ?? 0);
   }
 
   /** Call after the storage was wiped. */

@@ -189,3 +189,65 @@ describe("merge", () => {
     ]);
   });
 });
+
+describe("RegistryStore owners", () => {
+  it("keeps names unique across owners and lists only an owner's own", () => {
+    const reg = new RegistryStore(memorySql());
+    expect(reg.addBucket("web", T0, undefined, "u1")).toBe("web");
+    // Another owner cannot take the bucket or put a bucket in its project.
+    expect(reg.addBucket("web", T0, undefined, "u2")).toEqual({ taken: "bucket" });
+    expect(reg.addBucket("api", T0, "web", "u2")).toEqual({ taken: "project" });
+    expect(reg.addBucket("api", T0, "web", "u1")).toBe("web");
+    expect(reg.addBucket("self", T0)).toBe("self");
+
+    expect(reg.listBuckets("u1").map((b) => b.name)).toEqual(["api", "web"]);
+    expect(reg.listBuckets("u2")).toEqual([]);
+    expect(reg.listBuckets("").map((b) => b.name)).toEqual(["self"]);
+    // Without an owner the list is everything: the admin token's view.
+    expect(reg.listBuckets().map((b) => b.name)).toEqual(["api", "self", "web"]);
+    expect(reg.listProjects("u1").map((p) => p.name)).toEqual(["web"]);
+    expect(reg.bucketOwner("web")).toBe("u1");
+    expect(reg.bucketOwner("self")).toBe("");
+    expect(reg.bucketOwner("nope")).toBeNull();
+    expect(reg.projectOwner("web")).toBe("u1");
+
+    // A project cannot take in another owner's bucket.
+    expect(reg.putProject("mine", ["self", "web"], T0, "u2")).toEqual({ unknownBuckets: ["self", "web"] });
+    expect(reg.putProject("both", ["web", "api"], T0, "u1")).toMatchObject({ created: true });
+    expect(reg.projectOwner("both")).toBe("u1");
+  });
+
+  it("keeps all-scope keys and the retention default per owner", () => {
+    const reg = new RegistryStore(memorySql());
+    const key = (id: string, owner: string, max = 100) =>
+      reg.createAllKey({ id, hash: `h${id}`, prefix: "ocg_x", label: null, access: "read", scope: null, origins: null, owner, max, now: T0 });
+    expect(key("a", "")).not.toBeNull();
+    expect(key("b", "u1")).not.toBeNull();
+    // The limit counts one owner's keys only.
+    expect(key("c", "u2", 1)).not.toBeNull();
+    expect(key("d", "u2", 1)).toBeNull();
+    expect(reg.listAllKeys("u1").map((k) => k.id)).toEqual(["b"]);
+    expect(reg.listAllKeys().map((k) => k.id)).toEqual(["a"]);
+    expect(reg.deleteAllKey("b", "u2")).toBe(false);
+    expect(reg.useAllKey("hb", T0)?.owner).toBe("u1");
+    expect(reg.useAllKey("ha", T0)?.owner).toBe("");
+
+    reg.setGlobalRetention({ raw: 7 }, "u1");
+    expect(reg.getGlobalRetention("u1").raw).toBe(7);
+    expect(reg.getGlobalRetention().raw).not.toBe(7);
+  });
+
+  it("keeps the usage of deleted buckets with their owner", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("gone", T0, undefined, "u1");
+    reg.addBucket("kept", T0, undefined, "u1");
+    reg.removeBucket("gone", T0, { month: "2026-12", events: 40 });
+    reg.addBucket("gone2", T0, undefined, "u1");
+    reg.removeBucket("gone2", T0, { month: "2026-12", events: 2 });
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 42]]));
+    expect(reg.retiredUsage("2026-11")).toEqual(new Map());
+    expect(reg.bucketOwners()).toEqual(new Map([["kept", "u1"]]));
+    // The name is free again once deleted.
+    expect(reg.addBucket("gone", T0, undefined, "u2")).toBe("gone");
+  });
+});

@@ -1323,3 +1323,33 @@ describe("worker", () => {
     expect(made2.result.structuredContent.ingestKey).toMatch(/^oc_oauth-new_/);
   });
 });
+
+describe("usage", () => {
+  it("counts events, not requests, and keeps deleted buckets' events", async () => {
+    const usage = async (q = "") => (await (await admin(`/v1/usage${q}`)).json()) as any;
+    const { ingestKey } = (await (await admin("/v1/buckets/metered", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (n: number) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ingestKey}` },
+        body: JSON.stringify(Array.from({ length: n }, () => ({ name: "tick" }))),
+      });
+    expect((await send(50)).status).toBeLessThan(300);
+    expect((await send(1)).status).toBeLessThan(300);
+
+    const before = await usage();
+    expect(before.month).toBe(new Date().toISOString().slice(0, 7));
+    expect(before.buckets.find((b: { bucket: string }) => b.bucket === "metered")).toEqual({ bucket: "metered", events: 51 });
+    expect(before.owners).toEqual([{ owner: "", events: before.events }]);
+
+    expect((await admin("/v1/buckets/metered", { method: "DELETE" })).status).toBe(200);
+    const after = await usage();
+    expect(after.buckets.some((b: { bucket: string }) => b.bucket === "metered")).toBe(false);
+    expect(after.deleted - before.deleted).toBe(51);
+    expect(after.events).toBe(before.events);
+
+    expect((await usage("?month=2001-01")).events).toBe(0);
+    expect((await admin("/v1/usage?month=2026-13")).status).toBe(400);
+    expect((await fetch(`${base}/v1/usage`)).status).toBe(401);
+  });
+});

@@ -1,0 +1,150 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { unstable_startWorker } from "wrangler";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+/**
+ * Runs the worker with callers confined to an owner, as the hosted edition does: `x-test-owner`
+ * stands in for a signed-in user, who is the admin of their own buckets and nobody else's.
+ */
+const ADMIN = "test-admin-token";
+let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+let base: string;
+let stateDir: string;
+
+beforeAll(async () => {
+  stateDir = mkdtempSync(join(tmpdir(), "opencounter-tenant-"));
+  worker = await unstable_startWorker({
+    config: join(import.meta.dirname, "..", "wrangler.jsonc"),
+    entrypoint: join(import.meta.dirname, "tenant-worker.ts"),
+    bindings: { ADMIN_TOKEN: { type: "plain_text", value: ADMIN } },
+    triggers: [],
+    dev: { server: { port: 0 }, inspector: false, persist: stateDir, logLevel: "error" },
+  } as Parameters<typeof unstable_startWorker>[0]);
+  await worker.ready;
+  base = String(await worker.url).replace(/\/$/, "");
+});
+
+afterAll(async () => {
+  await worker?.dispose();
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+const as = (owner: string) => (path: string, init: RequestInit = {}) =>
+  fetch(`${base}${path}`, { ...init, headers: { "x-test-owner": owner, ...init.headers } });
+const admin = (path: string, init: RequestInit = {}) =>
+  fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${ADMIN}`, ...init.headers } });
+const withKey = (key: string) => (path: string, init: RequestInit = {}) =>
+  fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+const u1 = as("u1");
+const u2 = as("u2");
+const code = async (res: Response) => (((await res.json()) as any).error?.code as string | undefined);
+const names = async (res: Response, key: "buckets" | "projects") => (((await res.json()) as any)[key] as { name: string }[]).map((x) => x.name);
+const send = (ingestKey: string, n: number) =>
+  fetch(`${base}/v1/events`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${ingestKey}` },
+    body: JSON.stringify(Array.from({ length: n }, () => ({ name: "tick" }))),
+  });
+const put = (body: unknown): RequestInit => ({ method: "PUT", body: JSON.stringify(body) });
+
+describe("owners", () => {
+  it("keeps each owner's buckets and projects to themselves, with names unique site-wide", async () => {
+    const made = await u1("/v1/buckets/t-web", { method: "PUT" });
+    expect(made.status).toBe(201);
+    expect((await admin("/v1/buckets/t-admin", { method: "PUT" })).status).toBe(201);
+
+    // A name someone else holds is taken; the rest of their bucket does not exist.
+    const taken = await u2("/v1/buckets/t-web", { method: "PUT" });
+    expect([taken.status, await code(taken)]).toEqual([409, "bucket_taken"]);
+    expect([(await u1("/v1/buckets/t-admin", { method: "PUT" })).status]).toEqual([409]);
+    for (const [path, init] of [
+      ["/v1/buckets/t-web/names", {}],
+      ["/v1/buckets/t-web/overview", {}],
+      ["/v1/buckets/t-web/keys", { method: "POST", body: "{}" }],
+      ["/v1/buckets/t-web", { method: "DELETE" }],
+      ["/v1/buckets/t-admin/names", {}],
+    ] as const) {
+      const res = await u2(path, init);
+      expect([path, res.status, await code(res)]).toEqual([path, 404, "bucket_not_found"]);
+    }
+    expect((await u1("/v1/buckets/t-admin/names")).status).toBe(404);
+
+    // Lists hold only the caller's own; the admin token sees everyone's.
+    expect(await names(await u1("/v1/buckets"), "buckets")).toEqual(["t-web"]);
+    expect(await names(await u2("/v1/buckets"), "buckets")).toEqual([]);
+    expect(await names(await admin("/v1/buckets"), "buckets")).toEqual(expect.arrayContaining(["t-web", "t-admin"]));
+
+    // Projects: the bucket's own project is taken with it, and another owner's buckets are unknown.
+    const intoTheirs = await u2("/v1/buckets/t-api?project=t-web", { method: "PUT" });
+    expect([intoTheirs.status, await code(intoTheirs)]).toEqual([409, "project_taken"]);
+    expect((await u2("/v1/buckets/t-api", { method: "PUT" })).status).toBe(201);
+    const projectTaken = await u2("/v1/projects/t-web", put({ buckets: ["t-api"] }));
+    expect([projectTaken.status, await code(projectTaken)]).toEqual([409, "project_taken"]);
+    expect(await code(await u2("/v1/projects/t-web"))).toBe("project_not_found");
+    const theirs = await u2("/v1/projects/t-mine", put({ buckets: ["t-api", "t-web"] }));
+    expect([theirs.status, ((await theirs.json()) as any).error.buckets]).toEqual([400, ["t-web"]]);
+    expect((await u1("/v1/projects/t-shop", put({ buckets: ["t-web"] }))).status).toBeLessThan(300);
+    expect(await names(await u1("/v1/projects"), "projects")).toEqual(["t-shop"]);
+    expect(await names(await u2("/v1/projects"), "projects")).toEqual(["t-api"]);
+    expect(await code(await u2("/v1/projects/t-shop/overview"))).toBe("project_not_found");
+
+    // Live views open only on the caller's own buckets.
+    const live = (owner: typeof u1, buckets: string[]) => owner("/v1/live/tickets", { method: "POST", body: JSON.stringify({ buckets }) });
+    expect((await live(u1, ["t-web"])).status).toBe(201);
+    expect(await code(await live(u2, ["t-web"]))).toBe("bucket_not_found");
+
+    // The global retention setting is the owner's own.
+    expect((await u1("/v1/settings/retention", put({ raw: 5 }))).status).toBe(200);
+    expect(((await (await u1("/v1/settings/retention")).json()) as any).retention.raw).toBe(5);
+    expect(((await (await u2("/v1/settings/retention")).json()) as any).retention.raw).toBeUndefined();
+    expect(((await (await admin("/v1/settings/retention")).json()) as any).retention.raw).toBeUndefined();
+    expect(((await (await u1("/v1/buckets/t-web/retention")).json()) as any).effective.raw).toBe(5);
+
+    // Deleting frees the name for anyone.
+    expect((await u1("/v1/buckets/t-web", { method: "DELETE" })).status).toBe(200);
+    expect((await u2("/v1/buckets/t-web", { method: "PUT" })).status).toBe(201);
+  });
+
+  it("keeps all-scope keys to their owner's buckets", async () => {
+    for (const b of ["k-mine", "k-other"]) await (b === "k-mine" ? u1 : u2)(`/v1/buckets/${b}`, { method: "PUT" });
+    const created = await u1("/v1/keys", { method: "POST", body: "{}" });
+    expect(created.status).toBe(201);
+    const { id, key } = (await created.json()) as { id: string; key: string };
+    expect((await (await u2("/v1/keys")).json()) as any).toEqual({ keys: [] });
+    expect((await u2(`/v1/keys/${id}`, { method: "DELETE" })).status).toBe(404);
+    const scoped = await u1("/v1/keys", { method: "POST", body: JSON.stringify({ buckets: ["k-other"] }) });
+    expect(await code(scoped)).toBe("bucket_not_found");
+
+    const k = withKey(key);
+    expect(await names(await k("/v1/buckets"), "buckets")).toEqual(expect.arrayContaining(["k-mine"]));
+    expect(await names(await k("/v1/buckets"), "buckets")).not.toContain("k-other");
+    expect((await k("/v1/buckets/k-mine/names")).status).toBe(200);
+    expect((await k("/v1/buckets/k-other/names")).status).toBe(404);
+    expect((await k("/v1/buckets/t-admin/names")).status).toBe(404);
+    // The admin token's own keys still reach everything.
+    const adminKey = ((await (await admin("/v1/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await withKey(adminKey)("/v1/buckets/k-other/names")).status).toBe(200);
+  });
+
+  it("counts usage per owner", async () => {
+    for (const [owner, b] of [[u1, "m-one"], [u2, "m-two"]] as const) {
+      const { ingestKey } = (await (await owner(`/v1/buckets/${b}`, { method: "PUT" })).json()) as { ingestKey: string };
+      expect((await send(ingestKey, b === "m-one" ? 30 : 4)).status).toBeLessThan(300);
+    }
+    // Only these tests' buckets received events, so the totals are exact.
+    const mine = (await (await u1("/v1/usage")).json()) as any;
+    expect(mine.buckets).toContainEqual({ bucket: "m-one", events: 30 });
+    expect(mine.buckets.map((b: { bucket: string }) => b.bucket)).not.toContain("m-two");
+    expect(mine.events).toBe(30);
+    expect(mine.owners).toBeUndefined();
+    expect((await u1("/v1/buckets/m-one", { method: "DELETE" })).status).toBe(200);
+    const after = (await (await u1("/v1/usage")).json()) as any;
+    expect([after.events, after.deleted]).toEqual([30, 30]);
+    expect(after.buckets.map((b: { bucket: string }) => b.bucket)).not.toContain("m-one");
+
+    const all = (await (await admin("/v1/usage")).json()) as any;
+    expect(all.owners).toEqual(expect.arrayContaining([{ owner: "u1", events: 30 }, { owner: "u2", events: 4 }]));
+  });
+});
