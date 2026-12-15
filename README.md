@@ -143,7 +143,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b` | Bucket info |
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors (and, for a range of a day or less, the range's own from raw events), stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -197,7 +197,9 @@ curl "https://<worker>/v1/buckets/myapp/breakdown?name=paywall_viewed&by=prop:va
 curl "https://<worker>/v1/buckets/myapp/breakdown?name=subscribed&by=prop:variant&range=14d" -H "authorization: Bearer $KEY"
 ```
 
-The dashboard shows them as the Visitors tile, with its daily trend, and a column in the events table.
+The dashboard shows them as the Visitors tile, with its daily trend, and a column in the events table. For 1h and 24h
+both count the range itself, from raw events, so they match the event totals beside them; a week or more adds up the
+daily counts.
 
 ## API keys and embedded charts
 

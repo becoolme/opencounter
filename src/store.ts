@@ -1008,6 +1008,22 @@ export class Store {
     });
   }
 
+  /**
+   * Distinct visitors in [from, to), per event name and for the bucket as a whole, read from raw
+   * events. A distinctId counts once over the range; a visitor without one once per UTC day, since
+   * their hash changes daily. Gauges are not counted. It reads every raw event in the range, so it
+   * is meant for short ranges; longer ones add up the daily counts.
+   */
+  rangeUniques(from: number, to: number): { total: number; names: { name: string; uniques: number }[] } {
+    const where = `ts >= ? AND ts < ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
+    const names = this.sql
+      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to)
+      .toArray()
+      .map((r) => ({ name: r.name, uniques: Number(r.n) }));
+    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to).toArray()[0]?.n ?? 0);
+    return { total, names };
+  }
+
   /** From when raw events in [from, to) carry who sent them, or null when none do. */
   rawUniquesFrom(from: number, to: number): number | null {
     const since = this.getMeta("raw_visitors_since");

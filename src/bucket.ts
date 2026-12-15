@@ -260,6 +260,16 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
+  /**
+   * Visitors over exactly [from, to), or null when raw events do not cover the whole range. None
+   * when no raw event ever recorded who sent it, as the daily counts would also have none.
+   */
+  private rangeUniques(from: number, to: number) {
+    if (this.rawFrom(from, to) > from) return null;
+    if (this.store.rawUniquesFrom(from, to) === null) return { total: 0, names: [] };
+    return this.store.rangeUniques(from, to);
+  }
+
   private rawFrom(from: number, to: number): number {
     const days = this.retention().raw;
     if (days === null) return from;
@@ -333,6 +343,7 @@ export class Bucket extends DurableObject<Env> {
       names,
       uv: a.uv ? s.series(a.uv) : null,
       uvNames: a.uvNames ? s.names(a.uvNames) : null,
+      uvRange: a.uvRange ? this.rangeUniques(a.uvRange.from, a.uvRange.to) : null,
       marks: a.marks ? this.marks.list("", a.marks) : null,
       recent: a.recent ? s.recent(a.recent) : null,
       stats: a.stats ? this.statCounts(a.stats) : null,

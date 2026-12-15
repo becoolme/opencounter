@@ -1620,7 +1620,11 @@ async function load(main, quiet, keepLive) {
   const { series, prev, perEvent, reasons, marks, uv, stats } = o;
   const names = { names: o.names };
   const recent = o.recent || [];
-  const uvNames = new Map(o.uvNames.map((n) => [n.name, n.uniques]));
+  // A range of a day or less comes with its own visitors, counted from its raw events, since the
+  // daily counts would cover the whole UTC day instead.
+  const exact = o.uvRange || null;
+  const dailyNames = new Map(o.uvNames.map((n) => [n.name, n.uniques]));
+  const uvNames = exact ? new Map([...o.names.map((n) => [n.name, 0]), ...exact.names.map((n) => [n.name, n.uniques])]) : dailyNames;
   // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included,
   // and as many before them to compare with.
   const uvDays = Math.max(1, Math.round(RANGE_DAYS[prefs.range]));
@@ -1631,11 +1635,13 @@ async function load(main, quiet, keepLive) {
   // Visitors over the last uvDays UTC days and the uvDays before; null where none were counted.
   const uvPts = uv && uv.type !== "gauge" ? uv.points : [];
   const uvSum = (a, b) => { let t = null; for (const p of uvPts) { const at = Date.parse(p.start); if (at >= a && at < b && p.uniques !== null) t = (t ?? 0) + p.uniques; } return t; };
-  const uvNow = uvSum(uvFrom, uvTo + 1);
+  const dailyNow = uvSum(uvFrom, uvTo + 1);
+  const uvNow = exact ? exact.total : dailyNow;
   const uvPrev = uvDays > 1 ? uvSum(uvFrom - uvDays * 864e5, uvFrom) : null;
-  const hasUv = uvNow !== null && (uvNow > 0 || (uvPrev ?? 0) > 0);
+  // Shown, even at zero, wherever visitors are counted at all.
+  const hasUv = dailyNow !== null && (dailyNow > 0 || (uvPrev ?? 0) > 0 || (exact?.total ?? 0) > 0);
   const uvChart = uvPts.slice(-Math.max(uvDays, 7));
-  const uvColumn = !!uvNames && [...uvNames.values()].some((n) => n);
+  const uvColumn = [...dailyNames.values(), ...(exact ? exact.names.map((n) => n.uniques) : [])].some((n) => n);
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
   const step = STEP_MS[series.interval] || STEP_MS[interval];
   const gauge = series.type === "gauge";
@@ -1775,9 +1781,11 @@ async function load(main, quiet, keepLive) {
         k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
       if (hasUv) {
-        // Days are UTC days, so 1h and 24h show today so far; a week or more compares with the one before.
-        tiles.splice(1, 0, k(uvDays === 1 ? "Visitors today" : "Visitors", num("k:uv", uvNow, "total"),
-          uvDays === 1 ? "UTC day so far" : uvPrev ? pct(uvNow, uvPrev, vs) : "daily uniques summed · UTC", "", "", line("uniques", "", uvChart)));
+        // 1h and 24h count the range itself; a week or more adds up UTC days and compares with the ones before.
+        tiles.splice(1, 0, exact
+          ? k("Visitors", num("k:uv", uvNow, "total"), RANGE_NAMES[prefs.range] || "in range")
+          : k(uvDays === 1 ? "Visitors today" : "Visitors", num("k:uv", uvNow, "total"),
+              uvDays === 1 ? "UTC day so far" : uvPrev ? pct(uvNow, uvPrev, vs) : "daily uniques summed · UTC", "", "", line("uniques", "", uvChart)));
       }
     }
     const livePanel = el("div", { class: "kpi live" },
@@ -1818,7 +1826,7 @@ async function load(main, quiet, keepLive) {
     });
     const table = el("section", { class: "panel" + (uvColumn ? " uvt" : ""), "aria-label": "Events" },
       el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
-        uvColumn ? el("span", { class: "h-uv", style: "text-align:right", title: "Unique visitors, " + (uvDays === 1 ? "today (UTC)" : "summed over the last " + uvDays + " UTC days"), text: "Visitors" }) : null,
+        uvColumn ? el("span", { class: "h-uv", style: "text-align:right", title: "Unique visitors, " + (exact ? (RANGE_NAMES[prefs.range] || "in the range") : uvDays === 1 ? "today (UTC)" : "summed over the last " + uvDays + " UTC days"), text: "Visitors" }) : null,
         el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
     placeDrill();

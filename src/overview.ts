@@ -22,6 +22,8 @@ export interface OverviewAsk {
   names?: NamesAsk;
   uv?: SeriesAsk;
   uvNames?: NamesAsk;
+  /** Visitors over exactly [from, to), from raw events; for ranges too short for daily counts. */
+  uvRange?: { from: number; to: number };
   marks?: { from: number; to: number; name: string | null; limit: number };
   recent?: { name: string | null; before: number | null; limit: number };
   stats?: { from: number; to: number };

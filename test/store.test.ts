@@ -108,6 +108,31 @@ describe("Store", () => {
     ]);
   });
 
+  it("counts visitors over an exact range from raw events", () => {
+    const store = readyStore();
+    // a twice, b once and u1 (by distinctId) twice in the first hour; c in the second; a gauge and an event with no visitor.
+    store.insert(
+      [
+        ev("view", T0 + 1),
+        ev("view", T0 + 2),
+        ev("click", T0 + 3),
+        ev("view", T0 + 4, { distinctId: "u1" }),
+        ev("click", T0 + 5, { distinctId: "u1" }),
+        ev("view", T0 + HOUR + 1),
+        ev("users", T0 + 6, { value: 3 }),
+        ev("view", T0 + 7),
+      ].map((e) => (e.name === "users" ? { ...e, type: "gauge" as const } : e)),
+      T0,
+      true,
+      ["a", "a", "a", "h1", "h2", "c", "g", null],
+    );
+    const first = store.rangeUniques(T0, T0 + HOUR);
+    expect(first.total).toBe(2);
+    expect(Object.fromEntries(first.names.map((n) => [n.name, n.uniques]))).toEqual({ view: 2, click: 2 });
+    expect(store.rangeUniques(T0, T0 + 2 * HOUR).total).toBe(3);
+    expect(store.rangeUniques(T0 + 2 * HOUR, T0 + 3 * HOUR)).toEqual({ total: 0, names: [] });
+  });
+
   it("counts visitors per property value", () => {
     const store = readyStore();
     const variant = (v: string, ok: boolean | null = null) => ({ ok, props: { variant: v } });

@@ -21,7 +21,7 @@ import {
   sha256Hex,
 } from "./keys";
 import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "./archive";
-import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries } from "./merge";
+import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { signTicket, verifyTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
@@ -1177,7 +1177,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   const span = to - from;
   const one = "bucket" in scope;
   // Unique visitors are counted per UTC day: the last `uvDays` whole days, today included, and
-  // as many before them to compare with; the chart shows at least a week.
+  // as many before them to compare with; the chart shows at least a week. A range of a day or
+  // less is shorter than those counts, so its visitors are counted from its raw events.
   const uvDays = Math.max(1, Math.round(span / DAY));
   const uvFrom = Math.floor(now / DAY) * DAY - (uvDays - 1) * DAY;
   // Each bucket ranks its full list, so a name spread thin over many buckets still ranks right.
@@ -1191,6 +1192,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     names: { from, to, limit: nameLimit },
     uv: { name, from: uvFrom - Math.max(uvDays, 6) * DAY, to: now + 1, interval: "1d", offsetMinutes: 0 },
     uvNames: { from: uvFrom, to: now + 1, limit: nameLimit },
+    ...(span <= DAY ? { uvRange: { from, to } } : {}),
     marks: mq,
     ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
     ...(mode !== "public" ? { stats: { from, to } } : {}),
@@ -1262,6 +1264,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
         : null,
     uv: seriesOf(found.map((p) => p.uv), ask.uv!),
     uvFrom: iso(uvFrom),
+    uvRange: rangeVisitors(found.map((p) => p.uvRange)),
     uvNames: mergeNames(found.map((p) => p.uvNames ?? []), OVERVIEW_NAMES).map((n) => ({ name: n.name, uniques: n.uniques })),
     stats:
       mode === "public"

@@ -699,6 +699,7 @@ describe("worker", () => {
       names: { name: string; total: number }[]; perEvent: { name: string; series: { summary: { total: number } } }[];
       reasons: { name: string; fail: number; rows: { key: string; total: number }[] } | null;
       recent: { name: string }[] | null; stats: { stats: { label: string; value: number }[] } | null; uv: unknown; uvFrom: string;
+      uvRange: { total: number; names: { name: string; uniques: number }[] } | null;
     };
     const one = (await (await admin("/v1/buckets/ov-a/overview?range=24h")).json()) as Overview;
     expect(one.series.summary.total).toBe(3);
@@ -710,6 +711,9 @@ describe("worker", () => {
     expect(one.stats!.stats.map((st) => [st.label, st.value])).toEqual([["Pays", 2]]);
     expect(one.uv).toBeDefined();
     expect(Date.parse(one.uvFrom)).not.toBeNaN();
+    // A day or less counts the range's own visitors; a week adds up the daily counts instead.
+    expect(one.uvRange).toEqual({ total: 1, names: [{ name: "visit", uniques: 1 }, { name: "pay", uniques: 0 }] });
+    expect(((await (await admin("/v1/buckets/ov-a/overview?range=7d")).json()) as Overview).uvRange).toBeNull();
     expect((await admin("/v1/buckets/nope/overview")).status).toBe(404);
 
     // Gauges outside the 12 busiest events still come with their series, for their cards.
@@ -722,6 +726,7 @@ describe("worker", () => {
     expect(proj.series.summary.total).toBe(3);
     expect(proj.perEvent.map((e) => [e.name, e.series.summary.total])).toEqual([["pay", 3], ["visit", 2]]);
     expect(proj.reasons).toMatchObject({ name: "pay", fail: 2 });
+    expect(proj.uvRange).toEqual({ total: 2, names: [{ name: "visit", uniques: 2 }, { name: "pay", uniques: 0 }] });
     expect((await admin("/v1/projects/nope/overview")).status).toBe(404);
 
     // buckets= narrows a project's reads to some of its buckets.

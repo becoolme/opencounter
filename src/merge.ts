@@ -106,3 +106,20 @@ export function mergePropKeys(list: PropKey[][], limit: number): PropKey[] {
     .sort((a, b) => b.total - a.total || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
     .slice(0, limit);
 }
+
+type RangeVisitors = { total: number; names: { name: string; uniques: number }[] };
+
+/**
+ * Visitors over a range across buckets, added up, so a person seen by two buckets counts twice
+ * as the daily counts do. Null when no bucket counted them or one could not.
+ */
+export function rangeVisitors(list: (RangeVisitors | null | undefined)[]): RangeVisitors | null {
+  if (!list.length || list.some((v) => !v)) return null;
+  const names = new Map<string, number>();
+  let total = 0;
+  for (const v of list as RangeVisitors[]) {
+    total += v.total;
+    for (const n of v.names) names.set(n.name, (names.get(n.name) ?? 0) + n.uniques);
+  }
+  return { total, names: [...names].map(([name, uniques]) => ({ name, uniques })).sort((a, b) => b.uniques - a.uniques) };
+}
