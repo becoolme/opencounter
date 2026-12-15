@@ -134,7 +134,7 @@ export class Registry extends DurableObject<Env> {
     return this.store.useKey(project, hash, Date.now());
   }
 
-  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; max: number }) {
+  async createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; origins: string[] | null; max: number }) {
     return this.store.createAllKey({ ...k, now: Date.now() });
   }
 

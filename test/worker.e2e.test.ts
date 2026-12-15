@@ -684,6 +684,36 @@ describe("worker", () => {
     expect((await k("/v1/buckets/lim-b/names")).status).toBe(401);
   });
 
+  it("embeds charts with a read-only workspace key on its origins", async () => {
+    for (const b of ["emb-a", "emb-b", "emb-c"]) await admin(`/v1/buckets/${b}`, { method: "PUT" });
+    await admin("/v1/projects/emb-p", { method: "PUT", body: JSON.stringify({ buckets: ["emb-a"] }) });
+    await admin("/v1/projects/emb-q", { method: "PUT", body: JSON.stringify({ buckets: ["emb-b", "emb-c"] }) });
+    const post = (body: unknown) => admin("/v1/keys", { method: "POST", body: JSON.stringify(body) });
+    // Embeds carry the key in the page, so a manage key cannot list origins.
+    expect((await post({ access: "manage", origins: ["https://example.com"] })).status).toBe(400);
+    const res = await post({ projects: ["emb-p"], buckets: ["emb-b"], origins: ["https://example.com"] });
+    expect(res.status).toBe(201);
+    const made = (await res.json()) as { id: string; key: string; origins: string[] };
+    expect(made.origins).toEqual(["https://example.com"]);
+    const listed = (await (await admin("/v1/keys")).json()) as { keys: { id: string; origins: string[] | null }[] };
+    expect(listed.keys.find((k) => k.id === made.id)?.origins).toEqual(["https://example.com"]);
+
+    const embed = (path: string) => fetch(`${base}/embed/${path}?key=${made.key}`);
+    const page = await embed("emb-a");
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("https://example.com");
+    expect((await embed("emb-b")).status).toBe(200);
+    expect((await embed("p/emb-p")).status).toBe(200);
+    // Outside its reach, or a project it reaches only part of.
+    expect((await embed("emb-c")).status).toBe(403);
+    expect((await embed("p/emb-q")).status).toBe(403);
+
+    const manager = ((await (await post({ access: "manage" })).json()) as { key: string }).key;
+    expect((await fetch(`${base}/embed/emb-a?key=${manager}`)).status).toBe(403);
+    expect((await admin(`/v1/keys/${made.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await embed("emb-a")).status).toBe(401);
+  });
+
   it("loads a whole dashboard view in one overview request", async () => {
     const make = async (bucket: string, events: unknown[]) => {
       const { ingestKey } = (await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };

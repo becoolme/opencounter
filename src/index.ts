@@ -379,8 +379,7 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
   if (req.method === "GET") return json(200, { keys: await registry.listAllKeys() });
   if (req.method !== "POST") return error(405, "method_not_allowed", "Use GET or POST");
   const key = generateAllKey();
-  const { origins, scope, ...k } = await keyRequest(req, key, true);
-  if (origins) throw bad("origins work with keys for one bucket or project only");
+  const { scope, ...k } = await keyRequest(req, key, true);
   if (scope) {
     const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
     const missingP = scope.projects.filter((p) => !projects.some((x) => x.name === p));
@@ -1571,8 +1570,9 @@ function embedHeaders(origins: string[] | null): Record<string, string> {
 }
 
 /**
- * `GET /embed/:bucket?key=ocr_…&name=…`, or `GET /embed/p/:project?key=ocp_…` for a project's
- * buckets added up: a chart page made to sit in an iframe.
+ * `GET /embed/:bucket?key=…&name=…`, or `GET /embed/p/:project?key=…` for a project's
+ * buckets added up: a chart page made to sit in an iframe. The key is a read-only `ocg_` key that
+ * reaches the bucket or every bucket of the project; older `ocr_` and `ocp_` keys still work.
  */
 async function embed(req: Request, env: Env, url: URL, target: { bucket: string } | { project: string }): Promise<Response> {
   const q = url.searchParams;
@@ -1585,7 +1585,25 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
   const key = q.get("key") ?? "";
   let origins: string[] | null;
   let load: (params: ReturnType<typeof seriesParams>) => Promise<SeriesResult | null>;
-  if ("bucket" in target) {
+  if (isAllKey(key)) {
+    // One key for everything: it embeds whatever it reaches, a project only when it reaches every bucket in it.
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    const use = await registry.useAllKey(await sha256Hex(key));
+    if (!use) return fail(401, "This chart's key was revoked or does not exist.");
+    if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also change settings.");
+    const reaches = (b: string) => use.reach === null || use.reach.includes(b);
+    origins = use.key.origins;
+    if ("bucket" in target) {
+      if (!reaches(target.bucket)) return fail(403, "This key does not reach this bucket.");
+      const stub = env.BUCKET.get(env.BUCKET.idFromName(target.bucket));
+      load = (params) => stub.series(params);
+    } else {
+      const p = await registry.getProject(target.project);
+      if (!p) return fail(404, "This project does not exist.");
+      if (!p.buckets.every(reaches)) return fail(403, "This key does not reach every bucket of this project.");
+      load = async (params) => (await projectSeries(p.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;
+    }
+  } else if ("bucket" in target) {
     const parsed = parseApiKey(key);
     if (!parsed || parsed.bucket !== target.bucket) return fail(401, "This chart needs a valid API key for its bucket.");
     const stub = env.BUCKET.get(env.BUCKET.idFromName(target.bucket));

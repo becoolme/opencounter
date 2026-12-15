@@ -224,13 +224,12 @@ button.ev:hover{background:var(--sel)}
 .mform .chk input{width:auto}
 .mform .row{display:flex;gap:10px;align-items:center}
 .mform select{padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
-.mform .pick{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.mform .pick[hidden]{display:none}
-.mform .pick .grp{display:flex;flex-direction:column;gap:2px;max-height:220px;overflow:auto;padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
-.mform .pick .grp .chk{padding:3px 0}
-.mform .pick .grp .chk small{color:var(--faint);font-family:"IBM Plex Mono",monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mform .scopes{display:flex;gap:18px;flex-wrap:wrap}
-@media (max-width:760px){.mform .pick{grid-template-columns:1fr}}
+.mform .reach{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
+.mform .reach small{color:var(--faint);font-size:11.5px}
+.mform .tree{display:flex;flex-direction:column;gap:10px;max-height:320px;overflow:auto;padding-top:8px;border-top:1px solid var(--line2)}
+.mform .tree.off{opacity:.45}
+.mform .tree .tb{display:flex;flex-wrap:wrap;gap:4px 16px;padding:4px 0 0 22px}
+.mform .tree .tb .chk span{font-family:"IBM Plex Mono",monospace;font-size:12px}
 .mform .wh{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
 .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));overflow:hidden}
 .stats[hidden]{display:none}
@@ -880,8 +879,8 @@ async function start() {
 function projectOf(bucket) { return side.projects.find((p) => p.buckets.includes(bucket)) || null; }
 
 /**
- * #p/name, with /retention or /keys, and ?b=a,b to show only some of the project's buckets;
- * #retention and #keys for the global level; #new and #new/project to create a project or a
+ * #p/name, with /retention, and ?b=a,b to show only some of the project's buckets;
+ * #retention for the global level; #keys for keys, which belong to no project; #new and #new/project to create a project or a
  * bucket. The older #b/name opens the bucket's project with that bucket picked.
  */
 function parseHash() {
@@ -894,6 +893,8 @@ function parseHash() {
     const p = n[1] && side.projects.find((x) => x.name === decodeURIComponent(n[1]));
     return { kind: "new", name: p ? p.name : "", tab: "overview", sel: [] };
   }
+  // Keys are not tied to a project; older project and bucket key links open the one keys page.
+  if (/^#(p|b)[/][^/]+[/]keys$/.test(h)) return { kind: "global", name: "", tab: "keys", sel: [] };
   const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys))?$/.exec(h);
   if (m) {
     const name = decodeURIComponent(m[2]);
@@ -943,7 +944,7 @@ function renderBar() {
   const tab = v && !making ? v.tab : "overview";
   const cur = v && (v.kind === "project" || making && v.name) ? "p/" + v.name : making ? "+new" : "";
   const groups = [];
-  if (tab !== "overview") groups.push({ items: [{ value: "", text: tab === "keys" ? "everything" : "global" }] });
+  if (tab !== "overview") groups.push({ items: [{ value: "", text: "global" }] });
   if (side.projects.length) groups.push({ label: "Projects", items: side.projects.map((p) => ({ value: "p/" + p.name, text: p.name })) });
   groups.push({ items: [{ value: "+new", text: "+ New project" }] });
   const scope = dropdown({ cls: "scope", label: "Project", value: cur, groups, onChange: (val) => {
@@ -952,6 +953,7 @@ function renderBar() {
     location.hash = hashOf("project", val.slice(2), tab);
   } });
   const target = (t) => {
+    if (t === "keys") return "#keys";
     if (v && (v.kind === "project" || making && v.name)) return hashOf("project", v.name, t, v.sel);
     if (t !== "overview") return "#" + t;
     return side.projects.length ? hashOf("project", side.projects[0].name, t) : "#";
@@ -961,7 +963,8 @@ function renderBar() {
     el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
     el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }));
   const kids = [el("span", { class: "slash", "aria-hidden": "true", text: "/" })];
-  kids.push(scope);
+  // Keys belong to no project, so the keys page has no project picker.
+  if (tab !== "keys") kids.push(scope);
   if (side.projects.length) kids.push(tabs);
   kids.push(el("span", { class: "sp" }));
   if (v && v.kind === "project" && tab === "overview") kids.push(rangeSeg());
@@ -1104,29 +1107,12 @@ function createPanel(project) {
 /* ---------------- Keys ---------------- */
 
 /**
- * The keys of a project and of each bucket shown in it, or the all-scope keys at the global
- * level.
+ * One list of keys for everything. Each key reaches all projects, or the projects and buckets
+ * picked for it; "all buckets" of a project covers buckets added to it later. A new key's secret
+ * is shown once, right after it is made.
  */
 function keysPage(main) {
-  const v = view;
-  const lede = v.kind === "global"
-    ? "A key here reaches every bucket and project, today's and those made later, or only the projects and buckets you pick. A picked project also covers buckets added to it later. Read keys chart and count; manage keys can also change stats, marks and retention, and an all-buckets manage key can create buckets and projects."
-    : "Project keys reach every bucket in the project; bucket keys reach that bucket only. Read keys chart and count, and can be embedded on the origins you list. Manage keys can also change stats, marks, retention and keys.";
-  const panels = v.kind === "global" ? [keysPanel({ kind: "global", name: "" })]
-    : [keysPanel({ kind: "project", name: v.name })].concat(shownBuckets(v).map((b) => keysPanel({ kind: "bucket", name: b })));
-  main.replaceChildren(el("div", { class: "stack kp" },
-    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: v.kind === "global" ? "Workspace keys" : "API keys" }),
-      el("p", { class: "lede", text: lede })),
-    panels));
-}
-
-/**
- * Lists, issues and revokes the keys of one bucket or project, or the all-scope keys at the
- * global level. A new key's secret is shown once, right after it is made.
- */
-function keysPanel(v) {
-  const url = v.kind === "global" ? "/v1/keys" : (v.kind === "project" ? "/v1/projects/" : "/v1/buckets/") + encodeURIComponent(v.name) + "/keys";
-  const scope = v.kind === "global" ? "every bucket and project, or the ones you pick" : v.kind + " " + v.name;
+  const url = "/v1/keys";
   const seq = loadSeq;
   const list = el("div", {}, el("p", { class: "empty", style: "padding:12px 18px", text: "Loading…" }));
   const fresh = el("div", { class: "fresh", hidden: true });
@@ -1137,41 +1123,78 @@ function keysPanel(v) {
     el("option", { value: "read", text: "read: charts and counts" }),
     el("option", { value: "manage", text: "manage: also change settings" }));
   const origins = el("textarea", { placeholder: "https://example.com, one per line (optional)" });
-  const originsRow = v.kind === "global" ? null : el("label", {}, "Embed on these origins (read keys only)", origins);
-  // Global keys reach everything, or only the projects and buckets picked here.
-  const global = v.kind === "global";
-  const allRadio = el("input", { type: "radio", name: "kscope", value: "all", checked: true });
-  const pickRadio = el("input", { type: "radio", name: "kscope", value: "pick" });
-  const box = (kind, name, note) => el("label", { class: "chk" }, el("input", { type: "checkbox", "data-kind": kind, value: name }), el("span", { text: name }), note ? el("small", { text: note }) : null);
-  const pick = global ? el("div", { class: "pick", hidden: true },
-    el("div", { class: "fl" }, "Projects, with buckets added to them later",
-      el("div", { class: "grp" }, side.projects.length ? side.projects.map((p) => box("project", p.name, p.buckets.join(" "))) : el("span", { class: "msg", text: "No projects yet." }))),
-    el("div", { class: "fl" }, "Buckets",
-      el("div", { class: "grp" }, side.buckets.length ? side.buckets.map((b) => box("bucket", b.name)) : el("span", { class: "msg", text: "No buckets yet." })))) : null;
-  const scopeRow = global ? el("div", { class: "fl" }, "Reaches",
-    el("div", { class: "scopes" },
-      el("label", { class: "chk" }, allRadio, "All buckets and projects, including ones made later"),
-      el("label", { class: "chk" }, pickRadio, "Only the projects and buckets I pick"))) : null;
-  for (const r of [allRadio, pickRadio]) r.addEventListener("change", () => { if (pick) pick.hidden = !pickRadio.checked; });
-  const picked = (kind) => pick ? [...pick.querySelectorAll('input[data-kind="' + kind + '"]:checked')].map((i) => i.value) : [];
-  const reachText = (k) => !k.scope ? "all buckets and projects" : [k.scope.projects.length ? "projects " + k.scope.projects.join(", ") : "", k.scope.buckets.length ? "buckets " + k.scope.buckets.join(", ") : ""].filter(Boolean).join(" · ");
-  access.addEventListener("change", () => { if (originsRow) originsRow.hidden = access.value === "manage"; });
+  const originsRow = el("label", {}, "Embed on these origins (read keys only)", origins);
+  access.addEventListener("change", () => { originsRow.hidden = access.value === "manage"; });
+
+  // What the key reaches: all projects, or per project all its buckets or only some of them.
+  const cb = (attrs) => el("input", Object.assign({ type: "checkbox" }, attrs));
+  const allBox = cb({ "data-all": "1" });
+  const groups = [];
+  const inProject = new Set(side.projects.flatMap((p) => p.buckets));
+  const loose = side.buckets.map((b) => b.name).filter((b) => !inProject.has(b));
+  const bucketBox = (name) => el("label", { class: "chk" }, cb({ "data-bucket": name }), el("span", { text: name }));
+  for (const p of side.projects) {
+    const whole = cb({ "data-project": p.name });
+    const kids = p.buckets.map(bucketBox);
+    groups.push({ whole, kids });
+  }
+  const tree = el("div", { class: "tree" },
+    side.projects.map((p, i) => el("div", { class: "tp" },
+      el("label", { class: "chk tph" }, groups[i].whole, el("b", { text: p.name }), el("small", { text: "all buckets, including later ones" })),
+      groups[i].kids.length ? el("div", { class: "tb" }, groups[i].kids) : el("span", { class: "msg", text: "No buckets yet." }))),
+    loose.length ? el("div", { class: "tp" }, el("div", { class: "tph msg", text: "Buckets in no project" }), el("div", { class: "tb" }, loose.map(bucketBox))) : null,
+    !side.projects.length && !loose.length ? el("span", { class: "msg", text: "No projects or buckets yet." }) : null);
+  const sync = () => {
+    tree.classList.toggle("off", allBox.checked);
+    for (const i of tree.querySelectorAll("input")) i.disabled = allBox.checked;
+    if (allBox.checked) return;
+    for (const g of groups) for (const k of g.kids) {
+      const i = k.querySelector("input");
+      i.disabled = g.whole.checked;
+      if (g.whole.checked) i.checked = true;
+    }
+  };
+  tree.addEventListener("change", (e) => {
+    const t = e.target;
+    // Unticking "all buckets" also clears the buckets it had ticked.
+    if (t.dataset.project && !t.checked) for (const g of groups) if (g.whole === t) for (const k of g.kids) k.querySelector("input").checked = false;
+    sync();
+  });
+  allBox.addEventListener("change", sync);
+  const scopeRow = el("div", { class: "fl" }, "Reaches",
+    el("div", { class: "reach" },
+      el("label", { class: "chk tall" }, allBox, el("b", { text: "All projects" }), el("small", { text: "every project and bucket, including ones made later" })),
+      tree));
+  const reachText = (k) => {
+    if (!k.scope) return "all projects";
+    const parts = k.scope.projects.map((p) => p + " (all buckets)").concat(k.scope.buckets);
+    return parts.join(", ");
+  };
+
   const msg = el("span", { class: "msg" });
   const add = el("button", { class: "btn primary small", type: "submit", text: "Create key" });
+  const reset = () => {
+    label.value = "";
+    origins.value = "";
+    access.value = "read";
+    originsRow.hidden = false;
+    allBox.checked = false;
+    for (const i of tree.querySelectorAll("input")) i.checked = false;
+    sync();
+  };
   const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
     e.preventDefault();
     const body = { access: access.value };
     if (label.value.trim()) body.label = label.value.trim();
     const os = origins.value.split(/[\\s,]+/).filter(Boolean);
-    if (originsRow && access.value === "read" && os.length) body.origins = os;
-    let reach = global ? "every bucket and project" : scope;
-    if (global && pickRadio.checked) {
-      body.projects = picked("project");
-      body.buckets = picked("bucket");
-      if (!body.projects.length && !body.buckets.length) { msg.className = "msg bad"; msg.textContent = "Pick at least one project or bucket."; return; }
-      reach = reachText({ scope: body });
+    if (access.value === "read" && os.length) body.origins = os;
+    if (!allBox.checked) {
+      body.projects = groups.filter((g) => g.whole.checked).map((g) => g.whole.dataset.project);
+      const covered = new Set(groups.filter((g) => g.whole.checked).flatMap((g) => g.kids.map((k) => k.querySelector("input").dataset.bucket)));
+      body.buckets = [...new Set([...tree.querySelectorAll("input[data-bucket]:checked")].map((i) => i.dataset.bucket).filter((b) => !covered.has(b)))];
+      if (!body.projects.length && !body.buckets.length) { msg.className = "msg bad"; msg.textContent = "Pick all projects, or at least one project or bucket."; return; }
     }
-    if (access.value === "manage" && !confirm("A manage key can change " + reach + ". Create it?")) return;
+    if (access.value === "manage" && !confirm("A manage key can change " + reachText({ scope: allBox.checked ? null : body }) + ". Create it?")) return;
     add.disabled = true;
     msg.className = "msg";
     msg.textContent = "Creating…";
@@ -1181,9 +1204,7 @@ function keysPanel(v) {
       toggle.hidden = false;
       add.disabled = false;
       msg.textContent = "";
-      label.value = "";
-      origins.value = "";
-      if (pick) { allRadio.checked = true; pick.hidden = true; for (const i of pick.querySelectorAll("input:checked")) i.checked = false; }
+      reset();
       const code = el("code", { text: made.key });
       const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
         try { await navigator.clipboard.writeText(made.key); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
@@ -1202,7 +1223,7 @@ function keysPanel(v) {
     }
   } },
     el("div", { class: "two" }, el("label", {}, "Label", label), el("label", {}, "Access", access)),
-    scopeRow, pick,
+    scopeRow,
     originsRow,
     el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg));
   const toggle = el("button", { class: "btn small", type: "button", text: "New key", onclick: () => { form.hidden = false; toggle.hidden = true; label.focus(); } });
@@ -1221,8 +1242,8 @@ function keysPanel(v) {
         } });
         return el("div", { class: "krow" },
           el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: "no label" }),
-            k.origins && k.origins.length ? el("span", { class: "or", text: k.origins.join(" ") }) : null,
-            global ? el("span", { class: "or", title: reachText(k), text: reachText(k) }) : null),
+            el("span", { class: "or", title: reachText(k), text: reachText(k) }),
+            k.origins && k.origins.length ? el("span", { class: "or", text: "embeds on " + k.origins.join(" ") }) : null),
           el("span", { class: "px", text: k.prefix + "…" }),
           el("span", { class: "acc" + (k.access === "manage" ? " m" : ""), text: k.access }),
           el("span", { class: "d", text: day(k.createdAt) }),
@@ -1239,10 +1260,13 @@ function keysPanel(v) {
     }
   };
   reload();
-  return el("section", { class: "panel", "aria-label": "Keys of " + scope },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: v.kind === "bucket" ? "Bucket keys" : v.kind === "project" ? "Project keys" : "Keys" }), el("span", { class: "s", text: scope }), count), toggle),
-    fresh, list, form,
-    el("p", { class: "knote", text: "Send a key as a Bearer token to the REST API or the MCP server at /mcp. The secret is stored hashed; revoking a key takes effect at once." }));
+  main.replaceChildren(el("div", { class: "stack kp" },
+    el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: "API keys" }),
+      el("p", { class: "lede", text: "Pick what each key reaches: all projects, or some projects and buckets. All projects and a project's all buckets also cover the ones made later. Read keys chart and count, and can embed charts on the origins you list; manage keys can also change stats, marks and retention." })),
+    el("section", { class: "panel", "aria-label": "API keys" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Keys" }), count), toggle),
+      fresh, list, form,
+      el("p", { class: "knote", text: "Send a key as a Bearer token to the REST API or the MCP server at /mcp. The secret is stored hashed; revoking a key takes effect at once." }))));
 }
 
 /* ---------------- Retention ---------------- */

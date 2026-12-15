@@ -335,8 +335,9 @@ curl -X POST https://<worker>/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d
 
 Each list holds up to 100 existing names; at least one name is needed when either is given.
 
-`GET /v1/keys` lists them and `DELETE /v1/keys/:id` revokes one, up to 100. Manage keys do not take `origins` and cannot
-embed charts.
+`GET /v1/keys` lists them and `DELETE /v1/keys/:id` revokes one, up to 100. These are the keys the dashboard's Keys page
+makes. Read keys take `origins` like API keys and embed charts of the buckets they reach, and of a project when they reach
+every bucket in it; manage keys do not take `origins` and cannot embed charts.
 
 ## MCP
 

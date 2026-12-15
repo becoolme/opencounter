@@ -73,6 +73,8 @@ const COLUMNS: [string, string, string][] = [
   ["project_keys", "access", "TEXT"],
   // An all-scope key limited to some projects and buckets, as JSON; null reaches everything.
   ["all_keys", "scope", "TEXT"],
+  // Sites a read-only all-scope key may embed charts on, as JSON; null allows any.
+  ["all_keys", "origins", "TEXT"],
 ];
 
 function parseScope(v: string | null | undefined): KeyScope | null {
@@ -90,7 +92,7 @@ function allKey(row: ApiKeyRow & { scope: string | null }): ApiKey {
   return { ...apiKey(row), scope: parseScope(row.scope) };
 }
 
-const ALL_KEY_COLUMNS = `id, access, prefix, label, NULL AS origins, scope, created_at, last_used_at`;
+const ALL_KEY_COLUMNS = `id, access, prefix, label, origins, scope, created_at, last_used_at`;
 
 /** An all-scope key after a lookup, with the buckets it reaches now; null reach means every bucket. */
 export interface AllKeyUse {
@@ -413,21 +415,33 @@ export class RegistryStore {
   }
 
   /** Null when there are already `max` all-scope keys. */
-  createAllKey(k: { id: string; hash: string; prefix: string; label: string | null; access: Access; scope: KeyScope | null; max: number; now: number }): ApiKey | null {
+  createAllKey(k: {
+    id: string;
+    hash: string;
+    prefix: string;
+    label: string | null;
+    access: Access;
+    scope: KeyScope | null;
+    origins: string[] | null;
+    max: number;
+    now: number;
+  }): ApiKey | null {
     const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM all_keys`).toArray()[0];
     if (Number(n?.n ?? 0) >= k.max) return null;
     const scope = k.scope ? JSON.stringify({ projects: k.scope.projects, buckets: k.scope.buckets }) : null;
+    const origins = k.origins ? JSON.stringify(k.origins) : null;
     this.sql.exec(
-      `INSERT INTO all_keys (id, hash, prefix, label, access, scope, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO all_keys (id, hash, prefix, label, access, scope, origins, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       k.id,
       k.hash,
       k.prefix,
       k.label,
       k.access === "manage" ? "manage" : null,
       scope,
+      origins,
       k.now,
     );
-    return allKey({ id: k.id, access: k.access, prefix: k.prefix, label: k.label, origins: null, scope, created_at: k.now, last_used_at: null });
+    return allKey({ id: k.id, access: k.access, prefix: k.prefix, label: k.label, origins, scope, created_at: k.now, last_used_at: null });
   }
 
   listAllKeys(): ApiKey[] {

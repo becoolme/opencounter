@@ -250,9 +250,9 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <p>Revokes a key. Charts using it stop rendering.</p>
 
 <h3 id="all-keys">All-scope keys</h3>
-<p>One key for every bucket and project, today's and later ones, or for only the projects and buckets you name, for an agent or a script that looks after several of them. Up to 100.</p>
+<p>One key for every bucket and project, today's and later ones, or for only the projects and buckets you name. This is the kind the dashboard's Keys page makes. Up to 100.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/keys<span class="who">admin</span></div>
-<p>Body (all optional): <code>label</code>, <code>access</code>, and <code>projects</code> and <code>buckets</code> to limit the key. Without them the key reaches everything, and a manage key can create buckets and projects. With them it reaches only those names (up to 100 each, all existing); a listed project's buckets are resolved on every request, so buckets added to it later are covered. A limited manage key changes what it reaches but cannot create, delete or regroup buckets and projects. No kind takes <code>origins</code> or embeds charts.</p>
+<p>Body (all optional): <code>label</code>, <code>access</code>, and <code>projects</code> and <code>buckets</code> to limit the key. Without them the key reaches everything, and a manage key can create buckets and projects. With them it reaches only those names (up to 100 each, all existing); a listed project's buckets are resolved on every request, so buckets added to it later are covered. A limited manage key changes what it reaches but cannot create, delete or regroup buckets and projects. Read keys also take <code>origins</code>, as for <a href="#keys">API keys</a>, and embed charts of the buckets they reach, and of a project when they reach every bucket in it.</p>
 <pre><code>curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Agent", "access": "manage"}'
 {"id":"key_…","key":"ocg_…","label":"Agent","access":"manage","prefix":"ocg_1a2b3c","scope":null,…}
 curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Shop", "projects": ["shop"], "buckets": ["blog"]}'
@@ -261,8 +261,8 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Lists all-scope keys. <code>DELETE /v1/keys/:id</code> revokes one. Only the admin token reaches these, so no key can make another all-scope key.</p>
 
 <h2 id="embed">Embedded charts</h2>
-<div class="ep"><span class="m GET">GET</span>/embed/:bucket?key=ocr_…<span class="who">API key</span></div>
-<p>An HTML page with a chart, made for an <code>&lt;iframe&gt;</code>. It is rendered on the server as SVG, has no JavaScript, and fills the frame.</p>
+<div class="ep"><span class="m GET">GET</span>/embed/:bucket?key=…<span class="who">read key</span></div>
+<p>The key is a read-only all-scope key (<code>ocg_…</code>) that reaches the bucket, or the bucket's API key (<code>ocr_…</code>). An HTML page with a chart, made for an <code>&lt;iframe&gt;</code>. It is rendered on the server as SVG, has no JavaScript, and fills the frame.</p>
 <pre><code>&lt;iframe src="${o}/embed/myapp?key=ocr_myapp_…&amp;name=export_run&amp;range=7d&amp;title=Exports"
         width="600" height="240" style="border:0" loading="lazy"&gt;&lt;/iframe&gt;</code></pre>
 <table>
@@ -307,8 +307,8 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 
 <div class="ep"><span class="m POST">POST</span>/v1/projects/:project/keys<span class="who">admin</span></div>
 <p>Issues a project key, <code>ocp_&lt;project&gt;_…</code>. Same body and limits as <a href="#keys">API keys</a>. <code>GET</code> lists them, <code>DELETE /v1/projects/:project/keys/:id</code> revokes one.</p>
-<div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=ocp_…<span class="who">project key</span></div>
-<p>A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
+<div class="ep"><span class="m GET">GET</span>/embed/p/:project?key=…<span class="who">read key</span></div>
+<p>Takes the project's key (<code>ocp_…</code>) or a read-only all-scope key that reaches every bucket of the project. A chart of the project's buckets added up, with the same parameters as <a href="#embed">embedded charts</a>.</p>
 
 <div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/public<span class="who">admin</span></div>
 <p>Body <code>{"public": true}</code> opens the project's dashboard to anyone at <code>/p/:project</code>, and lets <code>names</code>, <code>series</code>, <code>breakdown?by=reason</code> and <code>marks</code> answer without a token. Raw events, property breakdowns, keys and settings stay behind a token. <code>{"public": false}</code> closes it again. Projects are private until made public; the dashboard has the same switch.</p>
