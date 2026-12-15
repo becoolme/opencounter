@@ -64,6 +64,25 @@ and a body of one event, an array, or `{ "events": [...] }`:
 Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
 index of each bad event.
 
+### With or without an outcome
+
+`ok` is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that
+simply happen (a page view, a click, a signup). `counter.track()` sends no `ok`; `success()`, `failure()` and `result()`
+do.
+
+```json
+{ "name": "page_view" }
+{ "name": "checkout", "ok": true }
+{ "name": "checkout", "ok": false, "reason": "declined" }
+```
+
+- An event without `ok` adds to `total` and to neither `ok` nor `fail`, so `total` can be more than `ok + fail`.
+- `successRate` is `ok / (ok + fail)`, so events without `ok` do not move it. It is `null` while a name has no `ok` or
+  `fail` at all, and the dashboard shows "—".
+- One name may mix both: `successRate` then covers only the events that carried `ok`.
+- The dashboard's Outcomes chart stacks ok, no status (`total - ok - fail`) and fail.
+- A `status` filter of `ok` or `fail` leaves out events without `ok`; `all`, the default, keeps them.
+
 ### Gauges
 
 Some numbers are a reading rather than a count: total users, queue depth, disk used. Send them with

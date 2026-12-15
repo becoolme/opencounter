@@ -115,7 +115,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit</td></tr>
 <tr><td><code>type</code></td><td><code>"gauge"</code></td><td>A reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. Leave out for counted events</td></tr>
-<tr><td><code>ok</code></td><td>boolean</td><td>Outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code></td></tr>
+<tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, up to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
@@ -131,6 +131,19 @@ counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
 counter.gauge("users_total", 12873);
 await counter.shutdown();</code></pre>
+
+<h3 id="outcomes">With or without an outcome</h3>
+<p><code>ok</code> is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that simply happen (a page view, a click, a signup). <code>counter.track()</code> sends no <code>ok</code>; <code>success()</code>, <code>failure()</code> and <code>result()</code> do.</p>
+<pre><code>{"name": "page_view"}                                  // counted only
+{"name": "checkout", "ok": true}                       // a success
+{"name": "checkout", "ok": false, "reason": "declined"} // a failure</code></pre>
+<ul>
+<li>An event without <code>ok</code> adds to <code>total</code> and to neither <code>ok</code> nor <code>fail</code>, so <code>total</code> can be more than <code>ok + fail</code>.</li>
+<li><code>successRate</code> is <code>ok / (ok + fail)</code>, so events without <code>ok</code> do not lower or raise it. It is <code>null</code> while a name has no <code>ok</code> or <code>fail</code> at all, and the dashboard shows "—".</li>
+<li>One name may mix both: <code>successRate</code> then covers only the events that carried <code>ok</code>.</li>
+<li>The dashboard's Outcomes chart stacks ok, no status (<code>total − ok − fail</code>) and fail.</li>
+<li>A <code>status</code> filter of <code>ok</code> or <code>fail</code> leaves out events without <code>ok</code>; <code>all</code>, the default, keeps them.</li>
+</ul>
 
 <h3 id="gauges">Gauges</h3>
 <p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the latest reading per slot, so gauge history lasts as long as they do.</p>
