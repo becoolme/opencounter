@@ -1,6 +1,6 @@
 import { Bucket } from "./bucket";
 import type { Env } from "./env";
-import { renderDashboard, type PublicView } from "./dashboard";
+import { renderDashboard, type DashboardSession, type PublicView } from "./dashboard";
 import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
@@ -117,9 +117,14 @@ const ownerFor = (who: Principal) => tenant(who) ?? "";
 
 /** `as` answers for a caller already known, such as an MCP session, instead of reading the bearer token. */
 /** Answers a request; `as`, when given, is who is calling instead of what the request carries. */
-export async function handleRequest(request: Request, env: Env, as?: Principal): Promise<Response> {
+/** What a front end that signs people in itself adds: the signed-in person, for the dashboard. */
+export interface HandleOptions {
+  dashboard?: DashboardSession;
+}
+
+export async function handleRequest(request: Request, env: Env, as?: Principal, options: HandleOptions = {}): Promise<Response> {
   try {
-    return await route(request, env, as);
+    return await route(request, env, as, options);
   } catch (err) {
     if (err instanceof HttpError) return error(err.status, err.code, err.message);
     console.error(err);
@@ -165,7 +170,7 @@ function error(status: number, code: string, message: string, extra: object = {}
   return json(status, { error: { code, message, ...extra } }, headers);
 }
 
-async function route(req: Request, env: Env, as?: Principal): Promise<Response> {
+async function route(req: Request, env: Env, as?: Principal, options: HandleOptions = {}): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -184,7 +189,7 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
 
   if (path === "/mcp") return mcp(req, env, url);
   if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
-    const res = await oauth(req, env, url, path);
+    const res = await oauth(req, env, url, path, as);
     if (res) return res;
   }
 
@@ -210,7 +215,7 @@ async function route(req: Request, env: Env, as?: Principal): Promise<Response> 
     });
   }
 
-  if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) return dashboardPage(url, null);
+  if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) return dashboardPage(url, null, options.dashboard ?? null);
 
   // A public project's dashboard, read-only and open to anyone.
   const shared = /^\/p\/([^/]+)$/.exec(path);
@@ -567,7 +572,7 @@ function oauthJson(status: number, body: unknown): Response {
 const oauthError = (status: number, error: string, description: string) => oauthJson(status, { error, error_description: description });
 
 /** OAuth discovery and the authorization server's endpoints; null for any other path. */
-async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Response | null> {
+async function oauth(req: Request, env: Env, url: URL, path: string, as?: Principal): Promise<Response | null> {
   const o = url.origin;
   const get = req.method === "GET" || req.method === "HEAD";
   if (path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp") {
@@ -626,6 +631,9 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
   const parsed = await parseAuthorize(secret, params, `${o}/mcp`);
   if (!parsed.ok) return "fatal" in parsed ? page(renderOAuthError(parsed.fatal), 400) : Response.redirect(parsed.redirect, 302);
   const ar = parsed.req;
+  // A front end that signed the person in already passes them as `as`: they go straight to picking.
+  const signedIn = as?.kind === "admin" ? as : null;
+  if (get && signedIn) return adminConsent(ar, new URLSearchParams(), env, registry, { owner: signedIn.owner ?? "" }, async () => page("", 500), (html) => page(html), consent);
   if (get) return page(consent({ req: ar }));
   if (params.get("decision") !== "allow") {
     return Response.redirect(redirectWith(ar.redirectUri, { error: "access_denied", error_description: "The request was cancelled", state: ar.state }), 302);
@@ -634,8 +642,9 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
   const approve = async (grant: Grant) =>
     Response.redirect(redirectWith(ar.redirectUri, { code: await issueCode(secret, ar, grant, now), state: ar.state, iss: o }), 302);
   const retry = (message: string) => page(consent({ req: ar, error: message }), 401);
+  if (signedIn) return adminConsent(ar, params, env, registry, { owner: signedIn.owner ?? "" }, approve, (html) => page(html), consent);
   if (credential && safeEqual(await sha256Hex(credential), await sha256Hex(env.ADMIN_TOKEN))) {
-    return adminConsent(ar, params, env, registry, approve, (html) => page(html), consent);
+    return adminConsent(ar, params, env, registry, null, approve, (html) => page(html), consent);
   }
   const hash = await sha256Hex(credential);
   // A key grants its own access, but never more than the client asked for.
@@ -660,20 +669,24 @@ async function oauth(req: Request, env: Env, url: URL, path: string): Promise<Re
 
 /**
  * With the admin token, the person picks what to grant, as on the Keys page: all projects, or some
- * projects (with buckets added to them later) and buckets, and with what access.
+ * projects (with buckets added to them later) and buckets, and with what access. A signed-in
+ * owner picks among their own, and the grant stays theirs.
  */
 async function adminConsent(
   ar: AuthorizeRequest,
   params: URLSearchParams,
   env: Env,
   registry: RegistryStub,
+  /** Who a front end signed in, instead of the admin token riding along in the form. */
+  signedIn: { owner: string } | null,
   approve: (grant: Grant) => Promise<Response>,
   page: (html: string) => Response,
   consent: (v: Omit<ConsentView, "nonce">) => string,
 ): Promise<Response> {
-  const [buckets, projects] = await Promise.all([registry.list(), registry.listProjects()]);
+  const owner = signedIn?.owner ?? "";
+  const [buckets, projects] = await Promise.all([registry.list(owner || undefined), registry.listProjects(owner || undefined)]);
   const manage = mayManage(ar);
-  const a = manage && params.get("access") === "manage" ? { a: "manage" as const } : {};
+  const a = { ...(manage && params.get("access") === "manage" ? { a: "manage" as const } : {}), ...(owner ? { o: owner } : {}) };
   let error: string | undefined;
   if (params.get("step") === "pick") {
     if (params.get("all") === "1") return approve({ kind: "all", name: "*", ...a });
@@ -690,7 +703,7 @@ async function adminConsent(
       req: ar,
       error,
       manage,
-      pick: { adminToken: env.ADMIN_TOKEN!, buckets: buckets.map((b) => b.name), projects: projects.map((p) => ({ name: p.name, buckets: p.buckets })) },
+      pick: { adminToken: signedIn ? "" : env.ADMIN_TOKEN!, buckets: buckets.map((b) => b.name), projects: projects.map((p) => ({ name: p.name, buckets: p.buckets })) },
     }),
   );
 }
@@ -1460,11 +1473,11 @@ function tooLarge(): Response {
 }
 
 /** The dashboard: the admin view, or with `pub` a public project's read-only view (404 when it is not public). */
-function dashboardPage(url: URL, pub: PublicView | null): Response {
+function dashboardPage(url: URL, pub: PublicView | null, session: DashboardSession | null = null): Response {
   const nonce = randomHex(16);
   // 'self' covers same-host WebSockets in current browsers; name the ws(s) origin for older ones.
   const ws = (url.protocol === "https:" ? "wss://" : "ws://") + url.host;
-  return new Response(renderDashboard(nonce, pub), {
+  return new Response(renderDashboard(nonce, pub, session), {
     status: pub && "missing" in pub ? 404 : 200,
     headers: {
       "content-type": "text/html; charset=utf-8",

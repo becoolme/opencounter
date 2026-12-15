@@ -5,6 +5,9 @@
  *
  * With a `PublicView` it is a public project's page at `/p/:project`: read-only, without a token,
  * and refreshed by polling instead of live sockets.
+ *
+ * With a `DashboardSession` the server has already signed the person in with a cookie: the page
+ * asks for no token, and sends none.
  */
 import { LOGO, REPO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
@@ -12,10 +15,22 @@ import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 /** A public project's page, or `missing` when the project does not exist or is not public. */
 export type PublicView = { project: string; buckets: string[] } | { missing: true };
 
-export function renderDashboard(nonce: string, pub: PublicView | null = null): string {
+/**
+ * A person signed in by the server with a cookie, for a front end that signs people in itself.
+ * `limit` is how many events a month the account includes; the page warns at 80% and over it.
+ */
+export interface DashboardSession {
+  who: string;
+  signIn: string;
+  signOut: string;
+  limit?: number;
+}
+
+export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
   const title = pub && "project" in pub ? `${pub.project} · OpenCounter` : "OpenCounter dashboard";
   // Project and bucket names are lowercase letters, digits and dashes; escape "<" all the same.
   const pubJson = JSON.stringify(pub).replace(/</g, "\\u003c");
+  const sessionJson = JSON.stringify(pub ? null : session).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -81,6 +96,9 @@ main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-dir
 .login p{color:var(--muted);margin:0 0 16px}
 .login input{width:100%;height:36px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel);margin-bottom:10px}
 .err{color:var(--fail-ink);min-height:20px;margin-top:8px}
+.quota{max-width:1376px;margin:16px auto 0;padding:10px 14px;border:1px solid var(--warn-line);border-radius:4px;background:var(--warn-bg);color:var(--ink2)}
+.quota[hidden]{display:none}.acts .who{color:var(--muted);font-size:13px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:1440px){.quota{margin:16px 32px 0}}@media (max-width:760px){.quota{margin:16px 16px 0}}
 .empty{color:var(--muted);padding:24px 18px;margin:0}
 .meta{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
@@ -360,6 +378,7 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 </head>
 <body>
 <header class="top"><div class="in"><a class="brand" href="${pub ? "/" : "/dashboard"}" title="${pub ? "OpenCounter" : "Dashboard home"}">${LOGO}<span>OpenCounter</span></a><div id="bar"></div></div></header>
+<div id="quota" class="quota" role="status" hidden></div>
 <div id="app"></div>
 <footer class="sfoot"><div class="in mono"><span>OpenCounter · MIT License</span><span><a href="/">Website</a><a href="/docs">Docs</a><a href="${REPO}">GitHub</a></span></div></footer>
 <script nonce="${nonce}" src="/dashboard/number-flow.js?v=${NUMBER_FLOW_VERSION}"></script>
@@ -368,6 +387,8 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 const STORE = "opencounter.adminToken";
 /** Set on a public project's page: { project, buckets }, or { missing: true }. */
 const PUB = ${pubJson};
+/** Set when the server signed the person in with a cookie: { who, signIn, signOut, limit }. */
+const SESSION = ${sessionJson};
 /** How often a public page fetches again; it has no live sockets. */
 const PUBLIC_POLL_MS = 30000;
 /** At most how often live pushes fetch again: a gauge's series, stats with property filters, recent events. */
@@ -384,7 +405,8 @@ const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 d
 /** What the main chart shows. Outcomes stacks ok, no status and failed; the others are lines. */
 const app = document.getElementById("app");
 const bar = document.getElementById("bar");
-let token = PUB ? null : read(STORE);
+// With a session the cookie does the signing in; token only marks the page as signed in.
+let token = PUB ? null : SESSION ? "session" : read(STORE);
 let prefs = Object.assign({ range: "24h" }, safeJson(read(PREFS)));
 if (!(prefs.range in RANGES)) prefs.range = "24h";
 let side = null;
@@ -613,7 +635,7 @@ class Unauthorized extends Error {}
 let narrow = null;
 async function api(path, method, data) {
   if (!method && narrow && path.startsWith(narrow.root + "/")) path += (path.includes("?") ? "&" : "?") + "buckets=" + narrow.buckets;
-  const init = { headers: token ? { authorization: "Bearer " + token } : {} };
+  const init = { headers: token && !SESSION ? { authorization: "Bearer " + token } : {} };
   if (method) {
     init.method = method;
     if (data !== undefined) { init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
@@ -846,6 +868,7 @@ function showLogin(message) {
 
 function fail(x) {
   if (PUB && x instanceof Unauthorized) { clearTimeout(pollTimer); clearInterval(clockTimer); notPublic(); return true; }
+  if (x instanceof Unauthorized && SESSION) { location.assign(SESSION.signIn); return true; }
   if (x instanceof Unauthorized) { write(STORE, null); token = null; showLogin("The saved token is no longer accepted."); return true; }
   return false;
 }
@@ -868,6 +891,7 @@ async function start() {
   try {
     const [p, b] = await Promise.all([api("/v1/projects"), api("/v1/buckets")]);
     side = { projects: p.projects, buckets: b.buckets };
+    checkQuota();
   } catch (x) {
     if (!fail(x)) app.replaceChildren(el("main", {}, el("p", { class: "err", text: x.message })));
     return;
@@ -969,8 +993,35 @@ function renderBar() {
   kids.push(el("span", { class: "sp" }));
   if (v && v.kind === "project" && tab === "overview") kids.push(rangeSeg());
   kids.push(el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" }),
-    el("button", { class: "btn", type: "button", text: "Sign out", onclick: () => { stopLive(); write(STORE, null); token = null; showLogin(""); } })));
+    SESSION ? el("span", { class: "who", title: SESSION.who, text: SESSION.who }) : null,
+    el("button", { class: "btn", type: "button", text: "Sign out", onclick: signOut })));
   bar.replaceChildren(...kids);
+}
+
+async function signOut() {
+  stopLive();
+  if (SESSION) {
+    await fetch(SESSION.signOut, { method: "POST" }).catch(() => null);
+    location.assign("/");
+    return;
+  }
+  write(STORE, null);
+  token = null;
+  showLogin("");
+}
+
+/** With a monthly limit, says when this month's events reach 80% of it, and when they pass it. */
+async function checkQuota() {
+  if (!SESSION || !SESSION.limit) return;
+  const box = document.getElementById("quota");
+  let used;
+  try { used = (await api("/v1/usage")).events; } catch { return; }
+  const limit = SESSION.limit;
+  const pct = Math.floor((used / limit) * 100);
+  box.hidden = used < limit * 0.8;
+  box.textContent = used >= limit
+    ? "This month " + used.toLocaleString() + " events were stored, over the " + limit.toLocaleString() + " included. Events are still accepted."
+    : "This month " + used.toLocaleString() + " of " + limit.toLocaleString() + " included events are used (" + pct + "%).";
 }
 
 function rangeSeg() {
@@ -1562,7 +1613,7 @@ function startLive(buckets, onItems, onStatus, onResync) {
     if (again && holdWhileHidden()) { stopLive(); drawPulse(); return; }
     let ticket;
     try {
-      const res = await fetch("/v1/live/tickets", { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
+      const res = await fetch("/v1/live/tickets", { method: "POST", headers: SESSION ? { "content-type": "application/json" } : { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
       if (res.status === 401) { stopLive(); fail(new Unauthorized()); return; }
       if (!res.ok) throw new Error("ticket");
       ticket = (await res.json()).ticket;

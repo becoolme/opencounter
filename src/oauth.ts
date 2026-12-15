@@ -388,7 +388,10 @@ export interface ConsentView {
   /** Allows the page's one script, which offers the admin token the dashboard saved in this browser. */
   nonce: string;
   error?: string;
-  /** Set once the admin token was accepted: what it may grant. The token rides along in a hidden field. */
+  /**
+   * Set once the admin token was accepted: what it may grant. The token rides along in a hidden
+   * field; it is empty when the person was signed in some other way.
+   */
   pick?: { adminToken: string; buckets: string[]; projects: { name: string; buckets: string[] }[] };
   /** Whether the admin may pick managing access: the client did not limit itself to `read`. */
   manage?: boolean;
@@ -420,7 +423,7 @@ export function renderConsent(v: ConsentView): string {
   const chip = (b: string, of: string) => `<label class="chip">${box("bucket", b, of ? ` data-of="${esc(of)}"` : "")}<span>${esc(b)}</span></label>`;
   const body = pick
     ? any
-      ? `<input type="hidden" name="credential" value="${esc(pick.adminToken)}"><input type="hidden" name="step" value="pick">
+      ? `${pick.adminToken ? `<input type="hidden" name="credential" value="${esc(pick.adminToken)}">` : ""}<input type="hidden" name="step" value="pick">
 <fieldset class="reach"><legend>What may ${app} use?</legend>
 <label class="opt">${box("all", "1", ' id="all"')}<span class="n">All projects</span><span class="k">every project and bucket, now and later</span></label>
 <div id="tree">

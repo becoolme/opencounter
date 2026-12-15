@@ -147,4 +147,41 @@ describe("owners", () => {
     const all = (await (await admin("/v1/usage")).json()) as any;
     expect(all.owners).toEqual(expect.arrayContaining([{ owner: "u1", events: 30 }, { owner: "u2", events: 4 }]));
   });
+
+  it("serves the dashboard signed in, without a token", async () => {
+    const signed = await (await u1("/dashboard")).text();
+    expect(signed).toContain('const SESSION = {"who":"u1@example.com","signIn":"/signin","signOut":"/signout","limit":100};');
+    const plain = await (await fetch(`${base}/dashboard`)).text();
+    expect(plain).toContain("const SESSION = null;");
+  });
+
+  it("lets a signed-in owner grant MCP access to their own buckets only", async () => {
+    for (const [owner, b] of [[u1, "o-mine"], [u2, "o-theirs"]] as const) expect((await owner(`/v1/buckets/${b}`, { method: "PUT" })).status).toBe(201);
+    const reg = await fetch(`${base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "T", redirect_uris: ["http://127.0.0.1:3000/callback"] }) });
+    const { client_id } = (await reg.json()) as { client_id: string };
+    const verifier = "w".repeat(43);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+    const challenge = btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const redirect = "http://127.0.0.1:3000/callback";
+    const q = { response_type: "code", client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: "S256", state: "s", resource: `${base}/mcp` };
+    // Signed in, the page skips the key and goes straight to the owner's own buckets.
+    const page = await (await u1(`/oauth/authorize?${new URLSearchParams(q)}`)).text();
+    expect(page).toContain('name="bucket" value="o-mine"');
+    expect(page).not.toContain("o-theirs");
+    expect(page).not.toContain('name="credential"');
+    expect(page).not.toContain(ADMIN);
+    const submit = (extra: Record<string, string>) =>
+      u1("/oauth/authorize", { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ ...q, decision: "allow", step: "pick", ...extra }) });
+    // Someone else's bucket is not on offer, so picking it shows the page again.
+    expect((await submit({ bucket: "o-theirs" })).status).toBe(200);
+    const res = await submit({ all: "1" });
+    expect(res.status).toBe(302);
+    const code = new URL(res.headers.get("location")!).searchParams.get("code")!;
+    const tok = (await (await fetch(`${base}/oauth/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: verifier, client_id }) })).json()) as { access_token: string };
+    const rpc = async (name: string, args: unknown) =>
+      ((await (await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${tok.access_token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json()) as any).result;
+    // "All projects" granted by an owner means all of theirs.
+    expect((await rpc("list_events", { bucket: "o-mine" })).isError).toBeFalsy();
+    expect((await rpc("list_events", { bucket: "o-theirs" })).isError).toBe(true);
+  });
 });

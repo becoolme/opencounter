@@ -9,4 +9,11 @@ describe("dashboard", () => {
     // Compiles without running: a syntax error here would leave the page blank.
     expect(() => new Function(scripts[0]!)).not.toThrow();
   });
+
+  it("escapes a signed-in person's name in the page", () => {
+    const html = renderDashboard("n", null, { who: "</script><b>", signIn: "/in", signOut: "/out", limit: 10 });
+    const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain('"who":"\\u003c/script>\\u003cb>"');
+    expect(() => new Function(script)).not.toThrow();
+  });
 });

@@ -7,6 +7,7 @@ export { Bucket, Registry };
 export default {
   fetch(request: Request, env: Parameters<typeof handleRequest>[1]) {
     const owner = request.headers.get("x-test-owner");
-    return handleRequest(request, env, owner ? { kind: "admin", owner } : undefined);
+    if (!owner) return handleRequest(request, env);
+    return handleRequest(request, env, { kind: "admin", owner }, { dashboard: { who: `${owner}@example.com`, signIn: "/signin", signOut: "/signout", limit: 100 } });
   },
 };
