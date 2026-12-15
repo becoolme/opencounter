@@ -104,6 +104,7 @@ button.chip{cursor:pointer}
 .kpi .v{font-weight:300;font-size:32px;line-height:1.15;letter-spacing:-.02em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .kpi .v.word{font-family:"IBM Plex Mono",monospace;font-size:20px;line-height:1.85;letter-spacing:0}
 .kpi .v.bad{color:var(--fail-ink)}
+.kpi .spark{height:28px;margin-top:8px}
 .kpi .d{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
 .d.good{color:var(--green-ink)}
 .d.bad{color:var(--fail-ink)}
@@ -127,24 +128,6 @@ button.chip{cursor:pointer}
 .legend .sw{width:10px;height:10px;display:inline-block}
 .legend .sw.mk{width:2px;height:12px;background:repeating-linear-gradient(var(--mark) 0 3px,transparent 3px 5px)}
 .legend .dd-btn{height:28px;font-size:12.5px}
-.plotbox{padding:16px 18px 8px;width:100%}
-.plotbox>div{width:100%}
-svg.plot{display:block;overflow:visible}
-svg.plot text{fill:var(--faint);font:11px "IBM Plex Mono",monospace}
-svg.plot .gl{stroke:var(--line2);stroke-width:1}
-svg.plot .ax{stroke:var(--faint2);stroke-width:1}
-svg.plot .ok{fill:var(--green)}
-svg.plot .none{fill:var(--none)}
-svg.plot .fl{fill:var(--fail)}
-svg.plot .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
-svg.plot .ln.part{stroke-dasharray:4 4;stroke-linecap:butt}
-svg.plot rect.part{opacity:.45}
-svg.plot .hit{fill:transparent}
-svg.plot .hit.on{fill:var(--ink);opacity:.06}
-svg.plot .mk{stroke:var(--mark);stroke-width:1.25;stroke-dasharray:3 3}
-svg.plot .flag{fill:var(--mark)}
-svg.plot text.mkt{fill:var(--ink2)}
-svg.plot .mkhit{fill:transparent;cursor:help}
 .tt{position:fixed;z-index:50;left:0;top:0;min-width:150px;max-width:min(300px,calc(100vw - 24px));padding:9px 11px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink);box-shadow:0 6px 20px rgba(0,0,0,.12);font-size:12.5px;line-height:1.45;pointer-events:none;opacity:0;transition:opacity .08s}
 .tt.on{opacity:1}
 .tt .h{color:var(--muted);font:11.5px "IBM Plex Mono",monospace;margin-bottom:5px}
@@ -153,7 +136,6 @@ svg.plot .mkhit{fill:transparent;cursor:help}
 .tt .r span{flex:1 1 auto;color:var(--ink2)}
 .tt .r b{font:500 12px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums}
 .tt .note{color:var(--ink2);white-space:pre-wrap}
-svg.plot text.fail{fill:var(--fail-ink)}
 .ev{display:grid;grid-template-columns:minmax(0,1.5fr) 72px 96px 160px minmax(0,1fr) 76px;gap:16px;align-items:center;width:100%;min-height:44px;padding:0 18px;border:0;border-top:1px solid var(--line2);background:var(--panel);text-align:left}
 .ev.head{min-height:0;padding:10px 18px;border-top:0;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
 .ev.head+.ev{border-top:0}
@@ -400,14 +382,11 @@ const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" 
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
 /** What the main chart shows. Outcomes stacks ok, no status and failed; the others are lines. */
-const METRICS = { outcomes: "Outcomes", total: "Events", uniques: "Visitors / day", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum" };
-const LABELS = { uniques: "Visitors", total: "Events", ok: "Succeeded", fail: "Failed", successRate: "Success rate", valueAvg: "Average value", valueSum: "Value sum", lastValue: "Latest value" };
 const app = document.getElementById("app");
 const bar = document.getElementById("bar");
 let token = PUB ? null : read(STORE);
-let prefs = Object.assign({ range: "24h", metric: "outcomes" }, safeJson(read(PREFS)));
+let prefs = Object.assign({ range: "24h" }, safeJson(read(PREFS)));
 if (!(prefs.range in RANGES)) prefs.range = "24h";
-if (!(prefs.metric in METRICS)) prefs.metric = "outcomes";
 let side = null;
 let view = null;
 let mainEl = null;
@@ -454,7 +433,7 @@ document.addEventListener("visibilitychange", () => {
 function read(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function write(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
 function safeJson(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
-function savePrefs() { write(PREFS, JSON.stringify({ range: prefs.range, metric: prefs.metric })); }
+function savePrefs() { write(PREFS, JSON.stringify({ range: prefs.range })); }
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -808,163 +787,6 @@ function flushNums() {
   numQueue = [];
 }
 
-function niceMax(v, metric) {
-  if (metric === "successRate") return 1;
-  if (v <= 0) return 1;
-  const p = Math.pow(10, Math.floor(Math.log10(v)));
-  for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= v) return Math.max(f * p, 1);
-  return 10 * p;
-}
-
-/** daily is "utc" for days counted in UTC, such as unique visitors. */
-function label(iso, daily, short) {
-  const d = new Date(iso);
-  const md = daily === "utc" ? two(d.getUTCMonth() + 1) + "-" + two(d.getUTCDate()) : two(d.getMonth() + 1) + "-" + two(d.getDate());
-  const hm = two(d.getHours()) + ":" + two(d.getMinutes());
-  return daily ? md : short ? hm : md + " " + hm;
-}
-
-/** A box that draws its content at its real pixel width, so text and lines keep their size. */
-function sized(height, draw) {
-  const box = el("div", {});
-  box.style.height = height + "px";
-  let drawn = 0;
-  const go = () => {
-    const w = Math.floor(box.clientWidth);
-    if (!w || w === drawn) return;
-    drawn = w;
-    box.replaceChildren(draw(w));
-  };
-  if (typeof ResizeObserver === "function") new ResizeObserver(go).observe(box);
-  else requestAnimationFrame(go);
-  return box;
-}
-
-const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
-const LANE = { T: 16, UP: 180, GAP: 14, LOW: 56, AX: 22, L: 48, R: 6 };
-function chartHeight(mode) { return LANE.T + LANE.UP + (mode === "outcomes" ? LANE.GAP + LANE.LOW : 0) + LANE.AX; }
-
-/**
- * The main chart. Outcomes: succeeded and no-status counts stacked in the upper lane, failures in
- * their own lane below, on their own scale. Other metrics: one line. Marks are dashed lines across.
- */
-function mainPlot(W, pts, mode, marks, stepMs, daily) {
-  const { T, UP, GAP, LOW, AX, L, R } = LANE;
-  const bars = mode === "outcomes";
-  const H = chartHeight(mode);
-  const s = svg("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, class: "plot", role: "img" });
-  const n = pts.length;
-  if (!n) return s;
-  const pw = W - L - R;
-  const step = pw / n;
-  const t0 = Date.parse(pts[0].start);
-  const xT = (t) => L + ((t - t0) / stepMs) * step;
-  // The newest point is still counting until its interval ends: its line is dashed, its bars faint.
-  const partial = Date.now() < Date.parse(pts[n - 1].start) + stepMs;
-  const part = (i) => partial && i === n - 1;
-  const base = T + UP;
-  const upper = bars ? pts.map((p) => p.total - p.fail) : pts.map((p) => p[mode] ?? null);
-  const top = niceMax(Math.max(0, ...upper.map((v) => v ?? 0)), bars ? "total" : mode);
-  const yU = (v) => base - (UP * v) / top;
-  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
-    s.append(svg("line", { x1: L, x2: W - R, y1: yU(top * f), y2: yU(top * f), class: f ? "gl" : "ax" }));
-    if (f === 0 || f === 0.5 || f === 1) s.append(svg("text", { x: L - 10, y: yU(top * f) + 4, "text-anchor": "end" }, fmt(top * f, bars ? "total" : mode)));
-  }
-  const gap = step > 6 ? 2 : step > 3 ? 1 : 0;
-  const bw = Math.max(1, step - gap);
-  const bx = (i) => L + i * step + gap / 2;
-  if (bars) {
-    pts.forEach((p, i) => {
-      const none = Math.max(0, p.total - p.ok - p.fail);
-      const hn = (UP * none) / top;
-      const ho = (UP * p.ok) / top;
-      const pc = part(i) ? " part" : "";
-      if (hn > 0) s.append(svg("rect", { class: "none" + pc, x: bx(i), y: base - hn, width: bw, height: hn }));
-      // A 2px gap between the two segments keeps them apart.
-      const cut = hn > 0 && ho > 3 ? 2 : 0;
-      if (ho > 0) s.append(svg("rect", { class: "ok" + pc, x: bx(i), y: base - hn - ho, width: bw, height: Math.max(0.5, ho - cut), rx: bw > 4 ? 1.5 : 0 }));
-    });
-    const lowBase = base + GAP + LOW;
-    const ftop = niceMax(Math.max(0, ...pts.map((p) => p.fail)), "fail");
-    s.append(svg("line", { x1: L, x2: W - R, y1: base + GAP, y2: base + GAP, class: "gl" }));
-    s.append(svg("text", { x: L - 10, y: base + GAP + 9, "text-anchor": "end" }, fmt(ftop, "fail")));
-    s.append(svg("text", { x: L - 10, y: lowBase, "text-anchor": "end", class: "fail" }, "fail"));
-    pts.forEach((p, i) => {
-      if (!p.fail) return;
-      const h = Math.max(1, (LOW * p.fail) / ftop);
-      s.append(svg("rect", { class: "fl" + (part(i) ? " part" : ""), x: bx(i), y: lowBase - h, width: bw, height: h, rx: bw > 4 ? 1.5 : 0 }));
-    });
-  } else {
-    const color = mode === "lastValue" ? "var(--gauge)" : "var(--green)";
-    const cx = (i) => L + (i + 0.5) * step;
-    let seg = [];
-    let last = null;
-    const line = (ps) => ps.map(([px, py], i) => (i ? "L" : "M") + px.toFixed(1) + " " + py.toFixed(1)).join("");
-    const flush = () => {
-      if (!seg.length) return;
-      const d = line(seg);
-      if (seg.length > 1) s.append(svg("path", { d: d + "L" + seg[seg.length - 1][0].toFixed(1) + " " + base + "L" + seg[0][0].toFixed(1) + " " + base + "Z", fill: color, opacity: "0.1" }));
-      // A segment that runs into the unfinished point ends in a dashed step.
-      const open = seg.length > 1 && part(seg[seg.length - 1][2]);
-      const solid = open ? seg.slice(0, -1) : seg;
-      if (solid.length > 1 || !open) s.append(svg("path", { class: "ln", stroke: color, d: solid.length > 1 ? line(solid) : line(solid) + "h0.01", "stroke-width": solid.length > 1 ? 2 : 5 }));
-      if (open) s.append(svg("path", { class: "ln part", stroke: color, d: line(seg.slice(-2)) }));
-      seg = [];
-    };
-    upper.forEach((v, i) => { if (v === null) flush(); else { seg.push([cx(i), yU(v), i]); last = [cx(i), yU(v), i]; } });
-    flush();
-    if (last) s.append(svg("circle", part(last[2])
-      ? { cx: last[0], cy: last[1], r: 3.5, fill: "var(--panel)", stroke: color, "stroke-width": 2 }
-      : { cx: last[0], cy: last[1], r: 4, fill: color, stroke: "var(--panel)", "stroke-width": 2 }));
-  }
-  const bottom = H - AX;
-  s.append(svg("line", { x1: L, x2: W - R, y1: bottom, y2: bottom, class: "ax" }));
-  // Within about a day the date adds nothing; show the time only, and fit one label per ~90px.
-  const short = n > 1 && Date.parse(pts[n - 1].start) - t0 <= 36 * 3600e3;
-  // Labels at an even step counted back from the newest point, so gaps between them are equal.
-  const fit = Math.max(2, Math.floor(pw / (short || daily ? 80 : 110)) + 1);
-  const every = n > 1 ? Math.max(1, Math.ceil((n - 1) / (fit - 1))) : 1;
-  for (let i = n - 1; i >= 0; i -= every) {
-    const x = L + (i + 0.5) * step;
-    const anchor = i === n - 1 ? "end" : x - L < 30 ? "start" : "middle";
-    s.append(svg("text", { x, y: H - 5, "text-anchor": anchor }, label(pts[i].start, daily, short)));
-  }
-  pts.forEach((p, i) => {
-    const v = upper[i];
-    const head = label(p.start, daily) + (part(i) ? " · still counting" : "");
-    const rows = bars
-      ? [[null, "Events", fmt(p.total, "total")], ["var(--green)", "Succeeded", fmt(p.ok, "ok")], ["var(--fail)", "Failed", fmt(p.fail, "fail")], ["var(--none)", "No status", fmt(Math.max(0, p.total - p.ok - p.fail), "total")]]
-      : [[mode === "lastValue" ? "var(--gauge)" : "var(--green)", LABELS[mode], v === null ? "—" : fmt(v, mode)], [null, mode === "lastValue" ? "Reports" : "Events", fmt(p.total, "total")]];
-    if (bars && p.total) rows.push([null, "Success rate", ((100 * p.ok) / Math.max(1, p.ok + p.fail)).toFixed(1) + "%"]);
-    s.append(tip(svg("rect", { class: "hit", x: L + i * step, y: T, width: step, height: bottom - T }), { head, rows }));
-  });
-  // Marks: a dashed line and a flag at its time, its title beside the flag where there is room.
-  const end = t0 + n * stepMs;
-  const shown = marks.map((m) => ({ m, t: Date.parse(m.at) })).filter((x) => x.t >= t0 && x.t <= end);
-  shown.forEach((x, k) => {
-    const px = Math.min(W - R, xT(x.t));
-    const next = k + 1 < shown.length ? Math.min(W - R, xT(shown[k + 1].t)) : W - R;
-    const prev = k > 0 ? Math.min(W - R, xT(shown[k - 1].t)) + 11 + 6.6 * Math.min(shown[k - 1].m.title.length, 30) : L;
-    s.append(svg("line", { class: "mk", x1: px, x2: px, y1: T - 8, y2: bottom }));
-    s.append(svg("path", { class: "flag", d: "M" + px + " " + (T - 12) + "h8l-2.5 3.5l2.5 3.5h-8z" }));
-    // The title goes right of the flag; near the right edge it goes left, if that side is free.
-    const right = Math.floor((next - px - 18) / 6.6);
-    const left = Math.floor((px - Math.max(prev, L) - 12) / 6.6);
-    const want = x.m.title.length;
-    const toLeft = right < Math.min(want, 12) && left > right;
-    const room = toLeft ? left : right;
-    if (room >= 4) {
-      const t = want > room ? x.m.title.slice(0, room - 1) + "…" : x.m.title;
-      s.append(svg("text", toLeft ? { class: "mkt", x: px - 5, y: T - 5, "text-anchor": "end" } : { class: "mkt", x: px + 11, y: T - 5 }, t));
-    }
-    const notes = [x.m.title];
-    if (x.m.note) notes.push(x.m.note);
-    const about = [x.m.name ? "about " + x.m.name : "", x.m.bucket ? "bucket " + x.m.bucket : ""].filter(Boolean).join(" · ");
-    if (about) notes.push(about);
-    s.append(tip(svg("rect", { class: "mkhit", x: px - 5, y: T - 14, width: 10, height: bottom - T + 14 }), { head: "Mark · " + stamp(x.t), notes }));
-  });
-  return s;
-}
 
 /** A small line of one value over the range; it stretches to its box. */
 function spark(points, key, color) {
@@ -1801,11 +1623,8 @@ async function load(main, quiet, keepLive) {
   const uvChart = uvPts.slice(-Math.max(uvDays, 7));
   const uvColumn = !!uvNames && [...uvNames.values()].some((n) => n);
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
-  const daily = series.interval === "1d";
-  const step = STEP_MS[series.interval] || STEP_MS[interval];
   const gauge = series.type === "gauge";
-  const mode = gauge ? "lastValue" : prefs.metric;
-  // Charting one event fetches again, but keeps the page on screen until the new numbers are in.
+  // Showing one event fetches again, but keeps the page on screen until the new numbers are in.
   const focus = (name) => { v.event = name === v.event ? "" : name; load(main, true, true); };
   // A row of the events table opens its breakdown right under it; nothing else is redrawn.
   const canDrill = (n) => !PUB && n.type !== "gauge";
@@ -1821,7 +1640,7 @@ async function load(main, quiet, keepLive) {
     ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
   const rowEls = new Map();
-  const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "chart all events" : "chart only this event", onclick: () => focus(name) });
+  const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
     const slot = el("span", { class: "dchart" }, chartBtn(name));
     openDrill = { root, range: prefs.range, name, slot, el: drillPanel(root, name, slot) };
@@ -1856,6 +1675,7 @@ async function load(main, quiet, keepLive) {
   setUpdated();
   const top = el("div", { class: "meta" },
     bucketChips(v),
+    v.event ? el("button", { type: "button", class: "chip", "aria-pressed": "true", title: "Show all events", onclick: () => focus(v.event) }, el("span", { text: "event: " + v.event }), el("span", { class: "x", "aria-hidden": "true", text: "×" })) : null,
     el("div", { class: "share" }, meta && !PUB ? shareControl(meta) : null, updated));
   const head = [top];
   if (series.interval !== interval) {
@@ -1905,22 +1725,26 @@ async function load(main, quiet, keepLive) {
     const sum = d.series.summary;
     const p = d.prev ? d.prev.summary : null;
     const vs = "vs previous " + prefs.range;
-    const k = (label, value, delta, tone, cls) => {
+    const k = (label, value, delta, tone, cls, trend) => {
       const at = delta.endsWith(vs) ? delta.length - vs.length : -1;
       const d = at < 0 ? delta : [delta.slice(0, at), el("span", { class: "vs-l", text: vs }), el("span", { class: "vs-s", text: "vs prev." })];
       return el("div", { class: "kpi" },
         el("span", { class: "l", text: label }),
         el("span", { class: "v" + (cls ? " " + cls : "") }, value),
-        el("span", { class: "d" + (tone ? " " + tone : "") }, d));
+        el("span", { class: "d" + (tone ? " " + tone : "") }, d),
+        trend || null);
     };
+    const pts = d.series.points;
+    // Nothing to draw when every point is empty or zero.
+    const line = (key, color, from) => (from || pts).some((x) => x[key]) ? spark(from || pts, key, color || "var(--green)") : null;
     let tiles;
     if (gauge) {
       const dv = p && sum.lastValue !== null && p.lastValue !== null ? sum.lastValue - p.lastValue : null;
       tiles = [
-        k("Latest value", num("k:last", sum.lastValue, "lastValue"), dv === null ? " " : (dv >= 0 ? "+" : "−") + fmt(Math.abs(dv), "valueAvg") + " " + vs, ""),
-        k("Reports", num("k:total", sum.total, "total"), (p && pct(sum.total, p.total, vs)) || " ", ""),
-        k("Average value", num("k:avg", sum.valueAvg, "valueAvg"), p && p.valueAvg !== null ? "was " + fmt(p.valueAvg, "valueAvg") : " ", ""),
-        k("Value sum", num("k:sum", sum.valueSum, "valueSum"), p ? "was " + fmt(p.valueSum, "valueSum") : " ", ""),
+        k("Latest value", num("k:last", sum.lastValue, "lastValue"), dv === null ? " " : (dv >= 0 ? "+" : "−") + fmt(Math.abs(dv), "valueAvg") + " " + vs, "", "", line("lastValue", "var(--gauge)")),
+        k("Reports", num("k:total", sum.total, "total"), (p && pct(sum.total, p.total, vs)) || " ", "", "", line("total", "var(--gauge)")),
+        k("Average value", num("k:avg", sum.valueAvg, "valueAvg"), p && p.valueAvg !== null ? "was " + fmt(p.valueAvg, "valueAvg") : " ", "", "", line("valueAvg", "var(--gauge)")),
+        k("Value sum", num("k:sum", sum.valueSum, "valueSum"), p ? "was " + fmt(p.valueSum, "valueSum") : " ", "", "", line("valueSum", "var(--gauge)")),
       ];
     } else {
       const ct = p ? change(sum.total, p.total) : null;
@@ -1929,15 +1753,15 @@ async function load(main, quiet, keepLive) {
       const dr = rated && p && p.successRate !== null ? (sum.successRate - p.successRate) * 100 : null;
       const top = d.reasons && d.reasons.rows[0];
       tiles = [
-        k("Events", num("k:total", sum.total, "total"), ct === null ? (p ? "none in previous " + prefs.range : " ") : pct(sum.total, p.total, vs), ""),
-        k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad"),
-        k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : ""),
+        k("Events", num("k:total", sum.total, "total"), ct === null ? (p ? "none in previous " + prefs.range : " ") : pct(sum.total, p.total, vs), "", "", line("total")),
+        k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad", "", rated ? line("successRate") : null),
+        k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : "", sum.fail || (p && p.fail) ? line("fail", "var(--fail)") : null),
         k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
       if (hasUv) {
         // Days are UTC days, so 1h and 24h show today so far; a week or more compares with the one before.
         tiles.splice(1, 0, k(uvDays === 1 ? "Visitors today" : "Visitors", num("k:uv", uvNow, "total"),
-          uvDays === 1 ? "UTC day so far" : uvPrev ? pct(uvNow, uvPrev, vs) : "daily uniques summed · UTC", ""));
+          uvDays === 1 ? "UTC day so far" : uvPrev ? pct(uvNow, uvPrev, vs) : "daily uniques summed · UTC", "", "", line("uniques", "", uvChart)));
       }
     }
     const livePanel = el("div", { class: "kpi live" },
@@ -1947,30 +1771,6 @@ async function load(main, quiet, keepLive) {
     const five = tiles.length === 5 ? " five" : "";
     const kpis = PUB ? el("section", { class: "panel kpis nolive" + five, "aria-label": "Summary" }, tiles)
       : el("section", { class: "panel kpis" + five, "aria-label": "Summary" }, tiles, livePanel);
-
-    // Main chart.
-    const what = v.event || "All events";
-    const legend = el("div", { class: "legend" });
-    const sw = (color, text, value) => { const s = el("span", { class: "sw" }); s.style.background = color; return el("span", { class: "i" }, s, el("span", { class: "muted", text }), value !== undefined ? el("span", { class: "mono", text: value }) : null); };
-    if (mode === "outcomes") {
-      legend.append(sw("var(--green)", "ok", fmt(sum.ok, "total")), sw("var(--none)", "no status", fmt(Math.max(0, sum.total - sum.ok - sum.fail), "total")), sw("var(--fail)", "fail", fmt(sum.fail, "total")));
-    }
-    const shownMarks = d.marks.length;
-    if (shownMarks) legend.append(el("span", { class: "i" }, el("span", { class: "sw mk" }), el("span", { class: "muted", text: "marks" }), el("span", { class: "mono", text: String(shownMarks) })));
-    legend.append(gauge
-      ? dropdown({ label: "Metric", value: "lastValue", groups: [{ items: [{ value: "lastValue", text: LABELS.lastValue }] }], disabled: true, title: "A gauge shows its latest value", align: "end" })
-      : dropdown({ label: "Metric", value: prefs.metric, groups: [{ items: Object.entries(METRICS).map(([value, text]) => ({ value, text })) }], align: "end",
-          onChange: (val) => { prefs.metric = val; savePrefs(); load(main, true, true); } }));
-    const chartPanel = el("section", { class: "panel", "aria-label": "Events over time" },
-      el("div", { class: "phead" },
-        el("span", { class: "ctitle" }, el("span", { class: "n", text: what }),
-          el("span", { class: "s", text: (gauge ? "gauge · latest value" : mode === "outcomes" ? "ok · no status · fail" : mode === "uniques" ? "unique visitors per UTC day · last " + uvChart.length + " days" : LABELS[mode].toLowerCase()) + (single ? "" : v.sel.length ? " · " + buckets.length + " buckets" : " · all buckets") }),
-          v.event ? el("button", { class: "linkbtn", type: "button", text: "show all events", onclick: () => focus(v.event) }) : null),
-        legend),
-      el("div", { class: "plotbox" }, mode === "uniques"
-        ? (uvChart.some((p) => p.uniques !== null) ? sized(chartHeight(mode), (w) => mainPlot(w, uvChart, mode, d.marks, 864e5, "utc"))
-          : el("p", { class: "empty", text: "No visitors counted yet. Browser events and events with a distinctId count once per person per UTC day." }))
-        : sized(chartHeight(mode), (w) => mainPlot(w, d.series.points, mode, d.marks, step, daily))));
 
     // Events table.
     const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
@@ -1987,7 +1787,7 @@ async function load(main, quiet, keepLive) {
       const row = el("button", { type: "button", class: "ev", "aria-pressed": drillable ? null : String(charted), "aria-expanded": drillable ? String(open) : null,
         title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
-        el("span", { class: "name" }, el("span", { text: n.name }), drillable && charted ? el("span", { class: "fx", text: "charted" }) : null),
+        el("span", { class: "name" }, el("span", { text: n.name }), drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
         el("span", { class: "type" + (g ? " g" : ""), text: g ? "gauge" : "counter" }),
         el("span", { class: "r", title: g ? "Latest value" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
         uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
@@ -2018,7 +1818,7 @@ async function load(main, quiet, keepLive) {
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
     }
     if (statsUi) statsUi.draw();
-    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, statsUi ? statsUi.panel : null, chartPanel, table), el("div", { class: "stack" }, right)));
+    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
     drawPulse();
     if (box.isConnected) flushNums();
   };
@@ -2192,7 +1992,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
       st.trend ? spark(st.trend.map((v) => ({ total: v })), "total", st.status === "fail" ? "var(--fail)" : "var(--green)") : null,
       el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))),
-      ...gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "chart it"), onclick: () => chart(g.name) },
+      ...gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
         el("span", { class: "l", text: g.name }),
         el("span", { class: "v" }, num("sg:" + g.name, g.lastValue, "lastValue")),
         g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,

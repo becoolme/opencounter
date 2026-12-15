@@ -83,7 +83,8 @@ do.
 - `successRate` is `ok / (ok + fail)`, so events without `ok` do not move it. It is `null` while a name has no `ok` or
   `fail` at all, and the dashboard shows "—".
 - One name may mix both: `successRate` then covers only the events that carried `ok`.
-- The dashboard's Outcomes chart stacks ok, no status (`total - ok - fail`) and fail.
+- The dashboard shows the success rate and failures with a trend line each; events without an outcome count as no
+  status (`total - ok - fail`).
 - A `status` filter of `ok` or `fail` leaves out events without `ok`; `all`, the default, keeps them.
 
 ### Gauges
@@ -196,7 +197,7 @@ curl "https://<worker>/v1/buckets/myapp/breakdown?name=paywall_viewed&by=prop:va
 curl "https://<worker>/v1/buckets/myapp/breakdown?name=subscribed&by=prop:variant&range=14d" -H "authorization: Bearer $KEY"
 ```
 
-The dashboard shows them as the Visitors tile, the "Visitors / day" chart and a column in the events table.
+The dashboard shows them as the Visitors tile, with its daily trend, and a column in the events table.
 
 ## API keys and embedded charts
 
@@ -267,7 +268,7 @@ answer without a token. Raw events, property breakdowns, keys and settings stay 
 ## Marks
 
 A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can
-be traced to what was done. The dashboard draws marks on its charts, and the MCP tool `list_marks` gives them to an
+be traced to what was done. The dashboard lists marks next to the counts, and the MCP tool `list_marks` gives them to an
 agent. A bucket's ingest key can add marks to it, so a deploy script needs only that key:
 
 ```bash
@@ -439,11 +440,11 @@ Both read at most 1000 objects per request. Without the binding they answer `501
 
 `/dashboard` charts every project and bucket in the browser. It asks for the admin token once and keeps it in that
 browser's localStorage until you sign out; it calls the same API as any other client. Pick a project to see its
-buckets added up and one chart per bucket, then choose the metric and range. Click an event in the table to break it
-down by property right under its row, and from there chart only that event.
+buckets added up, or pick some of its buckets; the summary tiles at the top each carry a trend line over the range.
+Click an event in the table to break it down by property right under its row, and from there show only that event.
 Use it only on a device you trust: anyone with the browser profile can read the token.
 
-The dashboard is live: new events show up in the charts and the table about a second after they are stored. It opens
+The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed.
 
 ### Live updates

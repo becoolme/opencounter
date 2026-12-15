@@ -141,7 +141,7 @@ await counter.shutdown();</code></pre>
 <li>An event without <code>ok</code> adds to <code>total</code> and to neither <code>ok</code> nor <code>fail</code>, so <code>total</code> can be more than <code>ok + fail</code>.</li>
 <li><code>successRate</code> is <code>ok / (ok + fail)</code>, so events without <code>ok</code> do not lower or raise it. It is <code>null</code> while a name has no <code>ok</code> or <code>fail</code> at all, and the dashboard shows "—".</li>
 <li>One name may mix both: <code>successRate</code> then covers only the events that carried <code>ok</code>.</li>
-<li>The dashboard's Outcomes chart stacks ok, no status (<code>total − ok − fail</code>) and fail.</li>
+<li>The dashboard shows the success rate and failures with a trend line each; events without an outcome count as no status (<code>total − ok − fail</code>).</li>
 <li>A <code>status</code> filter of <code>ok</code> or <code>fail</code> leaves out events without <code>ok</code>; <code>all</code>, the default, keeps them.</li>
 </ul>
 
@@ -316,7 +316,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 # then open ${o}/p/shop</code></pre>
 
 <h2 id="marks">Marks</h2>
-<p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> draws them on the chart, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>
+<p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> lists them next to the counts, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/marks<span class="who">admin · ingest key</span></div>
 <div class="ep"><span class="m POST">POST</span>/v1/projects/:project/marks<span class="who">admin</span></div>
 <p>Adds a mark (<code>201</code>). A bucket's ingest key can add marks to it, so a deploy script needs only that key.</p>
