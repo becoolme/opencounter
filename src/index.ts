@@ -1051,14 +1051,14 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     const m = SHARE_TOKEN_RE.exec(token);
     const use = m && project !== undefined ? await registry.useShareLink(m[1]!) : null;
     if (!use || use.project !== project) return error(401, "unauthorized", "Unknown share link", {}, READ_CORS);
-    if (!publicRead(action, url.searchParams)) {
-      return error(403, "forbidden", "A share link reads counts, event names, failure reasons and marks only", {}, READ_CORS);
+    if (!publicRead(action, url.searchParams) && action !== "GET /stats") {
+      return error(403, "forbidden", "A share link reads counts, event names, failure reasons, marks and stats only", {}, READ_CORS);
     }
     const refused = limitPublicRange(url.searchParams, use.ranges);
     if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
     const res =
       action === "GET /overview"
-        ? await overviewRead(env, use.buckets, url, { project }, "public")
+        ? await overviewRead(env, use.buckets, url, { project }, "share")
         : await projectRead(env, use.buckets, action, url, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
@@ -1418,9 +1418,10 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
 
 /**
  * What an overview may include: recent raw events need a key that may read them (`GET /events`),
- * and a public page shows neither those nor stats, which it cannot read otherwise either.
+ * and a public page shows neither those nor stats, which it cannot read otherwise either. A share
+ * link reads like a public page, plus the stats of its buckets, which the owner pinned to be seen.
  */
-type OverviewMode = "full" | "read" | "public";
+type OverviewMode = "full" | "read" | "share" | "public";
 
 function overviewMode(who: Principal): OverviewMode {
   return who.kind === "admin" || who.access === "manage" ? "full" : "read";
@@ -1451,7 +1452,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   const mq = { from, to, name, limit: OVERVIEW_MARKS };
   // A public page reads nothing outside its range: no previous span, and visitors only for the
   // range's own days; a range of a day or less has its own visitor count and no daily ones.
-  const pub = mode === "public";
+  const pub = mode === "public" || mode === "share";
   const daily = !pub || span > DAY;
   const ask: OverviewAsk = {
     series: params,

@@ -1957,7 +1957,7 @@ async function load(main, quiet, keepLive) {
     return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, charted: v.event === "$pv" };
   };
   const readOnly = PUB || !stats;
-  const statsUi = !readOnly || gaugeCards().length || pvCard()
+  const statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard()
     ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
   const rowEls = new Map();
@@ -2345,7 +2345,7 @@ async function shareLinks(meta) {
   refresh();
   await dialog({
     title: "Share links for " + meta.name,
-    message: "Each link shows the counts, event names, failure reasons and marks of the buckets and time ranges you pick, read-only, to anyone who has it. A link with live view on also shows events as they arrive, with their properties. Revoke one and it stops working.",
+    message: "Each link shows the counts, event names, failure reasons, marks and stats of the buckets and time ranges you pick, read-only, to anyone who has it. A link with live view on also shows events as they arrive, with their properties. Revoke one and it stops working.",
     body: [list, el("div", {}, add)],
     ok: "Done", cancel: null, wide: true,
   });

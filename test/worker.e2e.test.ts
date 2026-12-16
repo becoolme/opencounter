@@ -847,9 +847,10 @@ describe("worker", () => {
     expect((await fetch(`${base}/v1/projects/pub/overview?range=30d`)).status).toBe(403);
     expect((await fetch(`${base}/v1/projects/pub/series?from=2026-01-01T00:00:00Z&range=1h`)).status).toBe(403);
     // Left out, the range is the shortest shared one here, since 24h is not shared.
-    const dflt = (await (await fetch(`${base}/v1/projects/pub/overview`)).json()) as { from: string; to: string; prev: unknown; uv: unknown };
+    const dflt = (await (await fetch(`${base}/v1/projects/pub/overview`)).json()) as { from: string; to: string; prev: unknown; uv: unknown; stats: unknown };
     expect(Date.parse(dflt.to) - Date.parse(dflt.from)).toBeLessThanOrEqual(3_600_000 + 1);
     expect(dflt.prev).toBeNull();
+    expect(dflt.stats).toBeNull();
     expect(dflt.uv).toBeNull();
     // The owner still reads everything, and turning it off and on keeps the chosen ranges.
     expect((await admin("/v1/projects/pub/series?range=24h")).status).toBe(200);
@@ -871,6 +872,7 @@ describe("worker", () => {
     await admin("/v1/buckets/sh-other", { method: "PUT" });
     expect((await admin("/v1/projects/sh", { method: "PUT", body: JSON.stringify({ buckets: ["sh-web", "sh-api"] }) })).status).toBe(201);
     await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ events: [{ name: "signup" }] }) });
+    for (const b of ["sh-web", "sh-api"]) expect((await admin(`/v1/buckets/${b}/stats`, { method: "POST", body: JSON.stringify({ label: b === "sh-web" ? "Signups" : "API calls", name: "signup" }) })).status).toBe(201);
 
     const create = (body: unknown) => admin("/v1/projects/sh/shares", { method: "POST", body: JSON.stringify(body) });
     expect((await create({ buckets: [] })).status).toBe(400);
@@ -898,9 +900,15 @@ describe("worker", () => {
     expect((await fetch(`${base}/p/sh`)).status).toBe(404);
     const bearer = { authorization: `Bearer ocs_${link.token}` };
     const read = (q: string) => fetch(`${base}/v1/projects/sh/${q}`, { headers: bearer });
-    const ov = (await (await read("overview?range=1h")).json()) as { buckets: string[]; prev: unknown };
+    const ov = (await (await read("overview?range=1h")).json()) as { buckets: string[]; prev: unknown; stats: { stats: { bucket: string; label: string; value: number }[] } };
     expect(ov.buckets).toEqual(["sh-web"]);
     expect(ov.prev).toBeNull();
+    // The stats the owner pinned show too, for the link's buckets only.
+    expect(ov.stats.stats.map((st) => [st.bucket, st.label, st.value])).toEqual([["sh-web", "Signups", 1]]);
+    const stats = (await (await read("stats?range=1h")).json()) as { stats: { bucket: string; label: string }[] };
+    expect(stats.stats.map((st) => [st.bucket, st.label])).toEqual([["sh-web", "Signups"]]);
+    expect((await read("stats?range=24h")).status).toBe(403);
+    expect((await fetch(`${base}/v1/projects/sh/stats`, { method: "POST", headers: bearer, body: "{}" })).status).toBe(403);
     expect(((await (await read("names?range=7d&buckets=sh-web,sh-api")).json()) as { buckets: string[] }).buckets).toEqual(["sh-web"]);
     expect((await read("overview?buckets=sh-api")).status).toBe(400);
     const notShared = await read("series?range=24h");
