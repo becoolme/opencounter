@@ -139,13 +139,18 @@ describe("archive", () => {
     const beforeCreation = await putLegacy(r2, "site", "2026-11-01", [ev(1, "2026-11-01T10:00:00.000Z", null)]);
     const beyondArchivedId = await putLegacy(r2, "site", "2026-11-02", [ev(4, "2026-11-02T10:00:00.000Z", null)]);
     const malformed = await putLegacy(r2, "site", "2026-11-03", [ev(2, "2026-11-03T10:00:00.000Z", null)], { events: "x" });
+    const malformedKey = "site/2026-11-04/corrupt.ndjson.gz";
+    await r2.put(malformedKey, await gzipLines([JSON.stringify(ev(2, "2026-11-04T10:00:00.000Z", null))]), {
+      customMetadata: { events: "1", first: "2026-11-04T10:00:00.000Z", last: "2026-11-04T10:00:00.000Z" },
+    });
     objects.get(beforeCreation)!.uploaded = new Date(5_000);
     objects.get(beyondArchivedId)!.uploaded = new Date(20_000);
     objects.get(malformed)!.uploaded = new Date(21_000);
+    objects.get(malformedKey)!.uploaded = new Date(22_000);
 
     const result = await migrateLegacyArchive(r2, "site", GEN_A, { createdAt: 10_000, archivedThrough: 3 });
-    expect(result).toEqual({ copied: 0, quarantined: 3 });
-    for (const source of [beforeCreation, beyondArchivedId, malformed]) {
+    expect(result).toEqual({ copied: 0, quarantined: 4 });
+    for (const source of [beforeCreation, beyondArchivedId, malformed, malformedKey]) {
       expect(objects.has(source)).toBe(false);
       const rest = source.slice("site/".length);
       expect(objects.has(`${ARCHIVE_QUARANTINE_PREFIX}site/${GEN_A}/${rest}`)).toBe(true);

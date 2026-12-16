@@ -51,6 +51,8 @@ describe("RegistryStore", () => {
     expect(reg.addBucket("web", T0, undefined, "", GEN_A)).toBe("web");
     expect(reg.bucketGeneration("web")).toBe(GEN_A);
     expect(reg.addBucket("web", T0 + 1, undefined, "", GEN_A)).toBe("web");
+    expect(reg.addBucket("web", T0 + 2, undefined, "", GEN_B)).toBe("web");
+    expect(reg.bucketGeneration("web")).toBe(GEN_A);
 
     const sql = memorySql();
     const legacy = new RegistryStore(sql);

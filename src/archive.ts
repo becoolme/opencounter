@@ -117,14 +117,15 @@ async function legacyObjects(r2: ArchiveBucket, bucket: string): Promise<LegacyO
     const page = await r2.list({ prefix, cursor, include: ["customMetadata"] });
     for (const o of page.objects) {
       const rest = o.key.slice(prefix.length);
+      const day = /^(\d{4}-\d{2}-\d{2})\//.exec(rest)?.[1];
+      if (!day) continue;
       const match = LEGACY_KEY_RE.exec(rest);
-      if (!match) continue;
       out.push({
         key: o.key,
         rest,
-        day: match[1]!,
-        firstId: Number(match[2]),
-        lastId: Number(match[3]),
+        day,
+        firstId: match ? Number(match[2]) : NaN,
+        lastId: match ? Number(match[3]) : NaN,
         uploaded: o.uploaded.getTime(),
         customMetadata: o.customMetadata ?? {},
       });
@@ -140,7 +141,7 @@ async function legacyObjects(r2: ArchiveBucket, bucket: string): Promise<LegacyO
  */
 function provenLegacy(o: LegacyObject, proof: { createdAt: number; archivedThrough: number }): boolean {
   const dayAt = validDay(o.day);
-  if (dayAt === null || o.firstId > o.lastId) return false;
+  if (dayAt === null || !Number.isInteger(o.firstId) || !Number.isInteger(o.lastId) || o.firstId < 1 || o.firstId > o.lastId) return false;
   if (!Number.isFinite(proof.createdAt) || o.uploaded < proof.createdAt) return false;
   if (!Number.isFinite(proof.archivedThrough) || o.lastId > proof.archivedThrough) return false;
   const events = Number(o.customMetadata.events);

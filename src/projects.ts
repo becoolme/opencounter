@@ -410,7 +410,7 @@ export class RegistryStore {
   addBucket(name: string, now: number, project?: string, owner = "", generation?: string): string | Taken {
     const had = this.bucketOwner(name);
     if (had !== null && had !== owner) return { taken: "bucket" };
-    if (had !== null && generation) this.sql.exec(`UPDATE buckets SET generation = ? WHERE name = ?`, generation, name);
+    if (had !== null && generation) this.sql.exec(`UPDATE buckets SET generation = ? WHERE name = ? AND generation IS NULL`, generation, name);
     const holder = had === null ? null : this.projectOf(name);
     if (holder) return holder;
     const target = project ?? name;

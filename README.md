@@ -464,8 +464,10 @@ destination key is deterministic, so an interrupted migration can be retried saf
 
 Rollback before cleanup is therefore just a matter of deploying the previous version again: it sees the untouched
 legacy originals. Objects written after the upgrade exist only in generation namespaces and become visible again when
-rolling forward; quarantined objects stay unread because their ownership was ambiguous. Once the upgraded version is
-keeping the data you need and no rollback is planned, delete the copied legacy originals under `<bucket>/<YYYY-MM-DD>/`
+rolling forward; quarantined objects stay unread because their ownership was ambiguous. Migration is one-way, so an
+old version rolled back to must not keep writing archives that need to survive a later upgrade; copy anything written
+while rolled back aside and reconcile it manually. Once the upgraded version is keeping the data you need and no
+rollback is planned, delete the copied legacy originals under `<bucket>/<YYYY-MM-DD>/`
 (for example with `wrangler r2 object delete <archive-bucket>/<key>`). Inspect anything under `_quarantine/` manually,
 restore it only if its owner is known outside OpenCounter, and delete the rest.
 

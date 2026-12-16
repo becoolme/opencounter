@@ -473,7 +473,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <pre><code>curl "${o}/v1/buckets/myapp/archive/events?name=checkout&amp;from=2026-09-01&amp;to=2026-10-01" \\
   -H "authorization: Bearer $ADMIN_TOKEN" &gt; checkout-sept.ndjson</code></pre>
 <p>A property breakdown with <code>source=archive</code> counts archived events the same way as raw ones, <code>uniques</code> included.</p>
-<p>Archives written before generations are migrated on first use: attributable legacy objects are copied into the generation and left at their old keys for rollback, while ambiguous ones are quarantined under <code>_quarantine/</code> and never read. After rollback is no longer needed, the old legacy copies and unwanted quarantined objects can be deleted from R2 manually.</p>
+<p>Archives written before generations are migrated on first use: attributable legacy objects are copied into the generation and left at their old keys for rollback, while ambiguous ones are quarantined under <code>_quarantine/</code> and never read. Migration is one-way: copy aside anything the rolled-back version writes before upgrading again and reconcile it manually. After rollback is no longer needed, the old legacy copies and unwanted quarantined objects can be deleted from R2 manually.</p>
 
 <h2 id="live">Live updates</h2>
 <p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>
