@@ -16,7 +16,7 @@ export const MAX_RETENTION_DAYS = 3650;
 
 /** The built-in defaults, before any saved setting. `RAW_RETENTION_DAYS` sets the raw default. */
 export function defaultRetention(rawDays: number): Retention {
-  return clampRetention({ raw: rawDays, "5m": 30, "1h": 400, "1d": null });
+  return clampRetention({ raw: rawDays, "5m": 90, "1h": 400, "1d": null });
 }
 
 /** `null` (forever) is longer than any number of days. */

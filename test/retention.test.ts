@@ -3,15 +3,16 @@ import { applyRetention, clampRetention, defaultRetention, longestRetention, par
 
 describe("retention", () => {
   it("never keeps a coarser tier shorter than a finer one", () => {
-    expect(defaultRetention(30)).toEqual({ raw: 30, "5m": 30, "1h": 400, "1d": null });
+    expect(defaultRetention(30)).toEqual({ raw: 30, "5m": 90, "1h": 400, "1d": null });
     expect(defaultRetention(90)).toEqual({ raw: 90, "5m": 90, "1h": 400, "1d": null });
+    expect(defaultRetention(365)).toEqual({ raw: 365, "5m": 365, "1h": 400, "1d": null });
     expect(clampRetention({ raw: null, "5m": 7, "1h": 30, "1d": 60 })).toEqual({ raw: null, "5m": null, "1h": null, "1d": null });
     expect(clampRetention({ raw: 0, "5m": 7, "1h": 3, "1d": 60 })).toEqual({ raw: 0, "5m": 7, "1h": 7, "1d": 60 });
   });
 
   it("applies only the tiers an override sets", () => {
     const base = defaultRetention(30);
-    expect(applyRetention(base, { "1h": 90 })).toEqual({ raw: 30, "5m": 30, "1h": 90, "1d": null });
+    expect(applyRetention(base, { "1h": 90 })).toEqual({ raw: 30, "5m": 90, "1h": 90, "1d": null });
     expect(applyRetention(base, { "5m": 500 })).toEqual({ raw: 30, "5m": 500, "1h": 500, "1d": null });
     expect(applyRetention(base, null)).toEqual(base);
   });

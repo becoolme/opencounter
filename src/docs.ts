@@ -62,8 +62,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 </div>
 <ul>
 <li><strong>Buckets</strong> keep data apart: one per app or environment, each with its own keys and storage.</li>
-<li><strong>Counts</strong> (total, ok, fail, value sum, failure reasons) are kept per 5 minutes, per hour and per day: by default for 30 days, 400 days and forever. See <a href="#retention">Data retention</a>.</li>
-<li><strong>Raw events</strong> are kept for listing and property breakdowns, 30 days by default.</li>
+<li><strong>Counts</strong> (total, ok, fail, value sum, failure reasons) are kept per 5 minutes, per hour and per day: by default for 90 days, 400 days and forever. See <a href="#retention">Data retention</a>.</li>
+<li><strong>Raw events</strong> are kept for listing and property breakdowns, 90 days by default.</li>
 </ul>
 <p>Base URL: <code>${o}</code>. Bodies and responses are JSON. Times are ISO 8601 strings or milliseconds since the epoch.</p>
 
@@ -432,8 +432,8 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Each bucket keeps four tiers, each for a number of days or forever. Every batch is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than a finer one; a shorter value is raised to match. Old data is removed every few hours.</p>
 <table>
 <tr><th>Tier</th><th>Default</th><th>Used for</th></tr>
-<tr><td><code>raw</code></td><td><code>RAW_RETENTION_DAYS</code> (30)</td><td>Listing events and property breakdowns; <code>0</code> keeps none. With an <a href="#archive">archive</a>, written to R2 before removal</td></tr>
-<tr><td><code>5m</code></td><td>30 days</td><td>Series at <code>5m</code> to <code>1d</code></td></tr>
+<tr><td><code>raw</code></td><td><code>RAW_RETENTION_DAYS</code> (90)</td><td>Listing events and property breakdowns; <code>0</code> keeps none. With an <a href="#archive">archive</a>, written to R2 before removal</td></tr>
+<tr><td><code>5m</code></td><td>90 days, or as long as <code>raw</code> if longer</td><td>Series at <code>5m</code> to <code>1d</code></td></tr>
 <tr><td><code>1h</code></td><td>400 days</td><td>Series at <code>1h</code> and <code>1d</code></td></tr>
 <tr><td><code>1d</code></td><td>forever</td><td>Series at <code>1d</code></td></tr>
 </table>

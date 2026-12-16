@@ -13,6 +13,6 @@ export interface Env {
 }
 
 export function retentionDays(env: Env): number {
-  const n = Number(env.RAW_RETENTION_DAYS ?? "30");
-  return Number.isInteger(n) && n >= 0 && n <= 3650 ? n : 30;
+  const n = Number(env.RAW_RETENTION_DAYS ?? "90");
+  return Number.isInteger(n) && n >= 0 && n <= 3650 ? n : 90;
 }

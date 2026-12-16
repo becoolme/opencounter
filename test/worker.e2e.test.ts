@@ -81,7 +81,7 @@ describe("worker", () => {
     const created = (await (await admin("/v1/buckets/history", { method: "PUT" })).json()) as { ingestKey: string };
     const now = Date.now();
     const day = 86_400_000;
-    const old = Math.floor(now / day) * day - 90 * day + 3_600_000;
+    const old = Math.floor(now / day) * day - 120 * day + 3_600_000;
     const events = [
       { name: "signup", ts: new Date(old).toISOString(), ok: true },
       { name: "signup", ts: old + 60_000, ok: false, reason: "email_taken" },
@@ -106,7 +106,7 @@ describe("worker", () => {
 
     const res = await post(manageKey, { events });
     expect(res.status).toBe(200);
-    // The 90-day-old events are past raw retention (30 days), so only the recent one is a raw event.
+    // The 120-day-old events are past raw retention (90 days), so only the recent one is a raw event.
     expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1 });
 
     const from = new Date(old - 3_600_000).toISOString();
@@ -1215,7 +1215,7 @@ describe("worker", () => {
     await put("/v1/projects/keep", { buckets: ["keep-a", "keep-b"] });
 
     expect((await fetch(`${base}/v1/settings/retention`)).status).toBe(401);
-    const defaults = { raw: 30, "5m": 30, "1h": 400, "1d": null };
+    const defaults = { raw: 90, "5m": 90, "1h": 400, "1d": null };
     expect(await read("/v1/settings/retention")).toEqual({ retention: {}, inherited: defaults, effective: defaults });
     expect((await read("/v1/buckets/keep-a")).retention).toEqual(defaults);
 
@@ -1229,15 +1229,15 @@ describe("worker", () => {
     expect(await bucket.json()).toEqual({
       bucket: "keep-a",
       retention: { "5m": 14 },
-      inherited: { raw: 7, "5m": 30, "1h": 90, "1d": null },
+      inherited: { raw: 7, "5m": 90, "1h": 90, "1d": null },
       effective: { raw: 7, "5m": 14, "1h": 90, "1d": null },
       project: "keep",
       projects: ["keep"],
     });
     // Each bucket's Durable Object holds its own effective settings.
     expect((await read("/v1/buckets/keep-a")).retention).toEqual({ raw: 7, "5m": 14, "1h": 90, "1d": null });
-    expect(await read("/v1/buckets/keep-b")).toMatchObject({ rawRetentionDays: 7, retention: { raw: 7, "5m": 30, "1h": 90, "1d": null } });
-    expect(await read("/v1/projects/keep/retention")).toMatchObject({ retention: { "1h": 90 }, effective: { raw: 7, "5m": 30, "1h": 90, "1d": null } });
+    expect(await read("/v1/buckets/keep-b")).toMatchObject({ rawRetentionDays: 7, retention: { raw: 7, "5m": 90, "1h": 90, "1d": null } });
+    expect(await read("/v1/projects/keep/retention")).toMatchObject({ retention: { "1h": 90 }, effective: { raw: 7, "5m": 90, "1h": 90, "1d": null } });
 
     // Moving to a project with no setting of its own brings the global setting back.
     expect((await put("/v1/projects/keep-other", { buckets: ["keep-b"] })).status).toBe(201);

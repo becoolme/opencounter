@@ -5,9 +5,9 @@ account. One Worker, one Durable Object (with SQLite) per bucket.
 
 - **Buckets** separate data: one per app or environment (`myapp`, `myapp-staging`). Each bucket has its own ingest key
   and its own storage.
-- **Raw events** can be listed and broken down by property; they are kept 30 days by default.
+- **Raw events** can be listed and broken down by property; they are kept 90 days by default.
 - **Counts** (total, ok, fail, value sum/count, failure reasons) are kept per 5 minutes, per hour and per day, so
-  series keep working after raw events expire. By default the 5-minute counts last 30 days, the hourly ones 400 days
+  series keep working after raw events expire. By default the 5-minute counts last 90 days, the hourly ones 400 days
   and the daily ones forever; see [Data retention](#data-retention).
 
 ## Deploy
@@ -391,8 +391,8 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 
 | Tier | Default | Used for |
 | --- | --- | --- |
-| `raw` | `RAW_RETENTION_DAYS` (30) | Listing events and property breakdowns; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
-| `5m` | 30 days | Series at `5m` to `1d` |
+| `raw` | `RAW_RETENTION_DAYS` (90) | Listing events and property breakdowns; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
+| `5m` | 90 days, or as long as `raw` if longer | Series at `5m` to `1d` |
 | `1h` | 400 days | Series at `1h` and `1d` |
 | `1d` | forever | Series at `1d` |
 
@@ -432,7 +432,7 @@ curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
 **Upgrading** from a version that kept 5-minute counts forever: the bucket fills its hourly and daily counts from the
-5-minute ones the first time it is opened, then removes 5-minute counts older than 30 days, unless a setting keeps
+5-minute ones the first time it is opened, then removes 5-minute counts older than 90 days, unless a setting keeps
 them longer. Set the `5m` tier to `null` first to keep them all.
 
 ## Archive to R2
@@ -492,7 +492,7 @@ open.
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
-| `RAW_RETENTION_DAYS` | var | `30` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
+| `RAW_RETENTION_DAYS` | var | `90` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 | `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
 
 ## Development

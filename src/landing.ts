@@ -144,8 +144,8 @@ const FEATURES = [
 const logX = (d: number) => `${((Math.log10(d) / 3) * 90).toFixed(1)}%`;
 
 const TIERS = [
-  { name: "raw", use: "each event as sent", keep: "30 days", pct: logX(30), fill: "#B8DCCB" },
-  { name: "5m", use: "short ranges in detail", keep: "30 days", pct: logX(30), fill: "#7CC4A4" },
+  { name: "raw", use: "each event as sent", keep: "90 days", pct: logX(90), fill: "#B8DCCB" },
+  { name: "5m", use: "short ranges in detail", keep: "90 days", pct: logX(90), fill: "#7CC4A4" },
   { name: "1h", use: "weeks and months", keep: "400 days", pct: logX(400), fill: "#3DAE84" },
   { name: "1d", use: "anything longer", keep: "forever", pct: "100%", fill: "#12A36E" },
 ];
