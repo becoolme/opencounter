@@ -148,6 +148,14 @@ describe("owners", () => {
     expect(all.owners).toEqual(expect.arrayContaining([{ owner: "u1", events: 30 }, { owner: "u2", events: 4 }]));
   });
 
+  it("still accepts the legacy optional-owner caller at the handleRequest boundary", async () => {
+    const legacy = (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { "x-test-legacy-owner": "legacy-u", ...init.headers } });
+    expect((await legacy("/v1/buckets/legacy-owned", { method: "PUT" })).status).toBe(201);
+    expect(await names(await legacy("/v1/buckets"), "buckets")).toEqual(["legacy-owned"]);
+    expect((await u1("/v1/buckets/legacy-owned/names")).status).toBe(404);
+  });
+
   it("serves the dashboard signed in, without a token", async () => {
     const signed = await (await u1("/dashboard")).text();
     expect(signed).toContain('const SESSION = {"who":"u1@example.com","signIn":"/signin","signOut":"/signout","limit":100};');

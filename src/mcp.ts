@@ -7,6 +7,7 @@
  * projects and retention. No tool deletes a bucket or project, rotates an ingest key or touches keys.
  */
 
+import type { KeyPrincipal } from "./authz";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -14,15 +15,8 @@ export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /** Calls `/v1/<path>` as the session's key and returns the status and JSON body. */
 export type McpCall = (method: string, path: string, query?: Record<string, string>, body?: unknown) => Promise<{ status: number; body: any }>;
 
-export type McpAccess = "read" | "manage";
-
-/** What the session's key reaches: one bucket, one project and its buckets, or everything. */
-export type McpScope =
-  | { kind: "bucket"; name: string; access: McpAccess }
-  | { kind: "project"; name: string; buckets: string[]; access: McpAccess }
-  | { kind: "all"; access: McpAccess; owner?: string }
-  /** An all-scope key limited to some projects and buckets; `buckets` includes those its projects hold. */
-  | { kind: "multi"; projects: string[]; buckets: string[]; access: McpAccess; owner?: string };
+/** What the session's key reaches: one bucket, one project and its buckets, or every bucket its tenancy reaches. */
+export type McpScope = KeyPrincipal;
 
 /**
  * Where a tool acts: `any` a bucket or a project (the key's own when it has one), `bucket` or

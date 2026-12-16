@@ -3,6 +3,20 @@ import type { Env } from "./env";
 import { renderDashboard, type DashboardSession, type PublicView } from "./dashboard";
 import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
+import {
+  allKey,
+  coversBucket,
+  coversProject,
+  multiKey,
+  normalizePrincipal,
+  ownerConstraint,
+  ownerForCreation,
+  tenancyForStoredOwner,
+  permissionDecision,
+  systemAdmin,
+  type Principal,
+  type PrincipalInput,
+} from "./authz";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
@@ -51,6 +65,8 @@ import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, 
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
+export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin } from "./authz";
+export type { LegacyPrincipal, Principal, PrincipalInput, Tenancy } from "./authz";
 
 const INGEST_CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
@@ -106,32 +122,6 @@ export default {
   fetch: (request, env) => handleRequest(request, env),
 } satisfies ExportedHandler<Env>;
 
-/**
- * Who is calling. The admin token can do everything. A key reads (`read`) or also changes
- * (`manage`) its bucket, its project and that project's buckets, or, all-scope, everything.
- * An all-scope key limited to some projects and buckets is `multi`: `buckets` is what it reaches
- * now, its own buckets and those its projects hold.
- */
-export type Principal =
-  | { kind: "admin"; owner?: string }
-  | { kind: "all"; access: Access; owner?: string }
-  | { kind: "multi"; projects: string[]; buckets: string[]; access: Access; owner?: string }
-  | { kind: "bucket"; name: string; access: Access }
-  | { kind: "project"; name: string; buckets: string[]; access: Access };
-
-/**
- * The owner a caller is confined to: buckets, projects and all-scope keys belong to an owner, and
- * names are unique across owners. Null for the admin token and the keys it made (owner ""), which
- * reach everything, and for keys of one bucket or project, which are confined by their name.
- * A self-hosted server has only owner "", so nothing here ever narrows what a caller reaches.
- */
-function tenant(who: Principal): string | null {
-  return (who.kind === "admin" || who.kind === "all" || who.kind === "multi") && who.owner ? who.owner : null;
-}
-
-/** The owner what a caller creates belongs to. */
-const ownerFor = (who: Principal) => tenant(who) ?? "";
-
 /** `as` answers for a caller already known, such as an MCP session, instead of reading the bearer token. */
 /** Answers a request; `as`, when given, is who is calling instead of what the request carries. */
 /** What a front end that signs people in itself adds: the signed-in person, for the dashboard. */
@@ -139,9 +129,9 @@ export interface HandleOptions {
   dashboard?: DashboardSession;
 }
 
-export async function handleRequest(request: Request, env: Env, as?: Principal, options: HandleOptions = {}): Promise<Response> {
+export async function handleRequest(request: Request, env: Env, as?: PrincipalInput, options: HandleOptions = {}): Promise<Response> {
   try {
-    return await route(request, env, as, options);
+    return await route(request, env, as ? normalizePrincipal(as) : undefined, options);
   } catch (err) {
     if (err instanceof HttpError) return error(err.status, err.code, err.message);
     console.error(err);
@@ -270,7 +260,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST");
     const shareToken = !as ? bearer(req) : null;
     if (shareToken?.startsWith(SHARE_PREFIX)) return shareTicket(req, env, shareToken);
-    const who: Principal | Response = as ?? (await checkAdmin(bearer(req), env)) ?? { kind: "admin" };
+    const who: Principal | Response = as ?? (await checkAdmin(bearer(req), env)) ?? systemAdmin();
     if (who instanceof Response) return who;
     if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can open live views");
     const body = await readJson(req);
@@ -281,7 +271,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     for (const b of raw) {
       if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
     }
-    const owner = tenant(who);
+    const owner = ownerConstraint(who);
     if (owner !== null) {
       const mine = new Set((await env.REGISTRY.get(env.REGISTRY.idFromName("registry")).list(owner)).map((b) => b.name));
       const other = (raw as string[]).find((b) => !mine.has(b));
@@ -307,13 +297,14 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     const who = as ?? (await principal(bearer(req), env));
     if (who instanceof Response) return who;
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-    if (who.kind !== "admin" && who.kind !== "all") {
-      return error(403, "forbidden", "Only the admin token or an all-scope key can use the global retention");
-    }
-    if (req.method === "GET") return json(200, await registry.getGlobalRetention(ownerFor(who)));
+    const retentionDenied = () => error(403, "forbidden", "Only the admin token or an all-scope key can use the global retention");
+    if (permissionDecision(who, "global", "retention", "read") === "forbidden") return retentionDenied();
+    if (req.method === "GET") return json(200, await registry.getGlobalRetention(ownerForCreation(who)));
     if (req.method !== "PUT") return error(405, "method_not_allowed", "Use GET or PUT");
-    if (who.kind === "all" && who.access !== "manage") return readOnly();
-    const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req), ownerFor(who));
+    const write = permissionDecision(who, "global", "retention", "write");
+    if (write === "manage-required") return readOnly();
+    if (write === "forbidden") return retentionDenied();
+    const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req), ownerForCreation(who));
     await pushRetention(env, push);
     return json(200, saved);
   }
@@ -343,9 +334,9 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   const who = as ?? (await principal(token, env));
   if (who instanceof Response) return who;
   if (bucket === undefined) {
-    if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
+    if (permissionDecision(who, "bucket", "list") !== "allow") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    const all = await registry.list(tenant(who) ?? undefined);
+    const all = await registry.list(ownerConstraint(who) ?? undefined);
     return json(200, { buckets: who.kind === "multi" ? all.filter((b) => who.buckets.includes(b.name)) : all });
   }
   if (!BUCKET_RE.test(bucket)) {
@@ -355,7 +346,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   const action = `${req.method} /${parts.slice(1).join("/")}`;
   const denied = bucketDenied(who, bucket, action);
   if (denied) return denied;
-  const owner = tenant(who);
+  const owner = ownerConstraint(who);
   if (owner !== null) {
     // Another owner's bucket is answered as if it did not exist, except that its name is taken.
     const held = (await registry.ownerOf(bucket)).bucket;
@@ -375,38 +366,51 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
 
 const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
 
+/** The matrix operation an endpoint action performs on its bucket or project. */
+function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
+  if (action === "PUT /") return { operation: "create", retentionMode: "write" };
+  if (action.endsWith(" /retention")) return { operation: "retention", retentionMode: action.startsWith("GET ") ? "read" : "write" };
+  if (action.startsWith("GET ")) return { operation: "read", retentionMode: "read" };
+  if (action.startsWith("DELETE ")) return { operation: "delete", retentionMode: "write" };
+  return { operation: "update", retentionMode: "write" };
+}
+
 /** Why a caller may not call `action` on a bucket, or null when it may. */
 function bucketDenied(who: Principal, bucket: string, action: string): Response | null {
-  if (who.kind === "admin") return null;
-  if (who.kind === "bucket" && who.name !== bucket) return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
-  if (who.kind === "project" && !who.buckets.includes(bucket)) {
-    return error(403, "forbidden", `Project "${who.name}" does not hold bucket "${bucket}"`, {}, READ_CORS);
+  if (!coversBucket(who, bucket)) {
+    if (who.kind === "bucket") return error(401, "unauthorized", "Unknown API key", {}, READ_CORS);
+    if (who.kind === "project") return error(403, "forbidden", `Project "${who.name}" does not hold bucket "${bucket}"`, {}, READ_CORS);
+    if (who.kind === "multi") return error(403, "forbidden", `This key does not cover bucket "${bucket}"`, {}, READ_CORS);
   }
-  if (who.kind === "multi" && !who.buckets.includes(bucket)) {
-    return error(403, "forbidden", `This key does not cover bucket "${bucket}"`, {}, READ_CORS);
-  }
-  if (who.access === "read") return API_KEY_ACTIONS.has(action) ? null : readOnly();
+  if (who.kind !== "admin" && who.access === "read" && !API_KEY_ACTIONS.has(action)) return readOnly();
+  const { operation, retentionMode } = actionOperation(action);
+  const decision = permissionDecision(who, "bucket", operation, retentionMode);
+  if (decision === "allow") return null;
+  if (decision === "manage-required") return readOnly();
   // A bucket may sit in other projects too, so a project key does not create or delete one.
   if ((who.kind === "project" || who.kind === "multi") && (action === "PUT /" || action === "DELETE /")) {
     return error(403, "forbidden", `A ${who.kind === "project" ? "project" : "limited"} key cannot create or delete buckets`);
   }
-  return null;
+  return error(403, "forbidden", `This key cannot ${operation} bucket "${bucket}"`, {}, READ_CORS);
 }
 
 /** Why a caller may not call `action` on a project, or null when it may. */
 function projectDenied(who: Principal, project: string, action: string): Response | null {
-  if (who.kind === "admin") return null;
-  if (who.kind === "bucket") return error(403, "forbidden", "API keys can only use their own bucket", {}, READ_CORS);
-  if (who.kind === "project" && who.name !== project) return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
-  if (who.kind === "multi" && !who.projects.includes(project)) {
-    return error(403, "forbidden", `This key does not cover project "${project}"`, {}, READ_CORS);
+  if (!coversProject(who, project)) {
+    if (who.kind === "bucket") return error(403, "forbidden", "API keys can only use their own bucket", {}, READ_CORS);
+    if (who.kind === "project") return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
+    if (who.kind === "multi") return error(403, "forbidden", `This key does not cover project "${project}"`, {}, READ_CORS);
   }
-  if (who.access === "read") return API_KEY_ACTIONS.has(action) ? null : readOnly();
+  if (who.kind !== "admin" && who.access === "read" && !API_KEY_ACTIONS.has(action)) return readOnly();
+  const { operation, retentionMode } = actionOperation(action);
+  const decision = permissionDecision(who, "project", operation, retentionMode);
+  if (decision === "allow") return null;
+  if (decision === "manage-required") return readOnly();
   // Choosing the buckets would widen what the key reaches.
   if ((who.kind === "project" || who.kind === "multi") && action === "PUT /") {
     return error(403, "forbidden", "Only the admin token or an all-scope key can create a project or change its buckets");
   }
-  return null;
+  return error(403, "forbidden", `This key cannot ${operation} project "${project}"`, {}, READ_CORS);
 }
 
 /**
@@ -420,10 +424,8 @@ async function principal(token: string, env: Env): Promise<Principal | Response>
     if (isAllKey(token)) {
       const use = await registry.useAllKey(await sha256Hex(token));
       if (!use) return unknown("all-scope key");
-      const owner = use.owner ? { owner: use.owner } : {};
-      return use.key.scope && use.reach
-        ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access: use.key.access, ...owner }
-        : { kind: "all", access: use.key.access, ...owner };
+      const tenancy = tenancyForStoredOwner(use.owner);
+      return use.key.scope && use.reach ? multiKey(use.key.scope.projects, use.reach, use.key.access, tenancy) : allKey(use.key.access, tenancy);
     }
     const apiKey = parseApiKey(token);
     if (apiKey) {
@@ -436,7 +438,7 @@ async function principal(token: string, env: Env): Promise<Principal | Response>
       return use ? { kind: "project", name: projectKey.project, buckets: use.buckets, access: use.key.access } : unknown("project key");
     }
   }
-  return (await checkAdmin(token, env)) ?? { kind: "admin" };
+  return (await checkAdmin(token, env)) ?? systemAdmin();
 }
 
 /** `/v1/keys[/:id]`: all-scope keys, which only the admin token can list, make or delete. */
@@ -445,7 +447,7 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
   if (who instanceof Response) return who;
   if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can manage all-scope keys");
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-  const owner = ownerFor(who);
+  const owner = ownerForCreation(who);
   const id = /^\/v1\/keys\/([a-z0-9_]+)$/.exec(path)?.[1];
   if (id) {
     if (req.method !== "DELETE") return error(405, "method_not_allowed", "Use DELETE");
@@ -457,7 +459,7 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
   const key = generateAllKey();
   const { scope, ...k } = await keyRequest(req, key, true);
   if (scope) {
-    const [buckets, projects] = await Promise.all([registry.list(tenant(who) ?? undefined), registry.listProjects(tenant(who) ?? undefined)]);
+    const [buckets, projects] = await Promise.all([registry.list(ownerConstraint(who) ?? undefined), registry.listProjects(ownerConstraint(who) ?? undefined)]);
     const missingP = scope.projects.filter((p) => !projects.some((x) => x.name === p));
     if (missingP.length) return error(404, "project_not_found", `No such project: ${missingP.join(", ")}`);
     const missingB = scope.buckets.filter((b) => !buckets.some((x) => x.name === b));
@@ -476,14 +478,14 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
 async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<Response> {
   const who = as ?? (await principal(bearer(req), env));
   if (who instanceof Response) return who;
-  if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can read usage");
+  if (permissionDecision(who, "usage", "usage") !== "allow") return error(403, "forbidden", "Only the admin token can read usage");
   if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
   const month = url.searchParams.get("month") ?? usageMonth(Date.now());
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad("month must look like 2026-12");
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const { buckets: owners, retired } = await registry.usageOwners(month);
-  const all = tenant(who) === null;
-  const own = ownerFor(who);
+  const all = ownerConstraint(who) === null;
+  const own = ownerForCreation(who);
   const names = Object.keys(owners).filter((b) => all || owners[b] === own).sort();
   const counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
   const total = (owner: string) => names.reduce((n, b, i) => n + (owners[b] === owner ? counts[i]! : 0), 0) + (retired[owner] ?? 0);
@@ -559,13 +561,13 @@ async function mcpScope(token: string, env: Env): Promise<McpScope | null> {
 async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const access = grant.a === "manage" ? "manage" : "read";
-  const owned = grant.o ? { owner: grant.o } : {};
+  const tenancy = tenancyForStoredOwner(grant.o ?? "");
   if (grant.kind === "all") {
-    if (!grant.h) return { kind: "all", access, ...owned };
+    if (!grant.h) return allKey(access, tenancy);
     const use = await registry.useAllKey(grant.h);
     if (!use) return null;
-    const owner = use.owner ? { owner: use.owner } : {};
-    return use.key.scope && use.reach ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access, ...owner } : { kind: "all", access, ...owner };
+    const keyTenancy = tenancyForStoredOwner(use.owner);
+    return use.key.scope && use.reach ? multiKey(use.key.scope.projects, use.reach, access, keyTenancy) : allKey(access, keyTenancy);
   }
   if (grant.kind === "multi") {
     // Projects resolve to the buckets they hold now; names deleted since drop out, and with none left the grant lapses.
@@ -574,7 +576,7 @@ async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
     const reach = new Set(grant.bk!.filter((b) => buckets.some((x) => x.name === b)));
     for (const p of ps) for (const b of p.buckets) reach.add(b);
     if (!ps.length && !reach.size) return null;
-    return { kind: "multi", projects: ps.map((p) => p.name), buckets: [...reach], access, ...owned };
+    return multiKey(ps.map((p) => p.name), [...reach], access, tenancy);
   }
   if (grant.kind === "bucket") {
     const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
@@ -669,7 +671,8 @@ async function oauth(req: Request, env: Env, url: URL, path: string, as?: Princi
   const ar = parsed.req;
   // A front end that signed the person in already passes them as `as`: they go straight to picking.
   const signedIn = as?.kind === "admin" ? as : null;
-  if (get && signedIn) return adminConsent(ar, new URLSearchParams(), env, registry, { owner: signedIn.owner ?? "" }, async () => page("", 500), (html) => page(html), consent);
+  const signedInOwner = signedIn ? { owner: ownerConstraint(signedIn) ?? "" } : null;
+  if (get && signedInOwner) return adminConsent(ar, new URLSearchParams(), env, registry, signedInOwner, async () => page("", 500), (html) => page(html), consent);
   if (get) return page(consent({ req: ar }));
   if (params.get("decision") !== "allow") {
     return Response.redirect(redirectWith(ar.redirectUri, { error: "access_denied", error_description: "The request was cancelled", state: ar.state }), 302);
@@ -678,7 +681,7 @@ async function oauth(req: Request, env: Env, url: URL, path: string, as?: Princi
   const approve = async (grant: Grant) =>
     Response.redirect(redirectWith(ar.redirectUri, { code: await issueCode(secret, ar, grant, now), state: ar.state, iss: o }), 302);
   const retry = (message: string) => page(consent({ req: ar, error: message }), 401);
-  if (signedIn) return adminConsent(ar, params, env, registry, { owner: signedIn.owner ?? "" }, approve, (html) => page(html), consent);
+  if (signedInOwner) return adminConsent(ar, params, env, registry, signedInOwner, approve, (html) => page(html), consent);
   if (credential && safeEqual(await sha256Hex(credential), await sha256Hex(env.ADMIN_TOKEN))) {
     return adminConsent(ar, params, env, registry, null, approve, (html) => page(html), consent);
   }
@@ -1075,9 +1078,9 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   const who = as ?? (await principal(token, env));
   if (who instanceof Response) return who;
   if (project === undefined) {
-    if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
+    if (permissionDecision(who, "project", "list") !== "allow") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    const all = await registry.listProjects(tenant(who) ?? undefined);
+    const all = await registry.listProjects(ownerConstraint(who) ?? undefined);
     return json(200, { projects: who.kind === "multi" ? all.filter((p) => who.projects.includes(p.name)) : all });
   }
   if (!BUCKET_RE.test(project)) {
@@ -1085,7 +1088,7 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   }
   const denied = projectDenied(who, project, action);
   if (denied) return denied;
-  const owner = tenant(who);
+  const owner = ownerConstraint(who);
   if (owner !== null) {
     // Another owner's project is answered as if it did not exist, except that its name is taken.
     const held = (await registry.ownerOf(project)).project;
@@ -1104,7 +1107,7 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, ownerFor(who));
+  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, ownerForCreation(who));
   // Reads through a project key use the buckets it was looked up with.
   if (who.kind === "project") {
     const res = await projectRead(env, who.buckets, action, url, project);
