@@ -81,6 +81,10 @@ export class Registry extends DurableObject<Env> {
     return this.store.listBuckets(owner);
   }
 
+  async getBucket(name: string) {
+    return this.store.getBucket(name);
+  }
+
   /** Who owns a bucket and a project of the same name; null for one that does not exist. */
   async ownerOf(name: string) {
     return { bucket: this.store.bucketOwner(name), project: this.store.projectOwner(name) };
@@ -115,6 +119,10 @@ export class Registry extends DurableObject<Env> {
 
   async getProject(name: string) {
     return this.store.getProject(name);
+  }
+
+  async getProjectRecord(name: string) {
+    return this.store.getProjectRecord(name);
   }
 
   async setProjectPublic(name: string, on: boolean, ranges?: PublicRange[]) {

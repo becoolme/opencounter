@@ -5,6 +5,8 @@ import { apiKey, monthStart, nextMonth, parseUsageTotals, type Access, type ApiK
 /** A named group of buckets whose counts are read together, e.g. one product's web, iOS and API buckets. */
 export interface Project {
   name: string;
+  /** Identifies this incarnation of the name; deleting the project ends it. */
+  generation: number;
   buckets: string[];
   /** Anyone can read its counts and open its dashboard at `/p/:project`, without a token. */
   public: boolean;
@@ -65,6 +67,8 @@ export const MAX_SHARE_LINKS = 50;
 export interface ProjectKeyUse {
   key: ApiKey;
   buckets: string[];
+  generation: number;
+  owner: string;
 }
 
 export type PutProjectResult =
@@ -77,12 +81,19 @@ export type PutProjectResult =
 export const MAX_PROJECT_BUCKETS = 20;
 
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, generation INTEGER)`,
   `CREATE TABLE IF NOT EXISTS projects (
     name TEXT PRIMARY KEY,
     buckets TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    generation INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS resource_generations (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    PRIMARY KEY (kind, name)
   )`,
   `CREATE TABLE IF NOT EXISTS project_keys (
     id TEXT PRIMARY KEY,
@@ -172,6 +183,9 @@ const COLUMNS: [string, string, string][] = [
   ["buckets", "archive_generation", "TEXT"],
   ["projects", "owner", "TEXT"],
   ["all_keys", "owner", "TEXT"],
+  // Which incarnation of the name this row is; a row created after one was deleted gets a new one.
+  ["buckets", "generation", "INTEGER"],
+  ["projects", "generation", "INTEGER"],
 ];
 
 const retentionSetting = (owner: string) => (owner ? `retention:${owner}` : "retention");
@@ -203,6 +217,19 @@ export interface AllKeyUse {
 /** Why a bucket could not be recorded: its name, or its project's, belongs to another owner. */
 export type Taken = { taken: "bucket" | "project" };
 
+/** A bucket row, with the generation that identifies this incarnation of its name. */
+export interface BucketRecord {
+  name: string;
+  generation: number;
+  owner: string;
+  createdAt: string;
+}
+
+/** A project row together with its owner, for authorization checks rather than the public API. */
+export interface ProjectRecord extends Project {
+  owner: string;
+}
+
 function parseOverride(v: string | null | undefined): RetentionOverride {
   if (!v) return {};
   try {
@@ -220,11 +247,13 @@ interface ProjectRow {
   public_ranges: string | null;
   created_at: number;
   updated_at: number;
+  generation: number | null;
 }
 
 function project(row: ProjectRow): Project {
   return {
     name: row.name,
+    generation: Number(row.generation ?? 0),
     buckets: JSON.parse(row.buckets) as string[],
     public: Number(row.public ?? 0) === 1,
     publicRanges: storedRanges(row.public_ranges),
@@ -311,7 +340,34 @@ export class RegistryStore {
       const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
       if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
+    this.ensureGenerations();
     this.settleBuckets(Date.now());
+  }
+
+  private nextGeneration(kind: "bucket" | "project", name: string): number {
+    const row = this.sql
+      .exec<{ generation: number }>(`SELECT generation FROM resource_generations WHERE kind = ? AND name = ?`, kind, name)
+      .toArray()[0];
+    const generation = Number(row?.generation ?? 0) + 1;
+    this.sql.exec(
+      `INSERT INTO resource_generations (kind, name, generation) VALUES (?, ?, ?)
+       ON CONFLICT (kind, name) DO UPDATE SET generation = excluded.generation`,
+      kind,
+      name,
+      generation,
+    );
+    return generation;
+  }
+
+  private ensureGenerations(): void {
+    for (const [kind, table] of [
+      ["bucket", "buckets"],
+      ["project", "projects"],
+    ] as const) {
+      for (const row of this.sql.exec<{ name: string }>(`SELECT name FROM ${table} WHERE generation IS NULL`).toArray()) {
+        this.sql.exec(`UPDATE ${table} SET generation = ? WHERE name = ?`, this.nextGeneration(kind, row.name), row.name);
+      }
+    }
   }
 
   /**
@@ -338,12 +394,13 @@ export class RegistryStore {
     if (p) this.setBuckets(project, [...p.buckets, bucket], now);
     else {
       this.sql.exec(
-        `INSERT INTO projects (name, buckets, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO projects (name, buckets, owner, created_at, updated_at, generation) VALUES (?, ?, ?, ?, ?, ?)`,
         project,
         JSON.stringify([bucket]),
         owner || null,
         now,
         now,
+        this.nextGeneration("project", project),
       );
     }
   }
@@ -466,7 +523,14 @@ export class RegistryStore {
     const projectOwner = this.projectOwner(target);
     if (projectOwner !== null && projectOwner !== owner) return { taken: "project" };
     if (had === null) {
-      this.sql.exec(`INSERT INTO buckets (name, owner, archive_generation, created_at) VALUES (?, ?, ?, ?)`, name, owner || null, archiveGeneration ?? null, now);
+      this.sql.exec(
+        `INSERT INTO buckets (name, owner, archive_generation, created_at, generation) VALUES (?, ?, ?, ?, ?)`,
+        name,
+        owner || null,
+        archiveGeneration ?? null,
+        now,
+        this.nextGeneration("bucket", name),
+      );
     }
     this.placeBucket(name, target, now, owner);
     return target;
@@ -614,12 +678,24 @@ export class RegistryStore {
   }
 
   /** Every bucket, or with `owner` only that owner's. */
-  listBuckets(owner?: string): { name: string; createdAt: string }[] {
+  listBuckets(owner?: string): { name: string; generation: number; createdAt: string }[] {
     return this.sql
-      .exec<{ name: string; created_at: number; owner: string | null }>(`SELECT name, created_at, owner FROM buckets ORDER BY name`)
+      .exec<{ name: string; created_at: number; owner: string | null; generation: number | null }>(`SELECT name, created_at, owner, generation FROM buckets ORDER BY name`)
       .toArray()
       .filter((r) => owner === undefined || (r.owner ?? "") === owner)
-      .map((r) => ({ name: r.name, createdAt: new Date(Number(r.created_at)).toISOString() }));
+      .map((r) => ({ name: r.name, generation: Number(r.generation ?? 0), createdAt: new Date(Number(r.created_at)).toISOString() }));
+  }
+
+  getBucket(name: string): BucketRecord | null {
+    const row = this.sql
+      .exec<{ name: string; created_at: number; owner: string | null; generation: number | null }>(
+        `SELECT name, created_at, owner, generation FROM buckets WHERE name = ?`,
+        name,
+      )
+      .toArray()[0];
+    return row
+      ? { name: row.name, generation: Number(row.generation ?? 0), owner: row.owner ?? "", createdAt: new Date(Number(row.created_at)).toISOString() }
+      : null;
   }
 
   /** Every bucket's owner, by bucket name, or with `owner` only that owner's buckets. */
@@ -694,12 +770,13 @@ export class RegistryStore {
     if (existing) this.setBuckets(name, buckets, now);
     else {
       this.sql.exec(
-        `INSERT INTO projects (name, buckets, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO projects (name, buckets, owner, created_at, updated_at, generation) VALUES (?, ?, ?, ?, ?, ?)`,
         name,
         JSON.stringify(buckets),
         own || null,
         now,
         now,
+        this.nextGeneration("project", name),
       );
     }
     for (const p of emptied) this.dropIfBare(p);
@@ -708,15 +785,23 @@ export class RegistryStore {
 
   getProject(name: string): Project | null {
     const row = this.sql
-      .exec<ProjectRow>(`SELECT name, buckets, public, public_ranges, created_at, updated_at FROM projects WHERE name = ?`, name)
+      .exec<ProjectRow>(`SELECT name, buckets, public, public_ranges, created_at, updated_at, generation FROM projects WHERE name = ?`, name)
       .toArray()[0];
     return row ? project(row) : null;
+  }
+
+  /** The project and its owner in one read; null when there is no such project. */
+  getProjectRecord(name: string): ProjectRecord | null {
+    const row = this.sql
+      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, public_ranges, owner, created_at, updated_at, generation FROM projects WHERE name = ?`, name)
+      .toArray()[0];
+    return row ? { ...project(row), owner: row.owner ?? "" } : null;
   }
 
   /** Every project, or with `owner` only that owner's. */
   listProjects(owner?: string): Project[] {
     return this.sql
-      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, public_ranges, owner, created_at, updated_at FROM projects ORDER BY name`)
+      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, public_ranges, owner, created_at, updated_at, generation FROM projects ORDER BY name`)
       .toArray()
       .filter((r) => owner === undefined || (r.owner ?? "") === owner)
       .map(project);
@@ -876,13 +961,13 @@ export class RegistryStore {
       .exec<ApiKeyRow & { project: string }>(`SELECT ${KEY_COLUMNS}, project FROM project_keys WHERE hash = ?`, hash)
       .toArray()[0];
     if (!row || row.project !== projectName) return null;
-    const p = this.getProject(projectName);
+    const p = this.getProjectRecord(projectName);
     if (!p) return null;
     if (row.last_used_at === null || now - Number(row.last_used_at) >= 60_000) {
       this.sql.exec(`UPDATE project_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
       row.last_used_at = now;
     }
-    return { key: apiKey(row), buckets: p.buckets };
+    return { key: apiKey(row), buckets: p.buckets, generation: p.generation, owner: p.owner };
   }
 
   /** Null when there are already `max` all-scope keys. */

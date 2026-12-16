@@ -29,17 +29,25 @@ const MAX_REDIRECT_URIS = 10;
 
 /**
  * What a token reaches: a bucket, a project, (`all`, name `*`) everything, or (`multi`) the projects
- * `p` and buckets `b` picked on the consent page; a picked project covers buckets added to it later.
- * `h` is the hash of the key it was granted with, if any; `a: "manage"` lets it change things too,
- * and tokens without it read. `o` is the owner it was granted by when that is not the admin token.
+ * and buckets picked on the consent page; a picked project covers buckets added to it later.
+ * Specific resources carry the generation of the incarnation consent named, so one deleted and
+ * made again under the same name is not covered. `h` is the hash of the key it was granted with,
+ * if any; `a: "manage"` lets it change things too, and tokens without it read. `o` is the owner
+ * it was granted by when that is not the admin token.
  */
+export interface GrantResource {
+  n: string;
+  g: number;
+}
+
 export interface Grant {
   kind: "bucket" | "project" | "all" | "multi";
   name: string;
+  g?: number;
   h?: string;
   a?: "manage";
-  pj?: string[];
-  bk?: string[];
+  pj?: GrantResource[];
+  bk?: GrantResource[];
   o?: string;
 }
 
@@ -103,16 +111,22 @@ async function open<T>(secret: string, kind: Kind, token: string): Promise<T | n
   }
 }
 
-const names = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+const generation = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0 && Number.isSafeInteger(v);
+const resource = (v: unknown): v is GrantResource =>
+  !!v && typeof v === "object" && typeof (v as GrantResource).n === "string" && generation((v as GrantResource).g);
+const resources = (v: unknown): v is GrantResource[] => Array.isArray(v) && v.every(resource);
 
 function grantOf(b: Partial<Grant>): Grant | null {
   if ((b.kind !== "bucket" && b.kind !== "project" && b.kind !== "all" && b.kind !== "multi") || typeof b.name !== "string") return null;
   if (b.h !== undefined && typeof b.h !== "string") return null;
-  if (b.kind === "multi" && (!names(b.pj) || !names(b.bk))) return null;
+  // Tokens written before generations carry no verifiable identity for specific resources, so they fail closed.
+  if ((b.kind === "bucket" || b.kind === "project") && !generation(b.g)) return null;
+  if (b.kind === "multi" && (!resources(b.pj) || !resources(b.bk) || (!b.pj.length && !b.bk.length))) return null;
   if (b.o !== undefined && typeof b.o !== "string") return null;
   return {
     kind: b.kind,
     name: b.name,
+    ...(generation(b.g) ? { g: b.g } : {}),
     ...(b.h ? { h: b.h } : {}),
     ...(b.a === "manage" ? { a: "manage" as const } : {}),
     ...(b.kind === "multi" ? { pj: b.pj, bk: b.bk } : {}),
@@ -278,7 +292,7 @@ export type TokenResult = { ok: true; body: TokenResponse } | { ok: false; statu
 
 /**
  * `claim` marks a code or refresh token id as used and says whether it was unused; `alive` says
- * whether the grant still stands (its read-only key was not deleted).
+ * whether the grant still stands for the resources and key it named.
  */
 export interface TokenDeps {
   secret: string;
@@ -309,16 +323,18 @@ export async function exchangeToken(p: URLSearchParams, d: TokenDeps): Promise<T
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
     if (!safeEqual(base64url(digest), code.p)) return invalidGrant("code_verifier does not match the code challenge");
     grant = grantOf(code);
-    if (!grant || !(await d.claim(`code:${code.j}`, code.e))) return invalidGrant("The code was already used");
+    if (!grant) return invalidGrant("The access that was granted no longer exists");
+    if (!(await d.claim(`code:${code.j}`, code.e))) return invalidGrant("The code was already used");
   } else if (type === "refresh_token") {
     const r = await open<TokenBody>(d.secret, "refresh", p.get("refresh_token") ?? "");
     if (!r || r.c !== c || typeof r.e !== "number" || r.e < d.now || typeof r.j !== "string") return invalidGrant("The refresh token is invalid or expired");
     grant = grantOf(r);
-    if (!grant || !(await d.claim(`refresh:${r.j}`, r.e))) return invalidGrant("The refresh token was already used");
+    if (!grant) return invalidGrant("The access that was granted no longer exists");
+    if (!(await d.claim(`refresh:${r.j}`, r.e))) return invalidGrant("The refresh token was already used");
   } else {
     return { ok: false, status: 400, error: "unsupported_grant_type", description: "Use authorization_code or refresh_token" };
   }
-  if (!(await d.alive(grant))) return invalidGrant("The key this access was granted with no longer exists");
+  if (!(await d.alive(grant))) return invalidGrant("The access that was granted no longer exists");
   return { ok: true, body: await issueTokens(d.secret, grant, c, d.now) };
 }
 

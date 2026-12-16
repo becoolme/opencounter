@@ -46,7 +46,6 @@ describe("RegistryStore", () => {
     expect(reg.listBuckets().map((b) => b.name)).toEqual(["web"]);
   });
 
-
   it("records a bucket generation and adopts one for a legacy row once", () => {
     const reg = new RegistryStore(memorySql());
     expect(reg.addBucket("web", T0, undefined, "", GEN_A)).toBe("web");
@@ -63,6 +62,33 @@ describe("RegistryStore", () => {
     expect(legacy.ensureArchiveGeneration("old", GEN_A)).toBe(true);
     expect(legacy.ensureArchiveGeneration("old", GEN_B)).toBe(false);
     expect(legacy.ensureArchiveGeneration("missing", GEN_A)).toBe(false);
+  });
+
+  it("gives every incarnation of a bucket or project name a new generation", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("web", T0);
+    const bucket = reg.getBucket("web")!.generation;
+    const project = reg.getProject("web")!.generation;
+    expect(bucket).toBeGreaterThan(0);
+    expect(project).toBeGreaterThan(0);
+
+    reg.removeBucket("web", T0 + 1);
+    expect(reg.getBucket("web")).toBeNull();
+    expect(reg.getProject("web")).toBeNull();
+    reg.addBucket("web", T0 + 2);
+    expect(reg.getBucket("web")!.generation).toBeGreaterThan(bucket);
+    expect(reg.getProject("web")!.generation).toBeGreaterThan(project);
+
+    // Rows from before generations existed are given one when the store opens.
+    const sql = memorySql();
+    sql.exec(`CREATE TABLE buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`);
+    sql.exec(`INSERT INTO buckets (name, created_at) VALUES ('old', ?)`, T0);
+    const migrated = new RegistryStore(sql);
+    const old = migrated.getBucket("old")!.generation;
+    expect(old).toBeGreaterThan(0);
+    migrated.removeBucket("old", T0 + 1);
+    migrated.addBucket("old", T0 + 2);
+    expect(migrated.getBucket("old")!.generation).toBeGreaterThan(old);
   });
 
   it("keeps an emptied project that has keys, and settles old data on start", () => {
