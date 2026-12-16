@@ -3,7 +3,7 @@ import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { MAX_SHARE_LINKS, RegistryStore, type PublicRange } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
-import type { Access, KeyScope, SqlLike } from "./store";
+import type { Access, KeyScope, SqlLike, UsageTotals } from "./store";
 
 /**
  * A single instance that remembers which buckets exist and which projects group them.
@@ -15,7 +15,7 @@ export class Registry extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.store = new RegistryStore(ctx.storage.sql as unknown as SqlLike);
+    this.store = new RegistryStore(ctx.storage.sql as unknown as SqlLike, (fn) => ctx.storage.transactionSync(fn));
     this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS oauth_used (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`);
   }
@@ -53,9 +53,19 @@ export class Registry extends DurableObject<Env> {
     return { project: holder, push: this.push([name]) };
   }
 
-  /** `retired` is what the bucket received this month, which stays in its owner's usage. */
-  async remove(name: string, retired?: { month: string; events: number }) {
-    this.store.removeBucket(name, Date.now(), retired);
+  /** Starts a deletion handoff, or resumes the one already in progress for `name`. */
+  async beginDeletion(name: string) {
+    return this.store.beginDeletion(name, crypto.randomUUID(), Date.now());
+  }
+
+  /** Durably moves the frozen monthly totals of a pending deletion to its owner. */
+  async transferDeletionUsage(name: string, deletionId: string, usage: UsageTotals) {
+    return this.store.transferDeletionUsage(name, deletionId, usage, Date.now());
+  }
+
+  /** Removes the bucket registration once its local storage has been destroyed. */
+  async finishDeletion(name: string, deletionId: string) {
+    return this.store.finishDeletion(name, deletionId, Date.now());
   }
 
   /** Every bucket, or with `owner` only that owner's. */
@@ -68,9 +78,18 @@ export class Registry extends DurableObject<Env> {
     return { bucket: this.store.bucketOwner(name), project: this.store.projectOwner(name) };
   }
 
-  /** Each bucket's owner, and what deleted buckets received in `month`, by owner. */
+  /**
+   * Every registered bucket's owner, the subset usage still reads live, what deleted buckets received
+   * in `month` by owner, and a deletion handoff version. Once a deletion's totals have transferred,
+   * its bucket is left out of `counted` so it is counted exactly once while local cleanup is pending.
+   */
   async usageOwners(month: string) {
-    return { buckets: Object.fromEntries(this.store.bucketOwners()), retired: Object.fromEntries(this.store.retiredUsage(month)) };
+    return {
+      buckets: Object.fromEntries(this.store.bucketOwners()),
+      counted: Object.fromEntries(this.store.countedBucketOwners()),
+      retired: Object.fromEntries(this.store.retiredUsage(month)),
+      version: this.store.usageVersion(),
+    };
   }
 
   /** Also returns what the buckets it adds or drops keep now. A new project is `owner`'s. */

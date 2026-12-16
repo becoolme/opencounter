@@ -53,6 +53,24 @@ export const UNIQUE_DAYS = 8;
 export function usageMonth(t: number): string {
   return new Date(t).toISOString().slice(0, 7);
 }
+
+/** Events received in each UTC month, by month. */
+export type UsageTotals = Record<string, number>;
+
+export function parseUsageTotals(raw: string | null): UsageTotals | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const out: UsageTotals = {};
+    for (const [month, events] of Object.entries(parsed)) {
+      if (typeof events === "number" && Number.isInteger(events) && events >= 0) out[month] = events;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 /** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
 const ALL = "";
 /** Who a raw event counts as: its distinctId over any range, or else its visitor hash, which changes daily. */
@@ -417,6 +435,39 @@ export class Store {
     return Number(this.sql.exec<{ events: number }>(`SELECT events FROM usage WHERE month = ?`, month).toArray()[0]?.events ?? 0);
   }
 
+  /** Events received in every month the bucket still remembers. */
+  usageByMonth(): UsageTotals {
+    return Object.fromEntries(
+      this.sql
+        .exec<{ month: string; events: number }>(`SELECT month, events FROM usage ORDER BY month`)
+        .toArray()
+        .map((r) => [r.month, Number(r.events)]),
+    );
+  }
+
+  /**
+   * Freezes usage accounting for deletion and remembers every monthly total under `deletionId`.
+   * Repeating it with the same id returns the same snapshot; another id means another deletion is in progress.
+   */
+  prepareDeletion(deletionId: string): { usage: UsageTotals } | "conflict" {
+    return this.transaction(() => {
+      const existing = this.getMeta("deletion_id");
+      if (existing !== null) {
+        if (existing !== deletionId) return "conflict";
+        return { usage: parseUsageTotals(this.getMeta("deletion_usage")) ?? this.usageByMonth() };
+      }
+      const usage = this.usageByMonth();
+      this.setMeta("deletion_id", deletionId);
+      this.setMeta("deletion_usage", JSON.stringify(usage));
+      return { usage };
+    });
+  }
+
+  /** Whether usage accounting is frozen for a deletion in progress. */
+  isDeleting(): boolean {
+    return this.getMeta("deletion_id") !== null;
+  }
+
   /** Call after the storage was wiped. */
   forget(): void {
     this.ready = false;
@@ -605,10 +656,11 @@ export class Store {
   }
 
   /**
-   * Adds events to the 5-minute, hourly and daily counts, and to the raw table when `keepRaw` is
-   * set. `visitors[i]` is the salted hash of who sent event `i`, or null to leave it out of the
-   * unique counts. An event goes into a tier only from `from[tier]` on, so an import leaves out
-   * what a tier no longer keeps. Returns whether any visitor was recorded.
+   * Adds events to the 5-minute, hourly and daily counts, to the raw table when `keepRaw` is
+   * set, and to the month's usage accounting. `visitors[i]` is the salted hash of who sent event
+   * `i`, or null to leave it out of the unique counts. An event goes into a tier only from
+   * `from[tier]` on, so an import leaves out what a tier no longer keeps. Returns whether any
+   * visitor was recorded.
    */
   insert(
     events: NormalizedEvent[],
@@ -757,6 +809,7 @@ export class Store {
           );
         }
       }
+      this.addUsage(usageMonth(receivedAt), events.length);
     });
     return seen.size > 0;
   }

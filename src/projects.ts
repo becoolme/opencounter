@@ -1,6 +1,6 @@
 import { MARKS_SCHEMA } from "./marks";
 import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
-import { apiKey, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike } from "./store";
+import { apiKey, parseUsageTotals, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike, type Transaction, type UsageTotals } from "./store";
 
 /** A named group of buckets whose counts are read together, e.g. one product's web, iOS and API buckets. */
 export interface Project {
@@ -121,8 +121,17 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   // Marks made for a whole project; `scope` is the project name.
   ...MARKS_SCHEMA,
-  // Events received this month by buckets since deleted, so deleting a bucket does not reset its owner's usage.
+  // Events received by buckets since deleted, so deleting a bucket does not reset its owner's usage.
   `CREATE TABLE IF NOT EXISTS retired_usage (owner TEXT NOT NULL, month TEXT NOT NULL, events INTEGER NOT NULL, PRIMARY KEY (owner, month))`,
+  // A deletion being handed off from bucket storage to owner-level usage accounting.
+  `CREATE TABLE IF NOT EXISTS pending_deletions (
+    name TEXT PRIMARY KEY,
+    deletion_id TEXT NOT NULL UNIQUE,
+    owner TEXT NOT NULL,
+    usage TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
 ];
 
 /** Columns added after the first release: [table, column, definition]. */
@@ -254,9 +263,33 @@ function storedRangeList(ranges: PublicRange[]): string | null {
 
 const KEY_COLUMNS = "id, access, prefix, label, origins, created_at, last_used_at";
 
+export interface PendingDeletion {
+  name: string;
+  deletionId: string;
+  owner: string;
+  /** The frozen monthly totals once they have been transferred; null before that handoff commits. */
+  usage: UsageTotals | null;
+}
+
+interface PendingDeletionRow {
+  name: string;
+  deletion_id: string;
+  owner: string;
+  usage: string | null;
+}
+
+function pendingDeletion(row: PendingDeletionRow): PendingDeletion {
+  return { name: row.name, deletionId: row.deletion_id, owner: row.owner, usage: parseUsageTotals(row.usage) };
+}
+
+const DELETION_VERSION_KEY = "deletion_version";
+
 /** The registry's tables: which buckets exist, and the projects that group them. */
 export class RegistryStore {
-  constructor(private readonly sql: SqlLike) {
+  constructor(
+    private readonly sql: SqlLike,
+    private readonly transaction: Transaction = (fn) => fn(),
+  ) {
     for (const statement of SCHEMA) sql.exec(statement);
     for (const [table, column, type] of COLUMNS) {
       const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
@@ -418,26 +451,107 @@ export class RegistryStore {
     return target;
   }
 
-  /**
-   * Forgets a bucket and takes it out of its project, which goes too if nothing else is left in it.
-   * `retired` is what the bucket received this month, kept in its owner's usage.
-   */
-  removeBucket(name: string, now: number, retired?: { month: string; events: number }): void {
-    const owner = this.bucketOwner(name);
-    if (owner !== null && retired && retired.events > 0) {
-      this.sql.exec(
-        `INSERT INTO retired_usage (owner, month, events) VALUES (?, ?, ?) ON CONFLICT (owner, month) DO UPDATE SET events = events + excluded.events`,
-        owner,
-        retired.month,
-        retired.events,
-      );
-    }
+  /** Forgets a bucket and takes it out of its project, which goes too if nothing else is left in it. */
+  removeBucket(name: string, now: number): void {
     this.sql.exec(`DELETE FROM buckets WHERE name = ?`, name);
     for (const p of this.listProjects()) {
       if (!p.buckets.includes(name)) continue;
       this.setBuckets(p.name, p.buckets.filter((b) => b !== name), now);
       this.dropIfBare(p.name);
     }
+  }
+
+  private deletionVersion(): number {
+    return Number(this.sql.exec<{ v: string }>(`SELECT v FROM settings WHERE k = ?`, DELETION_VERSION_KEY).toArray()[0]?.v ?? 0);
+  }
+
+  /** A version that changes whenever a deletion handoff does, so usage reads can notice a race. */
+  usageVersion(): number {
+    return this.deletionVersion();
+  }
+
+  private bumpDeletionVersion(): void {
+    this.sql.exec(
+      `INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)`,
+      DELETION_VERSION_KEY,
+      "1",
+    );
+  }
+
+  private pendingDeletion(name: string): PendingDeletion | null {
+    const row = this.sql.exec<PendingDeletionRow>(`SELECT name, deletion_id, owner, usage FROM pending_deletions WHERE name = ?`, name).toArray()[0];
+    return row ? pendingDeletion(row) : null;
+  }
+
+  /** Every deletion whose handoff has started, whether or not its usage has transferred yet. */
+  pendingDeletions(): PendingDeletion[] {
+    return this.sql
+      .exec<PendingDeletionRow>(`SELECT name, deletion_id, owner, usage FROM pending_deletions ORDER BY name`)
+      .toArray()
+      .map(pendingDeletion);
+  }
+
+  /**
+   * Starts deleting `name`, or returns the deletion already in progress so a retry resumes it.
+   * Null when the bucket is unknown. The bucket stays listed until `finishDeletion`.
+   */
+  beginDeletion(name: string, deletionId: string, now: number): PendingDeletion | null {
+    const existing = this.pendingDeletion(name);
+    if (existing) return existing;
+    const owner = this.bucketOwner(name);
+    if (owner === null) return null;
+    this.transaction(() => {
+      this.sql.exec(
+        `INSERT INTO pending_deletions (name, deletion_id, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+        name,
+        deletionId,
+        owner,
+        now,
+        now,
+      );
+      this.bumpDeletionVersion();
+    });
+    return this.pendingDeletion(name);
+  }
+
+  /**
+   * Durably adds a frozen usage snapshot to the owner's totals. Repeating the same deletion is a
+   * no-op, so a caller cannot tell whether an earlier attempt committed before its response was lost.
+   */
+  transferDeletionUsage(name: string, deletionId: string, usage: UsageTotals, now: number): boolean {
+    const pending = this.pendingDeletion(name);
+    if (!pending || pending.deletionId !== deletionId) return false;
+    if (pending.usage !== null) return true;
+    this.transaction(() => {
+      for (const [month, events] of Object.entries(usage)) {
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !Number.isInteger(events) || events < 0) continue;
+        this.sql.exec(
+          `INSERT INTO retired_usage (owner, month, events) VALUES (?, ?, ?) ON CONFLICT (owner, month) DO UPDATE SET events = events + excluded.events`,
+          pending.owner,
+          month,
+          events,
+        );
+      }
+      this.sql.exec(`UPDATE pending_deletions SET usage = ?, updated_at = ? WHERE name = ?`, JSON.stringify(usage), now, name);
+      this.bumpDeletionVersion();
+    });
+    return true;
+  }
+
+  /**
+   * Finishes a transferred deletion by removing the bucket from the registry. A missing pending row
+   * means a concurrent retry already finished it, so this is an idempotent no-op.
+   */
+  finishDeletion(name: string, deletionId: string, now: number): boolean {
+    const pending = this.pendingDeletion(name);
+    if (!pending) return true;
+    if (pending.deletionId !== deletionId || pending.usage === null) return false;
+    this.transaction(() => {
+      this.removeBucket(name, now);
+      this.sql.exec(`DELETE FROM pending_deletions WHERE name = ?`, name);
+      this.bumpDeletionVersion();
+    });
+    return true;
   }
 
   /** Every bucket, or with `owner` only that owner's. */
@@ -454,6 +568,18 @@ export class RegistryStore {
     return new Map(
       this.sql.exec<{ name: string; owner: string | null }>(`SELECT name, owner FROM buckets`).toArray().map((r) => [r.name, r.owner ?? ""]),
     );
+  }
+
+  /**
+   * The buckets usage reads live. A pending deletion still counts until its frozen totals transfer;
+   * after that only its owner-level totals count, so it is counted exactly once while cleanup finishes.
+   */
+  countedBucketOwners(): Map<string, string> {
+    const owners = this.bucketOwners();
+    for (const pending of this.pendingDeletions()) {
+      if (pending.usage !== null) owners.delete(pending.name);
+    }
+    return owners;
   }
 
   /** What deleted buckets received in `month`, by owner. */

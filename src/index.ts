@@ -470,8 +470,9 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
 
 /**
  * `GET /v1/usage[?month=2026-12]`: events received in a UTC month (this one by default), counted
- * per event, so a batch of 50 counts 50; imports count too. Buckets deleted during the month still
- * count, under `deleted`. The admin token also gets every owner's total under `owners`.
+ * per event, so a batch of 50 counts 50; imports count too. Events of buckets deleted since the
+ * queried month still count under `deleted`, whenever the deletion happened. The admin token also
+ * gets every owner's total under `owners`.
  */
 async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<Response> {
   const who = as ?? (await principal(bearer(req), env));
@@ -481,11 +482,23 @@ async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<
   const month = url.searchParams.get("month") ?? usageMonth(Date.now());
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad("month must look like 2026-12");
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-  const { buckets: owners, retired } = await registry.usageOwners(month);
   const all = tenant(who) === null;
   const own = ownerFor(who);
-  const names = Object.keys(owners).filter((b) => all || owners[b] === own).sort();
-  const counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
+  // A deletion can move a bucket from live to retired accounting while the bucket stubs are being
+  // read. The registry's handoff version makes that race visible; retry until it stays still.
+  let use = await registry.usageOwners(month);
+  let names: string[] = [];
+  let counts: number[] = [];
+  let stable = false;
+  for (let attempt = 0; attempt < 5 && !stable; attempt++) {
+    names = Object.keys(use.counted).filter((b) => all || use.counted[b] === own).sort();
+    counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
+    const after = await registry.usageOwners(month);
+    stable = after.version === use.version;
+    if (!stable) use = after;
+  }
+  if (!stable) throw new Error("Usage accounting kept changing while it was read");
+  const { counted: owners, retired } = use;
   const total = (owner: string) => names.reduce((n, b, i) => n + (owners[b] === owner ? counts[i]! : 0), 0) + (retired[owner] ?? 0);
   const body: Record<string, unknown> = {
     month,
@@ -759,6 +772,40 @@ async function pushRetention(env: Env, push: Record<string, Retention>): Promise
 type BucketStub = DurableObjectStub<Bucket>;
 type RegistryStub = DurableObjectStub<Registry>;
 
+/** Retries an idempotent Durable Object step when the call or its response was lost. */
+async function retryRpc<T>(call: () => T): Promise<Awaited<T>> {
+  let last: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return (await call()) as Awaited<T>;
+    } catch (err) {
+      last = err;
+    }
+  }
+  throw last;
+}
+
+/**
+ * Deletes a bucket as a retryable handoff: freeze and snapshot every monthly usage total in the
+ * bucket, move that snapshot to the registry's owner-level accounting, then destroy local storage.
+ * Until the transfer commits the bucket is counted directly; after it the transferred totals count,
+ * so a pending deletion is counted exactly once.
+ */
+async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: string): Promise<boolean> {
+  const pending = await retryRpc(() => registry.beginDeletion(bucket));
+  if (!pending) return false;
+  if (pending.usage === null) {
+    const prepared = await retryRpc(() => stub.prepareDestroy(pending.deletionId));
+    if (prepared === false || prepared === "conflict") throw new Error(`Could not prepare bucket "${bucket}" for deletion`);
+    if (!(await retryRpc(() => registry.transferDeletionUsage(bucket, pending.deletionId, prepared.usage)))) {
+      throw new Error(`Could not transfer usage for bucket "${bucket}"`);
+    }
+  }
+  if (!(await retryRpc(() => stub.finishDestroy(pending.deletionId)))) throw new Error(`Could not destroy bucket "${bucket}"`);
+  if (!(await retryRpc(() => registry.finishDeletion(bucket, pending.deletionId)))) throw new Error(`Could not finish deleting bucket "${bucket}"`);
+  return true;
+}
+
 async function bucketAction(
   req: Request,
   stub: BucketStub,
@@ -818,7 +865,7 @@ async function bucketAction(
       const added = await registry.add(bucket, project, own);
       if ("taken" in added) {
         // Someone else took the name meanwhile.
-        await stub.destroy();
+        await stub.discard();
         return added.taken === "project" ? projectTaken() : error(409, "bucket_taken", `The name "${bucket}" is taken; pick another`);
       }
       if (added.push[bucket]) await stub.setRetention(added.push[bucket]);
@@ -829,9 +876,7 @@ async function bucketAction(
       return info ? json(200, { bucket, ...info }) : missing();
     }
     case "DELETE /": {
-      const gone = await stub.destroy();
-      if (!gone) return missing();
-      await registry.remove(bucket, gone);
+      if (!(await deleteBucket(stub, registry, bucket))) return missing();
       return json(200, { deleted: bucket });
     }
     case "GET /retention": {
@@ -928,6 +973,7 @@ async function bucketAction(
       if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
       const result = await stub.importEvents(batch.events, batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)));
       if (!result) return missing();
+      if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
       }
@@ -1645,6 +1691,7 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
   const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
+  if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   return json(202, { accepted: batch.events.length }, INGEST_CORS);
 }

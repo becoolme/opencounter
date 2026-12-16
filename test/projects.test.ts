@@ -1,9 +1,10 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { mergeBreakdown, mergeNames, mergeSeries, sumCounts } from "../src/merge";
 import { RegistryStore } from "../src/projects";
 import { DAY, HOUR } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
-import { memorySql, memoryStore } from "./memory-store";
+import { memoryRegistryStore, memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0);
 
@@ -237,17 +238,90 @@ describe("RegistryStore owners", () => {
     expect(reg.getGlobalRetention().raw).not.toBe(7);
   });
 
-  it("keeps the usage of deleted buckets with their owner", () => {
-    const reg = new RegistryStore(memorySql());
+  it("transfers every retained monthly total exactly once through a deletion handoff", () => {
+    const reg = memoryRegistryStore();
     reg.addBucket("gone", T0, undefined, "u1");
     reg.addBucket("kept", T0, undefined, "u1");
-    reg.removeBucket("gone", T0, { month: "2026-12", events: 40 });
-    reg.addBucket("gone2", T0, undefined, "u1");
-    reg.removeBucket("gone2", T0, { month: "2026-12", events: 2 });
-    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 42]]));
-    expect(reg.retiredUsage("2026-11")).toEqual(new Map());
+
+    const started = reg.beginDeletion("gone", "del_1", T0);
+    expect(started).toMatchObject({ name: "gone", deletionId: "del_1", owner: "u1", usage: null });
+    // A retry before any later step resumes the same deletion instead of starting another.
+    expect(reg.beginDeletion("gone", "del_other", T0 + 1)).toEqual(started);
+    expect(reg.finishDeletion("gone", "del_1", T0 + 1)).toBe(false);
+    expect(reg.transferDeletionUsage("gone", "del_other", { "2026-12": 1 }, T0 + 1)).toBe(false);
+    // Before the handoff commits the pending bucket is still the one usage reads.
+    expect(reg.countedBucketOwners()).toEqual(new Map([["gone", "u1"], ["kept", "u1"]]));
+
+    // Three retained UTC months, the last of them after a UTC year rollover, as the bucket snapshots them.
+    const bucketStore = memoryStore();
+    bucketStore.initialize("hash", T0);
+    bucketStore.addUsage("2026-11", 7);
+    bucketStore.addUsage("2026-12", 11);
+    bucketStore.addUsage("2027-01", 13);
+    const prepared = bucketStore.prepareDeletion("del_1");
+    expect(prepared).toEqual({ usage: { "2026-11": 7, "2026-12": 11, "2027-01": 13 } });
+    if (prepared === "conflict") throw new Error("unexpected deletion conflict");
+    const usage = prepared.usage;
+
+    const version = reg.usageVersion();
+    expect(reg.transferDeletionUsage("gone", "del_1", usage, Date.UTC(2027, 0, 15))).toBe(true);
+    expect(reg.pendingDeletions()).toEqual([{ name: "gone", deletionId: "del_1", owner: "u1", usage }]);
+    expect(reg.usageVersion()).toBeGreaterThan(version);
+    expect(reg.retiredUsage("2026-11")).toEqual(new Map([["u1", 7]]));
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 11]]));
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
+    // Once the owner-level totals exist the still-registered bucket is no longer read live.
+    expect(reg.countedBucketOwners()).toEqual(new Map([["kept", "u1"]]));
+
+    // Repeating the transfer after its response was lost does not count the deletion again.
+    const transferred = reg.usageVersion();
+    expect(reg.transferDeletionUsage("gone", "del_1", usage, T0 + 3)).toBe(true);
+    expect(reg.usageVersion()).toBe(transferred);
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
+
+    expect(reg.finishDeletion("gone", "del_1", T0 + 4)).toBe(true);
+    expect(reg.finishDeletion("gone", "del_1", T0 + 5)).toBe(true);
+    expect(reg.pendingDeletions()).toEqual([]);
     expect(reg.bucketOwners()).toEqual(new Map([["kept", "u1"]]));
-    // The name is free again once deleted.
-    expect(reg.addBucket("gone", T0, undefined, "u2")).toBe("gone");
+
+    // The name is free again once deletion finishes, without giving the reused bucket the old totals.
+    expect(reg.addBucket("gone", T0 + 6, undefined, "u2")).toBe("gone");
+    expect(reg.bucketOwner("gone")).toBe("u2");
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
+
+    // Deleting the reused name adds only its own later usage, to its own owner.
+    reg.beginDeletion("gone", "del_2", T0 + 7);
+    expect(reg.transferDeletionUsage("gone", "del_2", { "2027-01": 5 }, T0 + 8)).toBe(true);
+    expect(reg.finishDeletion("gone", "del_2", T0 + 9)).toBe(true);
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13], ["u2", 5]]));
+  });
+
+  it("rolls a failed transfer back so its retry still counts exactly once", () => {
+    const db = new DatabaseSync(":memory:");
+    const reg = new RegistryStore(memorySql(db), memoryTransaction(db));
+    reg.addBucket("flaky", T0, undefined, "u1");
+    reg.beginDeletion("flaky", "del_1", T0);
+    db.exec(`CREATE TRIGGER fail_retired BEFORE INSERT ON retired_usage WHEN NEW.month = '2026-12' BEGIN SELECT RAISE(ABORT, 'fail'); END`);
+
+    const usage = { "2026-11": 5, "2026-12": 7 };
+    expect(() => reg.transferDeletionUsage("flaky", "del_1", usage, T0 + 1)).toThrow();
+    // The first month's insert rolled back with the failing second one, and the handoff is still pending.
+    expect(reg.retiredUsage("2026-11")).toEqual(new Map());
+    expect(reg.pendingDeletions()[0]).toMatchObject({ usage: null });
+
+    db.exec("DROP TRIGGER fail_retired");
+    expect(reg.transferDeletionUsage("flaky", "del_1", usage, T0 + 2)).toBe(true);
+    expect(reg.transferDeletionUsage("flaky", "del_1", usage, T0 + 3)).toBe(true);
+    expect(reg.retiredUsage("2026-11")).toEqual(new Map([["u1", 5]]));
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 7]]));
+  });
+
+  it("keeps deleted usage with the default owner", () => {
+    const reg = memoryRegistryStore();
+    reg.addBucket("self", T0);
+    reg.beginDeletion("self", "del_1", T0);
+    expect(reg.transferDeletionUsage("self", "del_1", { "2026-12": 3 }, T0)).toBe(true);
+    expect(reg.finishDeletion("self", "del_1", T0)).toBe(true);
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["", 3]]));
   });
 });

@@ -1521,6 +1521,8 @@ describe("usage", () => {
   it("counts events, not requests, and keeps deleted buckets' events", async () => {
     const usage = async (q = "") => (await (await admin(`/v1/usage${q}`)).json()) as any;
     const { ingestKey } = (await (await admin("/v1/buckets/metered", { method: "PUT" })).json()) as { ingestKey: string };
+    // Usage accounting does not depend on keeping any raw events.
+    expect((await admin("/v1/buckets/metered/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
     const send = (n: number) =>
       fetch(`${base}/v1/events`, {
         method: "POST",
@@ -1540,6 +1542,16 @@ describe("usage", () => {
     expect(after.buckets.some((b: { bucket: string }) => b.bucket === "metered")).toBe(false);
     expect(after.deleted - before.deleted).toBe(51);
     expect(after.events).toBe(before.events);
+
+    // Repeating the deletion does not count it again, and reusing the name starts a clean bucket.
+    expect((await admin("/v1/buckets/metered", { method: "DELETE" })).status).toBe(404);
+    expect((await usage()).events).toBe(before.events);
+    const reused = (await (await admin("/v1/buckets/metered", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${reused.ingestKey}` }, body: JSON.stringify([{ name: "tick" }, { name: "tick" }]) })).status).toBeLessThan(300);
+    const reuse = await usage();
+    expect(reuse.events).toBe(before.events + 2);
+    expect(reuse.deleted).toBe(after.deleted);
+    expect(reuse.buckets.find((b: { bucket: string }) => b.bucket === "metered")).toEqual({ bucket: "metered", events: 2 });
 
     expect((await usage("?month=2001-01")).events).toBe(0);
     expect((await admin("/v1/usage?month=2026-13")).status).toBe(400);

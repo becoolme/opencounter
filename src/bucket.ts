@@ -6,7 +6,7 @@ import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, usageMonth, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike, type UsageTotals } from "./store";
 import type { NormalizedEvent } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
@@ -156,15 +156,17 @@ export class Bucket extends DurableObject<Env> {
    * browser request the request's IP address and user agent. It is only hashed with the day's
    * salt, never stored.
    */
-  async ingest(keyHash: string, events: NormalizedEvent[], anons: (string | null)[] = [], name: string | null = null): Promise<"ok" | "unauthorized"> {
+  async ingest(keyHash: string, events: NormalizedEvent[], anons: (string | null)[] = [], name: string | null = null): Promise<"ok" | "unauthorized" | "deleting"> {
     const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
     if (!stored || !safeEqual(stored, keyHash)) return "unauthorized";
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
     const now = Date.now();
     const visitors = await this.visitors(events, anons, now);
+    // Check again after the async hashing: an ingest that started before deletion was prepared
+    // either writes completely before the deletion snapshot, or is refused here and writes nothing.
+    if (this.store.isDeleting()) return "deleting";
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors);
-    this.store.addUsage(usageMonth(now), events.length);
     if (this.ctx.getWebSockets(LIVE_TAG).length) {
       this.live.add(events);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
@@ -181,7 +183,7 @@ export class Bucket extends DurableObject<Env> {
    * its time; an event older than the daily counts reach is refused, and so is the whole batch.
    * Null when the bucket does not exist.
    */
-  async importEvents(events: NormalizedEvent[], anons: (string | null)[] = []): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | null> {
+  async importEvents(events: NormalizedEvent[], anons: (string | null)[] = []): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | "deleting" | null> {
     if (!this.store.isReady()) return null;
     const retention = this.retention();
     const now = Date.now();
@@ -191,8 +193,9 @@ export class Bucket extends DurableObject<Env> {
     );
     if (tooOld.length) return { tooOld: tooOld.slice(0, 20) };
     const visitors = await this.visitors(events, anons, now);
+    // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
+    if (this.store.isDeleting()) return "deleting";
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from);
-    this.store.addUsage(usageMonth(now), events.length);
     if ((hasLimit(retention) || counted) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
@@ -402,19 +405,36 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * Deletes everything in the bucket and returns what it had received this month, which still
-   * counts towards its owner's usage. False when it did not exist.
+   * Freezes ingest and takes every monthly usage total for the deletion identified by `deletionId`.
+   * Repeating it with the same id is a no-op; false means there is no bucket, and "conflict" that
+   * another deletion id is in progress.
    */
-  async destroy(): Promise<{ month: string; events: number } | false> {
+  async prepareDestroy(deletionId: string): Promise<{ usage: UsageTotals } | false | "conflict"> {
     if (!this.store.isReady()) return false;
-    const month = usageMonth(Date.now());
-    const events = this.store.usage(month);
+    return this.store.prepareDeletion(deletionId);
+  }
+
+  /**
+   * Removes everything after the registry has durably counted `deletionId`. Repeating it after a
+   * successful wipe succeeds; once the name has been created again, the old deletion id no longer matches.
+   */
+  async finishDestroy(deletionId: string): Promise<boolean> {
+    if (this.store.isReady() && this.store.getMeta("deletion_id") !== deletionId) return false;
+    await this.wipe();
+    return true;
+  }
+
+  /** Removes a bucket whose creation is being rolled back, before its ingest key was ever returned. */
+  async discard(): Promise<void> {
+    await this.wipe();
+  }
+
+  private async wipe(): Promise<void> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     for (const ws of this.ctx.getWebSockets(LIVE_TAG)) ws.close(1000, "bucket deleted");
     this.store.forget();
     this.alarmSet = false;
-    return { month, events };
   }
 
   /**

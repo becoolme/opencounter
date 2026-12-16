@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { Store, type SqlLike } from "../src/store";
+import { RegistryStore } from "../src/projects";
+import { Store, type SqlLike, type Transaction } from "../src/store";
 
 /** In-memory node:sqlite behind the slice of Durable Object SQL storage the code uses. */
 export function memorySql(db = new DatabaseSync(":memory:")): SqlLike {
@@ -11,11 +12,8 @@ export function memorySql(db = new DatabaseSync(":memory:")): SqlLike {
   };
 }
 
-/** A Store on in-memory node:sqlite, standing in for a Durable Object's SQLite storage. */
-export function memoryStore(): Store {
-  const db = new DatabaseSync(":memory:");
-  const sql = memorySql(db);
-  const transaction = <T>(fn: () => T): T => {
+export function memoryTransaction(db: DatabaseSync): Transaction {
+  return <T>(fn: () => T): T => {
     db.exec("BEGIN");
     try {
       const result = fn();
@@ -26,5 +24,16 @@ export function memoryStore(): Store {
       throw err;
     }
   };
-  return new Store(sql, transaction);
+}
+
+/** A Store on in-memory node:sqlite, standing in for a Durable Object's SQLite storage. */
+export function memoryStore(): Store {
+  const db = new DatabaseSync(":memory:");
+  return new Store(memorySql(db), memoryTransaction(db));
+}
+
+/** A RegistryStore on in-memory node:sqlite, with the same transaction discipline as the Durable Object. */
+export function memoryRegistryStore(): RegistryStore {
+  const db = new DatabaseSync(":memory:");
+  return new RegistryStore(memorySql(db), memoryTransaction(db));
 }
