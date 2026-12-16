@@ -6,6 +6,8 @@ import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0);
+const GEN_A = `gen_${"a".repeat(32)}`;
+const GEN_B = `gen_${"b".repeat(32)}`;
 
 function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
@@ -41,6 +43,23 @@ describe("RegistryStore", () => {
     reg.removeBucket("ios", T0 + 3);
     expect(reg.getProject("apps")).toBeNull();
     expect(reg.listBuckets().map((b) => b.name)).toEqual(["web"]);
+  });
+
+
+  it("records a bucket generation and adopts one for a legacy row once", () => {
+    const reg = new RegistryStore(memorySql());
+    expect(reg.addBucket("web", T0, undefined, "", GEN_A)).toBe("web");
+    expect(reg.bucketGeneration("web")).toBe(GEN_A);
+    expect(reg.addBucket("web", T0 + 1, undefined, "", GEN_A)).toBe("web");
+
+    const sql = memorySql();
+    const legacy = new RegistryStore(sql);
+    sql.exec(`INSERT INTO buckets (name, created_at) VALUES ('old', ?)`, T0);
+    expect(legacy.bucketGeneration("old")).toBeNull();
+    expect(legacy.ensureGeneration("old", GEN_A)).toBe(true);
+    expect(legacy.ensureGeneration("old", GEN_A)).toBe(true);
+    expect(legacy.ensureGeneration("old", GEN_B)).toBe(false);
+    expect(legacy.ensureGeneration("missing", GEN_A)).toBe(false);
   });
 
   it("keeps an emptied project that has keys, and settles old data on start", () => {

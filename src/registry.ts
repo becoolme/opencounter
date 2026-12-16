@@ -47,10 +47,18 @@ export class Registry extends DurableObject<Env> {
    * Records a bucket for `owner`, in `project` (or one of its own name) when it is new; returns that
    * and what it keeps, or which name another owner holds.
    */
-  async add(name: string, project?: string, owner = "") {
-    const holder = this.store.addBucket(name, Date.now(), project, owner);
+  async add(name: string, project?: string, owner = "", generation?: string) {
+    const holder = this.store.addBucket(name, Date.now(), project, owner, generation);
     if (typeof holder !== "string") return holder;
     return { project: holder, push: this.push([name]) };
+  }
+
+  async generation(name: string) {
+    return this.store.bucketGeneration(name);
+  }
+
+  async ensureGeneration(name: string, generation: string) {
+    return this.store.ensureGeneration(name, generation);
   }
 
   /** `retired` is what the bucket received this month, which stays in its owner's usage. */

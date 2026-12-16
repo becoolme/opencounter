@@ -145,6 +145,8 @@ const COLUMNS: [string, string, string][] = [
   // Who owns a bucket, project or all-scope key; null (and "") is the admin token's, the only
   // owner a self-hosted server has. Names are unique across owners.
   ["buckets", "owner", "TEXT"],
+  // The live generation's immutable archive identity. Null on rows written before generations.
+  ["buckets", "generation", "TEXT"],
   ["projects", "owner", "TEXT"],
   ["all_keys", "owner", "TEXT"],
 ];
@@ -405,17 +407,33 @@ export class RegistryStore {
    * Records a bucket and returns the project it sits in. A new bucket goes into `project`, or into a
    * project of its own name when none is given; a bucket already in a project stays where it is.
    */
-  addBucket(name: string, now: number, project?: string, owner = ""): string | Taken {
+  addBucket(name: string, now: number, project?: string, owner = "", generation?: string): string | Taken {
     const had = this.bucketOwner(name);
     if (had !== null && had !== owner) return { taken: "bucket" };
+    if (had !== null && generation) this.sql.exec(`UPDATE buckets SET generation = ? WHERE name = ?`, generation, name);
     const holder = had === null ? null : this.projectOf(name);
     if (holder) return holder;
     const target = project ?? name;
     const projectOwner = this.projectOwner(target);
     if (projectOwner !== null && projectOwner !== owner) return { taken: "project" };
-    if (had === null) this.sql.exec(`INSERT INTO buckets (name, owner, created_at) VALUES (?, ?, ?)`, name, owner || null, now);
+    if (had === null) this.sql.exec(`INSERT INTO buckets (name, owner, generation, created_at) VALUES (?, ?, ?, ?)`, name, owner || null, generation ?? null, now);
     this.placeBucket(name, target, now, owner);
     return target;
+  }
+
+  /** The generation recorded for a live bucket; null when it does not exist or predates generations. */
+  bucketGeneration(name: string): string | null {
+    const row = this.sql.exec<{ generation: string | null }>(`SELECT generation FROM buckets WHERE name = ?`, name).toArray()[0];
+    return row?.generation ?? null;
+  }
+
+  /** Records a legacy bucket's generation once. False when the bucket is missing or has another one. */
+  ensureGeneration(name: string, generation: string): boolean {
+    const row = this.sql.exec<{ generation: string | null }>(`SELECT generation FROM buckets WHERE name = ?`, name).toArray()[0];
+    if (!row) return false;
+    if (row.generation) return row.generation === generation;
+    this.sql.exec(`UPDATE buckets SET generation = ? WHERE name = ?`, generation, name);
+    return true;
   }
 
   /**
