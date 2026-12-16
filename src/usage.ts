@@ -44,9 +44,10 @@ export interface MonthlyUsageReport {
 }
 
 /**
- * Reads monthly usage independently of the HTTP API. Ownership is read once, each live bucket in
- * scope is asked at most once, and counts are accumulated into their owner in one pass over the
- * bucket and retired-owner rows rather than once per owner. At most `concurrency` bucket reads are
+ * Reads monthly usage independently of the HTTP API. Aggregation is O(B + R) for B bucket rows
+ * and R retired-owner rows in scope, not owners times buckets: ownership is read once, each live
+ * bucket in scope is asked at most once, and counts are accumulated into their owner in one pass.
+ * At most `concurrency` bucket reads are
  * open at a time. A bucket with no stored data counts as zero; a failing bucket read fails the
  * report with that error rather than being counted as zero.
  */

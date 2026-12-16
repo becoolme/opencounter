@@ -205,6 +205,7 @@ describe("RegistryStore owners", () => {
     expect(reg.listBuckets("").map((b) => b.name)).toEqual(["self"]);
     // Without an owner the list is everything: the admin token's view.
     expect(reg.listBuckets().map((b) => b.name)).toEqual(["api", "self", "web"]);
+    expect(reg.bucketOwners("")).toEqual(new Map([["self", ""]]));
     expect(reg.listProjects("u1").map((p) => p.name)).toEqual(["web"]);
     expect(reg.bucketOwner("web")).toBe("u1");
     expect(reg.bucketOwner("self")).toBe("");
@@ -244,8 +245,11 @@ describe("RegistryStore owners", () => {
     reg.removeBucket("gone", T0, { month: "2026-12", events: 40 });
     reg.addBucket("gone2", T0, undefined, "u1");
     reg.removeBucket("gone2", T0, { month: "2026-12", events: 2 });
-    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 42]]));
+    reg.addBucket("plain", T0);
+    reg.removeBucket("plain", T0, { month: "2026-12", events: 3 });
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 42], ["", 3]]));
     expect(reg.retiredUsage("2026-12", "u1")).toEqual(new Map([["u1", 42]]));
+    expect(reg.retiredUsage("2026-12", "")).toEqual(new Map([["", 3]]));
     expect(reg.retiredUsage("2026-12", "u2")).toEqual(new Map());
     expect(reg.retiredUsage("2026-11")).toEqual(new Map());
     expect(reg.bucketOwners()).toEqual(new Map([["kept", "u1"]]));

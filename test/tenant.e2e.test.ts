@@ -158,6 +158,10 @@ describe("owners", () => {
     }
     expect((await send(keys.get("q-zed")!, 1)).status).toBeLessThan(300);
     expect((await send(keys.get("q-alpha")!, 2)).status).toBeLessThan(300);
+    for (const [owner, bucket, n] of [[as("u4"), "r-high", 5], [as("u5"), "r-mid", 4]] as const) {
+      const created = (await (await owner(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string };
+      expect((await send(created.ingestKey, n)).status).toBeLessThan(300);
+    }
 
     const mine = (await (await u3("/v1/usage")).json()) as any;
     expect(mine.events).toBe(3);
@@ -183,6 +187,7 @@ describe("owners", () => {
     const all = (await (await admin("/v1/usage")).json()) as any;
     expect(all.events).toBe(before.events);
     expect(all.owners).toContainEqual({ owner: "u3", events: 3 });
+    expect(all.owners.map((o: { owner: string }) => o.owner).filter((owner: string) => ["u3", "u4", "u5"].includes(owner))).toEqual(["u4", "u5", "u3"]);
   });
 
   it("serves the dashboard signed in, without a token", async () => {
