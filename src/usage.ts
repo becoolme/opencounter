@@ -47,9 +47,8 @@ export interface MonthlyUsageReport {
  * Reads monthly usage independently of the HTTP API. Aggregation is O(B + R) for B bucket rows
  * and R retired-owner rows in scope, not owners times buckets: ownership is read once, each live
  * bucket in scope is asked at most once, and counts are accumulated into their owner in one pass.
- * At most `concurrency` bucket reads are
- * open at a time. A bucket with no stored data counts as zero; a failing bucket read fails the
- * report with that error rather than being counted as zero.
+ * At most `concurrency` bucket reads are open at a time. A bucket with no stored data counts as
+ * zero; a failing bucket read fails the report with that error rather than being counted as zero.
  */
 export class UsageService {
   private readonly concurrency: number;
@@ -123,8 +122,8 @@ export function createUsageService<Id>(
  * Runs `read` for every item in order with at most `limit` open at once. The first failure stops
  * new reads and is thrown as-is once the reads already open have settled.
  */
-async function mapBounded<T>(items: readonly T[], limit: number, read: (item: T) => Promise<number>): Promise<number[]> {
-  const out: number[] = new Array(items.length);
+async function mapBounded<T, R>(items: readonly T[], limit: number, read: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
   let next = 0;
   let failed = false;
   let failure: unknown;
