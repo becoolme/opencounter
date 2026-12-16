@@ -5,7 +5,7 @@ import { MarkStore, type MarkInput } from "./marks";
 import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
-import { archiveKey, gzipLines } from "./archive";
+import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
@@ -110,8 +110,8 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** False when the bucket already exists. */
-  async create(keyHash: string, name: string | null = null): Promise<boolean> {
-    const created = this.store.initialize(keyHash, Date.now());
+  async create(keyHash: string, name: string | null = null, generation: string = newArchiveGeneration()): Promise<boolean> {
+    const created = this.store.initialize(keyHash, Date.now(), generation);
     if (name !== null) this.rememberName(name);
     return created;
   }
@@ -119,6 +119,47 @@ export class Bucket extends DurableObject<Env> {
   /** The bucket's name, which archive keys start with. The object only knows it once told. */
   private rememberName(name: string): void {
     if (this.store.getMeta("name") !== name) this.store.setMeta("name", name);
+  }
+
+  /** This generation's immutable archive identity, creating one for a bucket from before generations existed. */
+  async generation(): Promise<string | null> {
+    return this.store.isReady() ? this.ensureGeneration() : null;
+  }
+
+  /** The generation, with the legacy archive layout migrated when an archive binding exists. */
+  async archiveGeneration(): Promise<string | null> {
+    if (!this.store.isReady()) return null;
+    const generation = this.ensureGeneration();
+    if (this.env.ARCHIVE) await this.migrateArchive(this.env.ARCHIVE, generation);
+    return generation;
+  }
+
+  private ensureGeneration(): string {
+    const saved = this.store.getMeta("generation");
+    if (saved && ARCHIVE_GENERATION_RE.test(saved)) return saved;
+    const generation = newArchiveGeneration();
+    this.store.setMeta("generation", generation);
+    return generation;
+  }
+
+  private async migrateArchive(r2: R2Bucket, generation: string): Promise<void> {
+    if (this.store.getMeta("archive_migration") !== null) return;
+    const name = this.store.getMeta("name") ?? this.ctx.id.toString();
+    const migrated = await migrateLegacyArchive(r2, name, generation, {
+      createdAt: Number(this.store.getMeta("created_at") ?? NaN),
+      archivedThrough: Number(this.store.getMeta("archived_id") ?? 0),
+    });
+    this.store.setMeta("archive_migration", JSON.stringify({ at: new Date().toISOString(), ...migrated }));
+  }
+
+  private async registerGeneration(name: string, generation: string): Promise<void> {
+    if (this.store.getMeta("generation_registered") === generation) return;
+    try {
+      const registry = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("registry"));
+      if (await registry.ensureArchiveGeneration(name, generation)) this.store.setMeta("generation_registered", generation);
+    } catch (err) {
+      console.error("archive generation registration failed", err);
+    }
   }
 
   async rotateKey(keyHash: string): Promise<boolean> {
@@ -449,7 +490,15 @@ export class Bucket extends DurableObject<Env> {
    */
   private async archive(r2: R2Bucket, before: number): Promise<{ more: boolean; throughId: number }> {
     const name = this.store.getMeta("name") ?? this.ctx.id.toString();
+    const generation = this.ensureGeneration();
     let through = Number(this.store.getMeta("archived_id") ?? 0);
+    try {
+      await this.migrateArchive(r2, generation);
+      await this.registerGeneration(name, generation);
+    } catch (err) {
+      console.error("archive migration failed", err);
+      return { more: false, throughId: through };
+    }
     for (let round = 0; round < ARCHIVE_ROUNDS; round++) {
       const rows = this.store.archivable(before, through, ARCHIVE_BATCH);
       if (!rows.length) return { more: false, throughId: through };
@@ -463,9 +512,9 @@ export class Bucket extends DurableObject<Env> {
       try {
         for (const [day, events] of days) {
           const body = await gzipLines(events.map((e) => JSON.stringify(e)));
-          await r2.put(archiveKey(name, day, events[0]!.id, events.at(-1)!.id), body, {
+          await r2.put(archiveKey(name, generation, day, events[0]!.id, events.at(-1)!.id), body, {
             httpMetadata: { contentType: "application/gzip" },
-            customMetadata: { events: String(events.length), first: events[0]!.ts, last: events.at(-1)!.ts },
+            customMetadata: { events: String(events.length), first: events[0]!.ts, last: events.at(-1)!.ts, generation },
           });
         }
       } catch (err) {

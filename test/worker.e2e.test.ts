@@ -1308,6 +1308,49 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/livebucket", { method: "DELETE" })).status).toBe(200);
     expect(await closed).toBe(1000);
   });
+  it("archives each generation of a reused bucket name in its own namespace", async () => {
+    const make = async (label: string) => {
+      const created = (await (await admin("/v1/buckets/reused", { method: "PUT" })).json()) as { ingestKey: string };
+      const sent = await fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${created.ingestKey}` },
+        body: JSON.stringify([{ name: "release", props: { label } }]),
+      });
+      expect(sent.status).toBe(202);
+      expect((await admin("/v1/buckets/reused/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+    };
+    const archive = async () => (await (await admin("/v1/buckets/reused/archive?range=400d")).json()) as { objects: { key: string }[] };
+    const waitForArchive = async () => {
+      for (let i = 0; i < 30; i++) {
+        const listed = await archive();
+        if (listed.objects.length) return listed.objects.map((o) => o.key);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      throw new Error("archive write did not finish");
+    };
+
+    await make("first");
+    const firstKeys = await waitForArchive();
+    expect(firstKeys).toHaveLength(1);
+    expect(firstKeys[0]).toMatch(/^reused\/gen_[0-9a-f]{32}\/\d{4}-\d{2}-\d{2}\/\d{12}-\d{12}\.ndjson\.gz$/);
+    const firstGeneration = /^(reused\/gen_[0-9a-f]{32})\//.exec(firstKeys[0]!)![1];
+
+    expect((await admin("/v1/buckets/reused", { method: "DELETE" })).status).toBe(200);
+    await make("second");
+    const secondKeys = await waitForArchive();
+    expect(secondKeys).toHaveLength(1);
+    expect(secondKeys[0]).not.toBe(firstKeys[0]);
+    const secondGeneration = /^(reused\/gen_[0-9a-f]{32})\//.exec(secondKeys[0]!)![1];
+    expect(secondGeneration).not.toBe(firstGeneration);
+    expect(secondKeys[0]).toContain(`${secondGeneration}/`);
+
+    const events = await (await admin("/v1/buckets/reused/archive/events?range=400d")).text();
+    expect(events).toContain("second");
+    expect(events).not.toContain("first");
+    const breakdown = (await (await admin("/v1/buckets/reused/breakdown?name=release&by=prop:label&source=archive&range=400d")).json()) as { rows: { key: string; total: number }[] };
+    expect(breakdown.rows.map((r) => [r.key, r.total])).toEqual([["second", 1]]);
+  });
+
   it("resolves retention from global, project and bucket settings and pushes it to buckets", async () => {
     const put = (path: string, body: unknown) => admin(path, { method: "PUT", body: JSON.stringify(body) });
     const read = async (path: string) => (await (await admin(path)).json()) as Record<string, unknown>;

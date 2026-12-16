@@ -569,7 +569,7 @@ export class Store {
   }
 
   /** Creates the tables and stores the key hash. False when the bucket already exists. */
-  initialize(keyHash: string, now: number): boolean {
+  initialize(keyHash: string, now: number, generation?: string): boolean {
     return this.transaction(() => {
       for (const statement of SCHEMA) this.sql.exec(statement);
       this.migrate(now);
@@ -577,6 +577,7 @@ export class Store {
       if (this.getMeta("key_hash") !== null) return false;
       this.setMeta("key_hash", keyHash);
       this.setMeta("created_at", String(now));
+      if (generation !== undefined) this.setMeta("generation", generation);
       return true;
     });
   }

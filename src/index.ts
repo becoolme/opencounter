@@ -21,7 +21,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
-import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "./archive";
+import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive, newArchiveGeneration } from "./archive";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { readTicket, signTicket } from "./live";
@@ -892,13 +892,15 @@ async function bucketAction(
         return error(409, "project_full", `Project "${project}" already holds ${MAX_PROJECT_BUCKETS} buckets`);
       }
       const key = generateIngestKey(bucket);
-      if (!(await stub.create(await sha256Hex(key), bucket))) {
+      const generation = newArchiveGeneration();
+      if (!(await stub.create(await sha256Hex(key), bucket, generation))) {
         // The bucket keeps its data even if the list lost it; asking again puts it back in the list.
         // Only the admin token may claim a bucket the list does not have.
-        if (owner === null || (await registry.ownerOf(bucket)).bucket === owner) await registry.add(bucket, project, own);
+        const existing = (await stub.generation()) ?? generation;
+        if (owner === null || (await registry.ownerOf(bucket)).bucket === owner) await registry.add(bucket, project, own, existing);
         return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
       }
-      const added = await registry.add(bucket, project, own);
+      const added = await registry.add(bucket, project, own, generation);
       if ("taken" in added) {
         // Someone else took the name meanwhile.
         await stub.discard();
@@ -972,7 +974,8 @@ async function bucketAction(
       if (source === "archive") {
         const r2 = needArchive(archive);
         if (!(await stub.info())) return missing();
-        const objects = await archiveObjects(r2, bucket, from, to);
+        const objects = await archiveObjects(r2, stub, registry, bucket, from, to);
+        if (objects === null) return missing();
         const rows = await archiveBreakdown(r2, objects, { name, key, where, from, to, limit });
         return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source, objects: objects.length, rows });
       }
@@ -982,16 +985,17 @@ async function bucketAction(
     case "GET /archive": {
       const r2 = needArchive(archive);
       const { from, to } = range(q, now, 30 * DAY);
-      if (!(await stub.info())) return missing();
-      return json(200, { bucket, from: iso(from), to: iso(to), objects: await archiveObjects(r2, bucket, from, to) });
+      const objects = await archiveObjects(r2, stub, registry, bucket, from, to);
+      if (objects === null) return missing();
+      return json(200, { bucket, from: iso(from), to: iso(to), objects });
     }
     case "GET /archive/events": {
       const r2 = needArchive(archive);
       const { from, to } = range(q, now, 1 * DAY);
       const name = nameParam(q, false);
       const where = whereParam(q);
-      if (!(await stub.info())) return missing();
-      const objects = await archiveObjects(r2, bucket, from, to);
+      const objects = await archiveObjects(r2, stub, registry, bucket, from, to);
+      if (objects === null) return missing();
       return new Response(archivedNdjson(r2, objects, { name, where, from, to }), {
         headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
       });
@@ -1771,9 +1775,12 @@ function needArchive(archive: R2Bucket | undefined): R2Bucket {
   return archive;
 }
 
-async function archiveObjects(r2: R2Bucket, bucket: string, from: number, to: number) {
+async function archiveObjects(r2: R2Bucket, stub: BucketStub, registry: RegistryStub, bucket: string, from: number, to: number) {
+  const generation = await stub.archiveGeneration();
+  if (!generation) return null;
+  await registry.ensureArchiveGeneration(bucket, generation);
   try {
-    return await listArchive(r2, bucket, from, to);
+    return await listArchive(r2, bucket, generation, from, to);
   } catch (err) {
     if (err instanceof ArchiveTooLarge) throw bad(`${err.message}; pick a shorter range`);
     throw err;

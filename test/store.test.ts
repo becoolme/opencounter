@@ -5,6 +5,8 @@ import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
+const GEN_A = `gen_${"a".repeat(32)}`;
+const GEN_B = `gen_${"b".repeat(32)}`;
 
 function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
@@ -20,6 +22,19 @@ function readyStore() {
 }
 
 describe("Store", () => {
+  it("keeps the generation immutable when storage is reopened", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => fn();
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+
+    const reopened = new Store(sql, transaction);
+    expect(reopened.isReady()).toBe(true);
+    expect(reopened.initialize("other", T0 + 1, GEN_B)).toBe(false);
+    expect(reopened.getMeta("generation")).toBe(GEN_A);
+  });
+
   it("counts per hour with success rate and value average", () => {
     const store = readyStore();
     store.insert(

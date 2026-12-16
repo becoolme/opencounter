@@ -512,12 +512,31 @@ Raw events past retention can go to R2 instead of being lost. Create a bucket an
 ```
 
 Every few hours each bucket writes the events about to be removed as gzipped NDJSON, one object per UTC day and batch,
-at `<bucket>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`, and removes only what was written. A failed write leaves the
-events for the next run. Buckets that keep raw events forever write nothing.
+at `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`, and removes only what was written. A failed
+write leaves the events for the next run. Buckets that keep raw events forever write nothing. `generation` is an
+immutable `gen_` identity with 32 lowercase hex characters, stored when the bucket is created. Deleting a bucket and
+making another with the same name starts a new generation, so the new bucket can neither read nor overwrite the old
+one's archive, even when a write is retried.
 
 To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (one event per line, with `distinctId`,
 `visitor` and `props`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
 Both read at most 1000 objects per request. Without the binding they answer `501 archive_not_configured`.
+
+**Archive migration.** Versions before generations wrote at `<bucket>/<YYYY-MM-DD>/…`. On the first archive read or
+write after upgrading, a bucket copies legacy objects into its generation namespace when they can be attributed to that
+bucket: the key and metadata are well-formed, the object was uploaded after the bucket was created, and its id range is
+one the bucket recorded as archived. The legacy originals are left in place for rollback. Objects that fail those
+checks are moved to `_quarantine/<bucket>/<generation>/<YYYY-MM-DD>/…`, where the API never reads them. Every
+destination key is deterministic, so an interrupted migration can be retried safely.
+
+Rollback before cleanup is therefore just a matter of deploying the previous version again: it sees the untouched
+legacy originals. Objects written after the upgrade exist only in generation namespaces and become visible again when
+rolling forward; quarantined objects stay unread because their ownership was ambiguous. Migration is one-way, so an
+old version rolled back to must not keep writing archives that need to survive a later upgrade; copy anything written
+while rolled back aside and reconcile it manually. Once the upgraded version is keeping the data you need and no
+rollback is planned, delete the copied legacy originals under `<bucket>/<YYYY-MM-DD>/`
+(for example with `wrangler r2 object delete <archive-bucket>/<key>`). Inspect anything under `_quarantine/` manually,
+restore it only if its owner is known outside OpenCounter, and delete the rest.
 
 ## Dashboard
 

@@ -1,16 +1,19 @@
+import { randomHex } from "./keys";
 import type { ArchivedEvent, BreakdownRow, PropFilter } from "./store";
 import type { PropValue } from "./validate";
 
 /**
  * Raw events past retention can be written to an R2 bucket before they are removed: one gzipped
- * NDJSON object per bucket, UTC day and batch, at `<bucket>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`.
- * Each line is one `ArchivedEvent`. Reading them back happens in the worker, never in the bucket.
+ * NDJSON object per bucket generation, UTC day and batch, at
+ * `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`. Each line is one
+ * `ArchivedEvent`. Reading them back happens in the worker, never in the bucket.
  */
 
 /** The part of an R2 bucket the archive uses; an R2 binding fits it. */
 export interface ArchiveBucket {
-  put(key: string, value: Uint8Array, options?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }): Promise<unknown>;
+  put(key: string, value: Uint8Array | ReadableStream, options?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }): Promise<unknown>;
   get(key: string): Promise<{ body: ReadableStream } | null>;
+  delete(keys: string): Promise<unknown>;
   list(options: { prefix: string; cursor?: string; startAfter?: string; include?: "customMetadata"[] }): Promise<{
     objects: { key: string; size: number; uploaded: Date; customMetadata?: Record<string, string> }[];
     truncated: boolean;
@@ -21,11 +24,25 @@ export interface ArchiveBucket {
 /** The most archive objects one read goes through. */
 export const MAX_ARCHIVE_OBJECTS = 1000;
 
-const DAY = 86_400_000;
+/**
+ * A bucket generation is random, 128 bits, and outside the `oc*` credential formats OAuth uses.
+ * It is not a secret: it only keeps one generation's objects apart from another's.
+ */
+export const ARCHIVE_GENERATION_RE = /^gen_[0-9a-f]{32}$/;
 
-export function archiveKey(bucket: string, day: string, firstId: number, lastId: number): string {
+export function newArchiveGeneration(): string {
+  return `gen_${randomHex(16)}`;
+}
+
+/** Ambiguous legacy objects are moved under this prefix, which bucket names cannot collide with. */
+export const ARCHIVE_QUARANTINE_PREFIX = "_quarantine/";
+
+const DAY = 86_400_000;
+const LEGACY_KEY_RE = /^(\d{4}-\d{2}-\d{2})\/(\d{12})-(\d{12})\.ndjson\.gz$/;
+
+export function archiveKey(bucket: string, generation: string, day: string, firstId: number, lastId: number): string {
   const pad = (n: number) => String(n).padStart(12, "0");
-  return `${bucket}/${day}/${pad(firstId)}-${pad(lastId)}.ndjson.gz`;
+  return `${bucket}/${generation}/${day}/${pad(firstId)}-${pad(lastId)}.ndjson.gz`;
 }
 
 export async function gzipLines(lines: string[]): Promise<Uint8Array> {
@@ -41,11 +58,11 @@ export interface ArchiveObject {
   uploaded: string;
 }
 
-/** The archive objects of `bucket` for UTC days touching [from, to), oldest first. */
-export async function listArchive(r2: ArchiveBucket, bucket: string, from: number, to: number): Promise<ArchiveObject[]> {
+/** The archive objects of one bucket generation for UTC days touching [from, to), oldest first. */
+export async function listArchive(r2: ArchiveBucket, bucket: string, generation: string, from: number, to: number): Promise<ArchiveObject[]> {
   const first = new Date(Math.floor(from / DAY) * DAY).toISOString().slice(0, 10);
   const last = new Date(to - 1).toISOString().slice(0, 10);
-  const prefix = `${bucket}/`;
+  const prefix = `${bucket}/${generation}/`;
   const out: ArchiveObject[] = [];
   let cursor: string | undefined;
   // Keys sort by day, so start just before the first day and stop after the last.
@@ -70,6 +87,105 @@ export class ArchiveTooLarge extends Error {
   constructor() {
     super(`The range covers more than ${MAX_ARCHIVE_OBJECTS} archive objects`);
   }
+}
+
+interface LegacyObject {
+  key: string;
+  rest: string;
+  day: string;
+  firstId: number;
+  lastId: number;
+  uploaded: number;
+  customMetadata: Record<string, string>;
+}
+
+export interface ArchiveMigration {
+  copied: number;
+  quarantined: number;
+}
+
+function validDay(day: string): number | null {
+  const at = Date.parse(`${day}T00:00:00.000Z`);
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === day ? at : null;
+}
+
+async function legacyObjects(r2: ArchiveBucket, bucket: string): Promise<LegacyObject[]> {
+  const prefix = `${bucket}/`;
+  const out: LegacyObject[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await r2.list({ prefix, cursor, include: ["customMetadata"] });
+    for (const o of page.objects) {
+      const rest = o.key.slice(prefix.length);
+      const day = /^(\d{4}-\d{2}-\d{2})\//.exec(rest)?.[1];
+      if (!day) continue;
+      const match = LEGACY_KEY_RE.exec(rest);
+      out.push({
+        key: o.key,
+        rest,
+        day,
+        firstId: match ? Number(match[2]) : NaN,
+        lastId: match ? Number(match[3]) : NaN,
+        uploaded: o.uploaded.getTime(),
+        customMetadata: o.customMetadata ?? {},
+      });
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
+/**
+ * Whether a legacy object can be attributed to the generation created at `proof.createdAt`: it is
+ * well-formed, was uploaded after that creation, and its id range was archived by that generation.
+ */
+function provenLegacy(o: LegacyObject, proof: { createdAt: number; archivedThrough: number }): boolean {
+  const dayAt = validDay(o.day);
+  if (dayAt === null || !Number.isInteger(o.firstId) || !Number.isInteger(o.lastId) || o.firstId < 1 || o.firstId > o.lastId) return false;
+  if (!Number.isFinite(proof.createdAt) || o.uploaded < proof.createdAt) return false;
+  if (!Number.isFinite(proof.archivedThrough) || o.lastId > proof.archivedThrough) return false;
+  const events = Number(o.customMetadata.events);
+  const first = Date.parse(o.customMetadata.first ?? "");
+  const last = Date.parse(o.customMetadata.last ?? "");
+  if (!Number.isInteger(events) || events <= 0 || !Number.isFinite(first) || !Number.isFinite(last)) return false;
+  return first >= dayAt && first < dayAt + DAY && last >= dayAt && last < dayAt + DAY;
+}
+
+async function copyObject(r2: ArchiveBucket, from: string, to: string, customMetadata: Record<string, string>): Promise<boolean> {
+  const obj = await r2.get(from);
+  if (!obj) return false;
+  await r2.put(to, obj.body, { httpMetadata: { contentType: "application/gzip" }, customMetadata });
+  return true;
+}
+
+/**
+ * Moves the pre-generation archive layout into a generation namespace. Attributable objects are
+ * copied, leaving the originals for rollback; ambiguous ones are copied to quarantine and removed
+ * from the legacy prefix. Repeating it is safe: every destination key is deterministic.
+ */
+export async function migrateLegacyArchive(
+  r2: ArchiveBucket,
+  bucket: string,
+  generation: string,
+  proof: { createdAt: number; archivedThrough: number },
+): Promise<ArchiveMigration> {
+  const legacy = await legacyObjects(r2, bucket);
+  let copied = 0;
+  let quarantined = 0;
+  for (const o of legacy) {
+    if (provenLegacy(o, proof)) {
+      const metadata = { ...o.customMetadata, generation };
+      if (await copyObject(r2, o.key, `${bucket}/${generation}/${o.rest}`, metadata)) copied += 1;
+    } else {
+      const metadata = { ...o.customMetadata, quarantinedBy: generation };
+      const target = `${ARCHIVE_QUARANTINE_PREFIX}${bucket}/${generation}/${o.rest}`;
+      if (await copyObject(r2, o.key, target, metadata)) {
+        await r2.delete(o.key);
+        quarantined += 1;
+      }
+    }
+  }
+  return { copied, quarantined };
 }
 
 /** Which archived events a read keeps. */
