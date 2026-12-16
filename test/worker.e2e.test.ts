@@ -865,6 +865,72 @@ describe("worker", () => {
     expect((await admin("/v1/projects/nope/public", { method: "PUT", body: JSON.stringify({ public: true }) })).status).toBe(404);
   });
 
+  it("shares chosen buckets and ranges through revocable share links", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/sh-web", { method: "PUT" })).json()) as { ingestKey: string };
+    await admin("/v1/buckets/sh-api", { method: "PUT" });
+    await admin("/v1/buckets/sh-other", { method: "PUT" });
+    expect((await admin("/v1/projects/sh", { method: "PUT", body: JSON.stringify({ buckets: ["sh-web", "sh-api"] }) })).status).toBe(201);
+    await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ events: [{ name: "signup" }] }) });
+
+    const create = (body: unknown) => admin("/v1/projects/sh/shares", { method: "POST", body: JSON.stringify(body) });
+    expect((await create({ buckets: [] })).status).toBe(400);
+    expect((await create({ ranges: ["2h"] })).status).toBe(400);
+    expect((await create({ label: "x".repeat(101) })).status).toBe(400);
+    const outside = await create({ buckets: ["sh-other"] });
+    expect(outside.status).toBe(400);
+    expect(await outside.json()).toMatchObject({ error: { code: "unknown_buckets" } });
+
+    const made = await create({ label: " investors ", buckets: ["sh-web"], ranges: ["7d", "1h"] });
+    expect(made.status).toBe(201);
+    const link = (await made.json()) as { id: string; token: string; url: string; label: string; buckets: string[] | null; ranges: string[] };
+    expect(link).toMatchObject({ label: "investors", buckets: ["sh-web"], ranges: ["1h", "7d"] });
+    expect(link.url).toMatch(/\/s\/[0-9a-f]{32}$/);
+    const everything = (await (await create({})).json()) as { id: string; buckets: unknown; ranges: string[] };
+    expect(everything).toMatchObject({ label: null, buckets: null, ranges: ["1h", "24h", "7d", "30d", "90d"] });
+    const listed = (await (await admin("/v1/projects/sh/shares")).json()) as { shares: { id: string }[] };
+    expect(listed.shares.map((x) => x.id).sort()).toEqual([link.id, everything.id].sort());
+
+    // The page and the token show only the chosen buckets and ranges, without making the project public.
+    const page = await fetch(`${base}/s/${link.token}`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await page.text()).toContain('"ranges":["1h","7d"]');
+    expect((await fetch(`${base}/p/sh`)).status).toBe(404);
+    const bearer = { authorization: `Bearer ocs_${link.token}` };
+    const read = (q: string) => fetch(`${base}/v1/projects/sh/${q}`, { headers: bearer });
+    const ov = (await (await read("overview?range=1h")).json()) as { buckets: string[]; prev: unknown };
+    expect(ov.buckets).toEqual(["sh-web"]);
+    expect(ov.prev).toBeNull();
+    expect(((await (await read("names?range=7d&buckets=sh-web,sh-api")).json()) as { buckets: string[] }).buckets).toEqual(["sh-web"]);
+    expect((await read("overview?buckets=sh-api")).status).toBe(400);
+    const notShared = await read("series?range=24h");
+    expect(notShared.status).toBe(403);
+    expect(await notShared.json()).toMatchObject({ error: { code: "range_not_shared" } });
+    expect((await read("breakdown?by=plan&range=1h")).status).toBe(403);
+    expect((await read("shares")).status).toBe(403);
+    expect((await read("retention")).status).toBe(403);
+    expect((await fetch(`${base}/v1/projects/other/overview`, { headers: bearer })).status).toBe(401);
+    expect((await fetch(`${base}/v1/buckets/sh-web/series`, { headers: bearer })).status).toBe(401);
+    expect((await fetch(`${base}/v1/projects/sh/overview`, { headers: { authorization: `Bearer ocs_${"0".repeat(32)}` } })).status).toBe(401);
+
+    // Editing changes what it shows; it records when it was last used.
+    const edited = await admin(`/v1/projects/sh/shares/${link.id}`, { method: "PUT", body: JSON.stringify({ buckets: null, ranges: ["24h"] }) });
+    expect(await edited.json()).toMatchObject({ label: "investors", buckets: null, ranges: ["24h"] });
+    expect(((await (await read("overview?range=24h")).json()) as { buckets: string[] }).buckets.sort()).toEqual(["sh-api", "sh-web"]);
+    const used = (await (await admin("/v1/projects/sh/shares")).json()) as { shares: { id: string; lastUsedAt: string | null }[] };
+    expect(used.shares.find((x) => x.id === link.id)?.lastUsedAt).not.toBeNull();
+    expect((await admin("/v1/projects/sh/shares/sh_0000000000000000", { method: "PUT", body: "{}" })).status).toBe(404);
+
+    // Read keys cannot manage links; revoking one stops it at once and leaves the others.
+    const readKey = ((await (await admin("/v1/projects/sh/keys", { method: "POST", body: JSON.stringify({ access: "read" }) })).json()) as { key: string }).key;
+    expect((await fetch(`${base}/v1/projects/sh/shares`, { headers: { authorization: `Bearer ${readKey}` } })).status).toBe(403);
+    expect((await admin(`/v1/projects/sh/shares/${link.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await read("overview?range=24h")).status).toBe(401);
+    expect((await fetch(`${base}/s/${link.token}`)).status).toBe(404);
+    expect((await admin(`/v1/projects/sh/shares/${link.id}`, { method: "DELETE" })).status).toBe(404);
+    expect(((await (await admin("/v1/projects/sh/shares")).json()) as { shares: unknown[] }).shares).toHaveLength(1);
+  });
+
   it("pins marks to a bucket or a project and lists them together", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/mark-web", { method: "PUT" })).json()) as { ingestKey: string };
     await admin("/v1/buckets/mark-api", { method: "PUT" });

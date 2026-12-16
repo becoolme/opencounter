@@ -13,7 +13,7 @@ import { LOGO, REPO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
 /** A public project's page, or `missing` when the project does not exist or is not public. */
-export type PublicView = { project: string; buckets: string[]; ranges?: string[] } | { missing: true };
+export type PublicView = { project: string; buckets: string[]; ranges?: string[]; share?: string } | { missing: true; share?: boolean };
 
 /**
  * A person signed in by the server with a cookie, for a front end that signs people in itself.
@@ -107,6 +107,17 @@ dialog.dlg .ranges{display:flex;flex-wrap:wrap;gap:6px 14px}
 dialog.dlg .ranges input{accent-color:var(--ink)}
 dialog.dlg .ranges label{display:inline-flex;align-items:center;gap:6px;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
 dialog.dlg .msg.bad{color:var(--fail-ink)}
+dialog.dlg.wide{width:min(560px,calc(100vw - 32px))}
+dialog.dlg .lbl{font-size:12px;color:var(--ink2);margin-bottom:-6px}
+dialog.dlg input[type=text]{width:100%;height:34px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
+dialog.dlg .links{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:4px;max-height:50vh;overflow:auto}
+dialog.dlg .link{display:flex;align-items:center;gap:10px;padding:10px 12px;border-top:1px solid var(--line)}
+dialog.dlg .link:first-child{border-top:0}
+dialog.dlg .link .w{flex:1;min-width:0}
+dialog.dlg .link .t{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+dialog.dlg .link .d{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+dialog.dlg a.btn{color:var(--ink);text-decoration:none}
+dialog.dlg .links .empty{padding:14px 12px;color:var(--muted);font-size:13px}
 main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-direction:column;gap:20px}
 .login{max-width:380px;margin:12vh auto;padding:0 16px}
 .login h1{font-size:22px;font-weight:400;margin:0 0 6px;letter-spacing:-.01em}
@@ -509,13 +520,13 @@ function savePrefs() { write(PREFS, JSON.stringify({ range: prefs.range })); }
  * confirm button and false for cancel, Esc or a click outside. body adds elements under the
  * message; check(), when given, returns an error to show instead of closing.
  */
-function dialog({ title, message, body = [], ok = "OK", cancel = "Cancel", danger = false, check = null }) {
+function dialog({ title, message, body = [], ok = "OK", cancel = "Cancel", danger = false, check = null, wide = false }) {
   return new Promise((resolve) => {
     const err = el("span", { class: "msg bad", hidden: true });
     const okBtn = el("button", { class: "btn small " + (danger ? "danger" : "primary"), type: "submit", text: ok });
     const kids = [title ? el("h2", { text: title }) : null, message ? el("p", { text: message }) : null, ...body, err,
       el("div", { class: "acts" }, cancel ? el("button", { class: "btn small", type: "button", text: cancel, onclick: () => d.close("") }) : null, okBtn)];
-    const d = el("dialog", { class: "dlg", "aria-label": title || message || ok },
+    const d = el("dialog", { class: "dlg" + (wide ? " wide" : ""), "aria-label": title || message || ok },
       el("form", { method: "dialog", onsubmit: (e) => {
         e.preventDefault();
         const problem = check ? check() : null;
@@ -712,7 +723,8 @@ class Unauthorized extends Error {}
 let narrow = null;
 async function api(path, method, data) {
   if (!method && narrow && path.startsWith(narrow.root + "/")) path += (path.includes("?") ? "&" : "?") + "buckets=" + narrow.buckets;
-  const init = { headers: token && !SESSION ? { authorization: "Bearer " + token } : {} };
+  const auth = PUB && PUB.share ? PUB.share : token && !SESSION ? token : null;
+  const init = { headers: auth ? { authorization: "Bearer " + auth } : {} };
   if (method) {
     init.method = method;
     if (data !== undefined) { init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
@@ -961,7 +973,7 @@ function notPublic() {
   bar.replaceChildren(el("span", { class: "sp" }), el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" })));
   app.replaceChildren(el("div", { class: "login" },
     el("h1", { text: "Not available" }),
-    el("p", { text: "This dashboard does not exist or is not public." })));
+    el("p", { text: PUB && PUB.share ? "This share link does not exist or was revoked." : "This dashboard does not exist or is not public." })));
 }
 
 async function start() {
@@ -1035,7 +1047,7 @@ function renderBar() {
   bar.classList.toggle("pub", !!PUB);
   if (PUB && side) {
     bar.replaceChildren(el("span", { class: "slash", "aria-hidden": "true", text: "/" }), el("span", { class: "pubname", text: PUB.project }),
-      el("span", { class: "pubtag", text: "public" }), el("span", { class: "sp" }), rangeSeg(),
+      el("span", { class: "pubtag", text: PUB.share ? "shared" : "public" }), el("span", { class: "sp" }), rangeSeg(),
       el("span", { class: "acts" }, el("a", { class: "navlink", href: "/docs", text: "Docs" })));
     return;
   }
@@ -2273,10 +2285,93 @@ function shareControl(meta) {
         const picked = await pick("The public page shows only these time ranges, and opens on 24h when it is shared, else the shortest one.", "Save");
         if (picked) { ranges.disabled = true; put({ public: true, ranges: picked }); }
       } });
-    box.replaceChildren(...(meta.public ? [el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), ranges, toggle] : [toggle]));
+    const links = el("button", { class: "btn small", type: "button", title: "Links that show some buckets and time ranges to whoever has them",
+      text: "Share links", onclick: () => shareLinks(meta) });
+    box.replaceChildren(...(meta.public ? [el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), ranges, toggle] : [toggle]), links);
   };
   draw();
   return box;
+}
+
+/** "All buckets" or the names, for a share link. */
+function shareScope(s, meta) {
+  const buckets = s.buckets ? s.buckets.join(", ") : meta.buckets.length > 1 ? "all buckets" : meta.buckets[0];
+  const ranges = s.ranges.length === Object.keys(RANGES).length ? "all ranges" : s.ranges.join(" · ");
+  return buckets + " · " + ranges;
+}
+
+/**
+ * The project's share links: each shows some of its buckets and time ranges, read-only, to
+ * whoever has the link, and is changed or revoked on its own.
+ */
+async function shareLinks(meta) {
+  const root = "/v1/projects/" + encodeURIComponent(meta.name) + "/shares";
+  const list = el("div", { class: "links" }, el("p", { class: "empty", text: "Loading…" }));
+  const draw = (shares) => {
+    if (!shares.length) { list.replaceChildren(el("p", { class: "empty", text: "No share links yet." })); return; }
+    list.replaceChildren(...shares.map((sh) => {
+      const link = location.origin + "/s/" + sh.token;
+      const copy = el("button", { class: "btn small", type: "button", text: "Copy link", onclick: async () => {
+        try { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
+      } });
+      return el("div", { class: "link" },
+        el("div", { class: "w" },
+          el("div", { class: "t", text: sh.label || "Untitled link" }),
+          el("div", { class: "d", text: shareScope(sh, meta) + (sh.lastUsedAt ? " · opened " + ago(Date.parse(sh.lastUsedAt)) : "") })),
+        el("a", { class: "btn small", href: link, target: "_blank", rel: "noopener", text: "Open" }),
+        copy,
+        el("button", { class: "btn small", type: "button", text: "Edit", onclick: async () => {
+          const change = await shareForm(meta, sh);
+          if (change) save(() => api(root + "/" + sh.id, "PUT", change));
+        } }),
+        el("button", { class: "btn small danger", type: "button", text: "Revoke", onclick: async () => {
+          if (await ask("Revoke " + (sh.label ? "\u201c" + sh.label + "\u201d" : "this link") + "? Anyone opening it afterwards sees nothing.", "Revoke")) save(() => api(root + "/" + sh.id, "DELETE"));
+        } }));
+    }));
+  };
+  const refresh = async () => {
+    try { draw((await api(root)).shares); } catch (x) { if (!fail(x)) list.replaceChildren(el("p", { class: "empty", text: x.message })); }
+  };
+  const save = async (call) => {
+    try { await call(); } catch (x) { if (!fail(x)) notice(x.message); }
+    refresh();
+  };
+  const add = el("button", { class: "btn small primary", type: "button", text: "New link", onclick: async () => {
+    const body = await shareForm(meta, null);
+    if (body) save(() => api(root, "POST", body));
+  } });
+  refresh();
+  await dialog({
+    title: "Share links for " + meta.name,
+    message: "Each link shows the counts, event names, failure reasons and marks of the buckets and time ranges you pick, read-only, to anyone who has it. Revoke one and it stops working.",
+    body: [list, el("div", {}, add)],
+    ok: "Done", cancel: null, wide: true,
+  });
+}
+
+/** Asks for a share link's label, buckets and ranges; resolves with the body to send, or null. */
+async function shareForm(meta, sh) {
+  const allRanges = Object.keys(RANGES);
+  const label = el("input", { type: "text", maxlength: "100", placeholder: "Who it is for, e.g. investors (optional)", value: sh && sh.label ? sh.label : "" });
+  const bucketBoxes = meta.buckets.map((b) => el("input", { type: "checkbox", value: b, checked: !sh || !sh.buckets || sh.buckets.includes(b) }));
+  const rangeBoxes = allRanges.map((r) => el("input", { type: "checkbox", value: r, checked: !sh || sh.ranges.includes(r) }));
+  const group = (name, boxes) => el("div", { class: "ranges", role: "group", "aria-label": name }, boxes.map((b) => el("label", {}, b, b.value)));
+  const go = await dialog({
+    title: sh ? "Edit share link" : "New share link",
+    body: [el("div", { class: "lbl", text: "Label" }), label,
+      el("div", { class: "lbl", text: "Buckets" }), group("Buckets", bucketBoxes),
+      el("div", { class: "lbl", text: "Time ranges" }), group("Time ranges", rangeBoxes)],
+    ok: sh ? "Save" : "Create link",
+    check: () => !bucketBoxes.some((b) => b.checked) ? "Share at least one bucket." : !rangeBoxes.some((b) => b.checked) ? "Share at least one time range." : null,
+  });
+  if (!go) return null;
+  const picked = bucketBoxes.filter((b) => b.checked).map((b) => b.value);
+  return {
+    label: label.value.trim() || null,
+    // Every bucket is sent as null, so buckets added to the project later are shown too.
+    buckets: picked.length === meta.buckets.length ? null : picked,
+    ranges: rangeBoxes.filter((b) => b.checked).map((b) => b.value),
+  };
 }
 
 /* ---------------- Marks ---------------- */

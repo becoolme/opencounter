@@ -43,7 +43,7 @@ import {
   type Grant,
 } from "./oauth";
 import type { ConsentView } from "./oauth";
-import { MAX_PROJECT_BUCKETS, PUBLIC_RANGES, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
+import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
@@ -85,12 +85,15 @@ function publicRead(action: string, q: URLSearchParams): boolean {
  */
 function limitPublicRange(q: URLSearchParams, ranges: readonly PublicRange[]): string | null {
   if (ranges.length === PUBLIC_RANGES.length) return null;
-  const shared = `This public project shares only ${ranges.join(", ")}`;
+  const shared = `This page shares only ${ranges.join(", ")}`;
   if (q.has("from") || q.has("to")) return shared;
   if (!q.has("range")) q.set("range", defaultPublicRange(ranges));
   return (ranges as readonly string[]).includes(q.get("range")!) ? null : shared;
 }
 
+/** A share link reads with `Bearer ocs_<token>`, the token being the hex in its `/s/` path. */
+const SHARE_PREFIX = "ocs_";
+const SHARE_TOKEN_RE = /^ocs_([0-9a-f]{32})$/;
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
 const MAX_ALL_KEYS = 100;
@@ -237,6 +240,14 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
     const p = BUCKET_RE.test(name) ? await registry.getProject(name) : null;
     return dashboardPage(url, p?.public ? { project: p.name, buckets: p.buckets, ranges: p.publicRanges } : { missing: true });
+  }
+
+  // A share link's dashboard: the buckets and time ranges the link shows, read-only.
+  const link = /^\/s\/([0-9a-f]{32})$/.exec(path);
+  if (link && (req.method === "GET" || req.method === "HEAD")) {
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    const use = await registry.useShareLink(link[1]!);
+    return dashboardPage(url, use ? { project: use.project, buckets: use.buckets, ranges: use.ranges, share: SHARE_PREFIX + link[1] } : { missing: true, share: true });
   }
 
 
@@ -1032,6 +1043,23 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
       return res;
     }
   }
+  // A share link reads what a public page reads, for its own buckets and time ranges.
+  if (!as && token?.startsWith(SHARE_PREFIX)) {
+    const m = SHARE_TOKEN_RE.exec(token);
+    const use = m && project !== undefined ? await registry.useShareLink(m[1]!) : null;
+    if (!use || use.project !== project) return error(401, "unauthorized", "Unknown share link", {}, READ_CORS);
+    if (!publicRead(action, url.searchParams)) {
+      return error(403, "forbidden", "A share link reads counts, event names, failure reasons and marks only", {}, READ_CORS);
+    }
+    const refused = limitPublicRange(url.searchParams, use.ranges);
+    if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
+    const res =
+      action === "GET /overview"
+        ? await overviewRead(env, use.buckets, url, { project }, "public")
+        : await projectRead(env, use.buckets, action, url, project);
+    for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+    return res;
+  }
   const who = as ?? (await principal(token, env));
   if (who instanceof Response) return who;
   if (project === undefined) {
@@ -1093,6 +1121,16 @@ async function projectAction(
     return (await registry.deleteProjectMark(project, markMatch[1]!))
       ? json(200, { deleted: markMatch[1] })
       : error(404, "mark_not_found", "No such project mark; delete a bucket's mark through its bucket");
+  }
+  const shareMatch = /^(PUT|DELETE) \/shares\/([a-z0-9_]+)$/.exec(action);
+  if (shareMatch) {
+    const id = shareMatch[2]!;
+    if (shareMatch[1] === "DELETE") {
+      return (await registry.deleteShareLink(project, id)) ? json(200, { deleted: id }) : error(404, "share_not_found", "No such share link");
+    }
+    const updated = await registry.updateShareLink(project, id, await shareBody(req));
+    if (updated && "notInProject" in updated) return notInProject(updated.notInProject);
+    return updated ? json(200, shareJson(url, updated)) : error(404, "share_not_found", "No such share link");
   }
   const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
   if (keyMatch) {
@@ -1160,6 +1198,25 @@ async function projectAction(
       await pushRetention(env, push);
       return json(200, { project, ...saved });
     }
+    case "GET /shares": {
+      const shares = await registry.listShareLinks(project);
+      return shares ? json(200, { shares: shares.map((s) => shareJson(url, s)) }) : missing();
+    }
+    case "POST /shares": {
+      const body = await shareBody(req);
+      const created = await registry.createShareLink({
+        project,
+        id: `sh_${randomHex(8)}`,
+        token: randomHex(16),
+        label: body.label ?? null,
+        buckets: body.buckets ?? null,
+        ranges: body.ranges ?? [...PUBLIC_RANGES],
+      });
+      if (created === null) return missing();
+      if (created === "full") return error(409, "too_many_shares", `A project can have at most ${MAX_SHARE_LINKS} share links`);
+      if ("notInProject" in created) return notInProject(created.notInProject);
+      return json(201, shareJson(url, created));
+    }
     case "GET /keys": {
       const keys = await registry.listProjectKeys(project);
       return keys ? json(200, { keys }) : missing();
@@ -1192,6 +1249,39 @@ async function projectAction(
     default:
       return error(404, "not_found", "No such route");
   }
+}
+
+/** A share link as the API gives it, with the address to open it at. */
+function shareJson(url: URL, s: ShareLink) {
+  return { ...s, url: `${url.origin}/s/${s.token}` };
+}
+
+const notInProject = (buckets: string[]) => error(400, "unknown_buckets", "A share link shows only buckets of its project", { buckets });
+
+type ShareChange = { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[] };
+
+/** A share link's label, buckets and ranges from a request body; fields left out stay as they are. */
+async function shareBody(req: Request): Promise<ShareChange> {
+  const body = await readJson(req);
+  const out: ShareChange = {};
+  if (body.label !== undefined) {
+    if (body.label !== null && (typeof body.label !== "string" || body.label.length > 100)) throw bad("label must be text of at most 100 characters, or null");
+    out.label = typeof body.label === "string" && body.label.trim() ? body.label.trim() : null;
+  }
+  if (body.buckets === null) out.buckets = null;
+  else if (body.buckets !== undefined) {
+    const raw = body.buckets;
+    if (!Array.isArray(raw) || !raw.length || raw.some((b) => typeof b !== "string" || !BUCKET_RE.test(b))) {
+      throw bad("buckets must be a non-empty list of bucket names, or null for every bucket of the project");
+    }
+    out.buckets = [...new Set(raw as string[])];
+  }
+  if (body.ranges !== undefined) {
+    const parsed = parsePublicRanges(body.ranges);
+    if (typeof parsed === "string") throw bad(parsed);
+    out.ranges = parsed;
+  }
+  return out;
 }
 
 /** Stats as the API gives them. One with property filters counts raw events, which are kept for a while only; `since` says from when. */

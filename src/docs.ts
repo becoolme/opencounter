@@ -2,6 +2,7 @@ import { METRICS, escapeHtml } from "./embed";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
+import { MAX_SHARE_LINKS } from "./projects";
 import { MAX_STATS, MAX_STAT_WHERE } from "./stats";
 import { ANALYTICS, FONTS, SITE_CSS, siteFooter, siteHeader } from "./site";
 
@@ -322,6 +323,16 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Add <code>ranges</code>, a non-empty list of <code>1h</code>, <code>24h</code>, <code>7d</code>, <code>30d</code> and <code>90d</code>, to share only those time ranges. The public page then offers only them and opens on <code>24h</code> when it is shared, else on the shortest one. Anonymous reads must ask for a shared <code>range</code> (left out, the same default applies); other ranges and <code>from</code>/<code>to</code> get <code>403 range_not_shared</code>. Left out, the shared ranges stay as they were: every range at first. The response's <code>publicRanges</code> lists them. A public overview carries no <code>prev</code>, and its daily visitor counts cover only the range's own days.</p>
 <pre><code>curl -X PUT ${o}/v1/projects/shop/public -H "authorization: Bearer $ADMIN_TOKEN" -d '{"public": true, "ranges": ["1h", "24h"]}'
 # then open ${o}/p/shop</code></pre>
+
+<h3 id="share-links">Share links</h3>
+<p>A share link opens a read-only view of some of a project's buckets and time ranges to whoever has it, without making the project public. A project keeps up to ${MAX_SHARE_LINKS} links; each has its own label, buckets and ranges and is revoked on its own. The dashboard's <em>Share links</em> button does the same as these endpoints. They take the admin token or a manage key.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/shares<span class="who">admin · manage key</span></div>
+<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/shares<span class="who">admin · manage key</span></div>
+<div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/shares/:id<span class="who">admin · manage key</span></div>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project/shares/:id<span class="who">admin · manage key</span></div>
+<p>The body has <code>label</code> (up to 100 characters, or <code>null</code>), <code>buckets</code> (a list of the project's buckets, or <code>null</code> for all of them, including buckets added later) and <code>ranges</code> (as for the public page). Left out on create, a link shares every bucket and range; left out on <code>PUT</code>, a field stays as it was. Creating returns <code>201</code> with the link's <code>id</code>, <code>token</code> and <code>url</code>, <code>${o}/s/&lt;token&gt;</code>. A bucket outside the project gets <code>400 unknown_buckets</code>, a project at the limit <code>409 too_many_shares</code>. A link's buckets that later leave the project drop out of it; a link left with none stops working.</p>
+<p>The token also reads the API: <code>Authorization: Bearer ocs_&lt;token&gt;</code> answers <code>overview</code>, <code>names</code>, <code>series</code>, <code>breakdown?by=reason</code> and <code>marks</code> for that project, over the link's buckets and ranges only, like a public page. Other requests get <code>403</code>, ranges not shared <code>403 range_not_shared</code>, and a revoked token or another project <code>401</code>.</p>
+<pre><code>curl -X POST ${o}/v1/projects/shop/shares -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "investors", "buckets": ["web"], "ranges": ["7d", "30d"]}'</code></pre>
 
 <h2 id="marks">Marks</h2>
 <p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> lists them next to the counts, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>

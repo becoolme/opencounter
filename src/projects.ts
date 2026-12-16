@@ -30,6 +30,34 @@ export function parsePublicRanges(raw: unknown): PublicRange[] | string {
   return PUBLIC_RANGES.filter((r) => raw.includes(r));
 }
 
+/**
+ * A link that shows a project's dashboard to anyone who has it, read-only like a public page, for
+ * some of its buckets and time ranges. A project can have several, each revoked on its own.
+ */
+export interface ShareLink {
+  id: string;
+  /** The secret in the link, `/s/:token`; sent as `Bearer ocs_:token` to read. */
+  token: string;
+  /** A note for the owner, such as who the link is for. */
+  label: string | null;
+  /** The buckets it shows; null shows every bucket the project holds, later ones too. */
+  buckets: string[] | null;
+  /** The time ranges it shows, in PUBLIC_RANGES order. */
+  ranges: PublicRange[];
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+/** What a share link reads now: its project and the buckets it shows that the project still holds. */
+export interface ShareLinkUse {
+  project: string;
+  buckets: string[];
+  ranges: PublicRange[];
+}
+
+/** The most share links one project has. */
+export const MAX_SHARE_LINKS = 50;
+
 /** The project key and the project it reads, after a successful lookup. */
 export interface ProjectKeyUse {
   key: ApiKey;
@@ -74,6 +102,18 @@ const SCHEMA = [
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
   )`,
+  // Links that show a project's dashboard read-only; `token` is the secret in the link.
+  `CREATE TABLE IF NOT EXISTS share_links (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    token TEXT NOT NULL UNIQUE,
+    label TEXT,
+    buckets TEXT,
+    ranges TEXT,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS share_links_project ON share_links (project)`,
   // Settings for every bucket, such as the global retention.
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   // Marks made for a whole project; `scope` is the project name.
@@ -167,6 +207,42 @@ function storedRanges(raw: string | null): PublicRange[] {
   if (!raw) return [...PUBLIC_RANGES];
   const parsed = parsePublicRanges(JSON.parse(raw));
   return typeof parsed === "string" ? [...PUBLIC_RANGES] : parsed;
+}
+
+interface ShareRow {
+  id: string;
+  token: string;
+  label: string | null;
+  buckets: string | null;
+  ranges: string | null;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+function shareLink(row: ShareRow): ShareLink {
+  return {
+    id: row.id,
+    token: row.token,
+    label: row.label,
+    buckets: row.buckets ? (JSON.parse(row.buckets) as string[]) : null,
+    ranges: storedRanges(row.ranges),
+    createdAt: new Date(Number(row.created_at)).toISOString(),
+    lastUsedAt: row.last_used_at === null ? null : new Date(Number(row.last_used_at)).toISOString(),
+  };
+}
+
+const SHARE_COLUMNS = "id, token, label, buckets, ranges, created_at, last_used_at";
+/** How often a share link's last use is written down; a page open on it reads every 30 seconds. */
+const SHARE_USE_EVERY = 10 * 60 * 1000;
+
+/** Every bucket the project holds is stored as null, so buckets added later are shown too. */
+function storedBuckets(buckets: string[] | null, inProject: string[]): string | null {
+  if (!buckets || inProject.every((b) => buckets.includes(b))) return null;
+  return JSON.stringify(inProject.filter((b) => buckets.includes(b)));
+}
+
+function storedRangeList(ranges: PublicRange[]): string | null {
+  return ranges.length === PUBLIC_RANGES.length ? null : JSON.stringify(ranges);
 }
 
 const KEY_COLUMNS = "id, access, prefix, label, origins, created_at, last_used_at";
@@ -455,9 +531,86 @@ export class RegistryStore {
     if (!p) return false;
     if (p.buckets.length) return "has_buckets";
     this.sql.exec(`DELETE FROM project_keys WHERE project = ?`, name);
+    this.sql.exec(`DELETE FROM share_links WHERE project = ?`, name);
     this.sql.exec(`DELETE FROM marks WHERE scope = ?`, name);
     this.sql.exec(`DELETE FROM projects WHERE name = ?`, name);
     return true;
+  }
+
+  /**
+   * A new share link. `buckets` null shows them all; named ones must be the project's. Null when
+   * the project does not exist, "full" at `max` links, and the names that are not the project's.
+   */
+  createShare(
+    s: { project: string; id: string; token: string; label: string | null; buckets: string[] | null; ranges: PublicRange[]; max: number },
+    now: number,
+  ): ShareLink | null | "full" | { notInProject: string[] } {
+    const p = this.getProject(s.project);
+    if (!p) return null;
+    const outside = (s.buckets ?? []).filter((b) => !p.buckets.includes(b));
+    if (outside.length) return { notInProject: outside };
+    const count = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM share_links WHERE project = ?`, s.project).toArray()[0]!.n;
+    if (Number(count) >= s.max) return "full";
+    this.sql.exec(
+      `INSERT INTO share_links (id, project, token, label, buckets, ranges, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      s.id, s.project, s.token, s.label, storedBuckets(s.buckets, p.buckets), storedRangeList(s.ranges), now,
+    );
+    return this.getShare(s.project, s.id);
+  }
+
+  private getShare(project: string, id: string): ShareLink | null {
+    const row = this.sql.exec<ShareRow>(`SELECT ${SHARE_COLUMNS} FROM share_links WHERE project = ? AND id = ?`, project, id).toArray()[0];
+    return row ? shareLink(row) : null;
+  }
+
+  /** The project's share links, oldest first; null when there is no such project. */
+  listShares(project: string): ShareLink[] | null {
+    if (!this.getProject(project)) return null;
+    return this.sql
+      .exec<ShareRow>(`SELECT ${SHARE_COLUMNS} FROM share_links WHERE project = ? ORDER BY created_at, id`, project)
+      .toArray()
+      .map(shareLink);
+  }
+
+  /** Changes what a link shows; fields left out stay. Null when there is no such link. */
+  updateShare(
+    project: string,
+    id: string,
+    change: { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[] },
+  ): ShareLink | null | { notInProject: string[] } {
+    const p = this.getProject(project);
+    if (!p || !this.getShare(project, id)) return null;
+    if (change.buckets !== undefined) {
+      const outside = (change.buckets ?? []).filter((b) => !p.buckets.includes(b));
+      if (outside.length) return { notInProject: outside };
+      this.sql.exec(`UPDATE share_links SET buckets = ? WHERE id = ?`, storedBuckets(change.buckets, p.buckets), id);
+    }
+    if (change.label !== undefined) this.sql.exec(`UPDATE share_links SET label = ? WHERE id = ?`, change.label, id);
+    if (change.ranges) this.sql.exec(`UPDATE share_links SET ranges = ? WHERE id = ?`, storedRangeList(change.ranges), id);
+    return this.getShare(project, id);
+  }
+
+  deleteShare(project: string, id: string): boolean {
+    const found = this.getShare(project, id) !== null;
+    if (found) this.sql.exec(`DELETE FROM share_links WHERE id = ?`, id);
+    return found;
+  }
+
+  /** What the link with `token` shows now; null when there is none or it shows no bucket the project still holds. */
+  useShare(token: string, now: number): ShareLinkUse | null {
+    const row = this.sql
+      .exec<ShareRow & { project: string }>(`SELECT ${SHARE_COLUMNS}, project FROM share_links WHERE token = ?`, token)
+      .toArray()[0];
+    if (!row) return null;
+    const p = this.getProject(row.project);
+    if (!p) return null;
+    const link = shareLink(row);
+    const buckets = link.buckets ? p.buckets.filter((b) => link.buckets!.includes(b)) : p.buckets;
+    if (!buckets.length) return null;
+    if (row.last_used_at === null || now - Number(row.last_used_at) > SHARE_USE_EVERY) {
+      this.sql.exec(`UPDATE share_links SET last_used_at = ? WHERE id = ?`, now, row.id);
+    }
+    return { project: p.name, buckets, ranges: link.ranges };
   }
 
   /** Null when the project does not exist or already has `max` keys. */

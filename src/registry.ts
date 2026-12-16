@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { RegistryStore, type PublicRange } from "./projects";
+import { MAX_SHARE_LINKS, RegistryStore, type PublicRange } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
 import type { Access, KeyScope, SqlLike } from "./store";
 
@@ -138,6 +138,26 @@ export class Registry extends DurableObject<Env> {
 
   async createProjectKey(k: { project: string; id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; max: number }) {
     return this.store.createKey({ ...k, now: Date.now() });
+  }
+
+  async createShareLink(s: { project: string; id: string; token: string; label: string | null; buckets: string[] | null; ranges: PublicRange[] }) {
+    return this.store.createShare({ ...s, max: MAX_SHARE_LINKS }, Date.now());
+  }
+
+  async listShareLinks(project: string) {
+    return this.store.listShares(project);
+  }
+
+  async updateShareLink(project: string, id: string, change: { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[] }) {
+    return this.store.updateShare(project, id, change);
+  }
+
+  async deleteShareLink(project: string, id: string) {
+    return this.store.deleteShare(project, id);
+  }
+
+  async useShareLink(token: string) {
+    return this.store.useShare(token, Date.now());
   }
 
   async listProjectKeys(project: string) {
