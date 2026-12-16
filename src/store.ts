@@ -233,6 +233,33 @@ export interface StoredEvent {
 /** What a key may do: read counts, or also change settings within its scope. */
 export type Access = "read" | "manage";
 
+export interface IngestKey {
+  id: string;
+  label: string | null;
+  /** The start of the key, to tell keys apart. */
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+interface IngestKeyRow {
+  id: string;
+  prefix: string;
+  label: string | null;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+function ingestKey(row: IngestKeyRow): IngestKey {
+  return {
+    id: row.id,
+    label: row.label,
+    prefix: row.prefix,
+    createdAt: iso(Number(row.created_at)),
+    lastUsedAt: row.last_used_at === null ? null : iso(Number(row.last_used_at)),
+  };
+}
+
 export interface ApiKey {
   id: string;
   access: Access;
@@ -315,6 +342,9 @@ function coarserTier(tier: "1h" | "1d"): string[] {
 }
 
 /** Columns and tables added after the first release, applied to every bucket when it is opened. */
+/** The id of the key a bucket was made with, or that it had before buckets held several. */
+export const FIRST_INGEST_KEY = "ing_first";
+
 const MIGRATIONS = [
   // The latest `value` per slot and when it was reported, which is what a gauge shows.
   `ALTER TABLE rollups ADD COLUMN value_last REAL`,
@@ -351,6 +381,19 @@ const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS usage (month TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
   // Events received per UTC day ("2026-12-09"), for opt-in daily usage breakdowns; an import counts too.
   `CREATE TABLE IF NOT EXISTS usage_daily (day TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
+  // Several named ingest keys per bucket. The one key a bucket had moves here, then leaves meta.
+  `CREATE TABLE IF NOT EXISTS ingest_keys (
+    id TEXT PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  )`,
+  `INSERT OR IGNORE INTO ingest_keys (id, hash, prefix, label, created_at)
+    SELECT '${FIRST_INGEST_KEY}', v, 'oc_', NULL, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'created_at'), 0)
+    FROM meta WHERE k = 'key_hash'`,
+  `DELETE FROM meta WHERE k = 'key_hash'`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -568,14 +611,14 @@ export class Store {
     this.ready = false;
   }
 
-  /** Creates the tables and stores the key hash. False when the bucket already exists. */
-  initialize(keyHash: string, now: number, generation?: string): boolean {
+  /** Creates the tables and stores the first ingest key. False when the bucket already exists. */
+  initialize(keyHash: string, now: number, generation?: string, prefix = "oc_"): boolean {
     return this.transaction(() => {
       for (const statement of SCHEMA) this.sql.exec(statement);
       this.migrate(now);
       this.ready = true;
-      if (this.getMeta("key_hash") !== null) return false;
-      this.setMeta("key_hash", keyHash);
+      if (this.getMeta("created_at") !== null || this.countIngestKeys() > 0) return false;
+      this.sql.exec(`INSERT INTO ingest_keys (id, hash, prefix, label, created_at) VALUES (?, ?, ?, NULL, ?)`, FIRST_INGEST_KEY, keyHash, prefix, now);
       this.setMeta("created_at", String(now));
       if (generation !== undefined) this.setMeta("generation", generation);
       return true;
@@ -692,6 +735,46 @@ export class Store {
 
   setMeta(key: string, value: string): void {
     this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, key, value);
+  }
+
+  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; now: number }): IngestKey {
+    this.sql.exec(`INSERT INTO ingest_keys (id, hash, prefix, label, created_at) VALUES (?, ?, ?, ?, ?)`, k.id, k.hash, k.prefix, k.label, k.now);
+    return { id: k.id, label: k.label, prefix: k.prefix, createdAt: iso(k.now), lastUsedAt: null };
+  }
+
+  /** Revokes every ingest key and leaves only this one. */
+  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; now: number }): IngestKey {
+    return this.transaction(() => {
+      this.sql.exec(`DELETE FROM ingest_keys`);
+      return this.createIngestKey(k);
+    });
+  }
+
+  countIngestKeys(): number {
+    return Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ingest_keys`).toArray()[0]?.n ?? 0);
+  }
+
+  listIngestKeys(): IngestKey[] {
+    return this.sql
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
+      .toArray()
+      .map(ingestKey);
+  }
+
+  deleteIngestKey(id: string): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM ingest_keys WHERE id = ?`, id).toArray().length > 0;
+    if (found) this.sql.exec(`DELETE FROM ingest_keys WHERE id = ?`, id);
+    return found;
+  }
+
+  /** Whether `hash` is one of the bucket's ingest keys; records the use at most once a minute per key. */
+  useIngestKey(hash: string, now: number): boolean {
+    const row = this.sql.exec<{ id: string; last_used_at: number | null }>(`SELECT id, last_used_at FROM ingest_keys WHERE hash = ?`, hash).toArray()[0];
+    if (!row) return false;
+    if (row.last_used_at === null || now - Number(row.last_used_at) > 60_000) {
+      this.sql.exec(`UPDATE ingest_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
+    }
+    return true;
   }
 
   createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; now: number }): ApiKey {

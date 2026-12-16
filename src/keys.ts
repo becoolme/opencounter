@@ -2,7 +2,7 @@
  * Keys carry their bucket so the worker can route a request without a lookup; the bucket's
  * Durable Object keeps only hashes and compares against them.
  *
- * - Ingest keys, `oc_<bucket>_<64 hex>`: one per bucket, write only.
+ * - Ingest keys, `oc_<bucket>_<64 hex>`: up to 20 per bucket, each named and revocable, write only.
  * - API keys, `ocr_<bucket>_<64 hex>`: any number per bucket, read only (charts and counts).
  * - Project keys, `ocp_<project>_<64 hex>`: like API keys, for every bucket of a project.
  * - All-scope keys, `ocg_<64 hex>`: every bucket and project, today's and later ones. Kept in the registry.
@@ -48,6 +48,11 @@ export function generateAllKey(): string {
 
 export function isAllKey(key: string): boolean {
   return ALL_RE.test(key);
+}
+
+/** The start of a key, kept to tell keys apart: everything up to the secret, then 6 of its characters. */
+export function keyPrefix(key: string): string {
+  return key.slice(0, key.lastIndexOf("_") + 7);
 }
 
 export function randomHex(bytes: number): string {

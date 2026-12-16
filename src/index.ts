@@ -27,6 +27,7 @@ import {
   generateAllKey,
   generateApiKey,
   generateIngestKey,
+  keyPrefix,
   generateProjectKey,
   isAllKey,
   parseApiKey,
@@ -117,6 +118,7 @@ const SHARE_PREFIX = "ocs_";
 const SHARE_TOKEN_RE = /^ocs_([0-9a-f]{32})$/;
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
+const MAX_INGEST_KEYS = 20;
 const MAX_ALL_KEYS = 100;
 /** At most this many projects, and this many buckets, in one limited key's scope. */
 const MAX_KEY_SCOPE = 100;
@@ -850,6 +852,10 @@ async function bucketAction(
   const now = Date.now();
   const missing = () => error(404, "bucket_not_found", `Bucket "${bucket}" does not exist`);
 
+  const ingestMatch = /^DELETE \/ingest-keys\/([a-z0-9_]+)$/.exec(action);
+  if (ingestMatch) {
+    return (await stub.deleteIngestKey(ingestMatch[1]!)) ? json(200, { deleted: ingestMatch[1] }) : error(404, "key_not_found", "No such ingest key");
+  }
   const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
   if (keyMatch) {
     return (await stub.deleteApiKey(keyMatch[1]!)) ? json(200, { deleted: keyMatch[1] }) : error(404, "key_not_found", "No such API key");
@@ -886,7 +892,7 @@ async function bucketAction(
       }
       const key = generateIngestKey(bucket);
       const generation = newArchiveGeneration();
-      if (!(await stub.create(await sha256Hex(key), bucket, generation))) {
+      if (!(await stub.create(await sha256Hex(key), bucket, generation, keyPrefix(key)))) {
         // The bucket keeps its data even if the list lost it; asking again puts it back in the list.
         // Only the admin token may claim a bucket the list does not have.
         const existing = (await stub.generation()) ?? generation;
@@ -922,8 +928,23 @@ async function bucketAction(
       return json(200, { bucket, ...saved });
     }
     case "POST /rotate-key": {
+      // Revokes every ingest key of the bucket; POST /ingest-keys adds one beside the others.
       const key = generateIngestKey(bucket);
-      return (await stub.rotateKey(await sha256Hex(key))) ? json(200, { bucket, ingestKey: key }) : missing();
+      const made = await stub.rotateKey(await ingestKeyRequest(req, key));
+      return made ? json(200, { bucket, ...made, ingestKey: key }) : missing();
+    }
+    case "GET /ingest-keys": {
+      const keys = await stub.listIngestKeys();
+      return keys ? json(200, { bucket, keys }) : missing();
+    }
+    case "POST /ingest-keys": {
+      const key = generateIngestKey(bucket);
+      const made = await stub.createIngestKey({ ...(await ingestKeyRequest(req, key)), max: MAX_INGEST_KEYS });
+      if (!made) {
+        if (!(await stub.info())) return missing();
+        return error(409, "too_many_keys", `A bucket can have at most ${MAX_INGEST_KEYS} ingest keys`);
+      }
+      return json(201, { bucket, ...made, ingestKey: key });
     }
     case "GET /keys": {
       const keys = await stub.listApiKeys();
@@ -1072,6 +1093,14 @@ async function bucketAction(
 }
 
 /** The fields of a new key, from a `POST …/keys` body. `access` is "read" (the default) or "manage". */
+/** A new ingest key's stored fields; the body may name it with `label`. */
+async function ingestKeyRequest(req: Request, key: string) {
+  const body = await readJson(req);
+  const label = body.label ?? null;
+  if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
+  return { id: `ing_${randomHex(8)}`, hash: await sha256Hex(key), prefix: keyPrefix(key), label: label === null ? null : (label as string).trim() || null };
+}
+
 async function keyRequest(req: Request, key: string, scoped = false) {
   const body = await readJson(req);
   const label = body.label ?? null;
@@ -1087,7 +1116,7 @@ async function keyRequest(req: Request, key: string, scoped = false) {
     scope,
     id: `key_${randomHex(8)}`,
     hash: await sha256Hex(key),
-    prefix: key.slice(0, key.lastIndexOf("_") + 7),
+    prefix: keyPrefix(key),
     label: label as string | null,
     origins,
     access: access as Access,

@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
-import { safeEqual } from "./keys";
 import { MarkStore, type MarkInput } from "./marks";
 import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
@@ -110,8 +109,8 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** False when the bucket already exists. */
-  async create(keyHash: string, name: string | null = null, generation: string = newArchiveGeneration()): Promise<boolean> {
-    const created = this.store.initialize(keyHash, Date.now(), generation);
+  async create(keyHash: string, name: string | null = null, generation: string = newArchiveGeneration(), prefix?: string): Promise<boolean> {
+    const created = this.store.initialize(keyHash, Date.now(), generation, prefix);
     if (name !== null) this.rememberName(name);
     return created;
   }
@@ -162,10 +161,23 @@ export class Bucket extends DurableObject<Env> {
     }
   }
 
-  async rotateKey(keyHash: string): Promise<boolean> {
-    if (!this.store.isReady()) return false;
-    this.store.setMeta("key_hash", keyHash);
-    return true;
+  /** Revokes every ingest key and leaves only the one given. Null when the bucket does not exist. */
+  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null }) {
+    return this.store.isReady() ? this.store.replaceIngestKeys({ ...k, now: Date.now() }) : null;
+  }
+
+  /** Null when the bucket does not exist or already has `max` ingest keys. */
+  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; max: number }) {
+    if (!this.store.isReady() || this.store.countIngestKeys() >= k.max) return null;
+    return this.store.createIngestKey({ ...k, now: Date.now() });
+  }
+
+  async listIngestKeys() {
+    return this.store.isReady() ? this.store.listIngestKeys() : null;
+  }
+
+  async deleteIngestKey(id: string): Promise<boolean> {
+    return this.store.isReady() && this.store.deleteIngestKey(id);
   }
 
   /**
@@ -198,8 +210,7 @@ export class Bucket extends DurableObject<Env> {
    * salt, never stored.
    */
   async ingest(keyHash: string, events: NormalizedEvent[], anons: (string | null)[] = [], name: string | null = null): Promise<"ok" | "unauthorized" | "deleting"> {
-    const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
-    if (!stored || !safeEqual(stored, keyHash)) return "unauthorized";
+    if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
     const now = Date.now();
@@ -348,10 +359,9 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.recent(q) : null;
   }
 
-  /** Whether `keyHash` is this bucket's ingest key. */
+  /** Whether `keyHash` is one of this bucket's ingest keys. */
   async isIngestKey(keyHash: string): Promise<boolean> {
-    const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
-    return !!stored && safeEqual(stored, keyHash);
+    return this.store.isReady() && this.store.useIngestKey(keyHash, Date.now());
   }
 
   /** Null when the bucket does not exist; "full" when it has as many marks as it may. */

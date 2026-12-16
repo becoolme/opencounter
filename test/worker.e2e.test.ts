@@ -249,9 +249,33 @@ describe("worker", () => {
     expect((await post(ingestKey, { name: "ok" })).status).toBe(401);
     expect((await post(rotated.ingestKey, { name: "ok" })).status).toBe(202);
 
+    // More keys beside the first, each named and revoked on its own.
+    type Made = { id: string; label: string | null; prefix: string; ingestKey: string };
+    const web = (await (await admin("/v1/buckets/second/ingest-keys", { method: "POST", body: JSON.stringify({ label: "web" }) })).json()) as Made;
+    const server = (await (await admin("/v1/buckets/second/ingest-keys", { method: "POST" })).json()) as Made;
+    expect(web.label).toBe("web");
+    expect(web.ingestKey.startsWith(web.prefix)).toBe(true);
+    expect((await post(web.ingestKey, { name: "ok" })).status).toBe(202);
+    expect((await post(server.ingestKey, { name: "ok" })).status).toBe(202);
+    expect((await post(rotated.ingestKey, { name: "ok" })).status).toBe(202);
+    const listed = (await (await admin("/v1/buckets/second/ingest-keys")).json()) as { keys: { id: string; lastUsedAt: string | null }[] };
+    expect(listed.keys.map((k) => k.id)).toEqual([expect.stringMatching(/^ing_/), web.id, server.id]);
+    expect(listed.keys.every((k) => k.lastUsedAt !== null)).toBe(true);
+    expect(JSON.stringify(listed)).not.toContain(web.ingestKey);
+    expect((await admin(`/v1/buckets/second/ingest-keys/${web.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await admin(`/v1/buckets/second/ingest-keys/${web.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await post(web.ingestKey, { name: "ok" })).status).toBe(401);
+    expect((await post(server.ingestKey, { name: "ok" })).status).toBe(202);
+    // Rotating revokes every key and leaves one.
+    const again = (await (await admin("/v1/buckets/second/rotate-key", { method: "POST" })).json()) as Made;
+    expect((await post(server.ingestKey, { name: "ok" })).status).toBe(401);
+    expect((await post(rotated.ingestKey, { name: "ok" })).status).toBe(401);
+    expect((await post(again.ingestKey, { name: "ok" })).status).toBe(202);
+    expect(((await (await admin("/v1/buckets/second/ingest-keys")).json()) as { keys: unknown[] }).keys).toHaveLength(1);
+
     expect((await admin("/v1/buckets/second", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/buckets/second")).status).toBe(404);
-    expect((await post(rotated.ingestKey, { name: "ok" })).status).toBe(401);
+    expect((await post(again.ingestKey, { name: "ok" })).status).toBe(401);
   });
 
   it("counts unique visitors from browsers and distinct ids", async () => {

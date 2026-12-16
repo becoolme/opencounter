@@ -17,11 +17,60 @@ function readyStore() {
   expect(store.isReady()).toBe(false);
   expect(store.initialize("hash", T0)).toBe(true);
   expect(store.initialize("other", T0)).toBe(false);
-  expect(store.getMeta("key_hash")).toBe("hash");
+  expect(store.useIngestKey("hash", T0)).toBe(true);
   return store;
 }
 
 describe("Store", () => {
+  it("keeps several ingest keys and revokes them one at a time", () => {
+    const store = memoryStore();
+    store.initialize("first", T0, GEN_A, "oc_shop_aaaaaa");
+    store.createIngestKey({ id: "ing_web", hash: "web", prefix: "oc_shop_bbbbbb", label: "web", now: T0 + 1 });
+    expect(store.listIngestKeys().map((k) => [k.id, k.label, k.prefix])).toEqual([
+      ["ing_first", null, "oc_shop_aaaaaa"],
+      ["ing_web", "web", "oc_shop_bbbbbb"],
+    ]);
+    expect(store.useIngestKey("first", T0 + 2)).toBe(true);
+    expect(store.useIngestKey("web", T0 + 2)).toBe(true);
+    expect(store.useIngestKey("nope", T0 + 2)).toBe(false);
+    expect(store.listIngestKeys()[0]!.lastUsedAt).toBe(new Date(T0 + 2).toISOString());
+    // Uses within a minute are not written again.
+    store.useIngestKey("first", T0 + 30_000);
+    expect(store.listIngestKeys()[0]!.lastUsedAt).toBe(new Date(T0 + 2).toISOString());
+
+    expect(store.deleteIngestKey("ing_first")).toBe(true);
+    expect(store.deleteIngestKey("ing_first")).toBe(false);
+    expect(store.useIngestKey("first", T0 + 3)).toBe(false);
+    expect(store.useIngestKey("web", T0 + 3)).toBe(true);
+    // A bucket whose keys were all revoked still exists.
+    store.deleteIngestKey("ing_web");
+    expect(store.initialize("again", T0 + 4)).toBe(false);
+
+    store.replaceIngestKeys({ id: "ing_new", hash: "new", prefix: "oc_shop_cccccc", label: null, now: T0 + 5 });
+    expect(store.listIngestKeys().map((k) => k.id)).toEqual(["ing_new"]);
+  });
+
+  it("moves the single ingest key of an older bucket into the key list", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => fn();
+    new Store(sql, transaction).initialize("legacy", T0, GEN_A);
+    // Put the bucket back the way older releases stored its key.
+    db.exec(`DELETE FROM ingest_keys`);
+    db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
+    const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 3));
+    db.exec(`DROP TABLE ingest_keys`);
+
+    const reopened = new Store(sql, transaction);
+    expect(reopened.isReady()).toBe(true);
+    expect(reopened.getMeta("key_hash")).toBe(null);
+    expect(reopened.useIngestKey("legacy", T0 + 1)).toBe(true);
+    expect(reopened.listIngestKeys()).toEqual([
+      { id: "ing_first", label: null, prefix: "oc_", createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
+    ]);
+  });
+
   it("keeps the generation immutable when storage is reopened", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
@@ -616,12 +665,13 @@ describe("Store usage", () => {
     const db = new DatabaseSync(":memory:");
     const store = new Store(memorySql(db), (fn) => fn());
     expect(store.initialize("hash", T0)).toBe(true);
-    // Make it look like a bucket from before daily usage: no table, no start time, one migration behind.
+    // Make it look like a bucket from before daily usage: no table, no start time, and behind by
+    // that migration and the three ingest-key ones after it.
     const schema = Number(store.getMeta("schema"));
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
-    db.exec(`UPDATE meta SET v = '${schema - 1}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
 
     const before = Date.now();
     const upgraded = new Store(memorySql(db), (fn) => fn());

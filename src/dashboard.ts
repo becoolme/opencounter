@@ -349,9 +349,7 @@ button.ev:hover{background:var(--sel)}
 .krow .x:hover{color:var(--fail-ink)}
 .acc{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
 .acc.m{color:var(--ink);border-color:var(--ink2)}
-.irow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2);font-size:13px}
-.irow .nm{font-family:"IBM Plex Mono",monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.irow .pj{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.krow.ik{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 96px 96px 56px}
 .knote{padding:12px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line2)}
 .fresh{display:grid;gap:8px;padding:14px 18px;border-top:1px solid var(--line);background:var(--sel)}
 .fresh[hidden]{display:none}
@@ -1518,43 +1516,97 @@ function keysPage(main) {
 }
 
 /**
- * Each bucket has one ingest key, shown once when the bucket is made and stored hashed. This
- * issues a new one in its place, for a key that was lost or leaked; the old one stops at once.
+ * A bucket's ingest keys: up to 20, each named, shown once when made and stored hashed. Apps and
+ * scripts each get their own key, so one can be revoked without stopping the others.
  */
 function ingestPanel() {
-  const fresh = el("div", { class: "fresh", hidden: true });
+  const seq = loadSeq;
   const projectOf = new Map(side.projects.flatMap((p) => p.buckets.map((b) => [b, p.name])));
   const names = side.buckets.map((b) => b.name).sort((a, b) => (projectOf.get(a) || "").localeCompare(projectOf.get(b) || "") || a.localeCompare(b));
-  const rows = names.map((name) => {
-    const btn = el("button", { class: "btn small", type: "button", text: "New ingest key", "aria-label": "New ingest key for " + name, onclick: async () => {
-      if (!(await ask("Make a new ingest key for " + name + "? The current key stops working at once, so update every app and script that sends events with it.", "Make new key"))) return;
-      btn.disabled = true;
-      try {
-        const made = await api("/v1/buckets/" + encodeURIComponent(name) + "/rotate-key", "POST");
-        const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
-          try { await navigator.clipboard.writeText(made.ingestKey); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
+  const panel = (...kids) => el("section", { class: "panel", "aria-label": "Ingest keys" }, ...kids);
+  const head = (...right) => el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Ingest keys" }), count), ...right);
+  const count = el("span", { class: "s", text: "" });
+  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once." });
+  if (!names.length) return panel(head(), el("p", { class: "empty", style: "padding:12px 18px", text: "No buckets yet." }), note);
+
+  const pick = el("select", { "aria-label": "Bucket" }, names.map((n) => el("option", { value: n, text: projectOf.has(n) ? projectOf.get(n) + " / " + n : n })));
+  pick.value = names[0];
+  const url = () => "/v1/buckets/" + encodeURIComponent(pick.value) + "/ingest-keys";
+  const list = el("div", {}, el("p", { class: "empty", style: "padding:12px 18px", text: "Loading…" }));
+  const fresh = el("div", { class: "fresh", hidden: true });
+  const msg = el("span", { class: "msg" });
+  const label = el("input", { type: "text", maxlength: "100", placeholder: "web, server, deploy script… (optional)" });
+  const add = el("button", { class: "btn primary small", type: "submit", text: "Create ingest key" });
+  const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    add.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Creating…";
+    try {
+      const made = await api(url(), "POST", label.value.trim() ? { label: label.value.trim() } : {});
+      form.hidden = true;
+      toggle.hidden = false;
+      label.value = "";
+      msg.textContent = "";
+      const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
+        try { await navigator.clipboard.writeText(made.ingestKey); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
+      } });
+      fresh.replaceChildren(
+        el("span", { class: "msg", text: "New ingest key for " + made.bucket + (made.label ? " “" + made.label + "”" : "") + ". The bucket's other keys keep working. Copy it now; it is not shown again." }),
+        el("code", { text: made.ingestKey }),
+        el("div", { class: "row", style: "display:flex;gap:10px" }, copy, el("button", { class: "btn small", type: "button", text: "Done", onclick: () => { fresh.hidden = true; fresh.replaceChildren(); } })));
+      fresh.hidden = false;
+      reload();
+    } catch (x) {
+      if (fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+    add.disabled = false;
+  } },
+    el("label", {}, "Label", label),
+    el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg));
+  const toggle = el("button", { class: "btn small", type: "button", text: "New ingest key", onclick: () => { form.hidden = false; toggle.hidden = true; label.focus(); } });
+
+  const day = (iso) => iso ? stamp(Date.parse(iso)) : "never";
+  const draw = (keys) => {
+    count.textContent = String(keys.length);
+    if (!keys.length) { list.replaceChildren(el("p", { class: "empty", style: "padding:12px 18px", text: "No ingest keys: this bucket accepts no events until you make one." })); return; }
+    list.replaceChildren(
+      el("div", { class: "krow ik h" }, el("span", { text: "label" }), el("span", { text: "prefix" }), el("span", { text: "created" }), el("span", { text: "last used" }), el("span", {})),
+      ...keys.map((k) => {
+        const name = k.label ? "“" + k.label + "”" : "this key";
+        const del = el("button", { class: "x", type: "button", text: "Revoke", "aria-label": "Revoke ingest key " + (k.label || k.prefix), onclick: async () => {
+          const last = keys.length === 1 ? " It is the bucket's only ingest key, so the bucket will accept no events." : "";
+          if (!(await ask("Revoke " + name + "? Apps and scripts that send events with it stop at once." + last, "Revoke"))) return;
+          del.disabled = true;
+          try { await api(url() + "/" + encodeURIComponent(k.id), "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; notice(x.message); } }
         } });
-        fresh.replaceChildren(
-          el("span", { class: "msg", text: "New ingest key for " + made.bucket + ". The old one no longer works. Copy it now; it is not shown again." }),
-          el("code", { text: made.ingestKey }),
-          el("div", { class: "row", style: "display:flex;gap:10px" }, copy, el("button", { class: "btn small", type: "button", text: "Done", onclick: () => { fresh.hidden = true; fresh.replaceChildren(); } })));
-        fresh.hidden = false;
-        fresh.scrollIntoView({ block: "nearest" });
-      } catch (x) {
-        if (!fail(x)) notice(x.message);
-      }
-      btn.disabled = false;
-    } });
-    return el("div", { class: "irow" },
-      el("span", { class: "nm", text: name }),
-      el("span", { class: "pj", text: projectOf.has(name) ? "project " + projectOf.get(name) : "no project" }),
-      btn);
+        return el("div", { class: "krow ik" },
+          el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: k.id === "ing_first" ? "made with the bucket" : "no label" })),
+          el("span", { class: "px", text: k.prefix + "…" }),
+          el("span", { class: "d", text: day(k.createdAt) }),
+          el("span", { class: "d", text: day(k.lastUsedAt) }),
+          del);
+      }));
+  };
+  const reload = async () => {
+    const asked = pick.value;
+    try {
+      const data = await api(url());
+      if (seq === loadSeq && asked === pick.value) draw(data.keys);
+    } catch (x) {
+      if (!fail(x) && seq === loadSeq && asked === pick.value) list.replaceChildren(el("p", { class: "empty err", style: "padding:12px 18px", text: x.message }));
+    }
+  };
+  pick.addEventListener("change", () => {
+    fresh.hidden = true;
+    fresh.replaceChildren();
+    list.replaceChildren(el("p", { class: "empty", style: "padding:12px 18px", text: "Loading…" }));
+    reload();
   });
-  return el("section", { class: "panel", "aria-label": "Ingest keys" },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Ingest keys" }), el("span", { class: "s", text: String(names.length) }))),
-    fresh,
-    rows.length ? rows : el("p", { class: "empty", style: "padding:12px 18px", text: "No buckets yet." }),
-    el("p", { class: "knote", text: "Each bucket has one ingest key (oc_…) that sends events and adds marks. It is shown once when the bucket is made and stored hashed, so it cannot be shown again; make a new one if it was lost or leaked." }));
+  reload();
+  return panel(head(el("div", { class: "acts2", style: "display:flex;gap:8px;align-items:center" }, pick, toggle)), fresh, list, form, note);
 }
 
 /* ---------------- Retention ---------------- */
