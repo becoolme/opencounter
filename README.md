@@ -432,8 +432,8 @@ curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
 {"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],"owners":[{"owner":"","events":120431}]}
 ```
 
-The response above is the default and unchanged. Two opt-in query parameters add detail without changing the default
-cost:
+The response above is the default and unchanged. The query parameters below add detail; requests without `daily`
+or `by` read and write nothing extra:
 
 | Parameter | |
 | --- | --- |
@@ -445,10 +445,11 @@ cost:
 selected owner, never an unbounded range. Per-bucket rows cover existing buckets; deleted buckets are kept in
 `daily.deleted`. `by=project` is limited to the selected owner's existing projects and buckets.
 
-**Daily breakdown.** `daily` carries `events`, `availableFrom`, `days` (`{"day":"2026-12-09","events":n}`, or `null`
-for a day before daily tracking began), `unallocated`, `buckets` (one entry per existing bucket, same fields plus
+**Daily breakdown.** `daily` carries `events`, `availableFrom`, `days` (`{"day":"2026-12-09","events":n}`; `events` is `null`
+for a day before daily tracking began; `partial: true` when some receipts that day are not in daily rows),
+`unallocated`, `buckets` (one entry per existing bucket, same fields plus
 `bucket`) and `deleted`. `null` means the detail is unavailable, not that the count was zero; once `availableFrom`
-has passed, a day with no receipts is `0`. Every part reconciles as
+has passed and the day is not `partial`, a day with no receipts is `0`. Every part reconciles as
 `events = sum(days where events !== null) + unallocated`. `unallocated` holds receipts not covered by a daily row:
 monthly totals recorded before daily tracking started, the part of the first tracked day before `availableFrom`,
 and legacy deleted-bucket totals without daily rows. `daily.deleted` is separate from `daily.buckets` and is
@@ -465,10 +466,13 @@ project, so their receipts, like any bucket missing a project, are outside `proj
 curl "https://<worker>/v1/usage?month=2026-12&daily=1&by=project" -H "authorization: Bearer $ADMIN_TOKEN"
 {"month":"2026-12","events":120431,"deleted":10,"buckets":[{"bucket":"web","events":120421}],
  "daily":{"events":120431,"availableFrom":"2026-12-16T09:10:00.000Z","unallocated":120,
-  "days":[{"day":"2026-12-01","events":null},{"day":"2026-12-16","events":9000}],
-  "buckets":[{"bucket":"web","events":120421,"unallocated":120,"availableFrom":"2026-12-16T09:10:00.000Z","days":[]}],
-  "deleted":{"events":10,"unallocated":0,"availableFrom":"2026-12-16T10:00:00.000Z","days":[]}},
- "projects":[{"project":"shop","events":120421,"buckets":[{"bucket":"web","events":120421}],"unallocated":120,"availableFrom":"2026-12-16T09:10:00.000Z","days":[]}],
+  "days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":120311}],
+  "buckets":[{"bucket":"web","events":120421,"unallocated":120,"availableFrom":"2026-12-16T09:10:00.000Z",
+   "days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":120301}]}],
+  "deleted":{"events":10,"unallocated":0,"availableFrom":"2026-12-16T10:00:00.000Z",
+   "days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":10}]}},
+ "projects":[{"project":"shop","events":120421,"buckets":[{"bucket":"web","events":120421}],"unallocated":120,
+  "availableFrom":"2026-12-16T09:10:00.000Z","days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":120301}]}],
  "unallocated":10,"owners":[{"owner":"","events":120431}]}
 ```
 

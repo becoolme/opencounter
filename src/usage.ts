@@ -5,6 +5,11 @@ export interface UsageDayValue {
   day: string;
   /** Null for a day before daily tracking started, never a stand-in for zero. */
   events: number | null;
+  /**
+   * True when some source has receipts that daily rows do not cover for this day (before its
+   * tracking started or on the day it started), so `events` is only the tracked part.
+   */
+  partial?: boolean;
 }
 
 /** A monthly total split into UTC days, with any part that has no daily detail called out. */
@@ -68,19 +73,28 @@ function aggregate(
   sources: { events: number; since: number | null; days: { day: string; events: number }[] }[],
   events: number,
 ): UsagePart {
-  const available = sources.filter((s) => s.since !== null);
-  const earliest = available.length ? Math.min(...available.map((s) => s.since!)) : null;
+  const earliest = sources.reduce<number | null>((min, s) => (s.since !== null && (min === null || s.since < min) ? s.since : min), null);
   const maps = sources.map((s) => new Map(s.days.map((d) => [d.day, d.events])));
-  const days = daysOfMonth(month).map((day) => {
+  const coveredBySource = sources.map((source, i) => {
+    if (source.since === null) return 0;
+    return source.days.reduce((n, d) => (dayStart(d.day) + DAY > source.since! ? n + d.events : n), 0);
+  });
+  const missingBySource = sources.map((source, i) => source.events - coveredBySource[i]!);
+  const days = daysOfMonth(month).map((day): UsageDayValue => {
     if (earliest === null) return { day, events: null };
-    const end = dayStart(day) + DAY;
+    const start = dayStart(day);
+    const end = start + DAY;
     // A day before tracking started has no detail; the day tracking started in has partial detail.
     if (end <= earliest) return { day, events: null };
     let total = 0;
+    let partial = false;
     sources.forEach((source, i) => {
       if (source.since !== null && end > source.since) total += maps[i]!.get(day) ?? 0;
+      // Receipts outside daily rows could fall before the source's tracking started, including
+      // earlier on its first tracked day.
+      if (missingBySource[i]! > 0 && (source.since === null || start < source.since)) partial = true;
     });
-    return { day, events: total };
+    return partial ? { day, events: total, partial: true } : { day, events: total };
   });
   const covered = days.reduce((n, d) => n + (d.events ?? 0), 0);
   return { events, unallocated: events - covered, availableFrom: iso(earliest), days };

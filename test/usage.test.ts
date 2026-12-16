@@ -29,7 +29,10 @@ describe("usage breakdowns", () => {
     // Days before tracking are null, never zero; the day tracking begins in has known receipts only.
     expect(at(daily.days, "2026-12-14")).toBeNull();
     expect(at(daily.days, "2026-12-15")).toBe(3);
+    expect(daily.days.find((d) => d.day === "2026-12-15")!.partial).toBe(true);
     expect(at(daily.days, "2026-12-16")).toBe(6);
+    // Deleted receipts with no daily rows could have fallen on any day, so those days are partial.
+    expect(daily.days.find((d) => d.day === "2026-12-16")!.partial).toBe(true);
     // Once tracking exists, a day with no receipts is zero.
     expect(at(daily.days, "2026-12-20")).toBe(0);
     expect(daily.events).toBe(17);

@@ -77,7 +77,9 @@ export function monthStart(month: string): string {
 export function nextMonth(month: string): string {
   const year = Number(month.slice(0, 4));
   const monthNumber = Number(month.slice(5, 7));
-  return monthNumber === 12 ? `${String(year + 1).padStart(4, "0")}-01` : `${month.slice(0, 4)}-${String(monthNumber + 1).padStart(2, "0")}`;
+  if (monthNumber !== 12) return `${month.slice(0, 4)}-${String(monthNumber + 1).padStart(2, "0")}`;
+  // 9999-12 is the last month a YYYY-MM date names; keep the upper bound above its days.
+  return year === 9999 ? "9999-13" : `${String(year + 1).padStart(4, "0")}-01`;
 }
 /** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
 const ALL = "";
