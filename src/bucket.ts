@@ -366,6 +366,7 @@ export class Bucket extends DurableObject<Env> {
       names,
       uv: a.uv ? s.series(a.uv) : null,
       uvNames: a.uvNames ? s.names(a.uvNames) : null,
+      pv: a.pv ? s.series(a.pv) : null,
       uvRange: a.uvRange ? this.rangeUniques(a.uvRange.from, a.uvRange.to) : null,
       marks: a.marks ? this.marks.list("", a.marks) : null,
       recent: a.recent ? s.recent(a.recent) : null,

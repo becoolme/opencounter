@@ -721,6 +721,7 @@ describe("worker", () => {
     };
     await make("ov-a", [{ name: "pay", ok: true }, { name: "pay", ok: false, reason: "declined" }, { name: "visit", distinctId: "u1" }]);
     await make("ov-b", [{ name: "pay", ok: false, reason: "declined" }, { name: "visit", distinctId: "u2" }]);
+    await make("ov-pv", [{ name: "$pv", ip: "203.0.113.7" }, { name: "$pv", ip: "203.0.113.7" }, { name: "$pv", ip: "203.0.113.8" }]);
     expect((await admin("/v1/buckets/ov-a/stats", { method: "POST", body: JSON.stringify({ label: "Pays", name: "pay", status: "all" }) })).status).toBe(201);
     expect((await admin("/v1/projects/ov", { method: "PUT", body: JSON.stringify({ buckets: ["ov-a", "ov-b"] }) })).status).toBe(201);
 
@@ -730,6 +731,7 @@ describe("worker", () => {
       reasons: { name: string; fail: number; rows: { key: string; total: number }[] } | null;
       recent: { name: string }[] | null; stats: { stats: { label: string; value: number }[] } | null; uv: unknown; uvFrom: string;
       uvRange: { total: number; names: { name: string; uniques: number }[] } | null;
+      pv: { interval: string; points: { total: number; uniques: number | null }[] } | null;
     };
     const one = (await (await admin("/v1/buckets/ov-a/overview?range=24h")).json()) as Overview;
     expect(one.series.summary.total).toBe(3);
@@ -745,6 +747,13 @@ describe("worker", () => {
     expect(one.uvRange).toEqual({ total: 1, names: [{ name: "visit", uniques: 1 }, { name: "pay", uniques: 0 }] });
     expect(((await (await admin("/v1/buckets/ov-a/overview?range=7d")).json()) as Overview).uvRange).toBeNull();
     expect((await admin("/v1/buckets/nope/overview")).status).toBe(404);
+
+    // $pv comes per UTC day with its visitors, over at least a week, for its card's two lines.
+    const pv = ((await (await admin("/v1/buckets/ov-pv/overview?range=24h")).json()) as Overview).pv!;
+    expect(pv.interval).toBe("1d");
+    expect(pv.points.length).toBeGreaterThanOrEqual(7);
+    expect(pv.points.at(-1)).toMatchObject({ total: 3, uniques: 2 });
+    expect(one.pv!.points.at(-1)).toMatchObject({ total: 0 });
 
     // Gauges outside the 12 busiest events still come with their series, for their cards.
     await make("ov-g", [...Array.from({ length: 13 }, (_, i) => Array(2).fill({ name: `e${i}` })).flat(), { name: "mem", type: "gauge", value: 7 }]);

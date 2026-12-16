@@ -1462,6 +1462,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
       ? {
           uv: { name, from: pub ? uvFrom : uvFrom - Math.max(uvDays, 6) * DAY, to: now + 1, interval: "1d" as const, offsetMinutes: 0 },
           uvNames: { from: uvFrom, to: now + 1, limit: nameLimit },
+          // Page views and visitors per day: the range's days, and at least a week where allowed.
+          pv: { name: "$pv", from: pub ? uvFrom : Math.min(uvFrom, Math.floor(now / DAY) * DAY - 6 * DAY), to: now + 1, interval: "1d" as const, offsetMinutes: 0 },
         }
       : {}),
     ...(span <= DAY ? { uvRange: { from, to } } : {}),
@@ -1535,6 +1537,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
             .slice(0, OVERVIEW_RECENT)
         : null,
     uv: ask.uv ? seriesOf(found.map((p) => p.uv), ask.uv) : null,
+    pv: ask.pv ? seriesOf(found.map((p) => p.pv), ask.pv) : null,
     uvFrom: iso(uvFrom),
     uvRange: rangeVisitors(found.map((p) => p.uvRange)),
     uvNames: mergeNames(found.map((p) => p.uvNames ?? []), OVERVIEW_NAMES).map((n) => ({ name: n.name, uniques: n.uniques })),

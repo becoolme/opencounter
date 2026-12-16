@@ -49,8 +49,8 @@ export function renderDashboard(nonce: string, pub: PublicView | null = null, se
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">
 <style>
-:root{--bg:#FAFAF8;--panel:#fff;--line:#E3E6E4;--line2:#EEF0EF;--field:#D5DAD7;--ink:#111614;--ink2:#3B4541;--muted:#6E7873;--faint:#9AA39F;--faint2:#B4BBB7;--green:#12A36E;--green-ink:#0E7A53;--green-soft:#B8DCCB;--fail:#E5533D;--fail-soft:#F0A091;--fail-ink:#B23A28;--gauge:#5B7BE0;--mark:#C98E1C;--none:#DCE2DF;--sel:#F1F7F4;--track:#F0F2F1;--chip:#EEF6F2;--warn-bg:#FDF3F1;--warn-line:#F3C9C1}
-@media (prefers-color-scheme:dark){:root{--bg:#0F1211;--panel:#161A19;--line:#262C2A;--line2:#1F2423;--field:#343B38;--ink:#E6EAE8;--ink2:#C3CAC7;--muted:#8E9894;--faint:#6C7672;--faint2:#56605C;--green:#2FBF86;--green-ink:#4FD39E;--green-soft:#2A5544;--fail:#F06A55;--fail-soft:#8A4337;--fail-ink:#F28B7A;--gauge:#7D97EC;--mark:#E0A93E;--none:#39413E;--sel:#17231E;--track:#232A27;--chip:#183128;--warn-bg:#2A1916;--warn-line:#5A2E26}}
+:root{--bg:#FAFAF8;--panel:#fff;--line:#E3E6E4;--line2:#EEF0EF;--field:#D5DAD7;--ink:#111614;--ink2:#3B4541;--muted:#6E7873;--faint:#9AA39F;--faint2:#B4BBB7;--green:#12A36E;--green-ink:#0E7A53;--green-soft:#B8DCCB;--fail:#E5533D;--fail-soft:#F0A091;--fail-ink:#B23A28;--gauge:#5B7BE0;--uv:#7C5CE0;--mark:#C98E1C;--none:#DCE2DF;--sel:#F1F7F4;--track:#F0F2F1;--chip:#EEF6F2;--warn-bg:#FDF3F1;--warn-line:#F3C9C1}
+@media (prefers-color-scheme:dark){:root{--bg:#0F1211;--panel:#161A19;--line:#262C2A;--line2:#1F2423;--field:#343B38;--ink:#E6EAE8;--ink2:#C3CAC7;--muted:#8E9894;--faint:#6C7672;--faint2:#56605C;--green:#2FBF86;--green-ink:#4FD39E;--green-soft:#2A5544;--fail:#F06A55;--fail-soft:#8A4337;--fail-ink:#F28B7A;--gauge:#7D97EC;--uv:#9D86F0;--mark:#E0A93E;--none:#39413E;--sel:#17231E;--track:#232A27;--chip:#183128;--warn-bg:#2A1916;--warn-line:#5A2E26}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
 a{color:var(--green-ink)}
@@ -323,7 +323,8 @@ button.ev:hover{background:var(--sel)}
 .st .q .gq{color:var(--gauge)}
 .st .pvuv{display:flex;gap:20px;align-items:baseline;min-width:0}
 .st .pvuv>span{display:inline-flex;align-items:baseline;gap:5px;min-width:0}
-.st .pvuv small{font-family:"IBM Plex Mono",monospace;font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--faint)}
+.st .pvuv small .key{display:inline-block;flex:none;width:8px;height:2px;border-radius:1px;margin-right:4px}.st .pvuv .key.pv{background:var(--green)}.st .pvuv .key.uv{background:var(--uv)}
+.st .pvuv small{display:inline-flex;align-items:center;flex:none;white-space:nowrap;font-family:"IBM Plex Mono",monospace;font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--faint)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;gap:8px;align-items:center}
@@ -930,6 +931,30 @@ function spark(points, key, color, relative) {
   dot.style.background = color;
   dot.style.top = ((pts[pts.length - 1][1] / 24) * 100).toFixed(1) + "%";
   return el("span", { class: "spark" }, s, dot);
+}
+
+/**
+ * Page views (green) and visitors (violet) per day on one scale from zero, so the gap between the
+ * lines is the views per visitor. Days before visitors were counted have no visitor point.
+ */
+function spark2(days) {
+  const n = days.length;
+  const top = Math.max(1, ...days.map((p) => p.total), ...days.map((p) => p.uniques ?? 0));
+  const s = svg("svg", { viewBox: "0 0 120 24", preserveAspectRatio: "none", "aria-hidden": "true" });
+  const box = el("span", { class: "spark" }, s);
+  for (const [key, color] of [["total", "var(--green)"], ["uniques", "var(--uv)"]]) {
+    const pts = [];
+    days.forEach((p, i) => { if (p[key] !== null && p[key] !== undefined) pts.push([(i / (n - 1)) * 120, 22 - (20 * p[key]) / top]); });
+    if (pts.length < 2) continue;
+    const line = pts.map((q) => q[0].toFixed(1) + "," + q[1].toFixed(1)).join(" ");
+    if (key === "total") s.append(svg("polygon", { points: line + " " + pts[pts.length - 1][0].toFixed(1) + ",24 " + pts[0][0].toFixed(1) + ",24", fill: color, opacity: "0.1" }));
+    s.append(svg("polyline", { points: line, fill: "none", stroke: color, "stroke-width": "1.5", "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
+    const dot = el("span", { class: "dot" });
+    dot.style.background = color;
+    dot.style.top = ((pts[pts.length - 1][1] / 24) * 100).toFixed(1) + "%";
+    box.append(dot);
+  }
+  return box;
 }
 
 /** Login, and everything after it. */
@@ -1954,7 +1979,9 @@ async function load(main, quiet, keepLive) {
     const n = d.names.find((x) => x.name === "$pv" && x.type !== "gauge");
     if (!n) return null;
     const s = d.perEvent.find((e) => e.name === "$pv");
-    return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, charted: v.event === "$pv" };
+    // Two lines per UTC day, page views and visitors, over the range's days or at least a week.
+    const days = o.pv && o.pv.type !== "gauge" ? o.pv.points.slice(PUB ? 0 : -Math.max(uvDays, 7)) : null;
+    return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, days, charted: v.event === "$pv" };
   };
   const readOnly = PUB || !stats;
   const statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard()
@@ -2416,13 +2443,15 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const pvTile = () => {
     const p = pageViews ? pageViews() : null;
     if (!p) return [];
+    // Daily page views and visitors as two lines, where there are at least two days to draw.
+    const two = !!p.days && p.days.filter((x) => x.uniques !== null).length >= 2;
     return [el("button", { type: "button", class: "st", "aria-pressed": String(p.charted),
-      title: "$pv · page views and unique visitors" + (p.daily ? " (daily uniques summed, UTC)" : "") + " · click to " + (p.charted ? "show all events" : "show only $pv"), onclick: () => chart("$pv") },
+      title: "$pv · page views and unique visitors" + (p.daily ? " (daily uniques summed, UTC)" : "") + (two ? " · lines: per UTC day, last " + p.days.length + " days" : "") + " · click to " + (p.charted ? "show all events" : "show only $pv"), onclick: () => chart("$pv") },
       el("span", { class: "l", text: "Page views · Visitors" }),
       el("span", { class: "v pvuv" },
-        el("span", {}, num("pv:pv", p.pv, "total"), el("small", { text: "PV" })),
-        el("span", {}, p.uv === null ? "—" : num("pv:uv", p.uv, "total"), el("small", { text: "UV" }))),
-      p.points ? spark(p.points, "total", "var(--green)") : null,
+        el("span", {}, num("pv:pv", p.pv, "total"), el("small", {}, two ? el("i", { class: "key pv" }) : null, "PV")),
+        el("span", {}, p.uv === null ? "—" : num("pv:uv", p.uv, "total"), el("small", {}, two ? el("i", { class: "key uv" }) : null, "UV"))),
+      two ? spark2(p.days) : p.points ? spark(p.points, "total", "var(--green)") : null,
       el("span", { class: "q", text: "$pv · built in" }))];
   };
   const draw = () => {
