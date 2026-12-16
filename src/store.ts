@@ -437,8 +437,8 @@ export class Store {
   }
 
   /**
-   * Counts `n` more events received in `month` and, when `at` is given (UTC receipt time), in
-   * its UTC day. Imports use receipt time too, not the event's `ts`.
+   * Counts `n` more events received in `month` and in the UTC day of `at` (the receipt time).
+   * Imports use receipt time too, not the event's `ts`.
    */
   addUsage(month: string, n: number, at: number = Date.now()): void {
     if (n <= 0) return;

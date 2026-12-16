@@ -541,13 +541,15 @@ describe("Store usage", () => {
     store.addUsage("2026-12", 3, T0 + 23 * 60 * MIN + 59 * MIN);
     store.addUsage("2026-12", 2, T0 + DAY);
     store.addUsage("2026-12", 0, T0 + DAY + 1);
-    store.addUsage("2027-01", 4, Date.UTC(2027, 0, 1, 12));
-    expect(store.usage("2026-12")).toBe(5);
+    store.addUsage("2026-12", 1, Date.UTC(2026, 11, 31, 23, 59, 59));
+    store.addUsage("2027-01", 4, Date.UTC(2027, 0, 1, 0, 0, 0));
+    expect(store.usage("2026-12")).toBe(6);
     expect(store.usageDays("2026-12")).toEqual({
       since: T0,
       days: [
         { day: "2026-12-09", events: 3 },
         { day: "2026-12-10", events: 2 },
+        { day: "2026-12-31", events: 1 },
       ],
     });
     expect(store.usageDays("2027-01").days).toEqual([{ day: "2027-01-01", events: 4 }]);
