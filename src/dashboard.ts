@@ -300,7 +300,7 @@ button.ev:hover{background:var(--sel)}
 .mform .tree .tb{display:flex;flex-wrap:wrap;gap:4px 16px;padding:4px 0 0 22px}
 .mform .tree .tb .chk span{font-family:"IBM Plex Mono",monospace;font-size:12px}
 .mform .wh{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
-.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));overflow:hidden}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(max(170px,20%),1fr));overflow:hidden}
 .stats[hidden]{display:none}
 .statp .mform{border-top:0}
 .statp .stats:not([hidden])+.mform{border-top:1px solid var(--line)}
@@ -1934,7 +1934,7 @@ async function load(main, quiet, keepLive) {
     if (!fail(x)) main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "err empty", text: x.message })));
     return;
   }
-  const { series, prev, perEvent, reasons, marks, uv, stats } = o;
+  const { series, prev, perEvent, reasons, marks, stats } = o;
   const names = { names: o.names };
   const recent = o.recent || [];
   // A range of a day or less comes with its own visitors, counted from its raw events, since the
@@ -1942,23 +1942,10 @@ async function load(main, quiet, keepLive) {
   const exact = o.uvRange || null;
   const dailyNames = new Map(o.uvNames.map((n) => [n.name, n.uniques]));
   const uvNames = exact ? new Map([...o.names.map((n) => [n.name, 0]), ...exact.names.map((n) => [n.name, n.uniques])]) : dailyNames;
-  // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included,
-  // and as many before them to compare with.
+  // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included.
   const uvDays = Math.max(1, Math.round(RANGE_DAYS[prefs.range]));
-  const uvTo = now;
-  const uvFrom = Date.parse(o.uvFrom);
   if (seq !== loadSeq) return;
   const d = { series, prev, names: names.names, perEvent, reasons, marks, recent, updated: Date.now() };
-  // Visitors over the last uvDays UTC days and the uvDays before; null where none were counted.
-  const uvPts = uv && uv.type !== "gauge" ? uv.points : [];
-  const uvSum = (a, b) => { let t = null; for (const p of uvPts) { const at = Date.parse(p.start); if (at >= a && at < b && p.uniques !== null) t = (t ?? 0) + p.uniques; } return t; };
-  const dailyNow = uvSum(uvFrom, uvTo + 1);
-  const uvNow = exact ? exact.total : dailyNow;
-  const uvPrev = uvDays > 1 ? uvSum(uvFrom - uvDays * 864e5, uvFrom) : null;
-  // Shown, even at zero, wherever visitors are counted at all.
-  // A public page of a day or less gets no daily counts, only its range's own.
-  const hasUv = (dailyNow !== null && (dailyNow > 0 || (uvPrev ?? 0) > 0 || (exact?.total ?? 0) > 0)) || (uv === null && (exact?.total ?? 0) > 0);
-  const uvChart = uvPts.slice(-Math.max(uvDays, 7));
   const uvColumn = [...dailyNames.values(), ...(exact ? exact.names.map((n) => n.uniques) : [])].some((n) => n);
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
   const step = STEP_MS[series.interval] || STEP_MS[interval];
@@ -2107,13 +2094,6 @@ async function load(main, quiet, keepLive) {
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : "", sum.fail || (p && p.fail) ? line("fail", "var(--fail)") : null),
         k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
-      if (hasUv) {
-        // 1h and 24h count the range itself; a week or more adds up UTC days and compares with the ones before.
-        tiles.splice(1, 0, exact
-          ? k("Visitors", num("k:uv", uvNow, "total"), RANGE_NAMES[prefs.range] || "in range")
-          : k(uvDays === 1 ? "Visitors today" : "Visitors", num("k:uv", uvNow, "total"),
-              uvDays === 1 ? "UTC day so far" : uvPrev ? pct(uvNow, uvPrev, vs) : "daily uniques summed · UTC", "", "", line("uniques", "", uvChart)));
-      }
     }
     const livePanel = el("div", { class: "kpi live" },
       el("span", { class: "l" }, el("span", { id: "pulse-state", class: "state" }), el("span", { id: "pulse-rate", class: "mono", style: "color:var(--ink)" })),
