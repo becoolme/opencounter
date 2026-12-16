@@ -13,7 +13,7 @@ import { LOGO, REPO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
 /** A public project's page, or `missing` when the project does not exist or is not public. */
-export type PublicView = { project: string; buckets: string[]; ranges?: string[]; share?: string } | { missing: true; share?: boolean };
+export type PublicView = { project: string; buckets: string[]; ranges?: string[]; live?: boolean; share?: string } | { missing: true; share?: boolean };
 
 /**
  * A person signed in by the server with a cookie, for a front end that signs people in itself.
@@ -97,6 +97,7 @@ button{cursor:pointer}
 .btn.danger{color:var(--fail-ink);border-color:var(--warn-line)}
 .btn.danger:hover{background:var(--warn-bg);border-color:var(--fail-ink)}
 .btn:disabled{opacity:.5;cursor:default}
+a.btn{display:inline-flex;align-items:center;justify-content:center;color:var(--ink);text-decoration:none}
 dialog.dlg{width:min(440px,calc(100vw - 32px));padding:0;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);box-shadow:0 12px 40px rgba(0,0,0,.18)}
 dialog.dlg::backdrop{background:rgba(10,14,12,.38)}
 dialog.dlg form{display:flex;flex-direction:column;gap:14px;padding:20px}
@@ -106,6 +107,8 @@ dialog.dlg .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 dialog.dlg .ranges{display:flex;flex-wrap:wrap;gap:6px 14px}
 dialog.dlg .ranges input{accent-color:var(--ink)}
 dialog.dlg .ranges label{display:inline-flex;align-items:center;gap:6px;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+dialog.dlg label.check{display:flex;align-items:center;gap:8px;font-size:13px}
+dialog.dlg label.check input{accent-color:var(--ink);margin:0}
 dialog.dlg .msg.bad{color:var(--fail-ink)}
 dialog.dlg.wide{width:min(560px,calc(100vw - 32px))}
 dialog.dlg .lbl{font-size:12px;color:var(--ink2);margin-bottom:-6px}
@@ -116,7 +119,6 @@ dialog.dlg .link:first-child{border-top:0}
 dialog.dlg .link .w{flex:1;min-width:0}
 dialog.dlg .link .t{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 dialog.dlg .link .d{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-dialog.dlg a.btn{color:var(--ink);text-decoration:none}
 dialog.dlg .links .empty{padding:14px 12px;color:var(--muted);font-size:13px}
 main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-direction:column;gap:20px}
 .login{max-width:380px;margin:12vh auto;padding:0 16px}
@@ -157,7 +159,7 @@ button.chip{cursor:pointer}
 .chip[aria-pressed=true]{border-color:var(--ink2);background:var(--track)}
 .chip.add{color:var(--muted);border-style:dashed}
 .cform{max-width:560px}
-.cform .lede{margin:0 0 4px}.cform a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--ink)}.cform .mform{border-top:0;background:var(--panel)}.cform .fresh{border-top:0}
+.cform .lede{margin:0 0 4px}.cform .mform{border-top:0;background:var(--panel)}.cform .fresh{border-top:0}
 .metatext{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
 .note{color:var(--muted);font-size:12.5px;margin:-8px 0 0}
 .panel{border:1px solid var(--line);border-radius:4px;background:var(--panel);min-width:0}
@@ -444,6 +446,10 @@ const STORE = "opencounter.adminToken";
 const PUB = ${pubJson};
 /** Set when the server signed the person in with a cookie: { who, signIn, signOut, limit, avatar }. */
 const SESSION = ${sessionJson};
+/** A share link whose owner turned its live view on: live counts and the latest events, like the owner's own view. */
+const LIVE_SHARE = !!(PUB && PUB.share && PUB.live);
+/** A public page, or a share link without live view: it polls instead of holding live sockets. */
+const POLLS = !!PUB && !LIVE_SHARE;
 /** How often a public page fetches again; it has no live sockets. */
 const PUBLIC_POLL_MS = 30000;
 /** At most how often live pushes fetch again: a gauge's series, stats with property filters, recent events. */
@@ -1821,8 +1827,11 @@ function startLive(buckets, onItems, onStatus, onResync) {
     if (again && holdWhileHidden()) { stopLive(); drawPulse(); return; }
     let ticket;
     try {
-      const res = await fetch("/v1/live/tickets", { method: "POST", headers: SESSION ? { "content-type": "application/json" } : { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
+      const auth = LIVE_SHARE ? PUB.share : SESSION ? null : token;
+      const res = await fetch("/v1/live/tickets", { method: "POST", headers: auth ? { authorization: "Bearer " + auth, "content-type": "application/json" } : { "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
       if (res.status === 401) { stopLive(); fail(new Unauthorized()); return; }
+      // The owner turned this link's live view off: load the page again without it.
+      if (LIVE_SHARE && res.status === 403) { stopLive(); location.reload(); return; }
       if (!res.ok) throw new Error("ticket");
       ticket = (await res.json()).ticket;
     } catch { retry(); return; }
@@ -2084,7 +2093,7 @@ async function load(main, quiet, keepLive) {
       el("div", { id: "pulse", class: "pulse", "aria-hidden": "true" }),
       el("span", { class: "paxis" }, el("span", { text: "−60 s" }), el("span", { text: "now" })));
     const five = tiles.length === 5 ? " five" : "";
-    const kpis = PUB ? el("section", { class: "panel kpis nolive" + five, "aria-label": "Summary" }, tiles)
+    const kpis = POLLS ? el("section", { class: "panel kpis nolive" + five, "aria-label": "Summary" }, tiles)
       : el("section", { class: "panel kpis" + five, "aria-label": "Summary" }, tiles, livePanel);
 
     // Events table.
@@ -2122,7 +2131,7 @@ async function load(main, quiet, keepLive) {
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
     placeDrill();
 
-    const right = PUB ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
+    const right = POLLS ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {
       right.push(el("section", { class: "panel", "aria-label": "By bucket" },
         el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
@@ -2233,7 +2242,8 @@ async function load(main, quiet, keepLive) {
   }, CLOCK_MS);
   const onStatus = () => drawPulse();
   const onResync = () => load(main, true);
-  if (PUB) {
+  if (LIVE_SHARE && !d.recent.length) refreshRecent();
+  if (POLLS) {
     // No live sockets on a public page: fetch again now and then.
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => { if (seq === loadSeq && !holdWhileHidden()) load(main, true); }, PUBLIC_POLL_MS);
@@ -2251,17 +2261,6 @@ function shareControl(meta) {
   const box = el("span", { class: "share" });
   const all = Object.keys(RANGES);
   const shared = () => meta.publicRanges || all;
-  // Picks the ranges to share; resolves with them, or null when cancelled.
-  const pick = async (message, ok) => {
-    const boxes = all.map((r) => el("input", { type: "checkbox", value: r, checked: shared().includes(r) }));
-    const go = await dialog({
-      title: meta.public ? "Shared time ranges" : "Make " + meta.name + " public",
-      message, ok, danger: !meta.public,
-      body: [el("div", { class: "ranges", role: "group", "aria-label": "Shared time ranges" }, boxes.map((b) => el("label", {}, b, b.value)))],
-      check: () => boxes.some((b) => b.checked) ? null : "Share at least one time range.",
-    });
-    return go ? boxes.filter((b) => b.checked).map((b) => b.value) : null;
-  };
   const put = async (body) => {
     try {
       const p = await api("/v1/projects/" + encodeURIComponent(meta.name) + "/public", "PUT", body);
@@ -2271,23 +2270,26 @@ function shareControl(meta) {
     draw();
   };
   const draw = () => {
-    const url = location.origin + "/p/" + encodeURIComponent(meta.name);
-    const toggle = el("button", { class: "btn small", type: "button", text: meta.public ? "Make private" : "Make public", onclick: async () => {
-      if (meta.public) { toggle.disabled = true; return put({ public: false }); }
-      const ranges = await pick("Anyone with the link will see this project's counts, event names, failure reasons and marks, for the time ranges ticked here. Other ranges are hidden and refused.", "Make public");
-      if (!ranges) return;
-      toggle.disabled = true;
-      put({ public: true, ranges });
-    } });
-    const list = shared();
-    const ranges = el("button", { class: "btn small", type: "button", title: "Change which time ranges the public page shows",
-      text: list.length === all.length ? "All ranges" : list.join(" · "), onclick: async () => {
-        const picked = await pick("The public page shows only these time ranges, and opens on 24h when it is shared, else the shortest one.", "Save");
-        if (picked) { ranges.disabled = true; put({ public: true, ranges: picked }); }
-      } });
     const links = el("button", { class: "btn small", type: "button", title: "Links that show some buckets and time ranges to whoever has them",
       text: "Share links", onclick: () => shareLinks(meta) });
-    box.replaceChildren(...(meta.public ? [el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), ranges, toggle] : [toggle]), links);
+    // Share links replace the public page; a project made public before keeps its page until it is closed.
+    if (!meta.public) return box.replaceChildren(links);
+    const url = location.origin + "/p/" + encodeURIComponent(meta.name);
+    const close = el("button", { class: "btn small", type: "button", text: "Make private",
+      title: "Close the public page; share links keep working", onclick: () => { close.disabled = true; put({ public: false }); } });
+    const ranges = el("button", { class: "btn small", type: "button", title: "Change which time ranges the public page shows",
+      text: shared().length === all.length ? "All ranges" : shared().join(" · "), onclick: async () => {
+        const boxes = all.map((r) => el("input", { type: "checkbox", value: r, checked: shared().includes(r) }));
+        const go = await dialog({
+          title: "Shared time ranges",
+          message: "The public page shows only these time ranges, and opens on 24h when it is shared, else the shortest one.",
+          ok: "Save",
+          body: [el("div", { class: "ranges", role: "group", "aria-label": "Shared time ranges" }, boxes.map((b) => el("label", {}, b, b.value)))],
+          check: () => boxes.some((b) => b.checked) ? null : "Share at least one time range.",
+        });
+        if (go) { ranges.disabled = true; put({ public: true, ranges: boxes.filter((b) => b.checked).map((b) => b.value) }); }
+      } });
+    box.replaceChildren(el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), ranges, close, links);
   };
   draw();
   return box;
@@ -2297,7 +2299,7 @@ function shareControl(meta) {
 function shareScope(s, meta) {
   const buckets = s.buckets ? s.buckets.join(", ") : meta.buckets.length > 1 ? "all buckets" : meta.buckets[0];
   const ranges = s.ranges.length === Object.keys(RANGES).length ? "all ranges" : s.ranges.join(" · ");
-  return buckets + " · " + ranges;
+  return buckets + " · " + ranges + (s.live ? " · live events" : "");
 }
 
 /**
@@ -2343,7 +2345,7 @@ async function shareLinks(meta) {
   refresh();
   await dialog({
     title: "Share links for " + meta.name,
-    message: "Each link shows the counts, event names, failure reasons and marks of the buckets and time ranges you pick, read-only, to anyone who has it. Revoke one and it stops working.",
+    message: "Each link shows the counts, event names, failure reasons and marks of the buckets and time ranges you pick, read-only, to anyone who has it. A link with live view on also shows events as they arrive, with their properties. Revoke one and it stops working.",
     body: [list, el("div", {}, add)],
     ok: "Done", cancel: null, wide: true,
   });
@@ -2356,11 +2358,15 @@ async function shareForm(meta, sh) {
   const bucketBoxes = meta.buckets.map((b) => el("input", { type: "checkbox", value: b, checked: !sh || !sh.buckets || sh.buckets.includes(b) }));
   const rangeBoxes = allRanges.map((r) => el("input", { type: "checkbox", value: r, checked: !sh || sh.ranges.includes(r) }));
   const group = (name, boxes) => el("div", { class: "ranges", role: "group", "aria-label": name }, boxes.map((b) => el("label", {}, b, b.value)));
+  // Off unless chosen: events carry their properties, which can say more than the counts do.
+  const live = el("input", { type: "checkbox", checked: !!(sh && sh.live) });
   const go = await dialog({
     title: sh ? "Edit share link" : "New share link",
     body: [el("div", { class: "lbl", text: "Label" }), label,
       el("div", { class: "lbl", text: "Buckets" }), group("Buckets", bucketBoxes),
-      el("div", { class: "lbl", text: "Time ranges" }), group("Time ranges", rangeBoxes)],
+      el("div", { class: "lbl", text: "Time ranges" }), group("Time ranges", rangeBoxes),
+      el("div", { class: "lbl", text: "Live" }),
+      el("label", { class: "check" }, live, el("span", { text: "Show events as they arrive, and the latest ones with their properties" }))],
     ok: sh ? "Save" : "Create link",
     check: () => !bucketBoxes.some((b) => b.checked) ? "Share at least one bucket." : !rangeBoxes.some((b) => b.checked) ? "Share at least one time range." : null,
   });
@@ -2371,6 +2377,7 @@ async function shareForm(meta, sh) {
     // Every bucket is sent as null, so buckets added to the project later are shown too.
     buckets: picked.length === meta.buckets.length ? null : picked,
     ranges: rangeBoxes.filter((b) => b.checked).map((b) => b.value),
+    live: live.checked,
   };
 }
 

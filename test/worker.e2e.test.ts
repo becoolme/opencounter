@@ -931,6 +931,72 @@ describe("worker", () => {
     expect(((await (await admin("/v1/projects/sh/shares")).json()) as { shares: unknown[] }).shares).toHaveLength(1);
   });
 
+  it("shows live counts and the latest events on share links only when chosen", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/lv-web", { method: "PUT" })).json()) as { ingestKey: string };
+    await admin("/v1/buckets/lv-api", { method: "PUT" });
+    await admin("/v1/projects/lv", { method: "PUT", body: JSON.stringify({ buckets: ["lv-web", "lv-api"] }) });
+    await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ events: [{ name: "signup", props: { plan: "pro" } }] }) });
+    const create = async (body: unknown) => (await (await admin("/v1/projects/lv/shares", { method: "POST", body: JSON.stringify(body) })).json()) as { id: string; token: string; live: boolean };
+    expect((await admin("/v1/projects/lv/shares", { method: "POST", body: JSON.stringify({ live: "yes" }) })).status).toBe(400);
+
+    // Off by default: no tickets and no events, and the page polls.
+    const plain = await create({ buckets: ["lv-web"] });
+    expect(plain.live).toBe(false);
+    const as = (sh: { token: string }) => ({ authorization: `Bearer ocs_${sh.token}` });
+    const ticket = (sh: { token: string }, buckets: unknown) => fetch(`${base}/v1/live/tickets`, { method: "POST", headers: as(sh), body: JSON.stringify({ buckets }) });
+    expect((await ticket(plain, ["lv-web"])).status).toBe(403);
+    expect((await fetch(`${base}/v1/buckets/lv-web/events`, { headers: as(plain) })).status).toBe(401);
+    expect(await (await fetch(`${base}/s/${plain.token}`)).text()).toContain('"live":false');
+
+    // On: tickets and the latest events for its own buckets only, nothing else under the bucket.
+    const live = await create({ buckets: ["lv-web"], live: true });
+    expect(live.live).toBe(true);
+    expect(await (await fetch(`${base}/s/${live.token}`)).text()).toContain('"live":true');
+    expect((await ticket(live, ["lv-api"])).status).toBe(400);
+    expect((await ticket(live, [])).status).toBe(400);
+    expect((await ticket({ token: "0".repeat(32) }, ["lv-web"])).status).toBe(401);
+    expect((await ticket(live, ["lv-web"])).status).toBe(201);
+    const recent = await fetch(`${base}/v1/buckets/lv-web/events?limit=20`, { headers: as(live) });
+    expect(recent.status).toBe(200);
+    const { events } = (await recent.json()) as { events: { name: string; props: unknown }[] };
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ name: "signup", props: { plan: "pro" } });
+    expect((await fetch(`${base}/v1/buckets/lv-web/events?limit=21`, { headers: as(live) })).status).toBe(400);
+    expect((await fetch(`${base}/v1/buckets/lv-api/events`, { headers: as(live) })).status).toBe(403);
+    expect((await fetch(`${base}/v1/buckets/lv-web/series`, { headers: as(live) })).status).toBe(403);
+    expect((await fetch(`${base}/v1/buckets/lv-web/events`, { method: "DELETE", headers: as(live) })).status).toBe(403);
+
+    // Turning it off stops both at once.
+    const off = await admin(`/v1/projects/lv/shares/${live.id}`, { method: "PUT", body: JSON.stringify({ live: false }) });
+    expect(await off.json()).toMatchObject({ live: false, buckets: ["lv-web"] });
+    expect((await ticket(live, ["lv-web"])).status).toBe(403);
+    expect((await fetch(`${base}/v1/buckets/lv-web/events`, { headers: as(live) })).status).toBe(401);
+  });
+
+  it("caps sockets opened through share links and keeps room for the owner's", async () => {
+    await admin("/v1/buckets/lv-cap", { method: "PUT" });
+    await admin("/v1/projects/lvc", { method: "PUT", body: JSON.stringify({ buckets: ["lv-cap"] }) });
+    const sh = (await (await admin("/v1/projects/lvc/shares", { method: "POST", body: JSON.stringify({ live: true }) })).json()) as { token: string };
+    const issue = async () => ((await (await fetch(`${base}/v1/live/tickets`, { method: "POST", headers: { authorization: `Bearer ocs_${sh.token}` }, body: JSON.stringify({ buckets: ["lv-cap"] }) })).json()) as { ticket: string }).ticket;
+    const wsBase = base.replace(/^http/, "ws");
+    // Node's WebSocket takes headers, so a client can send the header the worker uses inside.
+    const open = (t: string, headers?: Record<string, string>) => new Promise<WebSocket | null>((resolve) => {
+      const ws = new (WebSocket as unknown as new (u: string, o: unknown) => WebSocket)(`${wsBase}/v1/buckets/lv-cap/live?ticket=${t}`, headers ? { headers } : undefined);
+      ws.onopen = () => resolve(ws);
+      ws.onerror = () => resolve(null);
+    });
+    const t = await issue();
+    const shared: WebSocket[] = [];
+    for (let i = 0; i < 30; i++) { const ws = await open(t); expect(ws).not.toBeNull(); shared.push(ws!); }
+    expect(await open(t)).toBeNull();
+    // The owner's own sockets still open, even one whose client claims it is shared: the header is the worker's own.
+    const owner = ((await (await admin("/v1/live/tickets", { method: "POST", body: JSON.stringify({ buckets: ["lv-cap"] }) })).json()) as { ticket: string }).ticket;
+    const mine = await open(owner, { "x-opencounter-shared-live": "1" });
+    expect(mine).not.toBeNull();
+    mine!.close();
+    for (const ws of shared) ws.close();
+  });
+
   it("pins marks to a bucket or a project and lists them together", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/mark-web", { method: "PUT" })).json()) as { ingestKey: string };
     await admin("/v1/buckets/mark-api", { method: "PUT" });

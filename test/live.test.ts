@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LiveBuffer, TICKET_TTL_MS, signTicket, verifyTicket } from "../src/live";
+import { LiveBuffer, TICKET_TTL_MS, readTicket, signTicket, verifyTicket } from "../src/live";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -20,6 +20,14 @@ describe("live tickets", () => {
     expect(await verifyTicket("secret", `olt_${forged}.${sig}`, NOW)).toBeNull();
     expect(await verifyTicket("secret", `olt_${payload}.${"0".repeat(64)}`, NOW)).toBeNull();
     expect(await verifyTicket("secret", "nonsense", NOW)).toBeNull();
+  });
+
+  it("say whether a share link asked for them", async () => {
+    const own = await signTicket("secret", ["a"], NOW);
+    const shared = await signTicket("secret", ["a"], NOW, true);
+    expect(await readTicket("secret", own.ticket, NOW)).toEqual({ buckets: ["a"], shared: false });
+    expect(await readTicket("secret", shared.ticket, NOW)).toEqual({ buckets: ["a"], shared: true });
+    expect(await verifyTicket("secret", shared.ticket, NOW)).toEqual(["a"]);
   });
 });
 

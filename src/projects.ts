@@ -44,6 +44,8 @@ export interface ShareLink {
   buckets: string[] | null;
   /** The time ranges it shows, in PUBLIC_RANGES order. */
   ranges: PublicRange[];
+  /** Also shows events as they arrive, with their properties, and the latest few events. Off unless chosen. */
+  live: boolean;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -53,6 +55,7 @@ export interface ShareLinkUse {
   project: string;
   buckets: string[];
   ranges: PublicRange[];
+  live: boolean;
 }
 
 /** The most share links one project has. */
@@ -127,6 +130,8 @@ const COLUMNS: [string, string, string][] = [
   // Retention overrides, as JSON; null inherits every tier.
   ["projects", "retention", "TEXT"],
   ["buckets", "retention", "TEXT"],
+  // 1 when a share link also shows events as they arrive.
+  ["share_links", "live", "INTEGER"],
   // 1 when anyone may read the project's counts without a token.
   ["projects", "public", "INTEGER"],
   // The time ranges a public project shares, as JSON; null shares every one.
@@ -215,6 +220,7 @@ interface ShareRow {
   label: string | null;
   buckets: string | null;
   ranges: string | null;
+  live: number | null;
   created_at: number;
   last_used_at: number | null;
 }
@@ -226,12 +232,13 @@ function shareLink(row: ShareRow): ShareLink {
     label: row.label,
     buckets: row.buckets ? (JSON.parse(row.buckets) as string[]) : null,
     ranges: storedRanges(row.ranges),
+    live: Number(row.live) === 1,
     createdAt: new Date(Number(row.created_at)).toISOString(),
     lastUsedAt: row.last_used_at === null ? null : new Date(Number(row.last_used_at)).toISOString(),
   };
 }
 
-const SHARE_COLUMNS = "id, token, label, buckets, ranges, created_at, last_used_at";
+const SHARE_COLUMNS = "id, token, label, buckets, ranges, live, created_at, last_used_at";
 /** How often a share link's last use is written down; a page open on it reads every 30 seconds. */
 const SHARE_USE_EVERY = 10 * 60 * 1000;
 
@@ -542,7 +549,7 @@ export class RegistryStore {
    * the project does not exist, "full" at `max` links, and the names that are not the project's.
    */
   createShare(
-    s: { project: string; id: string; token: string; label: string | null; buckets: string[] | null; ranges: PublicRange[]; max: number },
+    s: { project: string; id: string; token: string; label: string | null; buckets: string[] | null; ranges: PublicRange[]; live: boolean; max: number },
     now: number,
   ): ShareLink | null | "full" | { notInProject: string[] } {
     const p = this.getProject(s.project);
@@ -552,8 +559,8 @@ export class RegistryStore {
     const count = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM share_links WHERE project = ?`, s.project).toArray()[0]!.n;
     if (Number(count) >= s.max) return "full";
     this.sql.exec(
-      `INSERT INTO share_links (id, project, token, label, buckets, ranges, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      s.id, s.project, s.token, s.label, storedBuckets(s.buckets, p.buckets), storedRangeList(s.ranges), now,
+      `INSERT INTO share_links (id, project, token, label, buckets, ranges, live, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      s.id, s.project, s.token, s.label, storedBuckets(s.buckets, p.buckets), storedRangeList(s.ranges), s.live ? 1 : 0, now,
     );
     return this.getShare(s.project, s.id);
   }
@@ -576,7 +583,7 @@ export class RegistryStore {
   updateShare(
     project: string,
     id: string,
-    change: { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[] },
+    change: { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[]; live?: boolean },
   ): ShareLink | null | { notInProject: string[] } {
     const p = this.getProject(project);
     if (!p || !this.getShare(project, id)) return null;
@@ -587,6 +594,7 @@ export class RegistryStore {
     }
     if (change.label !== undefined) this.sql.exec(`UPDATE share_links SET label = ? WHERE id = ?`, change.label, id);
     if (change.ranges) this.sql.exec(`UPDATE share_links SET ranges = ? WHERE id = ?`, storedRangeList(change.ranges), id);
+    if (change.live !== undefined) this.sql.exec(`UPDATE share_links SET live = ? WHERE id = ?`, change.live ? 1 : 0, id);
     return this.getShare(project, id);
   }
 
@@ -610,7 +618,7 @@ export class RegistryStore {
     if (row.last_used_at === null || now - Number(row.last_used_at) > SHARE_USE_EVERY) {
       this.sql.exec(`UPDATE share_links SET last_used_at = ? WHERE id = ?`, now, row.id);
     }
-    return { project: p.name, buckets, ranges: link.ranges };
+    return { project: p.name, buckets, ranges: link.ranges, live: link.live };
   }
 
   /** Null when the project does not exist or already has `max` keys. */

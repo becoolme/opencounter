@@ -3,7 +3,7 @@ import { retentionDays, type Env } from "./env";
 import { safeEqual } from "./keys";
 import { MarkStore, type MarkInput } from "./marks";
 import { StatStore, statQuery, type StatInput } from "./stats";
-import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS } from "./live";
+import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, usageMonth, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike } from "./store";
@@ -18,6 +18,10 @@ const ARCHIVE_ROUNDS = 4;
 /** How soon a changed retention setting is applied. */
 const APPLY_SOON = 5_000;
 const LIVE_TAG = "live";
+/** Also on the sockets share links opened. */
+const SHARED_TAG = "shared";
+/** Set by the worker, never by the browser, on a socket a share link opens. */
+export const SHARED_LIVE_HEADER = "x-opencounter-shared-live";
 
 /**
  * One bucket: all events of one product or environment. Each bucket is its own Durable Object
@@ -46,12 +50,13 @@ export class Bucket extends DurableObject<Env> {
       return new Response("Expected a WebSocket upgrade", { status: 426 });
     }
     if (!this.store.isReady()) return Response.json({ error: { code: "bucket_not_found", message: "No such bucket" } }, { status: 404 });
-    if (this.ctx.getWebSockets(LIVE_TAG).length >= MAX_LIVE_SOCKETS) {
+    const shared = request.headers.get(SHARED_LIVE_HEADER) === "1";
+    if (this.ctx.getWebSockets(LIVE_TAG).length >= MAX_LIVE_SOCKETS || (shared && this.ctx.getWebSockets(SHARED_TAG).length >= MAX_SHARED_LIVE_SOCKETS)) {
       return Response.json({ error: { code: "too_many_sockets", message: "Too many live connections to this bucket" } }, { status: 503 });
     }
     const { 0: client, 1: server } = new WebSocketPair();
     // Hibernatable: the runtime may evict this object while the socket stays open.
-    this.ctx.acceptWebSocket(server, [LIVE_TAG]);
+    this.ctx.acceptWebSocket(server, shared ? [LIVE_TAG, SHARED_TAG] : [LIVE_TAG]);
     server.serializeAttachment({ openedAt: Date.now() });
     server.send(JSON.stringify({ type: "ready", at: Date.now() }));
     return new Response(null, { status: 101, webSocket: client });
@@ -80,8 +85,22 @@ export class Bucket extends DurableObject<Env> {
     this.liveTimer = null;
     const items = this.live.take();
     if (!items.length) return;
-    const msg = JSON.stringify({ type: "events", at: Date.now(), items });
+    const now = Date.now();
+    // A share link's socket gets nothing after SHARED_SOCKET_MS: it is closed, and the page must
+    // show the link is still good to open another.
+    for (const ws of this.ctx.getWebSockets(SHARED_TAG)) {
+      const att = ws.deserializeAttachment() as { openedAt?: number } | null;
+      if (now - (att?.openedAt ?? 0) >= SHARED_SOCKET_MS) {
+        try {
+          ws.close(4001, "renew");
+        } catch {
+          // already closing
+        }
+      }
+    }
+    const msg = JSON.stringify({ type: "events", at: now, items });
     for (const ws of this.ctx.getWebSockets(LIVE_TAG)) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
       try {
         ws.send(msg);
       } catch {

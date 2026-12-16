@@ -13,28 +13,44 @@ import type { NormalizedEvent } from "./validate";
 export const TICKET_TTL_MS = 60_000;
 /** Open live sockets one bucket accepts. */
 export const MAX_LIVE_SOCKETS = 50;
+/**
+ * Of those, how many share links may hold, so a link passed around widely cannot lock the owner's
+ * own dashboard out.
+ */
+export const MAX_SHARED_LIVE_SOCKETS = 30;
+/**
+ * A share link's socket is closed after this long and the page asks for a new ticket, so a revoked
+ * link, or one whose live view was turned off, stops receiving events within this time.
+ */
+export const SHARED_SOCKET_MS = 10 * 60_000;
 /** How long a bucket gathers new events before pushing them. */
 export const LIVE_FLUSH_MS = 1000;
 
 const TICKET_RE = /^olt_([A-Za-z0-9_-]+)\.([0-9a-f]{64})$/;
 
-export async function signTicket(secret: string, buckets: string[], now: number): Promise<{ ticket: string; expiresAt: number }> {
+/** `shared` marks a ticket a share link asked for; its sockets count against MAX_SHARED_LIVE_SOCKETS. */
+export async function signTicket(secret: string, buckets: string[], now: number, shared = false): Promise<{ ticket: string; expiresAt: number }> {
   const expiresAt = now + TICKET_TTL_MS;
-  const payload = base64url(JSON.stringify({ b: buckets, e: expiresAt }));
+  const payload = base64url(JSON.stringify(shared ? { b: buckets, e: expiresAt, s: 1 } : { b: buckets, e: expiresAt }));
   return { ticket: `olt_${payload}.${await hmacHex(secret, payload)}`, expiresAt };
 }
 
 /** The buckets a ticket opens, or null when it is malformed, forged or expired. */
 export async function verifyTicket(secret: string, ticket: string, now: number): Promise<string[] | null> {
+  return (await readTicket(secret, ticket, now))?.buckets ?? null;
+}
+
+/** The buckets a ticket opens and whether a share link asked for it; null when it is malformed, forged or expired. */
+export async function readTicket(secret: string, ticket: string, now: number): Promise<{ buckets: string[]; shared: boolean } | null> {
   const m = TICKET_RE.exec(ticket);
   if (!m) return null;
   const expected = await hmacHex(secret, m[1]!);
   if (!safeEqual(expected, m[2]!)) return null;
   try {
-    const body = JSON.parse(fromBase64url(m[1]!)) as { b?: unknown; e?: unknown };
+    const body = JSON.parse(fromBase64url(m[1]!)) as { b?: unknown; e?: unknown; s?: unknown };
     if (typeof body.e !== "number" || body.e < now) return null;
     if (!Array.isArray(body.b) || !body.b.every((x) => typeof x === "string")) return null;
-    return body.b as string[];
+    return { buckets: body.b as string[], shared: body.s === 1 };
   } catch {
     return null;
   }

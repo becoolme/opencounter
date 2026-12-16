@@ -1,4 +1,4 @@
-import { Bucket } from "./bucket";
+import { Bucket, SHARED_LIVE_HEADER } from "./bucket";
 import type { Env } from "./env";
 import { renderDashboard, type DashboardSession, type PublicView } from "./dashboard";
 import { renderDocs } from "./docs";
@@ -23,7 +23,7 @@ import {
 import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "./archive";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
-import { signTicket, verifyTicket } from "./live";
+import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
 import { MAX_STATS, parseStat, type StatInput } from "./stats";
 import {
@@ -247,7 +247,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   if (link && (req.method === "GET" || req.method === "HEAD")) {
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
     const use = await registry.useShareLink(link[1]!);
-    return dashboardPage(url, use ? { project: use.project, buckets: use.buckets, ranges: use.ranges, share: SHARE_PREFIX + link[1] } : { missing: true, share: true });
+    return dashboardPage(url, use ? { project: use.project, buckets: use.buckets, ranges: use.ranges, live: use.live, share: SHARE_PREFIX + link[1] } : { missing: true, share: true });
   }
 
 
@@ -259,6 +259,8 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
 
   if (path === "/v1/live/tickets") {
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST");
+    const shareToken = !as ? bearer(req) : null;
+    if (shareToken?.startsWith(SHARE_PREFIX)) return shareTicket(req, env, shareToken);
     const who: Principal | Response = as ?? (await checkAdmin(bearer(req), env)) ?? { kind: "admin" };
     if (who instanceof Response) return who;
     if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can open live views");
@@ -328,6 +330,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     if (!(await stub.isIngestKey(await sha256Hex(token)))) return error(401, "unauthorized", "Unknown ingest key");
     return bucketAction(req, stub, registry, bucket, "POST /marks", url, env.ARCHIVE);
   }
+  if (!as && token?.startsWith(SHARE_PREFIX)) return sharedRecent(req, env, url, parts, token);
   const who = as ?? (await principal(token, env));
   if (who instanceof Response) return who;
   if (bucket === undefined) {
@@ -1211,6 +1214,7 @@ async function projectAction(
         label: body.label ?? null,
         buckets: body.buckets ?? null,
         ranges: body.ranges ?? [...PUBLIC_RANGES],
+        live: body.live ?? false,
       });
       if (created === null) return missing();
       if (created === "full") return error(409, "too_many_shares", `A project can have at most ${MAX_SHARE_LINKS} share links`);
@@ -1251,6 +1255,29 @@ async function projectAction(
   }
 }
 
+/** How many of a bucket's latest events a share link with live view on reads at once. */
+const SHARED_RECENT_MAX = 20;
+
+/**
+ * `GET /v1/buckets/:bucket/events` with a share link whose live view is on: the latest few events
+ * of a bucket it shows, with their properties. Nothing else of a bucket answers a share link.
+ */
+async function sharedRecent(req: Request, env: Env, url: URL, parts: string[], token: string): Promise<Response> {
+  const m = SHARE_TOKEN_RE.exec(token);
+  const use = m ? await env.REGISTRY.get(env.REGISTRY.idFromName("registry")).useShareLink(m[1]!) : null;
+  // Without live view a share link reads nothing under a bucket, as before the option existed.
+  if (!use || !use.live) return error(401, "unauthorized", "Unknown share link, or one without live view", {}, READ_CORS);
+  const bucket = parts[0];
+  if (req.method !== "GET" || parts.length !== 2 || parts[1] !== "events" || bucket === undefined || !use.buckets.includes(bucket)) {
+    return error(403, "forbidden", "A share link with live view on reads the latest events of its buckets only", {}, READ_CORS);
+  }
+  const q = url.searchParams;
+  const events = await env.BUCKET.get(env.BUCKET.idFromName(bucket)).recent({ name: nameParam(q, false), before: null, limit: intParam(q, "limit", 8, 1, SHARED_RECENT_MAX) });
+  const res = events ? json(200, { events }) : error(404, "bucket_not_found", `Bucket "${bucket}" does not exist`);
+  for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
+  return res;
+}
+
 /** A share link as the API gives it, with the address to open it at. */
 function shareJson(url: URL, s: ShareLink) {
   return { ...s, url: `${url.origin}/s/${s.token}` };
@@ -1258,7 +1285,7 @@ function shareJson(url: URL, s: ShareLink) {
 
 const notInProject = (buckets: string[]) => error(400, "unknown_buckets", "A share link shows only buckets of its project", { buckets });
 
-type ShareChange = { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[] };
+type ShareChange = { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[]; live?: boolean };
 
 /** A share link's label, buckets and ranges from a request body; fields left out stay as they are. */
 async function shareBody(req: Request): Promise<ShareChange> {
@@ -1280,6 +1307,10 @@ async function shareBody(req: Request): Promise<ShareChange> {
     const parsed = parsePublicRanges(body.ranges);
     if (typeof parsed === "string") throw bad(parsed);
     out.ranges = parsed;
+  }
+  if (body.live !== undefined) {
+    if (typeof body.live !== "boolean") throw bad("live must be true or false");
+    out.live = body.live;
   }
   return out;
 }
@@ -1545,12 +1576,29 @@ async function openLive(req: Request, env: Env, url: URL, bucket: string): Promi
   }
   if (!BUCKET_RE.test(bucket)) return error(400, "invalid_bucket", "Bucket names are 1-63 lowercase letters, digits or dashes");
   if (!env.ADMIN_TOKEN) return error(503, "not_configured", "ADMIN_TOKEN is not set");
-  const buckets = await verifyTicket(env.ADMIN_TOKEN, url.searchParams.get("ticket") ?? "", Date.now());
-  if (!buckets) return error(401, "unauthorized", "Missing, wrong or expired ticket");
-  if (!buckets.includes(bucket)) return error(403, "forbidden", "This ticket is for other buckets");
+  const t = await readTicket(env.ADMIN_TOKEN, url.searchParams.get("ticket") ?? "", Date.now());
+  if (!t) return error(401, "unauthorized", "Missing, wrong or expired ticket");
+  if (!t.buckets.includes(bucket)) return error(403, "forbidden", "This ticket is for other buckets");
   const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
-  // Pass the upgrade on without the ticket in the URL.
-  return stub.fetch(new Request("https://bucket/live", { headers: req.headers }));
+  // Pass the upgrade on without the ticket in the URL. Only the worker says a share link opened it.
+  const headers = new Headers(req.headers);
+  headers.delete(SHARED_LIVE_HEADER);
+  if (t.shared) headers.set(SHARED_LIVE_HEADER, "1");
+  return stub.fetch(new Request("https://bucket/live", { headers }));
+}
+
+/** A live ticket for a share link whose live view is on, for some of the buckets it shows. */
+async function shareTicket(req: Request, env: Env, token: string): Promise<Response> {
+  const m = SHARE_TOKEN_RE.exec(token);
+  const use = m ? await env.REGISTRY.get(env.REGISTRY.idFromName("registry")).useShareLink(m[1]!) : null;
+  if (!use) return error(401, "unauthorized", "Unknown share link");
+  if (!use.live) return error(403, "forbidden", "This share link does not show live events");
+  const raw = (await readJson(req)).buckets;
+  if (!Array.isArray(raw) || !raw.length || raw.some((b) => typeof b !== "string" || !use.buckets.includes(b))) {
+    throw bad("buckets must be a list of buckets this share link shows");
+  }
+  const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now(), true);
+  return json(201, { ticket: t.ticket, expiresAt: iso(t.expiresAt) }, { "cache-control": "no-store" });
 }
 
 async function ingest(req: Request, env: Env, url: URL): Promise<Response> {

@@ -140,7 +140,7 @@ export class Registry extends DurableObject<Env> {
     return this.store.createKey({ ...k, now: Date.now() });
   }
 
-  async createShareLink(s: { project: string; id: string; token: string; label: string | null; buckets: string[] | null; ranges: PublicRange[] }) {
+  async createShareLink(s: { project: string; id: string; token: string; label: string | null; buckets: string[] | null; ranges: PublicRange[]; live: boolean }) {
     return this.store.createShare({ ...s, max: MAX_SHARE_LINKS }, Date.now());
   }
 
@@ -148,7 +148,7 @@ export class Registry extends DurableObject<Env> {
     return this.store.listShares(project);
   }
 
-  async updateShareLink(project: string, id: string, change: { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[] }) {
+  async updateShareLink(project: string, id: string, change: { label?: string | null; buckets?: string[] | null; ranges?: PublicRange[]; live?: boolean }) {
     return this.store.updateShare(project, id, change);
   }
 
