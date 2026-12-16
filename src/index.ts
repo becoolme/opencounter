@@ -47,6 +47,7 @@ import type { ConsentView } from "./oauth";
 import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
+import { createUsageService, USAGE_MONTH_RE } from "./usage";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
@@ -479,24 +480,18 @@ async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<
   if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can read usage");
   if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
   const month = url.searchParams.get("month") ?? usageMonth(Date.now());
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad("month must look like 2026-12");
-  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-  const { buckets: owners, retired } = await registry.usageOwners(month);
+  if (!USAGE_MONTH_RE.test(month)) throw bad("month must look like 2026-12");
   const all = tenant(who) === null;
   const own = ownerFor(who);
-  const names = Object.keys(owners).filter((b) => all || owners[b] === own).sort();
-  const counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
-  const total = (owner: string) => names.reduce((n, b, i) => n + (owners[b] === owner ? counts[i]! : 0), 0) + (retired[owner] ?? 0);
+  const report = await createUsageService(env.REGISTRY, env.BUCKET).report(month, all ? { kind: "global" } : { kind: "owner", owner: own });
+  const mine = report.owners.find((o) => o.owner === own);
   const body: Record<string, unknown> = {
-    month,
-    events: total(own),
-    deleted: retired[own] ?? 0,
-    buckets: names.flatMap((b, i) => (owners[b] === own ? [{ bucket: b, events: counts[i]! }] : [])),
+    month: report.month,
+    events: mine?.events ?? 0,
+    deleted: mine?.retired ?? 0,
+    buckets: report.buckets.flatMap((b) => (b.owner === own ? [{ bucket: b.bucket, events: b.events }] : [])),
   };
-  if (all) {
-    const everyone = [...new Set([...Object.values(owners), ...Object.keys(retired)])];
-    body.owners = everyone.map((owner) => ({ owner, events: total(owner) })).sort((x, y) => y.events - x.events || x.owner.localeCompare(y.owner));
-  }
+  if (all) body.owners = report.owners.map(({ owner, events }) => ({ owner, events }));
   return json(200, body, { "cache-control": "no-store" });
 }
 

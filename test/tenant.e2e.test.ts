@@ -148,6 +148,43 @@ describe("owners", () => {
     expect(all.owners).toEqual(expect.arrayContaining([{ owner: "u1", events: 30 }, { owner: "u2", events: 4 }]));
   });
 
+  it("keeps usage buckets ordered, counts zero buckets and leaves the default owner out", async () => {
+    const u3 = as("u3");
+    const before = (await (await admin("/v1/usage")).json()) as any;
+    const keys = new Map<string, string>();
+    for (const b of ["q-zed", "q-alpha", "q-zero"]) {
+      const created = (await (await u3(`/v1/buckets/${b}`, { method: "PUT" })).json()) as { ingestKey: string };
+      keys.set(b, created.ingestKey);
+    }
+    expect((await send(keys.get("q-zed")!, 1)).status).toBeLessThan(300);
+    expect((await send(keys.get("q-alpha")!, 2)).status).toBeLessThan(300);
+
+    const mine = (await (await u3("/v1/usage")).json()) as any;
+    expect(mine.events).toBe(3);
+    expect(mine.deleted).toBe(0);
+    expect(mine.owners).toBeUndefined();
+    expect(mine.buckets).toEqual([
+      { bucket: "q-alpha", events: 2 },
+      { bucket: "q-zed", events: 1 },
+      { bucket: "q-zero", events: 0 },
+    ]);
+
+    expect((await u3("/v1/buckets/q-zed", { method: "DELETE" })).status).toBe(200);
+    const after = (await (await u3("/v1/usage")).json()) as any;
+    expect(after.events).toBe(3);
+    expect(after.deleted).toBe(1);
+    expect(after.buckets).toEqual([
+      { bucket: "q-alpha", events: 2 },
+      { bucket: "q-zero", events: 0 },
+    ]);
+
+    // The admin token's own default-owner total does not include another owner's events,
+    // while its owners list does.
+    const all = (await (await admin("/v1/usage")).json()) as any;
+    expect(all.events).toBe(before.events);
+    expect(all.owners).toContainEqual({ owner: "u3", events: 3 });
+  });
+
   it("serves the dashboard signed in, without a token", async () => {
     const signed = await (await u1("/dashboard")).text();
     expect(signed).toContain('const SESSION = {"who":"u1@example.com","signIn":"/signin","signOut":"/signout","limit":100};');

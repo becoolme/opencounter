@@ -426,6 +426,10 @@ Events are counted one by one, so a batch of 50 counts 50; imported events count
 events, `deleted` holds the events of buckets deleted during the month, which stay in `events`. It needs the admin
 token.
 
+Usage reads the registry once, then each live bucket in the caller's scope once, at most 20 at a time. Owner totals,
+including retired-only owners, are accumulated in one pass over the bucket and retired-owner rows rather than once per
+owner. If a bucket read fails, the request fails instead of counting that bucket as zero.
+
 ```bash
 curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
 {"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],"owners":[{"owner":"","events":120431}]}

@@ -1,0 +1,147 @@
+/** The month usage is counted over, as "2026-12". */
+export const USAGE_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** At most this many buckets are asked for their usage at once. */
+export const USAGE_RPC_CONCURRENCY = 20;
+
+/** Which buckets a usage report reads: every live bucket, or only one owner's. */
+export type UsageScope = { kind: "global" } | { kind: "owner"; owner: string };
+
+/** The registry's view for a month: each live bucket's owner, and deleted buckets' events by owner. */
+export interface UsageOwnership {
+  buckets: Record<string, string>;
+  retired: Record<string, number>;
+}
+
+/** What the usage service reads. `null` from `bucketUsage` is a bucket with no stored data yet. */
+export interface UsageSource {
+  ownership(month: string): Promise<UsageOwnership>;
+  bucketUsage(bucket: string, month: string): Promise<number | null>;
+}
+
+/** A live bucket's events in the month. */
+export interface UsageBucketCount {
+  bucket: string;
+  owner: string;
+  events: number;
+}
+
+/** An owner's events in the month: live buckets and retired ones together, with the retired part separate. */
+export interface UsageOwnerTotal {
+  owner: string;
+  events: number;
+  retired: number;
+}
+
+/**
+ * Monthly usage in a scope. `buckets` is sorted by bucket name; `owners` by events descending and
+ * then owner. Owners with only retired usage are included, as are live owners whose count is zero.
+ */
+export interface MonthlyUsageReport {
+  month: string;
+  buckets: UsageBucketCount[];
+  owners: UsageOwnerTotal[];
+}
+
+/**
+ * Reads monthly usage independently of the HTTP API. Ownership is read once, each live bucket in
+ * scope is asked at most once, and counts are accumulated into their owner in one pass over the
+ * bucket and retired-owner rows rather than once per owner. At most `concurrency` bucket reads are
+ * open at a time. A bucket with no stored data counts as zero; a failing bucket read fails the
+ * report with that error rather than being counted as zero.
+ */
+export class UsageService {
+  private readonly concurrency: number;
+
+  constructor(
+    private readonly source: UsageSource,
+    concurrency = USAGE_RPC_CONCURRENCY,
+  ) {
+    this.concurrency = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 1;
+  }
+
+  async report(month: string, scope: UsageScope): Promise<MonthlyUsageReport> {
+    if (!USAGE_MONTH_RE.test(month)) throw new TypeError("month must look like 2026-12");
+    const ownership = await this.source.ownership(month);
+    const inScope = (owner: string) => scope.kind === "global" || owner === scope.owner;
+    const live = Object.entries(ownership.buckets)
+      .filter(([, owner]) => inScope(owner))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const counts = await mapBounded(live, this.concurrency, async ([bucket]) => (await this.source.bucketUsage(bucket, month)) ?? 0);
+
+    const totals = new Map<string, UsageOwnerTotal>();
+    for (const [owner, retired] of Object.entries(ownership.retired)) {
+      if (inScope(owner)) totals.set(owner, { owner, events: retired, retired });
+    }
+    const buckets = live.map(([bucket, owner], i) => {
+      const events = counts[i]!;
+      const total = totals.get(owner);
+      if (total) total.events += events;
+      else totals.set(owner, { owner, events, retired: 0 });
+      return { bucket, owner, events };
+    });
+    if (scope.kind === "owner" && !totals.has(scope.owner)) totals.set(scope.owner, { owner: scope.owner, events: 0, retired: 0 });
+    const owners = [...totals.values()].sort((x, y) => y.events - x.events || x.owner.localeCompare(y.owner));
+    return { month, buckets, owners };
+  }
+}
+
+/** The registry object usage is read from. */
+export interface UsageRegistryReader {
+  usageOwners(month: string): Promise<UsageOwnership>;
+}
+
+/** The bucket object usage is read from. */
+export interface UsageBucketReader {
+  usage(month: string): Promise<number | null>;
+}
+
+/** A namespace of objects addressed by name, parameterized by the id type the runtime uses. */
+export interface UsageObjectNamespace<Id, T> {
+  idFromName(name: string): Id;
+  get(id: Id): T;
+}
+
+/** The service over the worker's registry and bucket objects. */
+export function createUsageService<Id>(
+  registryNamespace: UsageObjectNamespace<Id, UsageRegistryReader>,
+  bucketNamespace: UsageObjectNamespace<Id, UsageBucketReader>,
+  concurrency = USAGE_RPC_CONCURRENCY,
+): UsageService {
+  const registry = registryNamespace.get(registryNamespace.idFromName("registry"));
+  return new UsageService(
+    {
+      ownership: (month) => registry.usageOwners(month),
+      bucketUsage: (bucket, month) => bucketNamespace.get(bucketNamespace.idFromName(bucket)).usage(month),
+    },
+    concurrency,
+  );
+}
+
+/**
+ * Runs `read` for every item in order with at most `limit` open at once. The first failure stops
+ * new reads and is thrown as-is once the reads already open have settled.
+ */
+async function mapBounded<T>(items: readonly T[], limit: number, read: (item: T) => Promise<number>): Promise<number[]> {
+  const out: number[] = new Array(items.length);
+  let next = 0;
+  let failed = false;
+  let failure: unknown;
+  const lane = async () => {
+    while (!failed) {
+      const i = next++;
+      if (i >= items.length) return;
+      try {
+        out[i] = await read(items[i]!);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          failure = err;
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => lane()));
+  if (failed) throw failure;
+  return out;
+}
