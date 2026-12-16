@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { DAY, HOUR, Store } from "../src/store";
+import { DAY, HOUR, Store, usageMonth } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore } from "./memory-store";
 
@@ -530,5 +530,23 @@ describe("Store", () => {
   it("reports no raw window when raw events are off", () => {
     const store = readyStore();
     expect(store.keptFrom({ raw: 0, "5m": 30, "1h": 400, "1d": 730 }, T0)).toMatchObject({ raw: Infinity, "1d": T0 - 730 * DAY });
+  });
+
+  it("freezes every monthly usage total for deletion, without needing raw events", () => {
+    const store = readyStore();
+    expect(usageMonth(Date.UTC(2026, 11, 31, 23, 59, 59, 999))).toBe("2026-12");
+    expect(usageMonth(Date.UTC(2027, 0, 1))).toBe("2027-01");
+    // Three UTC months of accounting, with no raw events at all.
+    store.addUsage("2026-11", 5);
+    store.addUsage("2026-12", 11);
+    store.addUsage("2027-01", 7);
+
+    const prepared = { usage: { "2026-11": 5, "2026-12": 11, "2027-01": 7 } };
+    expect(store.prepareDeletion("del_1")).toEqual(prepared);
+    expect(store.isDeleting()).toBe(true);
+    // A retry with the same deletion id returns the frozen snapshot, even if the table changes underneath it.
+    store.addUsage("2027-01", 100);
+    expect(store.prepareDeletion("del_1")).toEqual(prepared);
+    expect(store.prepareDeletion("del_2")).toBe("conflict");
   });
 });

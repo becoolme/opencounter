@@ -422,9 +422,16 @@ The dashboard edits the same settings under **Settings → Data retention** and 
 ### Usage
 
 `GET /v1/usage` returns how many events were received in a UTC month, this one by default or `?month=2026-12`.
-Events are counted one by one, so a batch of 50 counts 50; imported events count too. `buckets` lists each bucket's
-events, `deleted` holds the events of buckets deleted during the month, which stay in `events`. It needs the admin
-token.
+Events are counted one by one, so a batch of 50 counts 50; imported events count too. `buckets` lists each existing
+bucket's events, and `deleted` is the part of the month's events that belonged to buckets deleted since then. Deleted
+events stay included in `events`. It needs the admin token.
+
+Usage accounting is separate from raw events and the count tiers: a monthly total is written when events are received,
+so it survives even when raw retention is `0` or detailed data has since been removed. Deleting a bucket moves every
+monthly total it still has into owner-level accounting before the bucket's storage is removed. Those totals are only
+accounting: they do not keep event names, times, properties or per-visitor data. Detailed history already discarded,
+and the contents of a deleted bucket, cannot be reconstructed from them later; use the R2 archive when raw history must
+survive retention.
 
 ```bash
 curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
