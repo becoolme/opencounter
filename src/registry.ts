@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { RegistryStore } from "./projects";
+import { RegistryStore, type PublicRange } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
 import type { Access, KeyScope, SqlLike } from "./store";
 
@@ -84,8 +84,8 @@ export class Registry extends DurableObject<Env> {
     return this.store.getProject(name);
   }
 
-  async setProjectPublic(name: string, on: boolean) {
-    return this.store.setPublic(name, on, Date.now());
+  async setProjectPublic(name: string, on: boolean, ranges?: PublicRange[]) {
+    return this.store.setPublic(name, on, Date.now(), ranges);
   }
 
   /** Every project, or with `owner` only that owner's. */

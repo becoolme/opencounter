@@ -13,7 +13,7 @@ import { LOGO, REPO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
 /** A public project's page, or `missing` when the project does not exist or is not public. */
-export type PublicView = { project: string; buckets: string[] } | { missing: true };
+export type PublicView = { project: string; buckets: string[]; ranges?: string[] } | { missing: true };
 
 /**
  * A person signed in by the server with a cookie, for a front end that signs people in itself.
@@ -97,6 +97,16 @@ button{cursor:pointer}
 .btn.danger{color:var(--fail-ink);border-color:var(--warn-line)}
 .btn.danger:hover{background:var(--warn-bg);border-color:var(--fail-ink)}
 .btn:disabled{opacity:.5;cursor:default}
+dialog.dlg{width:min(440px,calc(100vw - 32px));padding:0;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);box-shadow:0 12px 40px rgba(0,0,0,.18)}
+dialog.dlg::backdrop{background:rgba(10,14,12,.38)}
+dialog.dlg form{display:flex;flex-direction:column;gap:14px;padding:20px}
+dialog.dlg h2{margin:0;font-size:15px;font-weight:600}
+dialog.dlg p{margin:0;color:var(--ink2);line-height:1.5}
+dialog.dlg .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+dialog.dlg .ranges{display:flex;flex-wrap:wrap;gap:6px 14px}
+dialog.dlg .ranges input{accent-color:var(--ink)}
+dialog.dlg .ranges label{display:inline-flex;align-items:center;gap:6px;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+dialog.dlg .msg.bad{color:var(--fail-ink)}
 main{max-width:1376px;margin:0 auto;padding:24px 32px 48px;display:flex;flex-direction:column;gap:20px}
 .login{max-width:380px;margin:12vh auto;padding:0 16px}
 .login h1{font-size:22px;font-weight:400;margin:0 0 6px;letter-spacing:-.01em}
@@ -298,6 +308,9 @@ button.ev:hover{background:var(--sel)}
 .st .v.bad{color:var(--fail-ink)}
 .st .v.good{color:var(--green-ink)}
 .st .q .gq{color:var(--gauge)}
+.st .pvuv{display:flex;gap:20px;align-items:baseline;min-width:0}
+.st .pvuv>span{display:inline-flex;align-items:baseline;gap:5px;min-width:0}
+.st .pvuv small{font-family:"IBM Plex Mono",monospace;font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--faint)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;gap:8px;align-items:center}
@@ -440,6 +453,9 @@ const bar = document.getElementById("bar");
 let token = PUB ? null : SESSION ? "session" : read(STORE);
 let prefs = Object.assign({ range: "24h" }, safeJson(read(PREFS)));
 if (!(prefs.range in RANGES)) prefs.range = "24h";
+// A public page offers only the ranges its owner shares, and opens on 24h or the shortest of them.
+const SHOWN_RANGES = PUB && PUB.ranges ? Object.keys(RANGES).filter((r) => PUB.ranges.includes(r)) : Object.keys(RANGES);
+if (!SHOWN_RANGES.includes(prefs.range)) prefs.range = SHOWN_RANGES.includes("24h") ? "24h" : SHOWN_RANGES[0];
 let side = null;
 let view = null;
 let mainEl = null;
@@ -487,6 +503,36 @@ function read(k) { try { return localStorage.getItem(k); } catch { return null; 
 function write(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
 function safeJson(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 function savePrefs() { write(PREFS, JSON.stringify({ range: prefs.range })); }
+
+/**
+ * An in-page dialog in place of the browser's alert and confirm. Resolves with true for the
+ * confirm button and false for cancel, Esc or a click outside. body adds elements under the
+ * message; check(), when given, returns an error to show instead of closing.
+ */
+function dialog({ title, message, body = [], ok = "OK", cancel = "Cancel", danger = false, check = null }) {
+  return new Promise((resolve) => {
+    const err = el("span", { class: "msg bad", hidden: true });
+    const okBtn = el("button", { class: "btn small " + (danger ? "danger" : "primary"), type: "submit", text: ok });
+    const kids = [title ? el("h2", { text: title }) : null, message ? el("p", { text: message }) : null, ...body, err,
+      el("div", { class: "acts" }, cancel ? el("button", { class: "btn small", type: "button", text: cancel, onclick: () => d.close("") }) : null, okBtn)];
+    const d = el("dialog", { class: "dlg", "aria-label": title || message || ok },
+      el("form", { method: "dialog", onsubmit: (e) => {
+        e.preventDefault();
+        const problem = check ? check() : null;
+        if (problem) { err.textContent = problem; err.hidden = false; return; }
+        d.close("ok");
+      } }, ...kids));
+    d.addEventListener("click", (e) => { if (e.target === d) d.close(""); });
+    d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "ok"); });
+    document.body.append(d);
+    d.showModal();
+    okBtn.focus();
+  });
+}
+/** Asks before an action; resolves true when confirmed. */
+function ask(message, ok, danger = true) { return dialog({ message, ok, danger }); }
+/** Shows a message with one button, for errors. */
+function notice(message) { return dialog({ title: "Something went wrong", message, cancel: null }); }
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -1134,7 +1180,7 @@ async function checkQuota() {
 }
 
 function rangeSeg() {
-  return el("div", { class: "seg", role: "group", "aria-label": "Time range" }, Object.keys(RANGES).map((r) =>
+  return el("div", { class: "seg", role: "group", "aria-label": "Time range" }, SHOWN_RANGES.map((r) =>
     el("button", { type: "button", "aria-pressed": String(r === prefs.range), text: r, onclick: () => {
       if (r === prefs.range) return;
       prefs.range = r;
@@ -1354,7 +1400,7 @@ function keysPage(main) {
       body.buckets = [...new Set([...tree.querySelectorAll("input[data-bucket]:checked")].map((i) => i.dataset.bucket).filter((b) => !covered.has(b)))];
       if (!body.projects.length && !body.buckets.length) { msg.className = "msg bad"; msg.textContent = "Pick all projects, or at least one project or bucket."; return; }
     }
-    if (access.value === "manage" && !confirm("A manage key can change " + reachText({ scope: allBox.checked ? null : body }) + ". Create it?")) return;
+    if (access.value === "manage" && !(await ask("A manage key can change " + reachText({ scope: allBox.checked ? null : body }) + ". Create it?", "Create manage key"))) return;
     add.disabled = true;
     msg.className = "msg";
     msg.textContent = "Creating…";
@@ -1396,9 +1442,9 @@ function keysPage(main) {
       el("div", { class: "krow h" }, el("span", { text: "label" }), el("span", { text: "prefix" }), el("span", { text: "access" }), el("span", { text: "created" }), el("span", { text: "last used" }), el("span", {})),
       ...keys.map((k) => {
         const del = el("button", { class: "x", type: "button", text: "Revoke", "aria-label": "Revoke key " + (k.label || k.prefix), onclick: async () => {
-          if (!confirm("Revoke " + (k.label ? "“" + k.label + "”" : "this key") + "? Anything using it stops working.")) return;
+          if (!(await ask("Revoke " + (k.label ? "“" + k.label + "”" : "this key") + "? Anything using it stops working.", "Revoke"))) return;
           del.disabled = true;
-          try { await api(url + "/" + encodeURIComponent(k.id), "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; alert(x.message); } }
+          try { await api(url + "/" + encodeURIComponent(k.id), "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; notice(x.message); } }
         } });
         return el("div", { class: "krow" },
           el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: "no label" }),
@@ -1440,7 +1486,7 @@ function ingestPanel() {
   const names = side.buckets.map((b) => b.name).sort((a, b) => (projectOf.get(a) || "").localeCompare(projectOf.get(b) || "") || a.localeCompare(b));
   const rows = names.map((name) => {
     const btn = el("button", { class: "btn small", type: "button", text: "New ingest key", "aria-label": "New ingest key for " + name, onclick: async () => {
-      if (!confirm("Make a new ingest key for " + name + "? The current key stops working at once, so update every app and script that sends events with it.")) return;
+      if (!(await ask("Make a new ingest key for " + name + "? The current key stops working at once, so update every app and script that sends events with it.", "Make new key"))) return;
       btn.disabled = true;
       try {
         const made = await api("/v1/buckets/" + encodeURIComponent(name) + "/rotate-key", "POST");
@@ -1454,7 +1500,7 @@ function ingestPanel() {
         fresh.hidden = false;
         fresh.scrollIntoView({ block: "nearest" });
       } catch (x) {
-        if (!fail(x)) alert(x.message);
+        if (!fail(x)) notice(x.message);
       }
       btn.disabled = false;
     } });
@@ -1864,7 +1910,8 @@ async function load(main, quiet, keepLive) {
   const uvNow = exact ? exact.total : dailyNow;
   const uvPrev = uvDays > 1 ? uvSum(uvFrom - uvDays * 864e5, uvFrom) : null;
   // Shown, even at zero, wherever visitors are counted at all.
-  const hasUv = dailyNow !== null && (dailyNow > 0 || (uvPrev ?? 0) > 0 || (exact?.total ?? 0) > 0);
+  // A public page of a day or less gets no daily counts, only its range's own.
+  const hasUv = (dailyNow !== null && (dailyNow > 0 || (uvPrev ?? 0) > 0 || (exact?.total ?? 0) > 0)) || (uv === null && (exact?.total ?? 0) > 0);
   const uvChart = uvPts.slice(-Math.max(uvDays, 7));
   const uvColumn = [...dailyNames.values(), ...(exact ? exact.names.map((n) => n.uniques) : [])].some((n) => n);
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
@@ -1881,9 +1928,16 @@ async function load(main, quiet, keepLive) {
     const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
     return d.names.filter((n) => n.type === "gauge").map((n) => ({ name: n.name, lastValue: n.lastValue, points: sparkOf.get(n.name)?.points || null, charted: v.event === n.name }));
   };
+  // The built-in $pv event: page views and their unique visitors, side by side in one card.
+  const pvCard = () => {
+    const n = d.names.find((x) => x.name === "$pv" && x.type !== "gauge");
+    if (!n) return null;
+    const s = d.perEvent.find((e) => e.name === "$pv");
+    return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, charted: v.event === "$pv" };
+  };
   const readOnly = PUB || !stats;
-  const statsUi = !readOnly || gaugeCards().length
-    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus) : null;
+  const statsUi = !readOnly || gaugeCards().length || pvCard()
+    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
@@ -2183,19 +2237,43 @@ async function load(main, quiet, keepLive) {
 /** Makes a project's dashboard public at /p/:project, or private again. */
 function shareControl(meta) {
   const box = el("span", { class: "share" });
+  const all = Object.keys(RANGES);
+  const shared = () => meta.publicRanges || all;
+  // Picks the ranges to share; resolves with them, or null when cancelled.
+  const pick = async (message, ok) => {
+    const boxes = all.map((r) => el("input", { type: "checkbox", value: r, checked: shared().includes(r) }));
+    const go = await dialog({
+      title: meta.public ? "Shared time ranges" : "Make " + meta.name + " public",
+      message, ok, danger: !meta.public,
+      body: [el("div", { class: "ranges", role: "group", "aria-label": "Shared time ranges" }, boxes.map((b) => el("label", {}, b, b.value)))],
+      check: () => boxes.some((b) => b.checked) ? null : "Share at least one time range.",
+    });
+    return go ? boxes.filter((b) => b.checked).map((b) => b.value) : null;
+  };
+  const put = async (body) => {
+    try {
+      const p = await api("/v1/projects/" + encodeURIComponent(meta.name) + "/public", "PUT", body);
+      meta.public = p.public;
+      meta.publicRanges = p.publicRanges;
+    } catch (x) { if (!fail(x)) notice(x.message); }
+    draw();
+  };
   const draw = () => {
     const url = location.origin + "/p/" + encodeURIComponent(meta.name);
-    const btn = el("button", { class: "btn small", type: "button", text: meta.public ? "Make private" : "Make public", onclick: async () => {
-      const on = !meta.public;
-      if (on && !confirm("Anyone with the link will see this project's counts, event names, failure reasons and marks. Make it public?")) return;
-      btn.disabled = true;
-      try {
-        const p = await api("/v1/projects/" + encodeURIComponent(meta.name) + "/public", "PUT", { public: on });
-        meta.public = p.public;
-        draw();
-      } catch (x) { if (!fail(x)) { btn.disabled = false; alert(x.message); } }
+    const toggle = el("button", { class: "btn small", type: "button", text: meta.public ? "Make private" : "Make public", onclick: async () => {
+      if (meta.public) { toggle.disabled = true; return put({ public: false }); }
+      const ranges = await pick("Anyone with the link will see this project's counts, event names, failure reasons and marks, for the time ranges ticked here. Other ranges are hidden and refused.", "Make public");
+      if (!ranges) return;
+      toggle.disabled = true;
+      put({ public: true, ranges });
     } });
-    box.replaceChildren(...(meta.public ? [el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), btn] : [btn]));
+    const list = shared();
+    const ranges = el("button", { class: "btn small", type: "button", title: "Change which time ranges the public page shows",
+      text: list.length === all.length ? "All ranges" : list.join(" · "), onclick: async () => {
+        const picked = await pick("The public page shows only these time ranges, and opens on 24h when it is shared, else the shortest one.", "Save");
+        if (picked) { ranges.disabled = true; put({ public: true, ranges: picked }); }
+      } });
+    box.replaceChildren(...(meta.public ? [el("a", { href: url, target: "_blank", rel: "noopener", title: "Public dashboard", text: url.replace(/^https?:[/][/]/, "") }), ranges, toggle] : [toggle]));
   };
   draw();
   return box;
@@ -2221,7 +2299,7 @@ function whereText(name, where) { return [name].concat(where.map((w) => w.key + 
  * delete it. With several buckets on screen (multi lists them) each tile names its bucket, and a
  * new stat is added to the bucket picked in the form.
  */
-function statsSection(root, data, eventNames, current, multi, readOnly, gauges, chart) {
+function statsSection(root, data, eventNames, current, multi, readOnly, gauges, chart, pageViews) {
   const project = !!multi;
   let list = data.stats;
   /** Where a stat lives: its own bucket. */
@@ -2233,8 +2311,20 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   let editing = null;
 
   const query = (st) => [st.name].concat(Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" ? [] : [st.status]).join(" · ");
+  const pvTile = () => {
+    const p = pageViews ? pageViews() : null;
+    if (!p) return [];
+    return [el("button", { type: "button", class: "st", "aria-pressed": String(p.charted),
+      title: "$pv · page views and unique visitors" + (p.daily ? " (daily uniques summed, UTC)" : "") + " · click to " + (p.charted ? "show all events" : "show only $pv"), onclick: () => chart("$pv") },
+      el("span", { class: "l", text: "Page views · Visitors" }),
+      el("span", { class: "v pvuv" },
+        el("span", {}, num("pv:pv", p.pv, "total"), el("small", { text: "PV" })),
+        el("span", {}, p.uv === null ? "—" : num("pv:uv", p.uv, "total"), el("small", { text: "UV" }))),
+      p.points ? spark(p.points, "total", "var(--green)") : null,
+      el("span", { class: "q", text: "$pv · built in" }))];
+  };
   const draw = () => {
-    grid.replaceChildren(...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
+    grid.replaceChildren(...pvTile(), ...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
       title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
       onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
       el("span", { class: "l", text: st.label }),
@@ -2335,7 +2425,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const moveL = el("button", { class: "btn small", type: "button", text: "Move left", onclick: () => move(-1) });
   const moveR = el("button", { class: "btn small", type: "button", text: "Move right", onclick: () => move(1) });
   const del = el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
-    if (!editing || !confirm("Delete the stat \u201c" + editing.label + "\u201d?")) return;
+    if (!editing || !(await ask("Delete the stat \u201c" + editing.label + "\u201d?", "Delete"))) return;
     await send(() => api(home(editing.bucket) + "/stats/" + editing.id, "DELETE"));
   } });
   const fill = (st) => {
@@ -2435,12 +2525,12 @@ function marksSection(v, root, marks, buckets, reload) {
     const where = onProject ? (m.bucket ? "bucket " + m.bucket : "project") : (m.project ? "project " + m.project : "");
     const scope = [m.name ? "about " + m.name : "", where].filter(Boolean).join(" · ");
     const del = PUB ? null : el("button", { class: "x", type: "button", title: "Delete this mark", "aria-label": "Delete mark " + m.title, text: "Delete", onclick: async () => {
-      if (!confirm("Delete the mark \\u201c" + m.title + "\\u201d? This cannot be undone.")) return;
+      if (!(await ask("Delete the mark \\u201c" + m.title + "\\u201d? This cannot be undone.", "Delete"))) return;
       const path = m.bucket ? "/v1/buckets/" + encodeURIComponent(m.bucket) + "/marks/" + m.id
         : m.project ? "/v1/projects/" + encodeURIComponent(m.project) + "/marks/" + m.id
         : root + "/marks/" + m.id;
       del.disabled = true;
-      try { await api(path, "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; alert(x.message); } }
+      try { await api(path, "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; notice(x.message); } }
     } });
     return el("div", { class: "mrow" },
       el("span", { class: "t", text: stamp(t) }),

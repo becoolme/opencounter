@@ -572,11 +572,20 @@ const TOOLS: Tool[] = [
     target: "project",
     manage: true,
     destructive: true,
-    description: "Makes a project's dashboard and its event counts readable by anyone with the link (true), or private again (false).",
-    inputSchema: { type: "object", properties: { public: { type: "boolean" } }, required: ["public"], additionalProperties: false },
+    description:
+      "Makes a project's dashboard and its event counts readable by anyone with the link (true), or private again (false). ranges limits what the public page shares to some of 1h, 24h, 7d, 30d and 90d; left out, the shared ranges stay as they are (all of them at first).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        public: { type: "boolean" },
+        ranges: { type: "array", items: { type: "string", enum: ["1h", "24h", "7d", "30d", "90d"] }, minItems: 1 },
+      },
+      required: ["public"],
+      additionalProperties: false,
+    },
     run(args, ctx) {
       if (typeof args.public !== "boolean") throw new ToolError("public must be true or false");
-      return send(ctx, "PUT", `${ctx.at}/public`, undefined, { public: args.public });
+      return send(ctx, "PUT", `${ctx.at}/public`, undefined, args.ranges === undefined ? { public: args.public } : { public: args.public, ranges: args.ranges });
     },
   },
   {

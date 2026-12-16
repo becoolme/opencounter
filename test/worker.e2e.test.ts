@@ -811,7 +811,7 @@ describe("worker", () => {
     expect(page.headers.get("cache-control")).toBe("no-store");
     const html = await page.text();
     expect(html).toContain("<title>pub · OpenCounter</title>");
-    expect(html).toContain('const PUB = {"project":"pub","buckets":["pub-web"]};');
+    expect(html).toContain('const PUB = {"project":"pub","buckets":["pub-web"],"ranges":["1h","24h","7d","30d","90d"]};');
 
     const names = await fetch(`${base}/v1/projects/pub/names`);
     expect(names.status).toBe(200);
@@ -831,6 +831,32 @@ describe("worker", () => {
     expect((await fetch(`${base}/v1/projects/pub/marks`, { method: "POST", body: "{}" })).status).toBe(401);
     expect((await fetch(`${base}/v1/buckets/pub-web/events`)).status).toBe(401);
     expect((await fetch(`${base}/v1/projects`)).status).toBe(401);
+
+    // Sharing only some ranges: the others, and custom spans, are refused; no range means the default.
+    const share = (ranges: unknown) => admin("/v1/projects/pub/public", { method: "PUT", body: JSON.stringify({ public: true, ranges }) });
+    expect((await share([])).status).toBe(400);
+    expect((await share(["2h"])).status).toBe(400);
+    const narrowed = await share(["7d", "1h"]);
+    expect(await narrowed.json()).toMatchObject({ public: true, publicRanges: ["1h", "7d"] });
+    expect(await (await fetch(`${base}/p/pub`)).text()).toContain('"ranges":["1h","7d"]');
+    expect((await fetch(`${base}/v1/projects/pub/series?range=1h`)).status).toBe(200);
+    expect((await fetch(`${base}/v1/projects/pub/series?range=7d`)).status).toBe(200);
+    const refused = await fetch(`${base}/v1/projects/pub/series?range=24h`);
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: { code: "range_not_shared" } });
+    expect((await fetch(`${base}/v1/projects/pub/overview?range=30d`)).status).toBe(403);
+    expect((await fetch(`${base}/v1/projects/pub/series?from=2026-01-01T00:00:00Z&range=1h`)).status).toBe(403);
+    // Left out, the range is the shortest shared one here, since 24h is not shared.
+    const dflt = (await (await fetch(`${base}/v1/projects/pub/overview`)).json()) as { from: string; to: string; prev: unknown; uv: unknown };
+    expect(Date.parse(dflt.to) - Date.parse(dflt.from)).toBeLessThanOrEqual(3_600_000 + 1);
+    expect(dflt.prev).toBeNull();
+    expect(dflt.uv).toBeNull();
+    // The owner still reads everything, and turning it off and on keeps the chosen ranges.
+    expect((await admin("/v1/projects/pub/series?range=24h")).status).toBe(200);
+    expect((await setPublic(false)).status).toBe(200);
+    expect(await (await setPublic(true)).json()).toMatchObject({ publicRanges: ["1h", "7d"] });
+    expect(await (await share(["1h", "24h", "7d", "30d", "90d"])).json()).toMatchObject({ publicRanges: ["1h", "24h", "7d", "30d", "90d"] });
+    expect((await fetch(`${base}/v1/projects/pub/series?from=${new Date(Date.now() - 7_200_000).toISOString()}`)).status).toBe(200);
 
     expect((await setPublic(false)).status).toBe(200);
     expect((await fetch(`${base}/p/pub`)).status).toBe(404);

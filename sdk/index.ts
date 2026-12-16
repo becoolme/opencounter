@@ -21,6 +21,8 @@ export interface TrackOptions {
   value?: number;
   /** A user or tenant id. */
   distinctId?: string;
+  /** The visitor's IP address, to count unique visitors from a server; hashed, never stored. Required on "$pv". */
+  ip?: string;
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
@@ -54,6 +56,7 @@ interface WireEvent {
   reason?: string;
   value?: number;
   distinctId?: string;
+  ip?: string;
   props?: Record<string, PropValue>;
 }
 

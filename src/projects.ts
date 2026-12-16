@@ -8,8 +8,26 @@ export interface Project {
   buckets: string[];
   /** Anyone can read its counts and open its dashboard at `/p/:project`, without a token. */
   public: boolean;
+  /** The time ranges a public project shares, in PUBLIC_RANGES order; every one unless the owner picked some. */
+  publicRanges: PublicRange[];
   createdAt: string;
   updatedAt: string;
+}
+
+/** The time ranges a public project can share: the dashboard's range buttons. */
+export const PUBLIC_RANGES = ["1h", "24h", "7d", "30d", "90d"] as const;
+export type PublicRange = (typeof PUBLIC_RANGES)[number];
+
+/** The range a public page opens on: 24h when it is shared, else the shortest shared one. */
+export function defaultPublicRange(ranges: readonly PublicRange[]): PublicRange {
+  return ranges.includes("24h") ? "24h" : (ranges[0] ?? "24h");
+}
+
+/** Ranges from a request body, in PUBLIC_RANGES order; a message when they are not a non-empty list of known ranges. */
+export function parsePublicRanges(raw: unknown): PublicRange[] | string {
+  const msg = `ranges must be a non-empty list of ${PUBLIC_RANGES.join(", ")}`;
+  if (!Array.isArray(raw) || !raw.length || raw.some((r) => !(PUBLIC_RANGES as readonly unknown[]).includes(r))) return msg;
+  return PUBLIC_RANGES.filter((r) => raw.includes(r));
 }
 
 /** The project key and the project it reads, after a successful lookup. */
@@ -71,6 +89,8 @@ const COLUMNS: [string, string, string][] = [
   ["buckets", "retention", "TEXT"],
   // 1 when anyone may read the project's counts without a token.
   ["projects", "public", "INTEGER"],
+  // The time ranges a public project shares, as JSON; null shares every one.
+  ["projects", "public_ranges", "TEXT"],
   // "manage" for keys that may also change the project; null reads only.
   ["project_keys", "access", "TEXT"],
   // An all-scope key limited to some projects and buckets, as JSON; null reaches everything.
@@ -127,6 +147,7 @@ interface ProjectRow {
   name: string;
   buckets: string;
   public: number | null;
+  public_ranges: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -136,9 +157,16 @@ function project(row: ProjectRow): Project {
     name: row.name,
     buckets: JSON.parse(row.buckets) as string[],
     public: Number(row.public ?? 0) === 1,
+    publicRanges: storedRanges(row.public_ranges),
     createdAt: new Date(Number(row.created_at)).toISOString(),
     updatedAt: new Date(Number(row.updated_at)).toISOString(),
   };
+}
+
+function storedRanges(raw: string | null): PublicRange[] {
+  if (!raw) return [...PUBLIC_RANGES];
+  const parsed = parsePublicRanges(JSON.parse(raw));
+  return typeof parsed === "string" ? [...PUBLIC_RANGES] : parsed;
 }
 
 const KEY_COLUMNS = "id, access, prefix, label, origins, created_at, last_used_at";
@@ -393,7 +421,7 @@ export class RegistryStore {
 
   getProject(name: string): Project | null {
     const row = this.sql
-      .exec<ProjectRow>(`SELECT name, buckets, public, created_at, updated_at FROM projects WHERE name = ?`, name)
+      .exec<ProjectRow>(`SELECT name, buckets, public, public_ranges, created_at, updated_at FROM projects WHERE name = ?`, name)
       .toArray()[0];
     return row ? project(row) : null;
   }
@@ -401,16 +429,20 @@ export class RegistryStore {
   /** Every project, or with `owner` only that owner's. */
   listProjects(owner?: string): Project[] {
     return this.sql
-      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, owner, created_at, updated_at FROM projects ORDER BY name`)
+      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, public_ranges, owner, created_at, updated_at FROM projects ORDER BY name`)
       .toArray()
       .filter((r) => owner === undefined || (r.owner ?? "") === owner)
       .map(project);
   }
 
-  /** Null when there is no such project. */
-  setPublic(name: string, on: boolean, now: number): Project | null {
+  /** Null when there is no such project. `ranges` replaces the shared time ranges; left out, they stay. */
+  setPublic(name: string, on: boolean, now: number, ranges?: PublicRange[]): Project | null {
     if (!this.getProject(name)) return null;
     this.sql.exec(`UPDATE projects SET public = ?, updated_at = ? WHERE name = ?`, on ? 1 : 0, now, name);
+    if (ranges) {
+      const all = ranges.length === PUBLIC_RANGES.length;
+      this.sql.exec(`UPDATE projects SET public_ranges = ? WHERE name = ?`, all ? null : JSON.stringify(ranges), name);
+    }
     return this.getProject(name);
   }
 

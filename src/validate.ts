@@ -16,8 +16,10 @@ export const LIMITS = {
 /** How a batch is read: live events, or an import of past events that must each carry `ts`. */
 export type BatchMode = "live" | "import";
 
-/** Event names: `user_signed_up`, `export.run`, `billing:charge`. */
-export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}$/;
+/** Event names: `user_signed_up`, `export.run`, `billing:charge`, and the built-in `$pv`. */
+export const NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv)$/;
+/** The built-in page view. Each one names its visitor's IP address, so it counts page views and unique visitors together. */
+export const PAGE_VIEW = "$pv";
 /** Property keys stay simple so they can be used in a JSON path safely. */
 export const PROP_KEY_RE = /^[A-Za-z0-9_-]{1,50}$/;
 /** Bucket names: lowercase, digits and dashes. No underscores, which separate the parts of a key. */
@@ -46,16 +48,40 @@ export interface ValidationError {
   message: string;
 }
 
-export type BatchResult = { ok: true; events: NormalizedEvent[] } | { ok: false; errors: ValidationError[] };
+/**
+ * `ips` holds each event's `ip`, or null. An IP address is only hashed for unique visitor counts
+ * and is never stored, so it is kept apart from the events.
+ */
+export type BatchResult = { ok: true; events: NormalizedEvent[]; ips: (string | null)[] } | { ok: false; errors: ValidationError[] };
 
-const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props"]);
+/** How the batch arrived: `browser` when the request's own IP address can stand in for a missing `ip`. */
+export interface BatchOptions {
+  browser?: boolean;
+}
+
+const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip"]);
+
+const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
+
+/** The address in canonical-enough form (lowercase), or null when it is not an IPv4 or IPv6 address. */
+export function parseIp(raw: string): string | null {
+  const ip = raw.trim().toLowerCase();
+  if (IPV4_RE.test(ip)) return ip;
+  if (!IPV6_RE.test(ip) || !ip.includes(":") || (ip.match(/::/g)?.length ?? 0) > 1) return null;
+  const groups = ip.split(":");
+  if (groups.length < 3 || groups.length > 8) return null;
+  const last = groups[groups.length - 1]!;
+  if (last.includes(".") && !IPV4_RE.test(last)) return null;
+  return groups.every((g, i) => g === "" || /^[0-9a-f]{1,4}$/.test(g) || (i === groups.length - 1 && IPV4_RE.test(g))) ? ip : null;
+}
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Accepts one event, an array of events, or `{ "events": [...] }`. */
-export function parseBatch(body: unknown, now: number, mode: BatchMode = "live"): BatchResult {
+export function parseBatch(body: unknown, now: number, mode: BatchMode = "live", options: BatchOptions = {}): BatchResult {
   let list: unknown[];
   if (Array.isArray(body)) list = body;
   else if (isObject(body) && Array.isArray(body.events)) list = body.events;
@@ -66,29 +92,40 @@ export function parseBatch(body: unknown, now: number, mode: BatchMode = "live")
   if (list.length > LIMITS.maxBatch) return fail(`At most ${LIMITS.maxBatch} events per request`);
 
   const events: NormalizedEvent[] = [];
+  const ips: (string | null)[] = [];
   const errors: ValidationError[] = [];
   list.forEach((raw, index) => {
     const result = normalizeEvent(raw, now, mode);
-    if (typeof result === "string") errors.push({ index, message: result });
-    else events.push(result);
+    if (typeof result === "string") return errors.push({ index, message: result });
+    const { ip, ...event } = result;
+    if (event.name === PAGE_VIEW && ip === undefined && !options.browser) {
+      return errors.push({ index, message: "$pv needs ip, the visitor's IP address; from a browser it is taken from the request" });
+    }
+    events.push(event);
+    ips.push(ip ?? null);
   });
-  return errors.length ? { ok: false, errors: errors.slice(0, 20) } : { ok: true, events };
+  return errors.length ? { ok: false, errors: errors.slice(0, 20) } : { ok: true, events, ips };
 }
 
 function fail(message: string): BatchResult {
   return { ok: false, errors: [{ index: -1, message }] };
 }
 
-/** Returns the event, or a message saying what is wrong with it. */
-export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "live"): NormalizedEvent | string {
+/** Returns the event, with its `ip` when it has one, or a message saying what is wrong with it. */
+export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "live"): (NormalizedEvent & { ip?: string }) | string {
   if (!isObject(raw)) return "An event must be an object";
   for (const key of Object.keys(raw)) {
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, type, ts, ok, reason, value, distinctId, props } = raw;
+  const { name, type, ts, ok, reason, value, distinctId, props, ip } = raw;
   if (typeof name !== "string" || !NAME_RE.test(name)) {
-    return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit";
+    return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
+  }
+  let cleanIp: string | null = null;
+  if (ip !== undefined && ip !== null) {
+    cleanIp = typeof ip === "string" ? parseIp(ip) : null;
+    if (cleanIp === null) return "ip must be an IPv4 or IPv6 address";
   }
 
   let time = now;
@@ -117,6 +154,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
   }
   if (type !== undefined && type !== null && type !== "counter" && type !== "gauge") return 'type must be "counter" or "gauge"';
   if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
+  if (type === "gauge" && name === PAGE_VIEW) return "$pv is a counter";
   if (distinctId !== undefined && distinctId !== null) {
     if (typeof distinctId !== "string" || distinctId.length === 0 || distinctId.length > LIMITS.maxDistinctIdLength) {
       return `distinctId must be a string of 1-${LIMITS.maxDistinctIdLength} characters`;
@@ -153,5 +191,6 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     value: typeof value === "number" ? value : null,
     distinctId: typeof distinctId === "string" ? distinctId : null,
     props: cleanProps,
+    ...(cleanIp !== null ? { ip: cleanIp } : {}),
   };
 }

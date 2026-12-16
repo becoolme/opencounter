@@ -110,13 +110,14 @@ export class Bucket extends DurableObject<Env> {
 
   /**
    * The salted hash of who sent each event, for unique visitor counts: their distinctId, or else
-   * `anon`. Null for gauges, for events with neither, and for days whose visitors are already gone.
+   * `anons[i]`. Null for gauges, for events with neither, and for days whose visitors are already gone.
    */
-  private async visitors(events: NormalizedEvent[], anon: string | null, now: number): Promise<(string | null)[]> {
+  private async visitors(events: NormalizedEvent[], anons: (string | null)[], now: number): Promise<(string | null)[]> {
     const oldest = Math.floor(now / DAY) * DAY - (UNIQUE_DAYS - 1) * DAY;
     const cache = new Map<string, Promise<string>>();
     return Promise.all(
-      events.map((e) => {
+      events.map((e, i) => {
+        const anon = anons[i] ?? null;
         const id = e.distinctId !== null ? `d:${e.distinctId}` : anon !== null ? `a:${anon}` : null;
         const day = Math.floor(e.ts / DAY) * DAY;
         if (id === null || e.type === "gauge" || day < oldest) return null;
@@ -132,16 +133,17 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * `anon` identifies who sent a browser request without a distinctId (its IP address and user
-   * agent). It is only hashed with the day's salt, never stored.
+   * `anons[i]` identifies who sent event i when it has no distinctId: the `ip` it named, or for a
+   * browser request the request's IP address and user agent. It is only hashed with the day's
+   * salt, never stored.
    */
-  async ingest(keyHash: string, events: NormalizedEvent[], anon: string | null = null, name: string | null = null): Promise<"ok" | "unauthorized"> {
+  async ingest(keyHash: string, events: NormalizedEvent[], anons: (string | null)[] = [], name: string | null = null): Promise<"ok" | "unauthorized"> {
     const stored = this.store.isReady() ? this.store.getMeta("key_hash") : null;
     if (!stored || !safeEqual(stored, keyHash)) return "unauthorized";
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
     const now = Date.now();
-    const visitors = await this.visitors(events, anon, now);
+    const visitors = await this.visitors(events, anons, now);
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors);
     this.store.addUsage(usageMonth(now), events.length);
     if (this.ctx.getWebSockets(LIVE_TAG).length) {
@@ -160,7 +162,7 @@ export class Bucket extends DurableObject<Env> {
    * its time; an event older than the daily counts reach is refused, and so is the whole batch.
    * Null when the bucket does not exist.
    */
-  async importEvents(events: NormalizedEvent[]): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | null> {
+  async importEvents(events: NormalizedEvent[], anons: (string | null)[] = []): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | null> {
     if (!this.store.isReady()) return null;
     const retention = this.retention();
     const now = Date.now();
@@ -169,7 +171,7 @@ export class Bucket extends DurableObject<Env> {
       e.ts < from["1d"] ? [{ index, message: `ts is before ${new Date(from["1d"]).toISOString()}, the oldest day this bucket keeps counts for` }] : [],
     );
     if (tooOld.length) return { tooOld: tooOld.slice(0, 20) };
-    const visitors = await this.visitors(events, null, now);
+    const visitors = await this.visitors(events, anons, now);
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from);
     this.store.addUsage(usageMonth(now), events.length);
     if ((hasLimit(retention) || counted) && !this.alarmSet) {

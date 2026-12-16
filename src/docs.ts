@@ -114,12 +114,13 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 {"accepted":2}</code></pre>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
-<tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit</td></tr>
+<tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
 <tr><td><code>type</code></td><td><code>"gauge"</code></td><td>A reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. Leave out for counted events</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, up to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
+<tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server</td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
 </table>
@@ -223,9 +224,14 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <p>Besides counting events, OpenCounter counts the people who sent them: each person counts once per UTC day, for each event name and for the bucket as a whole. A person is</p>
 <ul>
 <li>the event's <code>distinctId</code>, when it has one;</li>
+<li>otherwise, the event's <code>ip</code> when it has one, hashed with the user agent left out;</li>
 <li>otherwise, for requests from a browser (they carry an <code>Origin</code> header), the IP address and user agent, hashed with a random salt that changes every UTC day. The IP address is never stored, and each day's salt is deleted after 8 days, so a hash cannot be tied back to anyone or followed from one day to the next.</li>
 </ul>
-<p>Server-side events without a <code>distinctId</code> are not counted, since their IP address is the server's. Gauges are not counted.</p>
+<p>Server-side events without a <code>distinctId</code> or <code>ip</code> are not counted, since their IP address is the server's. Gauges are not counted.</p>
+<h3 id="pageviews">Page views: <code>$pv</code></h3>
+<p><code>$pv</code> is a built-in event for page views. Send it once per page view; from a server it needs <code>ip</code>, the visitor's address, and from a browser the request's address is used. When a bucket has <code>$pv</code> events, the dashboard shows one card with page views (PV, the event count) and visitors (UV, its <code>uniques</code>) side by side, on public pages too. Props such as <code>{"page": "pricing"}</code> work as on any event.</p>
+<pre><code>curl -X POST ${o}/v1/events -H "authorization: Bearer $INGEST_KEY" \\
+  -d '{"name": "$pv", "ip": "203.0.113.7", "props": {"page": "home"}}'</code></pre>
 <p>Where they appear, all as <code>uniques</code>:</p>
 <table>
 <tr><th>Field</th><th>Value</th></tr>
@@ -313,7 +319,8 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 
 <div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/public<span class="who">admin</span></div>
 <p>Body <code>{"public": true}</code> opens the project's dashboard to anyone at <code>/p/:project</code>, and lets <code>names</code>, <code>series</code>, <code>breakdown?by=reason</code> and <code>marks</code> answer without a token. Raw events, property breakdowns, keys and settings stay behind a token. <code>{"public": false}</code> closes it again. Projects are private until made public; the dashboard has the same switch.</p>
-<pre><code>curl -X PUT ${o}/v1/projects/shop/public -H "authorization: Bearer $ADMIN_TOKEN" -d '{"public": true}'
+<p>Add <code>ranges</code>, a non-empty list of <code>1h</code>, <code>24h</code>, <code>7d</code>, <code>30d</code> and <code>90d</code>, to share only those time ranges. The public page then offers only them and opens on <code>24h</code> when it is shared, else on the shortest one. Anonymous reads must ask for a shared <code>range</code> (left out, the same default applies); other ranges and <code>from</code>/<code>to</code> get <code>403 range_not_shared</code>. Left out, the shared ranges stay as they were: every range at first. The response's <code>publicRanges</code> lists them. A public overview carries no <code>prev</code>, and its daily visitor counts cover only the range's own days.</p>
+<pre><code>curl -X PUT ${o}/v1/projects/shop/public -H "authorization: Bearer $ADMIN_TOKEN" -d '{"public": true, "ranges": ["1h", "24h"]}'
 # then open ${o}/p/shop</code></pre>
 
 <h2 id="marks">Marks</h2>

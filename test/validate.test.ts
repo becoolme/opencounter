@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIMITS, parseBatch } from "../src/validate";
+import { LIMITS, parseBatch, parseIp } from "../src/validate";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -22,6 +22,7 @@ describe("parseBatch", () => {
     expect(r).toEqual({
       ok: true,
       events: [{ name: "export_run", ts: NOW - 30 * 60_000, ok: false, reason: "timeout", value: 1.5, distinctId: "u1", props: { plan: "pro", n: 2, beta: true, x: null } }],
+      ips: [null],
     });
   });
 
@@ -29,6 +30,7 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "users", type: "gauge", value: 12873 }, NOW)).toEqual({
       ok: true,
       events: [{ name: "users", type: "gauge", ts: NOW, ok: null, reason: null, value: 12873, distinctId: null, props: null }],
+      ips: [null],
     });
     const counter = parseBatch({ name: "a", type: "counter" }, NOW);
     expect(counter.ok && counter.events[0]).not.toHaveProperty("type");
@@ -69,5 +71,26 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a" }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is required when importing" }] });
     expect(parseBatch({ name: "a", ts: NOW - 3651 * 86_400_000 }, NOW, "import")).toMatchObject({ ok: false });
     expect(parseBatch({ name: "a", ts: NOW + 3_600_000 }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is in the future" }] });
+  });
+
+  it("takes a visitor IP for $pv and keeps it out of the event", () => {
+    const r = parseBatch([{ name: "$pv", ip: "203.0.113.7", props: { page: "home" } }, { name: "signup", ip: "2001:DB8::1" }], NOW);
+    expect(r).toMatchObject({ ok: true, ips: ["203.0.113.7", "2001:db8::1"] });
+    if (r.ok) for (const e of r.events) expect(e).not.toHaveProperty("ip");
+    expect(parseBatch({ name: "$pv" }, NOW)).toMatchObject({ ok: false, errors: [{ message: expect.stringContaining("$pv needs ip") }] });
+    // From a browser the IP comes from the request.
+    expect(parseBatch({ name: "$pv" }, NOW, "live", { browser: true })).toMatchObject({ ok: true, ips: [null] });
+    expect(parseBatch({ name: "$pv", ip: "localhost" }, NOW)).toMatchObject({ ok: false, errors: [{ message: "ip must be an IPv4 or IPv6 address" }] });
+    expect(parseBatch({ name: "$pv", ip: "1.2.3.4", type: "gauge", value: 1 }, NOW)).toMatchObject({ ok: false, errors: [{ message: "$pv is a counter" }] });
+    // $pv is the only name that may start with $.
+    expect(parseBatch({ name: "$other" }, NOW)).toMatchObject({ ok: false });
+  });
+
+  it("reads IPv4 and IPv6 addresses", () => {
+    expect(parseIp("192.168.0.1")).toBe("192.168.0.1");
+    expect(parseIp("256.1.1.1")).toBeNull();
+    expect(parseIp("::1")).toBe("::1");
+    expect(parseIp("FE80::1")).toBe("fe80::1");
+    expect(parseIp("1.2.3")).toBeNull();
   });
 });

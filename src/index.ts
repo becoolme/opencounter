@@ -43,7 +43,7 @@ import {
   type Grant,
 } from "./oauth";
 import type { ConsentView } from "./oauth";
-import { MAX_PROJECT_BUCKETS } from "./projects";
+import { MAX_PROJECT_BUCKETS, PUBLIC_RANGES, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
@@ -76,6 +76,19 @@ const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", 
 function publicRead(action: string, q: URLSearchParams): boolean {
   if (action === "GET /breakdown") return (q.get("by") ?? "reason") === "reason";
   return action === "GET /names" || action === "GET /series" || action === "GET /marks" || action === "GET /overview";
+}
+
+/**
+ * A public project that shares only some time ranges answers only for those: `range` must be one
+ * of them (left out, the default one) and `from`/`to` are refused. Sharing every range keeps reads
+ * as open as before. Returns a message when the query asks for more.
+ */
+function limitPublicRange(q: URLSearchParams, ranges: readonly PublicRange[]): string | null {
+  if (ranges.length === PUBLIC_RANGES.length) return null;
+  const shared = `This public project shares only ${ranges.join(", ")}`;
+  if (q.has("from") || q.has("to")) return shared;
+  if (!q.has("range")) q.set("range", defaultPublicRange(ranges));
+  return (ranges as readonly string[]).includes(q.get("range")!) ? null : shared;
 }
 
 const MAX_POINTS = 2000;
@@ -223,7 +236,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     const name = shared[1]!;
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
     const p = BUCKET_RE.test(name) ? await registry.getProject(name) : null;
-    return dashboardPage(url, p?.public ? { project: p.name, buckets: p.buckets } : { missing: true });
+    return dashboardPage(url, p?.public ? { project: p.name, buckets: p.buckets, ranges: p.publicRanges } : { missing: true });
   }
 
 
@@ -890,7 +903,7 @@ async function bucketAction(
       const body = await readImportBody(req);
       const batch = parseBatch(body, now, "import");
       if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
-      const result = await stub.importEvents(batch.events);
+      const result = await stub.importEvents(batch.events, batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)));
       if (!result) return missing();
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
@@ -1009,6 +1022,8 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   if (!as && !token && project !== undefined && BUCKET_RE.test(project) && publicRead(action, url.searchParams)) {
     const p = await registry.getProject(project);
     if (p?.public) {
+      const refused = limitPublicRange(url.searchParams, p.publicRanges);
+      if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
       const res =
         action === "GET /overview"
           ? await overviewRead(env, p.buckets, url, { project }, "public")
@@ -1125,7 +1140,13 @@ async function projectAction(
     case "PUT /public": {
       const body = await readJson(req);
       if (typeof body.public !== "boolean") throw bad("public must be true or false");
-      const p = await registry.setProjectPublic(project, body.public);
+      let ranges: PublicRange[] | undefined;
+      if (body.ranges !== undefined) {
+        const parsed = parsePublicRanges(body.ranges);
+        if (typeof parsed === "string") throw bad(parsed);
+        ranges = parsed;
+      }
+      const p = await registry.setProjectPublic(project, body.public, ranges);
       return p ? json(200, p) : missing();
     }
     case "GET /retention": {
@@ -1307,12 +1328,20 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   const stubs = buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b)));
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const mq = { from, to, name, limit: OVERVIEW_MARKS };
+  // A public page reads nothing outside its range: no previous span, and visitors only for the
+  // range's own days; a range of a day or less has its own visitor count and no daily ones.
+  const pub = mode === "public";
+  const daily = !pub || span > DAY;
   const ask: OverviewAsk = {
     series: params,
-    prev: { ...params, from: from - span, to: from },
+    ...(pub ? {} : { prev: { ...params, from: from - span, to: from } }),
     names: { from, to, limit: nameLimit },
-    uv: { name, from: uvFrom - Math.max(uvDays, 6) * DAY, to: now + 1, interval: "1d", offsetMinutes: 0 },
-    uvNames: { from: uvFrom, to: now + 1, limit: nameLimit },
+    ...(daily
+      ? {
+          uv: { name, from: pub ? uvFrom : uvFrom - Math.max(uvDays, 6) * DAY, to: now + 1, interval: "1d" as const, offsetMinutes: 0 },
+          uvNames: { from: uvFrom, to: now + 1, limit: nameLimit },
+        }
+      : {}),
     ...(span <= DAY ? { uvRange: { from, to } } : {}),
     marks: mq,
     ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
@@ -1371,7 +1400,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     series: one
       ? series
       : { ...series, byBucket: found.flatMap((p) => (p.series ? [{ bucket: p.bucket, type: p.series.type, points: p.series.points, summary: p.series.summary }] : [])) },
-    prev: { summary: seriesOf(found.map((p) => p.prev), ask.prev!).summary },
+    prev: ask.prev ? { summary: seriesOf(found.map((p) => p.prev), ask.prev).summary } : null,
     names,
     perEvent,
     reasons: reasons && failing ? { name: reasons.name, fail: failing.fail, rows: reasons.rows } : null,
@@ -1383,7 +1412,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
             .sort((a, b) => b.ts.localeCompare(a.ts))
             .slice(0, OVERVIEW_RECENT)
         : null,
-    uv: seriesOf(found.map((p) => p.uv), ask.uv!),
+    uv: ask.uv ? seriesOf(found.map((p) => p.uv), ask.uv) : null,
     uvFrom: iso(uvFrom),
     uvRange: rangeVisitors(found.map((p) => p.uvRange)),
     uvNames: mergeNames(found.map((p) => p.uvNames ?? []), OVERVIEW_NAMES).map((n) => ({ name: n.name, uniques: n.uniques })),
@@ -1452,18 +1481,19 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   } catch {
     return error(400, "invalid_json", "The body is not valid JSON", {}, INGEST_CORS);
   }
-  const batch = parseBatch(body, Date.now());
+  // Browser requests (they carry an Origin) without a distinctId or ip count visitors by IP
+  // address and user agent, hashed in the bucket with a salt that changes daily. Server requests
+  // do not: their IP address is the server's, so they name the visitor's in each event's ip.
+  const ip = req.headers.get("cf-connecting-ip");
+  const anon = req.headers.get("origin") && ip ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
+  const batch = parseBatch(body, Date.now(), "live", { browser: anon !== null });
   if (!batch.ok) {
     return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS);
   }
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
-  // Browser requests (they carry an Origin) without a distinctId count visitors by IP address and
-  // user agent, hashed in the bucket with a salt that changes daily. Server requests do not: their
-  // IP address is the server's.
-  const ip = req.headers.get("cf-connecting-ip");
-  const anon = req.headers.get("origin") && ip ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anon, parsed.bucket);
+  const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
   if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   return json(202, { accepted: batch.events.length }, INGEST_CORS);
 }
