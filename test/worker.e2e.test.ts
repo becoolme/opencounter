@@ -226,6 +226,7 @@ describe("worker", () => {
 
     const list = (await (await admin("/v1/buckets")).json()) as { buckets: { name: string }[] };
     expect(list.buckets.map((b) => b.name)).toContain("myapp");
+    expect(list.buckets.find((b) => b.name === "myapp")).not.toHaveProperty("generation");
   });
 
   it("refuses bad keys and invalid events", async () => {
@@ -1287,7 +1288,8 @@ describe("worker", () => {
     ws.send("ping");
     expect(await next((m) => m === "pong")).toBe("pong");
 
-    const ts = Date.UTC(2026, 11, 9, 12, 3, 0);
+    const ts = Math.floor(Date.now() / 60_000) * 60_000;
+    const slot = Math.floor(ts / 300_000) * 300_000;
     const res = await fetch(`${base}/v1/events`, {
       method: "POST",
       headers: { authorization: `Bearer ${ingestKey}` },
@@ -1299,7 +1301,7 @@ describe("worker", () => {
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
-      { name: "signup", slot: Date.UTC(2026, 11, 9, 12, 0, 0), total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+      { name: "signup", slot, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
 
     // Deleting the bucket closes its live sockets.
@@ -1540,7 +1542,9 @@ describe("worker", () => {
     expect(await ping(keyed.access_token)).toBe(401);
     expect((await token({ grant_type: "refresh_token", refresh_token: keyed.refresh_token })).status).toBe(400);
     expect(await ping(tm.access_token)).toBe(200);
-    expect((await token({ grant_type: "refresh_token", refresh_token: tm.refresh_token })).status).toBe(200);
+    const renewedMulti = await token({ grant_type: "refresh_token", refresh_token: tm.refresh_token });
+    expect(renewedMulti.status).toBe(200);
+    tm.refresh_token = ((await renewedMulti.json()) as { refresh_token: string }).refresh_token;
     expect((await listOf("oauthb")).result.isError).toBe(true);
     expect(await ping(account.access_token)).toBe(200);
 
@@ -1562,6 +1566,7 @@ describe("worker", () => {
     expect(await ping(tm.access_token)).toBe(401);
     expect((await admin("/v1/buckets/oauth-p1?project=oauthp", { method: "PUT" })).status).toBeLessThan(300);
     expect(await ping(tm.access_token)).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: tm.refresh_token })).status).toBe(400);
     expect(await ping(account.access_token)).toBe(200);
     expect((await token({ grant_type: "refresh_token", refresh_token: account.refresh_token })).status).toBe(200);
 

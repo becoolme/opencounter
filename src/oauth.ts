@@ -119,6 +119,7 @@ const resources = (v: unknown): v is GrantResource[] => Array.isArray(v) && v.ev
 function grantOf(b: Partial<Grant>): Grant | null {
   if ((b.kind !== "bucket" && b.kind !== "project" && b.kind !== "all" && b.kind !== "multi") || typeof b.name !== "string") return null;
   if (b.h !== undefined && typeof b.h !== "string") return null;
+  // Tokens written before generations carry no verifiable identity for specific resources, so they fail closed.
   if ((b.kind === "bucket" || b.kind === "project") && !generation(b.g)) return null;
   if (b.kind === "multi" && (!resources(b.pj) || !resources(b.bk) || (!b.pj.length && !b.bk.length))) return null;
   if (b.o !== undefined && typeof b.o !== "string") return null;
@@ -322,12 +323,14 @@ export async function exchangeToken(p: URLSearchParams, d: TokenDeps): Promise<T
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
     if (!safeEqual(base64url(digest), code.p)) return invalidGrant("code_verifier does not match the code challenge");
     grant = grantOf(code);
-    if (!grant || !(await d.claim(`code:${code.j}`, code.e))) return invalidGrant("The code was already used");
+    if (!grant) return invalidGrant("The access that was granted no longer exists");
+    if (!(await d.claim(`code:${code.j}`, code.e))) return invalidGrant("The code was already used");
   } else if (type === "refresh_token") {
     const r = await open<TokenBody>(d.secret, "refresh", p.get("refresh_token") ?? "");
     if (!r || r.c !== c || typeof r.e !== "number" || r.e < d.now || typeof r.j !== "string") return invalidGrant("The refresh token is invalid or expired");
     grant = grantOf(r);
-    if (!grant || !(await d.claim(`refresh:${r.j}`, r.e))) return invalidGrant("The refresh token was already used");
+    if (!grant) return invalidGrant("The access that was granted no longer exists");
+    if (!(await d.claim(`refresh:${r.j}`, r.e))) return invalidGrant("The refresh token was already used");
   } else {
     return { ok: false, status: 400, error: "unsupported_grant_type", description: "Use authorization_code or refresh_token" };
   }

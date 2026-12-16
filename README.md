@@ -348,8 +348,10 @@ next, and, with a manage key, keep stats, marks and settings up to date.
 registers itself and opens a page here. Paste a key to grant what it reaches, or the admin token to pick, as on the
 Keys page: all projects, or any mix of projects and buckets. A picked project covers buckets added to it while that
 project lives. A grant to a picked bucket or project ends when that resource is deleted; making another with the same
-name does not restore it. When none of the picked resources remain, the client must connect again, and covering a replacement takes new consent. Picking all projects instead covers everything in
-the account, including resources made later. A browser signed in to the dashboard can continue as admin with one click.
+name does not restore it. When none of the picked resources remain, the client must connect again, and covering a
+replacement takes new consent. Tokens issued before grants carried these identities cannot be verified and stop working,
+so those clients must connect again too. Picking all projects instead covers everything in the account, including
+resources made later. A browser signed in to the dashboard can continue as admin with one click.
 The `manage` scope is granted only when the client asks for it and the key is a manage key, or the admin picks it.
 The client gets a one-hour access token and a 30-day refresh token, never the key itself.
 

@@ -67,6 +67,8 @@ export const MAX_SHARE_LINKS = 50;
 export interface ProjectKeyUse {
   key: ApiKey;
   buckets: string[];
+  generation: number;
+  owner: string;
 }
 
 export type PutProjectResult =
@@ -750,13 +752,13 @@ export class RegistryStore {
       .exec<ApiKeyRow & { project: string }>(`SELECT ${KEY_COLUMNS}, project FROM project_keys WHERE hash = ?`, hash)
       .toArray()[0];
     if (!row || row.project !== projectName) return null;
-    const p = this.getProject(projectName);
+    const p = this.getProjectRecord(projectName);
     if (!p) return null;
     if (row.last_used_at === null || now - Number(row.last_used_at) >= 60_000) {
       this.sql.exec(`UPDATE project_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
       row.last_used_at = now;
     }
-    return { key: apiKey(row), buckets: p.buckets };
+    return { key: apiKey(row), buckets: p.buckets, generation: p.generation, owner: p.owner };
   }
 
   /** Null when there are already `max` all-scope keys. */

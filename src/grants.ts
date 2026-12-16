@@ -75,8 +75,9 @@ export async function resolveGrant(grant: Grant, env: Env): Promise<McpScope | n
     return { kind: "bucket", name: grant.name, access };
   }
 
-  if (grant.h && !(await registry.useProjectKey(grant.name, grant.h))) return null;
-  const [current, owners] = await Promise.all([registry.getProject(grant.name), registry.ownerOf(grant.name)]);
-  if (!current || current.generation !== grant.g || (grant.o && owners.project !== grant.o)) return null;
+  const use = grant.h ? await registry.useProjectKey(grant.name, grant.h) : null;
+  if (grant.h && !use) return null;
+  const current = use ?? (await registry.getProjectRecord(grant.name));
+  if (!current || current.generation !== grant.g || (grant.o && current.owner !== grant.o)) return null;
   return { kind: "project", name: grant.name, buckets: current.buckets, access };
 }
