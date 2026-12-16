@@ -150,7 +150,7 @@ describe("worker", () => {
     expect([view.getUint32(16), view.getUint32(20)]).toEqual([1200, 630]);
     for (const page of ["/", "/docs"]) {
       const html = await (await fetch(`${base}${page}`)).text();
-      expect(html).toContain(`<meta property="og:image" content="${base}/og.png">`);
+      expect(html).toMatch(new RegExp(`<meta property="og:image" content="${base}/og\\.png\\?v=[0-9a-f]{10}">`));
       expect(html).toContain(`<meta name="twitter:card" content="summary_large_image">`);
     }
   });

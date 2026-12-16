@@ -10,10 +10,12 @@ export const LOGO = `<svg width="24" height="18" viewBox="0 0 30 22" aria-hidden
 export const FONTS = `<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">`;
 
-/** Share-card tags: the title and description shown where a link unfurls, with the 1200×630 image at /og.png. */
+import { OG_PNG_VERSION } from "./og";
+
+/** Share-card tags: the title and description shown where a link unfurls, with the 1200×630 image at /og.png, versioned by its hash. */
 export function shareMeta(origin: string, path: string, title: string, description: string): string {
   const e = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-  const image = e(origin + "/og.png");
+  const image = e(origin + "/og.png?v=" + OG_PNG_VERSION);
   return `<link rel="canonical" href="${e(origin + path)}">
 <meta property="og:type" content="website"><meta property="og:site_name" content="OpenCounter">
 <meta property="og:url" content="${e(origin + path)}"><meta property="og:title" content="${e(title)}"><meta property="og:description" content="${e(description)}">
