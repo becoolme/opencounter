@@ -74,7 +74,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. Up to 20 per bucket, each named and revocable: see <a href="#ingest-keys">ingest keys</a></td></tr>
-<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>props</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a>, and the same reads on each of those buckets</td></tr>
 <tr><td>All-scope key</td><td><code>ocg_&lt;64 hex&gt;</code></td><td>The same reads on every bucket and project, including ones created later; lists buckets and projects. See <a href="#all-keys">all-scope keys</a></td></tr>
 </table>
@@ -83,21 +83,21 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <p>API, project and all-scope keys are created with an <code>access</code> of <code>read</code> (the default) or <code>manage</code>. A read key does what the table says. A manage key can also change what its scope covers:</p>
 <ul>
 <li>a bucket key: the bucket's stats, marks, retention, keys and ingest key, and deleting the bucket;</li>
-<li>a project key: the project's marks, retention, keys and public switch, and the stats, marks, retention and keys of its buckets, but not creating, deleting or regrouping buckets or the project itself;</li>
+<li>a project key: the project's marks, retention, keys, share links and public switch, and the stats, marks, retention and keys of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
 <li>an all-scope key: everything the admin token can do on buckets and projects, including creating them, and the global retention setting; but not all-scope keys themselves.</li>
 </ul>
 <p>Read keys answer cross-origin requests and can be embedded; manage keys cannot, and do not take <code>origins</code>.</p>
 
 <h2 id="buckets">Buckets</h2>
-<p>Bucket names are 1–63 lowercase letters, digits or <code>-</code>. All bucket endpoints need the admin token.</p>
+<p>Bucket names are 1–63 lowercase letters, digits or <code>-</code>. Each endpoint below names the key it needs; where it says <em>admin</em>, a manage key that reaches the bucket works too (see <a href="#access">Read and manage</a>), except that project keys and limited all-scope keys cannot create or delete buckets.</p>
 
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket<span class="who">admin</span></div>
 <p>Creates a bucket. Returns <code>201</code> with the ingest key and the <a href="#projects">project</a> it is in, or <code>409</code> if it exists. Every bucket belongs to one project: pass <code>?project=shop</code> (or <code>{"project": "shop"}</code> in the body) to add it to that project, created if it does not exist yet. Without it the bucket gets a project of its own name. A full project answers <code>409 project_full</code>.</p>
 <pre><code>curl -X PUT "${o}/v1/buckets/shop-web?project=shop" -H "authorization: Bearer $ADMIN_TOKEN"
 {"bucket":"shop-web","project":"shop","ingestKey":"oc_shop-web_…"}</code></pre>
 
-<div class="ep"><span class="m GET">GET</span>/v1/buckets<span class="who">admin</span></div>
-<p>Lists buckets.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets<span class="who">admin · all-scope key</span></div>
+<p>Lists buckets. A limited all-scope key sees only the buckets it reaches.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket<span class="who">admin</span></div>
 <p>Bucket info: creation time, last event, retention.</p>
 <h3 id="ingest-keys">Ingest keys</h3>
@@ -127,16 +127,16 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
-<tr><td><code>type</code></td><td><code>"gauge"</code></td><td>A reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. Leave out for counted events</td></tr>
+<tr><td><code>type</code></td><td><code>"gauge"</code> or <code>"counter"</code></td><td><code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave out (or send <code>counter</code>) for counted events</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
-<tr><td><code>reason</code></td><td>string</td><td>Why it failed, up to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
+<tr><td><code>reason</code></td><td>string</td><td>Why it failed, 1 to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server</td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
 </table>
-<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code>. Returns <code>202 {"accepted": n}</code>.</p>
+<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n}</code>.</p>
 <p>The <a href="https://www.npmjs.com/package/opencounter"><code>opencounter</code></a> package (Node 18+, Workers, Deno, Bun, browsers; no dependencies) batches, retries on network errors, 429 and 5xx, and flushes on shutdown. <code>key</code> is required; <code>endpoint</code> defaults to <code>https://opencounter.app</code>, so set it when you run your own Worker:</p>
 <pre><code>npm install opencounter</code></pre>
 <pre><code>import { createClient } from "opencounter";
@@ -146,6 +146,19 @@ counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
 counter.gauge("users_total", 12873);
 await counter.shutdown();</code></pre>
+<table>
+<tr><th>Option</th><th>Default</th><th></th></tr>
+<tr><td><code>key</code></td><td>required</td><td>The bucket's ingest key</td></tr>
+<tr><td><code>endpoint</code></td><td><code>https://opencounter.app</code></td><td>Base URL of your own Worker</td></tr>
+<tr><td><code>flushAt</code></td><td>50</td><td>Send once this many events are queued (at most ${LIMITS.maxBatch})</td></tr>
+<tr><td><code>flushIntervalMs</code></td><td>5000</td><td>Send queued events after this long; <code>0</code> turns the timer off</td></tr>
+<tr><td><code>maxQueueSize</code></td><td>10000</td><td>Events beyond this are dropped while the server is unreachable</td></tr>
+<tr><td><code>maxAttempts</code></td><td>3</td><td>Tries per event before it is dropped</td></tr>
+<tr><td><code>disabled</code></td><td><code>false</code></td><td>Makes every call a no-op, for tests and local development; <code>key</code> may then be empty</td></tr>
+<tr><td><code>onError</code></td><td><code>console.warn</code></td><td>Called with the error and how many events were dropped</td></tr>
+<tr><td><code>fetch</code></td><td>global <code>fetch</code></td><td>A custom fetch</td></tr>
+</table>
+<p><code>await counter.flush()</code> sends what is queued now. In a Worker, set <code>flushIntervalMs: 0</code> and call <code>ctx.waitUntil(counter.flush())</code> at the end of each request.</p>
 
 <h3 id="outcomes">With or without an outcome</h3>
 <p><code>ok</code> is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that simply happen (a page view, a click, a signup). <code>counter.track()</code> sends no <code>ok</code>; <code>success()</code>, <code>failure()</code> and <code>result()</code> do.</p>
@@ -184,13 +197,13 @@ await counter.shutdown();</code></pre>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/names<span class="who">admin or API key</span></div>
-<p>Event names with total, ok, fail, last seen time and <code>uniques</code> (<a href="#uniques">unique visitors</a>), most frequent first. Default range: last 7 days. <code>limit</code> up to 1000.</p>
+<p>Event names with total, ok, fail, last seen time and <code>uniques</code> (<a href="#uniques">unique visitors</a>), most frequent first. Default range: last 7 days. <code>limit</code> up to 1000 (default 100).</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/series<span class="who">admin or API key</span></div>
 <p>Counts per interval. See <a href="#series">Series</a>.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/overview<span class="who">admin or API key</span></div>
-<p>Everything the dashboard shows for a range, in one request: <code>series</code> (for <code>name</code>, or every event), <code>prev</code> (the summary of the same span just before), <code>names</code>, <code>perEvent</code> (the series of the 12 most frequent events), <code>reasons</code> (failure reasons of the event in <code>name</code>, or else of the event that failed most), <code>marks</code>, <code>uv</code> and <code>uvNames</code> (daily <a href="#uniques">unique visitors</a>), <code>pv</code> (the built-in <code>$pv</code> event per UTC day with its visitors, over at least the last 7 days; null on a public or share page of a day or less), <code>uvRange</code> (for a range of a day or less, its visitors counted from raw events: <code>total</code> and per-name <code>names</code>; null where raw events do not cover it), <code>stats</code> and <code>recent</code> (the 8 newest raw events). Takes <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code>, <code>tz</code> and <code>name</code> as <a href="#series">Series</a> does. An API key gets <code>recent: null</code>.</p>
+<p>Everything the dashboard shows for a range, in one request: <code>series</code> (for <code>name</code>, or every event), <code>prev</code> (the summary of the same span just before), <code>names</code>, <code>perEvent</code> (the series of the 12 most frequent events), <code>reasons</code> (failure reasons of the event in <code>name</code>, or else of the event that failed most), <code>marks</code>, <code>uv</code> and <code>uvNames</code> (daily <a href="#uniques">unique visitors</a>), <code>pv</code> (the built-in <code>$pv</code> event per UTC day with its visitors, over at least the last 7 days; null on a public or share page of a day or less), <code>uvRange</code> (for a range of a day or less, its visitors counted from raw events: <code>total</code> and per-name <code>names</code>; null where raw events do not cover it), <code>stats</code> and <code>recent</code> (the 8 newest raw events). Takes <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code>, <code>tz</code> and <code>name</code> as <a href="#series">Series</a> does. An API key gets <code>recent: null</code>. The response also carries <code>from</code>, <code>to</code>, <code>rawFrom</code> (how far back raw events reach) and <code>uvFrom</code> (from when visitors are known).</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/breakdown<span class="who">admin or API key</span></div>
 <p><code>name</code> plus <code>by</code>:</p>
@@ -198,7 +211,7 @@ await counter.shutdown();</code></pre>
 <li><code>by=reason</code> (default): failure reasons, from the counts, any range.</li>
 <li><code>by=prop:&lt;key&gt;</code>: counts per property value, from raw events, so within the retention period only. A <code>null</code> key counts events without that property.</li>
 </ul>
-<p>With <code>by=prop:&lt;key&gt;</code>, <code>where</code> keeps only events whose properties match a JSON object of up to 3 exact values, so you can drill in one level at a time. <code>rawFrom</code> says how far back raw events reach; counts before it are not included.</p>
+<p><code>limit</code> caps the rows, up to 500 (default 50). With <code>by=prop:&lt;key&gt;</code>, <code>where</code> keeps only events whose properties match a JSON object of up to 3 exact values (keys of 1 to 50 characters), so you can drill in one level at a time. <code>rawFrom</code> says how far back raw events reach; counts before it are not included.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/breakdown?name=user_signed_up&amp;by=prop:plan&amp;range=7d" \\
   -H "authorization: Bearer $KEY"
 {"rows":[{"key":"free","total":120,"ok":0,"fail":0,"successRate":null}, …]}</code></pre>
@@ -225,7 +238,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>name</code></td><td>all events</td><td>Event name</td></tr>
 <tr><td><code>interval</code></td><td><code>1h</code></td><td>${intervals} (<code>hour</code> and <code>day</code> also work)</td></tr>
 <tr><td><code>range</code> / <code>from</code> / <code>to</code></td><td>last 24 h</td><td>Last 30 days when <code>interval=1d</code></td></tr>
-<tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for interval boundaries, e.g. <code>+08:00</code>, <code>-05:00</code>, <code>+05:30</code> (a multiple of 5 minutes)</td></tr>
+<tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for interval boundaries, e.g. <code>+08:00</code>, <code>-05:00</code>, <code>+05:30</code> (a multiple of 5 minutes, at most 14 hours); <code>Z</code> and <code>UTC</code> mean <code>+00:00</code></td></tr>
 </table>
 <p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>. The response's <code>type</code> is <code>gauge</code> or <code>counter</code>; for a gauge, <code>lastValue</code> is its reading (null for counters). Points and the summary also carry <code>uniques</code>; see <a href="#uniques">Unique visitors</a>.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/series?name=export_run&amp;interval=15m&amp;range=6h&amp;tz=%2B08:00" \\
@@ -272,7 +285,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <h3 id="all-keys">All-scope keys</h3>
 <p>One key for every bucket and project, today's and later ones, or for only the projects and buckets you name. This is the kind the dashboard's Keys page makes. Up to 100.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/keys<span class="who">admin</span></div>
-<p>Body (all optional): <code>label</code>, <code>access</code>, and <code>projects</code> and <code>buckets</code> to limit the key. Without them the key reaches everything, and a manage key can create buckets and projects. With them it reaches only those names (up to 100 each, all existing); a listed project's buckets are resolved on every request, so buckets added to it later are covered. A limited manage key changes what it reaches but cannot create, delete or regroup buckets and projects. Read keys also take <code>origins</code>, as for <a href="#keys">API keys</a>, and embed charts of the buckets they reach, and of a project when they reach every bucket in it.</p>
+<p>Body (all optional): <code>label</code>, <code>access</code>, and <code>projects</code> and <code>buckets</code> to limit the key. Without them the key reaches everything, and a manage key can create buckets and projects. With them it reaches only those names (up to 100 each, all existing); a listed project's buckets are resolved on every request, so buckets added to it later are covered. A limited manage key changes what it reaches, and can delete a project it reaches once the project has no buckets, but cannot create or delete buckets, or create or regroup projects. Read keys also take <code>origins</code>, as for <a href="#keys">API keys</a>, and embed charts of the buckets they reach, and of a project when they reach every bucket in it.</p>
 <pre><code>curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Agent", "access": "manage"}'
 {"id":"key_…","key":"ocg_…","label":"Agent","access":"manage","prefix":"ocg_1a2b3c","scope":null,…}
 curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "Shop", "projects": ["shop"], "buckets": ["blog"]}'
@@ -296,10 +309,10 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td><code>theme</code></td><td><code>auto</code></td><td><code>auto</code> follows the viewer; <code>light</code>, <code>dark</code>. <code>transparent=1</code> drops the background</td></tr>
 <tr><td><code>title</code></td><td>event name</td><td>Up to 100 characters</td></tr>
 <tr><td><code>color</code></td><td>blue</td><td>6 hex digits without <code>#</code></td></tr>
-<tr><td><code>refresh</code></td><td><code>0</code></td><td>Reload every N seconds, 30 or more</td></tr>
+<tr><td><code>refresh</code></td><td><code>0</code></td><td>Reload every N seconds, 30 to 86400</td></tr>
 <tr><td><code>summary</code></td><td><code>1</code></td><td><code>0</code> hides the headline number</td></tr>
 </table>
-<p>Anyone who can see the page can see the key, and with it the counts of its bucket. Give each site its own key so it can be revoked alone.</p>
+<p>A manage key is refused with <code>403</code>. Anyone who can see the page can see the key, and with it the counts of its bucket. Give each site its own key so it can be revoked alone.</p>
 
 <h2 id="projects">Projects</h2>
 <p>A project groups up to 20 buckets, for example one product's <code>shop-web</code>, <code>shop-ios</code> and <code>shop-api</code>, so they can be read and charted as one. Events stay in their buckets; each query asks every bucket and adds the answers up. Totals, <code>ok</code>, <code>fail</code> and <code>valueSum</code> are summed; <code>successRate</code> and <code>valueAvg</code> are worked out again from the sums. Project names follow the bucket name rules and are separate from bucket names. Every bucket is in exactly one project; the <a href="/dashboard">dashboard</a> picks a project and shows all its buckets, or the ones you pick.</p>
@@ -312,7 +325,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <div class="ep"><span class="m GET">GET</span>/v1/projects<span class="who">admin</span></div>
 <p>Lists projects.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project<span class="who">admin</span></div>
-<div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project<span class="who">admin</span></div>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project<span class="who">admin · manage key</span></div>
 <p>Deletes the project and its keys. A project that still has buckets answers <code>409 project_has_buckets</code>: move or delete them first.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/names<span class="who">admin · project key</span></div>
@@ -358,14 +371,14 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td><code>at</code></td><td>ms or ISO 8601</td><td>When it happened. Defaults to now; after 2000 and at most a year ahead</td></tr>
 <tr><td><code>note</code></td><td>string</td><td>Up to 2000 characters</td></tr>
 <tr><td><code>name</code></td><td>string</td><td>The event it is about. Leave out for the whole bucket or project</td></tr>
-<tr><td><code>url</code></td><td>string</td><td>An http(s) link, such as the pull request or release</td></tr>
+<tr><td><code>url</code></td><td>string</td><td>An http(s) link of up to 500 characters, such as the pull request or release</td></tr>
 </table>
 <pre><code>curl -X POST ${o}/v1/buckets/myapp/marks -H "authorization: Bearer oc_myapp_…" \\
   -d '{"title": "Shipped v2 onboarding", "name": "signup", "url": "https://github.com/acme/app/pull/42"}'
 {"bucket":"myapp","id":"mk_…","at":"…","title":"Shipped v2 onboarding","note":null,"name":"signup","url":"https://…","createdAt":"…"}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/marks<span class="who">admin · API key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/marks<span class="who">admin · project key</span></div>
-<p>Marks in the range, oldest first. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 90 days), <code>name</code> (only marks about that event, plus those about everything) and <code>limit</code> (default 200, at most 1000). A project returns its own marks and those of its buckets; <code>bucket</code> says where each one is kept, <code>null</code> for the project's own.</p>
+<p>Marks in the range, oldest first. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 90 days), <code>name</code> (only marks about that event, plus those about everything) and <code>limit</code> (default 200, at most 1000; the newest that many are kept). A project returns its own marks and those of its buckets; <code>bucket</code> says where each one is kept, <code>null</code> for the project's own. A bucket returns its own marks and those of every project that holds it, each of those with <code>project</code> set.</p>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/marks/:id<span class="who">admin</span></div>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/projects/:project/marks/:id<span class="who">admin</span></div>
 <p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
@@ -390,7 +403,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <div class="ep"><span class="m PATCH">PATCH</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
 <p>Changes the fields given and keeps the rest.</p>
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/stats/order<span class="who">admin</span></div>
-<p>Body <code>{"ids": [...]}</code> puts those stats first, in that order; the others follow in theirs.</p>
+<p>Body <code>{"ids": [...]}</code> (up to 24) puts those stats first, in that order; the others follow in theirs. An unknown id answers <code>404 stat_not_found</code>. Returns <code>{"stats": [...]}</code> in the new order, without values.</p>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
 <p>Deletes one stat, or <code>404 stat_not_found</code>.</p>
 
@@ -452,11 +465,11 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 </table>
 <p>Series read the finest tier that still covers the range and say which in <code>resolution</code>; when that tier is coarser than the requested <code>interval</code>, <code>interval</code> is raised to match.</p>
 <p>Settings apply in layers, each overriding only the tiers it sets: the defaults, then the global setting, then the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.</p>
-<div class="ep"><span class="m GET">GET</span>/v1/settings/retention<span class="who">admin</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/settings/retention<span class="who">admin · all-scope key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/retention<span class="who">admin</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/retention<span class="who">admin</span></div>
 <p>Returns <code>retention</code> (the tiers this level sets), <code>inherited</code> (what it gets from the levels above) and <code>effective</code>. A bucket also lists its <code>projects</code>.</p>
-<div class="ep"><span class="m PUT">PUT</span>/v1/settings/retention<span class="who">admin</span></div>
+<div class="ep"><span class="m PUT">PUT</span>/v1/settings/retention<span class="who">admin · all-scope manage key</span></div>
 <div class="ep"><span class="m PUT">PUT</span>/v1/projects/:project/retention<span class="who">admin</span></div>
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/retention<span class="who">admin</span></div>
 <p>Replaces this level's setting. Give days (<code>raw</code> 0–3650, the others 1–3650) or <code>null</code> for forever; tiers left out are inherited, and <code>{}</code> inherits everything. Tiers given must not get shorter from finer to coarser, otherwise <code>400 invalid_retention</code>. Buckets apply a change within seconds.</p>
@@ -504,11 +517,11 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <h2 id="live">Live updates</h2>
 <p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/live/tickets<span class="who">admin · share link with live view</span></div>
-<p>Trades the admin token for a ticket that opens the listed buckets (1 to 20) for 60 seconds. A <a href="#share-links">share link</a> with live view gets tickets for its own buckets only. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
+<p>Trades the admin token for a ticket that opens the listed buckets (1 to 20) for 60 seconds, answered with <code>201</code>. A <a href="#share-links">share link</a> with live view gets tickets for its own buckets only. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
 <pre><code>curl -X POST ${o}/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
 {"ticket":"olt_…","expiresAt":"…"}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/live?ticket=olt_…<span class="who">ticket</span></div>
-<p>A WebSocket. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code>, <code>last</code> (newest event time), <code>lastValue</code> and <code>lastValueTs</code> (the newest <code>value</code> and its time), and <code>type: "gauge"</code> for gauges. Send <code>ping</code> to get <code>pong</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets, at most 30 of them opened through share links.</p>
+<p>A WebSocket; a plain request answers <code>426 upgrade_required</code>, and a bucket with too many sockets <code>503 too_many_sockets</code>. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code>, <code>last</code> (newest event time), <code>lastValue</code> and <code>lastValueTs</code> (the newest <code>value</code> and its time), and <code>type: "gauge"</code> for gauges. Send <code>ping</code> to get <code>pong</code>, or <code>hello</code> to get <code>{"type":"hello","openedAt",…,"sockets"}</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets, at most 30 of them opened through share links.</p>
 
 <h2 id="errors">Errors</h2>
 <p>Errors are JSON with a stable code:</p>
@@ -518,11 +531,15 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><th>Status</th><th>Codes</th></tr>
 <tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
-<tr><td>403</td><td><code>forbidden</code>: an API key used outside what it can read</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code></td></tr>
+<tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>too_many_stats</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
+<tr><td>426</td><td><code>upgrade_required</code>: a <a href="#live">live</a> URL opened without a WebSocket</td></tr>
+<tr><td>500</td><td><code>internal_error</code></td></tr>
+<tr><td>501</td><td><code>archive_not_configured</code>: no <a href="#archive">archive</a> bound</td></tr>
+<tr><td>503</td><td><code>not_configured</code>: the server lacks a setting this needs; <code>too_many_sockets</code></td></tr>
 </table>
 <p>Health check: <code>GET /health</code> returns <code>{"ok": true}</code>.</p>
 
