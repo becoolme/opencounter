@@ -68,9 +68,9 @@ export class Registry extends DurableObject<Env> {
     return { bucket: this.store.bucketOwner(name), project: this.store.projectOwner(name) };
   }
 
-  /** Each bucket's owner, and what deleted buckets received in `month`, by owner. */
-  async usageOwners(month: string) {
-    return { buckets: Object.fromEntries(this.store.bucketOwners()), retired: Object.fromEntries(this.store.retiredUsage(month)) };
+  /** Each bucket's owner, and what deleted buckets received in `month`, by owner; with `owner`, only theirs. */
+  async usageOwners(month: string, owner?: string) {
+    return { buckets: Object.fromEntries(this.store.bucketOwners(owner)), retired: Object.fromEntries(this.store.retiredUsage(month, owner)) };
   }
 
   /** Also returns what the buckets it adds or drops keep now. A new project is `owner`'s. */

@@ -133,6 +133,47 @@ describe("UsageService", () => {
     await expect(service.report("2026-12", { kind: "global" })).rejects.toBe(failure);
   });
 
+  it("stops new reads after a concurrent failure and throws it unchanged", async () => {
+    const gate = () => {
+      let open!: () => void;
+      const promise = new Promise<void>((resolve) => (open = resolve));
+      return { promise, open };
+    };
+    const gates = { a: gate(), b: gate() };
+    const failure = new Error("bucket storage failed");
+    const calls: string[] = [];
+    let started = 0;
+    let bothStarted!: () => void;
+    const both = new Promise<void>((resolve) => (bothStarted = resolve));
+    const service = new UsageService(
+      {
+        ownership: async () => ({ buckets: { a: "u1", b: "u1", c: "u1" }, retired: {} }),
+        bucketUsage: async (bucket) => {
+          calls.push(bucket);
+          if (++started === 2) bothStarted();
+          if (bucket === "a") {
+            await gates.a.promise;
+            return 1;
+          }
+          if (bucket === "b") {
+            await gates.b.promise;
+            throw failure;
+          }
+          return 1;
+        },
+      },
+      2,
+    );
+
+    const report = service.report("2026-12", { kind: "global" });
+    await both;
+    // Resolving the failing read first orders its rejection ahead of the slow read completing.
+    gates.b.open();
+    gates.a.open();
+    await expect(report).rejects.toBe(failure);
+    expect(calls).toEqual(["a", "b"]);
+  });
+
   it("rejects a malformed month before reading anything", async () => {
     let ownershipReads = 0;
     const service = new UsageService({

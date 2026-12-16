@@ -245,8 +245,12 @@ describe("RegistryStore owners", () => {
     reg.addBucket("gone2", T0, undefined, "u1");
     reg.removeBucket("gone2", T0, { month: "2026-12", events: 2 });
     expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 42]]));
+    expect(reg.retiredUsage("2026-12", "u1")).toEqual(new Map([["u1", 42]]));
+    expect(reg.retiredUsage("2026-12", "u2")).toEqual(new Map());
     expect(reg.retiredUsage("2026-11")).toEqual(new Map());
     expect(reg.bucketOwners()).toEqual(new Map([["kept", "u1"]]));
+    expect(reg.bucketOwners("u1")).toEqual(new Map([["kept", "u1"]]));
+    expect(reg.bucketOwners("u2")).toEqual(new Map());
     // The name is free again once deleted.
     expect(reg.addBucket("gone", T0, undefined, "u2")).toBe("gone");
   });

@@ -15,7 +15,7 @@ export interface UsageOwnership {
 
 /** What the usage service reads. `null` from `bucketUsage` is a bucket with no stored data yet. */
 export interface UsageSource {
-  ownership(month: string): Promise<UsageOwnership>;
+  ownership(month: string, scope: UsageScope): Promise<UsageOwnership>;
   bucketUsage(bucket: string, month: string): Promise<number | null>;
 }
 
@@ -62,7 +62,7 @@ export class UsageService {
 
   async report(month: string, scope: UsageScope): Promise<MonthlyUsageReport> {
     if (!USAGE_MONTH_RE.test(month)) throw new TypeError("month must look like 2026-12");
-    const ownership = await this.source.ownership(month);
+    const ownership = await this.source.ownership(month, scope);
     const inScope = (owner: string) => scope.kind === "global" || owner === scope.owner;
     const live = Object.entries(ownership.buckets)
       .filter(([, owner]) => inScope(owner))
@@ -88,7 +88,7 @@ export class UsageService {
 
 /** The registry object usage is read from. */
 export interface UsageRegistryReader {
-  usageOwners(month: string): Promise<UsageOwnership>;
+  usageOwners(month: string, owner?: string): Promise<UsageOwnership>;
 }
 
 /** The bucket object usage is read from. */
@@ -111,7 +111,7 @@ export function createUsageService<Id>(
   const registry = registryNamespace.get(registryNamespace.idFromName("registry"));
   return new UsageService(
     {
-      ownership: (month) => registry.usageOwners(month),
+      ownership: (month, scope) => registry.usageOwners(month, scope.kind === "owner" ? scope.owner : undefined),
       bucketUsage: (bucket, month) => bucketNamespace.get(bucketNamespace.idFromName(bucket)).usage(month),
     },
     concurrency,
