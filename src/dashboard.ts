@@ -321,10 +321,8 @@ button.ev:hover{background:var(--sel)}
 .st .v.bad{color:var(--fail-ink)}
 .st .v.good{color:var(--green-ink)}
 .st .q .gq{color:var(--gauge)}
-.st .pvuv{display:flex;gap:20px;align-items:baseline;min-width:0}
-.st .pvuv>span{display:inline-flex;align-items:baseline;gap:5px;min-width:0}
-.st .pvuv small .key{display:inline-block;flex:none;width:8px;height:2px;border-radius:1px;margin-right:4px}.st .pvuv .key.pv{background:var(--green)}.st .pvuv .key.uv{background:var(--uv)}
-.st .pvuv small{display:inline-flex;align-items:center;flex:none;white-space:nowrap;font-family:"IBM Plex Mono",monospace;font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--faint)}
+.st .pvuv{display:flex;flex-wrap:wrap;align-items:baseline}.st .pvuv>span{white-space:nowrap}.st .pvuv .sep{color:var(--faint);margin:0 .25em}
+.st .q .key{display:inline-block;width:8px;height:2px;border-radius:1px;margin-right:5px;vertical-align:middle}.st .q .key.pv{background:var(--green)}.st .q .key.uv{background:var(--uv)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;gap:8px;align-items:center}
@@ -2428,11 +2426,11 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     return [el("button", { type: "button", class: "st", "aria-pressed": String(p.charted),
       title: "$pv · page views and unique visitors" + (p.daily ? " (daily uniques summed, UTC)" : "") + (two ? " · lines: per UTC day, last " + p.days.length + " days" : "") + " · click to " + (p.charted ? "show all events" : "show only $pv"), onclick: () => chart("$pv") },
       el("span", { class: "l", text: "Page views · Visitors" }),
-      el("span", { class: "v pvuv" },
-        el("span", {}, num("pv:pv", p.pv, "total"), el("small", {}, two ? el("i", { class: "key pv" }) : null, "PV")),
-        el("span", {}, p.uv === null ? "—" : num("pv:uv", p.uv, "total"), el("small", {}, two ? el("i", { class: "key uv" }) : null, "UV"))),
+      // "/ uv" moves to a second line as one piece when both numbers do not fit.
+      el("span", { class: "v pvuv" }, el("span", {}, num("pv:pv", p.pv, "total")), el("span", {}, el("span", { class: "sep", text: "/" }), p.uv === null ? "—" : num("pv:uv", p.uv, "total"))),
       two ? spark2(p.days) : p.points ? spark(p.points, "total", "var(--green)") : null,
-      el("span", { class: "q", text: "$pv · built in" }))];
+      // Names the two numbers, and the line colors where both lines are drawn.
+      el("span", { class: "q" }, two ? el("i", { class: "key pv" }) : null, "pv", " / ", two ? el("i", { class: "key uv" }) : null, "uv"))];
   };
   const draw = () => {
     grid.replaceChildren(...pvTile(), ...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
