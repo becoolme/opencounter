@@ -1286,7 +1286,8 @@ describe("worker", () => {
     ws.send("ping");
     expect(await next((m) => m === "pong")).toBe("pong");
 
-    const ts = Date.UTC(2026, 11, 9, 12, 3, 0);
+    const slot = Math.floor((Date.now() - 2 * 60_000) / 300_000) * 300_000;
+    const ts = slot + 60_000;
     const res = await fetch(`${base}/v1/events`, {
       method: "POST",
       headers: { authorization: `Bearer ${ingestKey}` },
@@ -1298,7 +1299,7 @@ describe("worker", () => {
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
-      { name: "signup", slot: Date.UTC(2026, 11, 9, 12, 0, 0), total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+      { name: "signup", slot, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
 
     // Deleting the bucket closes its live sockets.
