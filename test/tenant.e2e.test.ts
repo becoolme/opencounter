@@ -123,6 +123,8 @@ describe("owners", () => {
     expect((await k("/v1/buckets/k-mine/names")).status).toBe(200);
     expect((await k("/v1/buckets/k-other/names")).status).toBe(404);
     expect((await k("/v1/buckets/t-admin/names")).status).toBe(404);
+    expect((await fetch(`${base}/embed/k-mine?key=${key}&name=tick`)).status).toBe(200);
+    expect((await fetch(`${base}/embed/k-other?key=${key}&name=tick`)).status).toBe(403);
     // The admin token's own keys still reach everything.
     const adminKey = ((await (await admin("/v1/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
     expect((await withKey(adminKey)("/v1/buckets/k-other/names")).status).toBe(200);

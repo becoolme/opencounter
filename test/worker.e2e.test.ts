@@ -596,7 +596,11 @@ describe("worker", () => {
     expect(embed.status).toBe(403);
 
     const projectKey = as((await make("/v1/projects/acc/keys", { access: "manage" })).key);
-    expect((await projectKey("/v1/buckets/acc-a/stats", stat)).status).toBe(201);
+    const projectStat = await projectKey("/v1/buckets/acc-a/stats", stat);
+    expect(projectStat.status).toBe(201);
+    const projectStatId = ((await projectStat.json()) as { id: string }).id;
+    // Deleting a child object updates the bucket; it is not deleting the bucket itself.
+    expect((await projectKey(`/v1/buckets/acc-a/stats/${projectStatId}`, { method: "DELETE" })).status).toBe(200);
     expect((await projectKey("/v1/buckets/acc-b/stats", stat)).status).toBe(403);
     expect((await projectKey("/v1/buckets/acc-a", { method: "DELETE" })).status).toBe(403);
     expect((await projectKey("/v1/projects/acc", { method: "PUT", body: JSON.stringify({ buckets: ["acc-a", "acc-b"] }) })).status).toBe(403);
@@ -660,7 +664,10 @@ describe("worker", () => {
     const stat = { method: "POST", body: JSON.stringify({ label: "Runs", name: "run" }) };
     // Its bucket, its project, and the project's buckets.
     expect((await k("/v1/buckets/lim-b/names")).status).toBe(200);
-    expect((await k("/v1/buckets/lim-a/stats", stat)).status).toBe(201);
+    const limitedStat = await k("/v1/buckets/lim-a/stats", stat);
+    expect(limitedStat.status).toBe(201);
+    const limitedStatId = ((await limitedStat.json()) as { id: string }).id;
+    expect((await k(`/v1/buckets/lim-a/stats/${limitedStatId}`, { method: "DELETE" })).status).toBe(200);
     expect((await k("/v1/projects/lim-p/overview?range=24h")).status).toBe(200);
     // Nothing else, and nothing that widens its reach.
     expect((await k("/v1/buckets/lim-c/names")).status).toBe(403);

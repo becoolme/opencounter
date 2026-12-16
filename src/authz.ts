@@ -17,7 +17,12 @@ export interface OwnerTenancy {
  */
 export type Tenancy = SystemTenancy | OwnerTenancy;
 
-export const SYSTEM_TENANCY: SystemTenancy = { kind: "system" };
+const SYSTEM_TENANCY: SystemTenancy = { kind: "system" };
+
+/** A tenancy confined to nothing. Constructing it makes a system-wide reach an explicit choice. */
+export function systemTenancy(): SystemTenancy {
+  return { kind: "system" };
+}
 
 /** The tenancy of one owner. Owner ids are non-empty; the empty owner is the system namespace. */
 export function ownerTenancy(owner: string): OwnerTenancy {
@@ -27,6 +32,18 @@ export function ownerTenancy(owner: string): OwnerTenancy {
 
 /** The tenancy a stored owner names: the empty owner is the system namespace's storage encoding. */
 export const tenancyForStoredOwner = (owner: string): Tenancy => (owner ? ownerTenancy(owner) : SYSTEM_TENANCY);
+
+/** The owner a tenancy is confined to, or null when it is system-wide. */
+export function tenancyOwner(tenancy: Tenancy): string | null {
+  switch (tenancy.kind) {
+    case "owner":
+      return tenancy.owner;
+    case "system":
+      return null;
+    default:
+      return assertNever(tenancy);
+  }
+}
 
 /** What the legacy optional owner meant: empty or absent was unrestricted, not owner-scoped. */
 const legacyTenancy = (owner: string | undefined): Tenancy => tenancyForStoredOwner(owner ?? "");
@@ -71,12 +88,12 @@ export function ownerAdmin(owner: string): Extract<Principal, { kind: "admin" }>
 }
 
 /** An all-scope key, unrestricted or owner-scoped through `tenancy`. */
-export function allKey(access: Access, tenancy: Tenancy = SYSTEM_TENANCY): Extract<Principal, { kind: "all" }> {
+export function allKey(access: Access, tenancy: Tenancy): Extract<Principal, { kind: "all" }> {
   return { kind: "all", access, tenancy };
 }
 
 /** An all-scope key limited to the projects and buckets named here. */
-export function multiKey(projects: string[], buckets: string[], access: Access, tenancy: Tenancy = SYSTEM_TENANCY): Extract<Principal, { kind: "multi" }> {
+export function multiKey(projects: string[], buckets: string[], access: Access, tenancy: Tenancy): Extract<Principal, { kind: "multi" }> {
   return { kind: "multi", projects, buckets, access, tenancy };
 }
 
@@ -110,7 +127,7 @@ export function ownerConstraint(who: Principal): string | null {
     case "admin":
     case "all":
     case "multi":
-      return who.tenancy.kind === "owner" ? who.tenancy.owner : null;
+      return tenancyOwner(who.tenancy);
     case "bucket":
     case "project":
       return null;
@@ -155,15 +172,15 @@ export function coversProject(who: Principal, project: string): boolean {
   }
 }
 
-/** The caller columns in the permission matrix. `key` is an unrestricted all-scope key. */
+/** The caller columns in the permission matrix: admins and all-scope keys, system-wide or owner-scoped, then narrower keys. */
 export type CallerType = "global-admin" | "owner-admin" | "global-key" | "owner-key" | "multi" | "project" | "bucket";
 
 export function callerType(who: Principal): CallerType {
   switch (who.kind) {
     case "admin":
-      return who.tenancy.kind === "owner" ? "owner-admin" : "global-admin";
+      return tenancyOwner(who.tenancy) === null ? "global-admin" : "owner-admin";
     case "all":
-      return who.tenancy.kind === "owner" ? "owner-key" : "global-key";
+      return tenancyOwner(who.tenancy) === null ? "global-key" : "owner-key";
     case "multi":
       return "multi";
     case "project":
@@ -199,8 +216,9 @@ const manage = row("admin", "manage", "manage", "manage", "manage");
 
 /**
  * The shared operation policy. Scope membership and owner isolation are checked beside this table;
- * these rows say which credential strength each caller shape needs for each operation. Resource
- * retention remains manage-only, while a read-only all-scope key may inspect the global setting.
+ * these rows say which credential strength each caller shape needs for each operation. Read-only
+ * keys are further limited to the analytic read endpoints they have always had. Resource retention
+ * remains manage-only, while a read-only all-scope key may inspect the global setting.
  */
 export const PERMISSION_MATRIX: Record<AuthzResource, ResourceRules> = {
   bucket: {

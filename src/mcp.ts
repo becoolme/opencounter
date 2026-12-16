@@ -15,6 +15,9 @@ export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /** Calls `/v1/<path>` as the session's key and returns the status and JSON body. */
 export type McpCall = (method: string, path: string, query?: Record<string, string>, body?: unknown) => Promise<{ status: number; body: any }>;
 
+/** The access level an MCP key carries; kept as the former exported name. */
+export type McpAccess = KeyPrincipal["access"];
+
 /** What the session's key reaches: one bucket, one project and its buckets, or every bucket its tenancy reaches. */
 export type McpScope = KeyPrincipal;
 

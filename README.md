@@ -511,12 +511,13 @@ explicit with the constructors exported from `src/index.ts`:
 ```ts
 handleRequest(request, env, systemAdmin());                    // unrestricted, like the admin token
 handleRequest(request, env, ownerAdmin(owner));                // admin of one owner's namespace
-handleRequest(request, env, allKey("manage", ownerTenancy(owner)));
-handleRequest(request, env, multiKey(["shop"], ["blog"], "read"));
+handleRequest(request, env, allKey("manage", systemTenancy()));       // every owner's namespace
+handleRequest(request, env, allKey("manage", ownerTenancy(owner)));   // one owner's namespace
+handleRequest(request, env, multiKey(["shop"], ["blog"], "read", systemTenancy()));
 ```
 
 `ownerAdmin` and `ownerTenancy` confine lists, creates, reads, updates, deletes,
-usage and retention to that owner; `systemAdmin` and the empty system tenancy do not. The
+usage and retention to that owner; `systemAdmin` and `systemTenancy` do not. The
 table-driven permission policy is `PERMISSION_MATRIX` in `src/authz.ts`, and resource membership is
 checked beside it.
 

@@ -11,9 +11,10 @@ import {
   normalizePrincipal,
   ownerConstraint,
   ownerForCreation,
-  tenancyForStoredOwner,
   permissionDecision,
   systemAdmin,
+  tenancyForStoredOwner,
+  tenancyOwner,
   type Principal,
   type PrincipalInput,
 } from "./authz";
@@ -65,7 +66,7 @@ import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, 
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
-export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin } from "./authz";
+export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
 export type { LegacyPrincipal, Principal, PrincipalInput, Tenancy } from "./authz";
 
 const INGEST_CORS: Record<string, string> = {
@@ -371,7 +372,8 @@ function actionOperation(action: string): { operation: "create" | "read" | "upda
   if (action === "PUT /") return { operation: "create", retentionMode: "write" };
   if (action.endsWith(" /retention")) return { operation: "retention", retentionMode: action.startsWith("GET ") ? "read" : "write" };
   if (action.startsWith("GET ")) return { operation: "read", retentionMode: "read" };
-  if (action.startsWith("DELETE ")) return { operation: "delete", retentionMode: "write" };
+  if (action === "DELETE /") return { operation: "delete", retentionMode: "write" };
+  // Deleting a child object, such as a stat or key, updates its bucket or project.
   return { operation: "update", retentionMode: "write" };
 }
 
@@ -1905,7 +1907,8 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     if (!use) return fail(401, "This chart's key was revoked or does not exist.");
     if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also change settings.");
     // A key with an owner reaches only that owner's buckets.
-    const owned = use.owner && use.reach === null ? new Set((await registry.list(use.owner)).map((b) => b.name)) : null;
+    const keyOwner = tenancyOwner(tenancyForStoredOwner(use.owner));
+    const owned = keyOwner !== null && use.reach === null ? new Set((await registry.list(keyOwner)).map((b) => b.name)) : null;
     const reaches = (b: string) => (use.reach === null || use.reach.includes(b)) && (owned === null || owned.has(b));
     origins = use.key.origins;
     if ("bucket" in target) {
