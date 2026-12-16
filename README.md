@@ -509,10 +509,10 @@ already authenticated the caller passes the caller as the third argument. Make t
 explicit with the constructors exported from `src/index.ts`:
 
 ```ts
-handleRequest(request, env, systemAdmin());                    // unrestricted, like the admin token
-handleRequest(request, env, ownerAdmin(owner));                // admin of one owner's namespace
-handleRequest(request, env, allKey("manage", systemTenancy()));       // every owner's namespace
-handleRequest(request, env, allKey("manage", ownerTenancy(owner)));   // one owner's namespace
+handleRequest(request, env, systemAdmin());                          // unrestricted, like the admin token
+handleRequest(request, env, ownerAdmin(owner));                      // admin of one owner's namespace
+handleRequest(request, env, allKey("manage", systemTenancy()));      // every owner's namespace
+handleRequest(request, env, allKey("manage", ownerTenancy(owner)));  // one owner's namespace
 handleRequest(request, env, multiKey(["shop"], ["blog"], "read", systemTenancy()));
 ```
 
@@ -524,5 +524,7 @@ checked beside it.
 Existing callers may still pass the previous shape, such as `{ kind: "admin", owner }` or
 `{ kind: "all", access, owner }`: `handleRequest` normalizes it at the boundary, treating an absent
 or empty owner as system-wide exactly as before. That compatibility adapter is only for migration;
-new code should use the explicit tenancy forms above. Because both forms are accepted, downstream
-integrations can migrate one caller at a time rather than in a flag day.
+new code should use the explicit tenancy forms above. If a helper stores or forwards a caller during
+the migration, type it as `PrincipalInput`; use `Principal` once it only holds the explicit form.
+Because both forms are accepted at the boundary, downstream integrations can migrate one caller at a
+time rather than in a flag day.

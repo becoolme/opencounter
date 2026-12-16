@@ -125,9 +125,17 @@ describe("owners", () => {
     expect((await k("/v1/buckets/t-admin/names")).status).toBe(404);
     expect((await fetch(`${base}/embed/k-mine?key=${key}&name=tick`)).status).toBe(200);
     expect((await fetch(`${base}/embed/k-other?key=${key}&name=tick`)).status).toBe(403);
+    const scopedRes = await u1("/v1/keys", { method: "POST", body: JSON.stringify({ buckets: ["k-mine"] }) });
+    expect(scopedRes.status).toBe(201);
+    const scopedKey = ((await scopedRes.json()) as { key: string }).key;
+    expect((await fetch(`${base}/embed/k-mine?key=${scopedKey}&name=tick`)).status).toBe(200);
     // The admin token's own keys still reach everything.
     const adminKey = ((await (await admin("/v1/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
     expect((await withKey(adminKey)("/v1/buckets/k-other/names")).status).toBe(200);
+    // If a scoped name is deleted and someone else takes it, the key does not follow it across owners.
+    expect((await u1("/v1/buckets/k-mine", { method: "DELETE" })).status).toBe(200);
+    expect((await u2("/v1/buckets/k-mine", { method: "PUT" })).status).toBe(201);
+    expect((await fetch(`${base}/embed/k-mine?key=${scopedKey}&name=tick`)).status).toBe(403);
   });
 
   it("counts usage per owner", async () => {

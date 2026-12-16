@@ -17,8 +17,6 @@ export interface OwnerTenancy {
  */
 export type Tenancy = SystemTenancy | OwnerTenancy;
 
-const SYSTEM_TENANCY: SystemTenancy = { kind: "system" };
-
 /** A tenancy confined to nothing. Constructing it makes a system-wide reach an explicit choice. */
 export function systemTenancy(): SystemTenancy {
   return { kind: "system" };
@@ -31,7 +29,7 @@ export function ownerTenancy(owner: string): OwnerTenancy {
 }
 
 /** The tenancy a stored owner names: the empty owner is the system namespace's storage encoding. */
-export const tenancyForStoredOwner = (owner: string): Tenancy => (owner ? ownerTenancy(owner) : SYSTEM_TENANCY);
+export const tenancyForStoredOwner = (owner: string): Tenancy => (owner ? ownerTenancy(owner) : systemTenancy());
 
 /** The owner a tenancy is confined to, or null when it is system-wide. */
 export function tenancyOwner(tenancy: Tenancy): string | null {
@@ -66,7 +64,7 @@ export type KeyPrincipal = Extract<Principal, { kind: "all" | "multi" | "bucket"
 
 /**
  * The caller shape accepted before tenancy became explicit. Keep accepting it at the embedding
- * boundary so downstream workers can migrate route by route instead of in one flag day.
+ * boundary so downstream workers can migrate caller by caller instead of in one flag day.
  */
 export type LegacyPrincipal =
   | { kind: "admin"; owner?: string }
@@ -79,7 +77,7 @@ export type PrincipalInput = Principal | LegacyPrincipal;
 
 /** An unrestricted admin caller, such as the admin token itself. */
 export function systemAdmin(): Extract<Principal, { kind: "admin" }> {
-  return { kind: "admin", tenancy: SYSTEM_TENANCY };
+  return { kind: "admin", tenancy: systemTenancy() };
 }
 
 /** An admin caller confined to one owner's buckets, projects, keys and usage. */

@@ -1908,7 +1908,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also change settings.");
     // A key with an owner reaches only that owner's buckets.
     const keyOwner = tenancyOwner(tenancyForStoredOwner(use.owner));
-    const owned = keyOwner !== null && use.reach === null ? new Set((await registry.list(keyOwner)).map((b) => b.name)) : null;
+    const owned = keyOwner !== null ? new Set((await registry.list(keyOwner)).map((b) => b.name)) : null;
     const reaches = (b: string) => (use.reach === null || use.reach.includes(b)) && (owned === null || owned.has(b));
     origins = use.key.origins;
     if ("bucket" in target) {
