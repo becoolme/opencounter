@@ -447,9 +447,9 @@ Raw events past retention can go to R2 instead of being lost. Create a bucket an
 Every few hours each bucket writes the events about to be removed as gzipped NDJSON, one object per UTC day and batch,
 at `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`, and removes only what was written. A failed
 write leaves the events for the next run. Buckets that keep raw events forever write nothing. `generation` is an
-immutable `gen_<32 hex>` identity stored when the bucket is created. Deleting a bucket and making another with the same
-name starts a new generation, so the new bucket can neither read nor overwrite the old one's archive, even when a write
-is retried.
+immutable `gen_` identity with 32 lowercase hex characters, stored when the bucket is created. Deleting a bucket and
+making another with the same name starts a new generation, so the new bucket can neither read nor overwrite the old
+one's archive, even when a write is retried.
 
 To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (one event per line, with `distinctId`,
 `visitor` and `props`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.

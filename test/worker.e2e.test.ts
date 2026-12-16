@@ -1346,6 +1346,8 @@ describe("worker", () => {
     const events = await (await admin("/v1/buckets/reused/archive/events?range=400d")).text();
     expect(events).toContain("second");
     expect(events).not.toContain("first");
+    const breakdown = (await (await admin("/v1/buckets/reused/breakdown?name=release&by=prop:label&source=archive&range=400d")).json()) as { rows: { key: string; total: number }[] };
+    expect(breakdown.rows.map((r) => [r.key, r.total])).toEqual([["second", 1]]);
   });
 
   it("resolves retention from global, project and bucket settings and pushes it to buckets", async () => {

@@ -23,11 +23,15 @@ function fakeR2() {
     async delete(key: string) {
       objects.delete(key);
     },
-    async list(o: { prefix: string; startAfter?: string }) {
+    async list(o: { prefix: string; startAfter?: string; cursor?: string }) {
       const keys = [...objects.keys()].filter((k) => k.startsWith(o.prefix) && (!o.startAfter || k > o.startAfter)).sort();
+      const start = o.cursor ? Number(o.cursor) : 0;
+      const page = keys.slice(start, start + 2);
+      const end = start + page.length;
       return {
-        truncated: false,
-        objects: keys.map((key) => ({ key, size: objects.get(key)!.data.length, uploaded: objects.get(key)!.uploaded, customMetadata: objects.get(key)!.meta })),
+        truncated: end < keys.length,
+        cursor: String(end),
+        objects: page.map((key) => ({ key, size: objects.get(key)!.data.length, uploaded: objects.get(key)!.uploaded, customMetadata: objects.get(key)!.meta })),
       };
     },
   };

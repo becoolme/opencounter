@@ -146,10 +146,20 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.getMeta("archive_migration") !== null) return;
     const name = this.store.getMeta("name") ?? this.ctx.id.toString();
     const migrated = await migrateLegacyArchive(r2, name, generation, {
-      createdAt: Number(this.store.getMeta("created_at")),
+      createdAt: Number(this.store.getMeta("created_at") ?? NaN),
       archivedThrough: Number(this.store.getMeta("archived_id") ?? 0),
     });
     this.store.setMeta("archive_migration", JSON.stringify({ at: new Date().toISOString(), ...migrated }));
+  }
+
+  private async registerGeneration(name: string, generation: string): Promise<void> {
+    if (this.store.getMeta("generation_registered") === generation) return;
+    try {
+      const registry = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("registry"));
+      if (await registry.ensureGeneration(name, generation)) this.store.setMeta("generation_registered", generation);
+    } catch (err) {
+      console.error("archive generation registration failed", err);
+    }
   }
 
   async rotateKey(keyHash: string): Promise<boolean> {
@@ -459,6 +469,7 @@ export class Bucket extends DurableObject<Env> {
     let through = Number(this.store.getMeta("archived_id") ?? 0);
     try {
       await this.migrateArchive(r2, generation);
+      await this.registerGeneration(name, generation);
     } catch (err) {
       console.error("archive migration failed", err);
       return { more: false, throughId: through };
