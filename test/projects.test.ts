@@ -251,3 +251,36 @@ describe("RegistryStore owners", () => {
     expect(reg.addBucket("gone", T0, undefined, "u2")).toBe("gone");
   });
 });
+
+describe("RegistryStore retired usage details", () => {
+  it("keeps retired monthly and daily usage together", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("gone", T0, undefined, "u1");
+    reg.addBucket("gone2", T0, undefined, "u1");
+    reg.removeBucket("gone", T0, {
+      month: "2026-12",
+      events: 5,
+      dailySince: T0,
+      days: [{ day: "2026-12-09", events: 3 }, { day: "2026-12-10", events: 2 }],
+    });
+    reg.removeBucket("gone2", T0, {
+      month: "2026-12",
+      events: 4,
+      dailySince: T0 + DAY,
+      days: [{ day: "2026-12-10", events: 4 }],
+    });
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 9]]));
+    expect(reg.retiredUsageDaily("u1", "2026-12")).toEqual({
+      since: T0,
+      days: [
+        { day: "2026-12-09", events: 3 },
+        { day: "2026-12-10", events: 6 },
+      ],
+    });
+    expect(reg.retiredUsageDaily("u1", "2026-11")).toEqual({ since: null, days: [] });
+    // A legacy retired month has a monthly total but no daily start time.
+    reg.addBucket("gone3", T0, undefined, "u2");
+    reg.removeBucket("gone3", T0, { month: "2026-12", events: 8 });
+    expect(reg.retiredUsageDaily("u2", "2026-12")).toEqual({ since: null, days: [] });
+  });
+});

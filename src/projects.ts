@@ -1,6 +1,6 @@
 import { MARKS_SCHEMA } from "./marks";
 import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
-import { apiKey, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike } from "./store";
+import { apiKey, monthStart, nextMonth, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike, type UsageDay, type UsageDays } from "./store";
 
 /** A named group of buckets whose counts are read together, e.g. one product's web, iOS and API buckets. */
 export interface Project {
@@ -67,6 +67,14 @@ export interface ProjectKeyUse {
   buckets: string[];
 }
 
+/** What deleting a bucket keeps for its owner: its current month total and, when recorded, daily detail. */
+export interface RetiredUsage {
+  month: string;
+  events: number;
+  days?: UsageDay[];
+  dailySince?: number | null;
+}
+
 export type PutProjectResult =
   | { created: boolean; project: Project }
   | { unknownBuckets: string[] }
@@ -123,6 +131,19 @@ const SCHEMA = [
   ...MARKS_SCHEMA,
   // Events received this month by buckets since deleted, so deleting a bucket does not reset its owner's usage.
   `CREATE TABLE IF NOT EXISTS retired_usage (owner TEXT NOT NULL, month TEXT NOT NULL, events INTEGER NOT NULL, PRIMARY KEY (owner, month))`,
+  // Daily detail for deleted buckets, with the earliest time daily counts were kept for that month.
+  `CREATE TABLE IF NOT EXISTS retired_usage_daily (
+    owner TEXT NOT NULL,
+    day TEXT NOT NULL,
+    events INTEGER NOT NULL,
+    PRIMARY KEY (owner, day)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS retired_usage_daily_from (
+    owner TEXT NOT NULL,
+    month TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (owner, month)
+  ) WITHOUT ROWID`,
 ];
 
 /** Columns added after the first release: [table, column, definition]. */
@@ -420,17 +441,37 @@ export class RegistryStore {
 
   /**
    * Forgets a bucket and takes it out of its project, which goes too if nothing else is left in it.
-   * `retired` is what the bucket received this month, kept in its owner's usage.
+   * `retired` is what the bucket received this month, kept in its owner's usage, daily detail included.
    */
-  removeBucket(name: string, now: number, retired?: { month: string; events: number }): void {
+  removeBucket(name: string, now: number, retired?: RetiredUsage): void {
     const owner = this.bucketOwner(name);
-    if (owner !== null && retired && retired.events > 0) {
-      this.sql.exec(
-        `INSERT INTO retired_usage (owner, month, events) VALUES (?, ?, ?) ON CONFLICT (owner, month) DO UPDATE SET events = events + excluded.events`,
-        owner,
-        retired.month,
-        retired.events,
-      );
+    if (owner !== null && retired) {
+      if (retired.events > 0) {
+        this.sql.exec(
+          `INSERT INTO retired_usage (owner, month, events) VALUES (?, ?, ?) ON CONFLICT (owner, month) DO UPDATE SET events = events + excluded.events`,
+          owner,
+          retired.month,
+          retired.events,
+        );
+      }
+      for (const d of retired.days ?? []) {
+        if (d.events <= 0) continue;
+        this.sql.exec(
+          `INSERT INTO retired_usage_daily (owner, day, events) VALUES (?, ?, ?) ON CONFLICT (owner, day) DO UPDATE SET events = events + excluded.events`,
+          owner,
+          d.day,
+          d.events,
+        );
+      }
+      if (retired.dailySince !== undefined && retired.dailySince !== null) {
+        this.sql.exec(
+          `INSERT INTO retired_usage_daily_from (owner, month, since) VALUES (?, ?, ?)
+           ON CONFLICT (owner, month) DO UPDATE SET since = MIN(since, excluded.since)`,
+          owner,
+          retired.month,
+          retired.dailySince,
+        );
+      }
     }
     this.sql.exec(`DELETE FROM buckets WHERE name = ?`, name);
     for (const p of this.listProjects()) {
@@ -464,6 +505,23 @@ export class RegistryStore {
         .toArray()
         .map((r) => [r.owner, Number(r.events)]),
     );
+  }
+
+  /** Daily detail of what an owner's deleted buckets received in `month`, and since when it was kept. */
+  retiredUsageDaily(owner: string, month: string): UsageDays {
+    const since = this.sql
+      .exec<{ since: number }>(`SELECT since FROM retired_usage_daily_from WHERE owner = ? AND month = ?`, owner, month)
+      .toArray()[0]?.since;
+    const days = this.sql
+      .exec<{ day: string; events: number }>(
+        `SELECT day, events FROM retired_usage_daily WHERE owner = ? AND day >= ? AND day < ? ORDER BY day`,
+        owner,
+        monthStart(month),
+        monthStart(nextMonth(month)),
+      )
+      .toArray()
+      .map((r) => ({ day: r.day, events: Number(r.events) }));
+    return { since: since === undefined ? null : Number(since), days };
   }
 
   /**

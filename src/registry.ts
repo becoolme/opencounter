@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { MAX_SHARE_LINKS, RegistryStore, type PublicRange } from "./projects";
+import { MAX_SHARE_LINKS, RegistryStore, type PublicRange, type RetiredUsage } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
 import type { Access, KeyScope, SqlLike } from "./store";
 
@@ -54,7 +54,7 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** `retired` is what the bucket received this month, which stays in its owner's usage. */
-  async remove(name: string, retired?: { month: string; events: number }) {
+  async remove(name: string, retired?: RetiredUsage) {
     this.store.removeBucket(name, Date.now(), retired);
   }
 
@@ -71,6 +71,11 @@ export class Registry extends DurableObject<Env> {
   /** Each bucket's owner, and what deleted buckets received in `month`, by owner. */
   async usageOwners(month: string) {
     return { buckets: Object.fromEntries(this.store.bucketOwners()), retired: Object.fromEntries(this.store.retiredUsage(month)) };
+  }
+
+  /** Daily detail of an owner's deleted buckets in `month`. */
+  async retiredUsageDaily(owner: string, month: string) {
+    return this.store.retiredUsageDaily(owner, month);
   }
 
   /** Also returns what the buckets it adds or drops keep now. A new project is `owner`'s. */

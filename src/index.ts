@@ -48,6 +48,7 @@ import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, de
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
+import { buildDaily, buildProjects, type UsageDailySource } from "./usage";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -470,32 +471,74 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
 
 /**
  * `GET /v1/usage[?month=2026-12]`: events received in a UTC month (this one by default), counted
- * per event, so a batch of 50 counts 50; imports count too. Buckets deleted during the month still
- * count, under `deleted`. The admin token also gets every owner's total under `owners`.
+ * per event, so a batch of 50 counts 50; imports count as received too. Buckets deleted during the
+ * month still count, under `deleted`. The admin token also gets every owner's total under `owners`;
+ * a caller confined to one owner (and `?owner=` for the unscoped admin) gets that owner's report.
+ *
+ * Opt-in `?daily=1` splits the month into UTC receipt days (`availableFrom`, null before tracking
+ * and `unallocated` for totals with no daily row). Opt-in `?by=project` groups existing buckets by
+ * their project now, leaving deleted or otherwise ungrouped events in `unallocated`. Default
+ * responses are unchanged and do not read either breakdown.
  */
 async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<Response> {
   const who = as ?? (await principal(bearer(req), env));
   if (who instanceof Response) return who;
   if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can read usage");
   if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-  const month = url.searchParams.get("month") ?? usageMonth(Date.now());
+  const q = url.searchParams;
+  const month = q.get("month") ?? usageMonth(Date.now());
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad("month must look like 2026-12");
+  const daily = q.get("daily");
+  if (daily !== null && daily !== "0" && daily !== "1" && daily !== "false" && daily !== "true") throw bad("daily must be 1 or 0");
+  const wantDaily = daily === "1" || daily === "true";
+  const by = q.get("by") ?? "bucket";
+  if (by !== "bucket" && by !== "project") throw bad('by must be "bucket" or "project"');
+  const wantProjects = by === "project";
+  const restricted = tenant(who);
+  const requestedOwner = q.get("owner");
+  if (restricted !== null && requestedOwner !== null && requestedOwner !== restricted) {
+    return error(403, "forbidden", "This caller can only read its own usage");
+  }
+  const owner = restricted ?? requestedOwner ?? "";
   const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
   const { buckets: owners, retired } = await registry.usageOwners(month);
-  const all = tenant(who) === null;
-  const own = ownerFor(who);
-  const names = Object.keys(owners).filter((b) => all || owners[b] === own).sort();
-  const counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
-  const total = (owner: string) => names.reduce((n, b, i) => n + (owners[b] === owner ? counts[i]! : 0), 0) + (retired[owner] ?? 0);
+  const all = restricted === null;
+  const countNames = (all ? Object.keys(owners) : Object.keys(owners).filter((b) => owners[b] === owner)).sort();
+  const targetNames = countNames.filter((b) => owners[b] === owner);
+  const [counts, dayInfos] = await Promise.all([
+    Promise.all(countNames.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0)),
+    wantDaily ? Promise.all(targetNames.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usageDays(month)) ?? null)) : Promise.resolve(null),
+  ]);
+  const eventsByBucket = new Map(countNames.map((b, i) => [b, Number(counts[i] ?? 0)]));
+  const total = (o: string) => countNames.reduce((n, b) => n + (owners[b] === o ? eventsByBucket.get(b)! : 0), 0) + (retired[o] ?? 0);
   const body: Record<string, unknown> = {
     month,
-    events: total(own),
-    deleted: retired[own] ?? 0,
-    buckets: names.flatMap((b, i) => (owners[b] === own ? [{ bucket: b, events: counts[i]! }] : [])),
+    events: total(owner),
+    deleted: retired[owner] ?? 0,
+    buckets: targetNames.map((b) => ({ bucket: b, events: eventsByBucket.get(b)! })),
   };
   if (all) {
     const everyone = [...new Set([...Object.values(owners), ...Object.keys(retired)])];
-    body.owners = everyone.map((owner) => ({ owner, events: total(owner) })).sort((x, y) => y.events - x.events || x.owner.localeCompare(y.owner));
+    body.owners = everyone.map((o) => ({ owner: o, events: total(o) })).sort((x, y) => y.events - x.events || x.owner.localeCompare(y.owner));
+  }
+  let dailyByBucket: Map<string, UsageDailySource> | null = null;
+  if (wantDaily) {
+    const retiredDays = await registry.retiredUsageDaily(owner, month);
+    dailyByBucket = new Map(
+      targetNames.map((bucket, i) => {
+        const info = dayInfos?.[i] ?? null;
+        return [bucket, { events: eventsByBucket.get(bucket)!, since: info?.since ?? null, days: info?.days ?? [] }];
+      }),
+    );
+    const sources = targetNames.map((bucket, i) => ({ bucket, ...dailyByBucket!.get(bucket)! }));
+    body.daily = buildDaily(month, sources, { events: retired[owner] ?? 0, since: retiredDays.since, days: retiredDays.days });
+  }
+  if (wantProjects) {
+    const projects = await registry.listProjects(owner);
+    const targetEvents = new Map(targetNames.map((b) => [b, eventsByBucket.get(b)!]));
+    const rows = buildProjects(projects, targetEvents, wantDaily && dailyByBucket ? { month, byBucket: dailyByBucket } : undefined);
+    body.projects = rows;
+    body.unallocated = total(owner) - rows.reduce((n, p) => n + p.events, 0);
   }
   return json(200, body, { "cache-control": "no-store" });
 }

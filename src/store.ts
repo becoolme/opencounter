@@ -49,9 +49,35 @@ export interface Counts {
  */
 export const UNIQUE_DAYS = 8;
 
+/** Events received on one UTC day ("2026-12-09"). */
+export interface UsageDay {
+  day: string;
+  events: number;
+}
+
+/** Daily receipt counts for one month and since when they are available. */
+export interface UsageDays {
+  since: number | null;
+  days: UsageDay[];
+}
+
 /** The UTC month a time falls in, as "2026-12": the period usage is counted over. */
 export function usageMonth(t: number): string {
   return new Date(t).toISOString().slice(0, 7);
+}
+/** The UTC day a time falls in, as "2026-12-09". */
+export function usageDay(t: number): string {
+  return new Date(t).toISOString().slice(0, 10);
+}
+/** The first UTC day of `month`, as "2026-12-01". */
+export function monthStart(month: string): string {
+  return `${month}-01`;
+}
+/** The UTC month after `month`, as "2027-01". */
+export function nextMonth(month: string): string {
+  const year = Number(month.slice(0, 4));
+  const monthNumber = Number(month.slice(5, 7));
+  return monthNumber === 12 ? `${String(year + 1).padStart(4, "0")}-01` : `${month.slice(0, 4)}-${String(monthNumber + 1).padStart(2, "0")}`;
 }
 /** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
 const ALL = "";
@@ -279,6 +305,8 @@ const MIGRATIONS = [
   `ALTER TABLE api_keys ADD COLUMN access TEXT`,
   // Events received per UTC month ("2026-12"), for usage limits; an import counts too.
   `CREATE TABLE IF NOT EXISTS usage (month TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
+  // Events received per UTC day ("2026-12-09"), for opt-in daily usage breakdowns; an import counts too.
+  `CREATE TABLE IF NOT EXISTS usage_daily (day TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -400,21 +428,47 @@ export class Store {
         this.sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'`).toArray().length > 0;
       if (this.ready) {
         this.sql.exec(API_KEYS_TABLE);
-        this.transaction(() => this.migrate());
+        this.transaction(() => this.migrate(Date.now()));
       }
     }
     return this.ready;
   }
 
-  /** Counts `n` more events received in `month`. */
-  addUsage(month: string, n: number): void {
+  /**
+   * Counts `n` more events received in `month` and, when `at` is given (UTC receipt time), in
+   * its UTC day. Imports use receipt time too, not the event's `ts`.
+   */
+  addUsage(month: string, n: number, at: number = Date.now()): void {
     if (n <= 0) return;
     this.sql.exec(`INSERT INTO usage (month, events) VALUES (?, ?) ON CONFLICT (month) DO UPDATE SET events = events + excluded.events`, month, n);
+    this.sql.exec(`INSERT INTO usage_daily (day, events) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET events = events + excluded.events`, usageDay(at), n);
   }
 
   /** Events received in `month`. */
   usage(month: string): number {
     return Number(this.sql.exec<{ events: number }>(`SELECT events FROM usage WHERE month = ?`, month).toArray()[0]?.events ?? 0);
+  }
+
+  /**
+   * From when daily receipt counts are kept in this bucket, as ms since the epoch, or null for a
+   * bucket that has not recorded them yet. Days before it have no detail, rather than zero.
+   */
+  usageDailySince(): number | null {
+    const since = this.getMeta("usage_daily_since");
+    return since === null ? null : Number(since);
+  }
+
+  /** Events received per UTC day in `month`, and since when those daily rows were recorded. */
+  usageDays(month: string): UsageDays {
+    const days = this.sql
+      .exec<{ day: string; events: number }>(
+        `SELECT day, events FROM usage_daily WHERE day >= ? AND day < ? ORDER BY day`,
+        monthStart(month),
+        monthStart(nextMonth(month)),
+      )
+      .toArray()
+      .map((row) => ({ day: row.day, events: Number(row.events) }));
+    return { since: this.usageDailySince(), days };
   }
 
   /** Call after the storage was wiped. */
@@ -426,7 +480,7 @@ export class Store {
   initialize(keyHash: string, now: number): boolean {
     return this.transaction(() => {
       for (const statement of SCHEMA) this.sql.exec(statement);
-      this.migrate();
+      this.migrate(now);
       this.ready = true;
       if (this.getMeta("key_hash") !== null) return false;
       this.setMeta("key_hash", keyHash);
@@ -439,10 +493,12 @@ export class Store {
    * Brings a bucket's tables up to date; `meta.schema` counts the migrations applied. Call it
    * inside a transaction.
    */
-  private migrate(): void {
+  private migrate(now: number): void {
     const done = Number(this.getMeta("schema") ?? 0);
     if (done >= MIGRATIONS.length) return;
     for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
+    // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
+    if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
     this.setMeta("schema", String(MIGRATIONS.length));
   }
 
