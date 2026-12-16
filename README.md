@@ -592,3 +592,30 @@ open.
 pnpm test        # unit tests on node:sqlite, plus an end-to-end test that runs the Worker in workerd
 pnpm typecheck
 ```
+
+### Embedding the worker
+
+`handleRequest(request, env)` authenticates the bearer token itself. A downstream worker that has
+already authenticated the caller passes the caller as the third argument. Make the intended reach
+explicit with the constructors exported from `src/index.ts`:
+
+```ts
+handleRequest(request, env, systemAdmin());                          // unrestricted, like the admin token
+handleRequest(request, env, ownerAdmin(owner));                      // admin of one owner's namespace
+handleRequest(request, env, allKey("manage", systemTenancy()));      // every owner's namespace
+handleRequest(request, env, allKey("manage", ownerTenancy(owner)));  // one owner's namespace
+handleRequest(request, env, multiKey(["shop"], ["blog"], "read", systemTenancy()));
+```
+
+`ownerAdmin` and `ownerTenancy` confine lists, creates, reads, updates, deletes,
+usage and retention to that owner; `systemAdmin` and `systemTenancy` do not. The
+table-driven permission policy is `PERMISSION_MATRIX` in `src/authz.ts`, and resource membership is
+checked beside it.
+
+Existing callers may still pass the previous shape, such as `{ kind: "admin", owner }` or
+`{ kind: "all", access, owner }`: `handleRequest` normalizes it at the boundary, treating an absent
+or empty owner as system-wide exactly as before. That compatibility adapter is only for migration;
+new code should use the explicit tenancy forms above. If a helper stores or forwards a caller during
+the migration, type it as `PrincipalInput`; use `Principal` once it only holds the explicit form.
+Because both forms are accepted at the boundary, downstream integrations can migrate one caller at a
+time rather than in a flag day.

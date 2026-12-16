@@ -1,3 +1,4 @@
+import { allKey, multiKey, tenancyForStoredOwner } from "./authz";
 import type { Env } from "./env";
 import type { McpScope } from "./mcp";
 import type { Grant, GrantResource } from "./oauth";
@@ -5,8 +6,6 @@ import type { Registry } from "./registry";
 import type { KeyScope } from "./store";
 
 type RegistryStub = DurableObjectStub<Registry>;
-
-const owned = (owner: string | undefined) => (owner ? { owner } : {});
 
 /** The projects and buckets of `scope` that exist now, with the generation consent names. */
 export async function identifyResources(
@@ -38,10 +37,10 @@ export async function resolveGrant(grant: Grant, env: Env): Promise<McpScope | n
   const access = grant.a === "manage" ? "manage" : "read";
 
   if (grant.kind === "all") {
-    if (!grant.h) return { kind: "all", access, ...owned(grant.o) };
+    if (!grant.h) return allKey(access, tenancyForStoredOwner(grant.o ?? ""));
     const use = await registry.useAllKey(grant.h);
     if (!use || use.key.scope) return null;
-    return { kind: "all", access, ...owned(use.owner) };
+    return allKey(access, tenancyForStoredOwner(use.owner));
   }
 
   if (grant.kind === "multi") {
@@ -63,7 +62,7 @@ export async function resolveGrant(grant: Grant, env: Env): Promise<McpScope | n
     const reach = new Set(explicit);
     for (const p of liveProjects) for (const b of p.buckets) reach.add(b);
     if (!liveProjects.length && !explicit.size) return null;
-    return { kind: "multi", projects: liveProjects.map((p) => p.name), buckets: [...reach], access, ...owned(owner) };
+    return multiKey(liveProjects.map((p) => p.name), [...reach], access, tenancyForStoredOwner(owner));
   }
 
   if (grant.kind === "bucket") {
