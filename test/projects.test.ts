@@ -288,6 +288,12 @@ describe("RegistryStore owners", () => {
     expect(reg.addBucket("gone", T0 + 6, undefined, "u2")).toBe("gone");
     expect(reg.bucketOwner("gone")).toBe("u2");
     expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
+
+    // Deleting the reused name adds only its own later usage, to its own owner.
+    reg.beginDeletion("gone", "del_2", T0 + 7);
+    expect(reg.transferDeletionUsage("gone", "del_2", { "2027-01": 5 }, T0 + 8)).toBe(true);
+    expect(reg.finishDeletion("gone", "del_2", T0 + 9)).toBe(true);
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13], ["u2", 5]]));
   });
 
   it("rolls a failed transfer back so its retry still counts exactly once", () => {

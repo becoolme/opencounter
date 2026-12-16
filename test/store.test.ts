@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { DAY, HOUR, Store, usageMonth } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
@@ -530,6 +530,20 @@ describe("Store", () => {
   it("reports no raw window when raw events are off", () => {
     const store = readyStore();
     expect(store.keptFrom({ raw: 0, "5m": 30, "1h": 400, "1d": 730 }, T0)).toMatchObject({ raw: Infinity, "1d": T0 - 730 * DAY });
+  });
+
+  it("counts inserted events in usage atomically, even with no raw events", () => {
+    const store = readyStore();
+    const failUsage = vi.spyOn(store, "addUsage").mockImplementation(() => {
+      throw new Error("usage write failed");
+    });
+    expect(() => store.insert([ev("signup", T0, { ok: true })], T0, false)).toThrow("usage write failed");
+    // The failed usage write rolls the event's rollup back with it.
+    expect(store.series({ name: "signup", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(0);
+    failUsage.mockRestore();
+
+    store.insert([ev("signup", T0, { ok: true }), ev("signup", T0 + 1)], T0, false);
+    expect(store.usage(usageMonth(T0))).toBe(2);
   });
 
   it("freezes every monthly usage total for deletion, without needing raw events", () => {

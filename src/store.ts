@@ -656,10 +656,11 @@ export class Store {
   }
 
   /**
-   * Adds events to the 5-minute, hourly and daily counts, and to the raw table when `keepRaw` is
-   * set. `visitors[i]` is the salted hash of who sent event `i`, or null to leave it out of the
-   * unique counts. An event goes into a tier only from `from[tier]` on, so an import leaves out
-   * what a tier no longer keeps. Returns whether any visitor was recorded.
+   * Adds events to the 5-minute, hourly and daily counts, to the raw table when `keepRaw` is
+   * set, and to the month's usage accounting. `visitors[i]` is the salted hash of who sent event
+   * `i`, or null to leave it out of the unique counts. An event goes into a tier only from
+   * `from[tier]` on, so an import leaves out what a tier no longer keeps. Returns whether any
+   * visitor was recorded.
    */
   insert(
     events: NormalizedEvent[],
@@ -808,6 +809,7 @@ export class Store {
           );
         }
       }
+      this.addUsage(usageMonth(receivedAt), events.length);
     });
     return seen.size > 0;
   }

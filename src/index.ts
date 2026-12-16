@@ -470,8 +470,9 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
 
 /**
  * `GET /v1/usage[?month=2026-12]`: events received in a UTC month (this one by default), counted
- * per event, so a batch of 50 counts 50; imports count too. Buckets deleted during the month still
- * count, under `deleted`. The admin token also gets every owner's total under `owners`.
+ * per event, so a batch of 50 counts 50; imports count too. Events of buckets deleted since the
+ * queried month still count under `deleted`, whenever the deletion happened. The admin token also
+ * gets every owner's total under `owners`.
  */
 async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<Response> {
   const who = as ?? (await principal(bearer(req), env));
@@ -490,14 +491,14 @@ async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<
   let counts: number[] = [];
   let stable = false;
   for (let attempt = 0; attempt < 5 && !stable; attempt++) {
-    names = Object.keys(use.buckets).filter((b) => all || use.buckets[b] === own).sort();
+    names = Object.keys(use.counted).filter((b) => all || use.counted[b] === own).sort();
     counts = await Promise.all(names.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b)).usage(month)) ?? 0));
     const after = await registry.usageOwners(month);
     stable = after.version === use.version;
     if (!stable) use = after;
   }
   if (!stable) throw new Error("Usage accounting kept changing while it was read");
-  const { buckets: owners, retired } = use;
+  const { counted: owners, retired } = use;
   const total = (owner: string) => names.reduce((n, b, i) => n + (owners[b] === owner ? counts[i]! : 0), 0) + (retired[owner] ?? 0);
   const body: Record<string, unknown> = {
     month,

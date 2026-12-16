@@ -79,12 +79,17 @@ export class Registry extends DurableObject<Env> {
   }
 
   /**
-   * Each counted bucket's owner, what deleted buckets received in `month` by owner, and a deletion
-   * handoff version. Once a deletion's totals have transferred, its bucket is left out here so it
-   * is counted exactly once while local cleanup is still pending.
+   * Every registered bucket's owner, the subset usage still reads live, what deleted buckets received
+   * in `month` by owner, and a deletion handoff version. Once a deletion's totals have transferred,
+   * its bucket is left out of `counted` so it is counted exactly once while local cleanup is pending.
    */
   async usageOwners(month: string) {
-    return { buckets: Object.fromEntries(this.store.countedBucketOwners()), retired: Object.fromEntries(this.store.retiredUsage(month)), version: this.store.usageVersion() };
+    return {
+      buckets: Object.fromEntries(this.store.bucketOwners()),
+      counted: Object.fromEntries(this.store.countedBucketOwners()),
+      retired: Object.fromEntries(this.store.retiredUsage(month)),
+      version: this.store.usageVersion(),
+    };
   }
 
   /** Also returns what the buckets it adds or drops keep now. A new project is `owner`'s. */

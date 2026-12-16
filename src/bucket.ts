@@ -6,7 +6,7 @@ import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, usageMonth, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike, type UsageTotals } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike, type UsageTotals } from "./store";
 import type { NormalizedEvent } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
@@ -167,7 +167,6 @@ export class Bucket extends DurableObject<Env> {
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors);
-    this.store.addUsage(usageMonth(now), events.length);
     if (this.ctx.getWebSockets(LIVE_TAG).length) {
       this.live.add(events);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
@@ -197,7 +196,6 @@ export class Bucket extends DurableObject<Env> {
     // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
     if (this.store.isDeleting()) return "deleting";
     const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from);
-    this.store.addUsage(usageMonth(now), events.length);
     if ((hasLimit(retention) || counted) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
