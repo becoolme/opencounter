@@ -3,8 +3,8 @@
 Count product events — sign-ups, a feature that succeeded or failed, how long it took — on your own Cloudflare
 account. One Worker, one Durable Object (with SQLite) per bucket.
 
-- **Buckets** separate data: one per app or environment (`myapp`, `myapp-staging`). Each bucket has its own ingest key
-  and its own storage.
+- **Buckets** separate data: one per app or environment (`myapp`, `myapp-staging`). Each bucket has its own storage and
+  up to 20 ingest keys, each named and revocable on its own.
 - **Raw events** can be listed and broken down by property; they are kept 90 days by default.
 - **Counts** (total, ok, fail, value sum/count, failure reasons) are kept per 5 minutes, per hour and per day, so
   series keep working after raw events expire. By default the 5-minute counts last 90 days, the hourly ones 400 days
@@ -33,17 +33,39 @@ curl -X PUT "https://<worker>/v1/buckets/myapp?project=myproduct" -H "authorizat
 Every bucket is in one [project](#projects); without `project` it gets a project of its own name. The dashboard can
 create both too.
 
-The ingest key is shown once. `POST /v1/buckets/myapp/rotate-key` issues a new one and invalidates the old one.
-Bucket names: lowercase letters, digits and `-`, up to 63 characters.
+The ingest key is shown once. Bucket names: lowercase letters, digits and `-`, up to 63 characters.
+
+### Ingest keys
+
+A bucket can have up to 20 ingest keys, so each app, server or script can send with its own and one can be revoked
+without stopping the others. The dashboard's Keys page manages them; over the API, with the admin token or a manage key:
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "web"}'
+# {"bucket":"myapp","id":"ing_…","label":"web","prefix":"oc_myapp_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_myapp_…"}
+curl https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN"        # list: no secrets
+curl -X DELETE https://<worker>/v1/buckets/myapp/ingest-keys/ing_… -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+`label` is optional (up to 100 characters). The list shows each key's label, the start of the key, when it was made and
+when it last sent events (updated at most once a minute). A revoked key gets `401` at once. A bucket with no keys left
+keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label`)
+revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you do not know
+which.
 
 ## Send events
 
-With the SDK (any runtime with `fetch`):
+With the [`opencounter`](sdk/README.md) package (Node 18+, Workers, Deno, Bun, browsers; no dependencies):
+
+```bash
+npm install opencounter
+```
 
 ```ts
-import { createClient } from "opencounter/sdk";
+import { createClient } from "opencounter";
 
-const counter = createClient({ endpoint: "https://<worker>", key: process.env.OPENCOUNTER_KEY! });
+// Sends to https://opencounter.app. Self-hosted: add endpoint: "https://<worker>".
+const counter = createClient({ key: process.env.OPENCOUNTER_KEY! });
 
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
 counter.success("export_run", { value: 1240 });          // value: e.g. duration in ms
@@ -54,7 +76,8 @@ counter.gauge("users_total", 12873);                      // a reading: the late
 await counter.shutdown(); // flush before a short-lived process exits
 ```
 
-Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx.
+Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx. `key` is
+required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:

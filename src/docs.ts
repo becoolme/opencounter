@@ -73,7 +73,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <table>
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
-<tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. One per bucket; rotating replaces it</td></tr>
+<tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. Up to 20 per bucket, each named and revocable: see <a href="#ingest-keys">ingest keys</a></td></tr>
 <tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>breakdown</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a>, and the same reads on each of those buckets</td></tr>
 <tr><td>All-scope key</td><td><code>ocg_&lt;64 hex&gt;</code></td><td>The same reads on every bucket and project, including ones created later; lists buckets and projects. See <a href="#all-keys">all-scope keys</a></td></tr>
@@ -100,8 +100,18 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <p>Lists buckets.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket<span class="who">admin</span></div>
 <p>Bucket info: creation time, last event, retention.</p>
+<h3 id="ingest-keys">Ingest keys</h3>
+<p>A bucket can have up to 20 ingest keys, so each app, server or script sends with its own and one can be revoked without stopping the others. These endpoints also take a manage key of the bucket.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/ingest-keys<span class="who">admin</span></div>
+<p>Makes another ingest key (<code>201</code>), shown once. Body (optional): <code>label</code>, up to 100 characters. A bucket with 20 keys answers <code>409 too_many_keys</code>.</p>
+<pre><code>curl -X POST ${o}/v1/buckets/shop-web/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "web"}'
+{"bucket":"shop-web","id":"ing_…","label":"web","prefix":"oc_shop-web_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_shop-web_…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/ingest-keys<span class="who">admin</span></div>
+<p>Lists the keys without their secrets: <code>id</code>, <code>label</code>, <code>prefix</code> (the start of the key), <code>createdAt</code> and <code>lastUsedAt</code> (updated at most once a minute).</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/ingest-keys/:id<span class="who">admin</span></div>
+<p>Revokes one key; it gets <code>401</code> at once. A bucket with no keys left keeps its data but accepts no events until a key is made.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/rotate-key<span class="who">admin</span></div>
-<p>Issues a new ingest key. The old one stops working immediately.</p>
+<p>Revokes <strong>every</strong> ingest key of the bucket and returns one new one (optional <code>label</code>), for when a key may have leaked and you do not know which.</p>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket<span class="who">admin</span></div>
 <p>Deletes the bucket with all its events, counts and keys. Cannot be undone.</p>
 
@@ -127,9 +137,10 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
 </table>
 <p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code>. Returns <code>202 {"accepted": n}</code>.</p>
-<p>The JavaScript SDK batches, retries on network errors, 429 and 5xx, and flushes on shutdown:</p>
-<pre><code>import { createClient } from "opencounter/sdk";
-const counter = createClient({ endpoint: "${o}", key: INGEST_KEY });
+<p>The <a href="https://www.npmjs.com/package/opencounter"><code>opencounter</code></a> package (Node 18+, Workers, Deno, Bun, browsers; no dependencies) batches, retries on network errors, 429 and 5xx, and flushes on shutdown. <code>key</code> is required; <code>endpoint</code> defaults to <code>https://opencounter.app</code>, so set it when you run your own Worker:</p>
+<pre><code>npm install opencounter</code></pre>
+<pre><code>import { createClient } from "opencounter";
+const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" ? "" : `, endpoint: "${o}"`} });
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
 counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");

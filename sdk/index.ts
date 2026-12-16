@@ -1,7 +1,8 @@
 /**
  * OpenCounter client. No dependencies; runs in Node, Workers, Deno, Bun and browsers.
  *
- *   const counter = createClient({ endpoint: "https://counter.example.com", key: "oc_myapp_..." });
+ *   const counter = createClient({ key: "oc_myapp_..." });   // sends to https://opencounter.app
+ *   // Self-hosted: createClient({ key, endpoint: "https://counter.example.com" })
  *   counter.track("user_signed_up", { props: { plan: "free" } });
  *   counter.failure("export_run", "timeout");
  *   counter.gauge("users_total", 12873);
@@ -28,9 +29,12 @@ export interface TrackOptions {
   ts?: number | string | Date;
 }
 
+/** Where events go unless `endpoint` names your own deployment. */
+export const DEFAULT_ENDPOINT = "https://opencounter.app";
+
 export interface ClientOptions {
-  /** Base URL of the OpenCounter worker. */
-  endpoint: string;
+  /** Base URL of the OpenCounter service. Default https://opencounter.app; set it for a self-hosted Worker. */
+  endpoint?: string;
   /** Ingest key of the bucket: `oc_<bucket>_<secret>`. */
   key: string;
   /** Send once this many events are queued. Default 50. */
@@ -85,7 +89,8 @@ export class OpenCounter {
   private readonly onError: (error: Error, dropped: number) => void;
 
   constructor(private readonly options: ClientOptions) {
-    this.url = `${options.endpoint.replace(/\/+$/, "")}/v1/events`;
+    if (!options.disabled && !options.key) throw new Error("[opencounter] key is required: the bucket's ingest key, oc_<bucket>_…");
+    this.url = `${(options.endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, "")}/v1/events`;
     this.flushAt = Math.min(Math.max(options.flushAt ?? 50, 1), MAX_BATCH);
     this.flushIntervalMs = options.flushIntervalMs ?? 5000;
     this.maxQueueSize = options.maxQueueSize ?? 10_000;

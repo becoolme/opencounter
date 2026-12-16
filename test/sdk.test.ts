@@ -15,6 +15,16 @@ function fakeFetch(statuses: number[]) {
 const base = { endpoint: "https://counter.test/", key: "oc_app_" + "a".repeat(64), flushIntervalMs: 0 };
 
 describe("sdk", () => {
+  it("sends to opencounter.app unless an endpoint is set", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ key: base.key, flushIntervalMs: 0, fetch: fn });
+    c.track("signup");
+    await c.flush();
+    expect(calls[0]!.url).toBe("https://opencounter.app/v1/events");
+    expect(() => createClient({ key: "" })).toThrow(/key is required/);
+    expect(() => createClient({ key: "", disabled: true })).not.toThrow();
+  });
+
   it("sends queued events in one request with the key", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });

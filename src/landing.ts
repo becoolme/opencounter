@@ -134,7 +134,7 @@ const FEATURES = [
   { tag: "ok / fail / reason", title: "Success and failure", body: "Mark an event ok or failed with a reason. Success rate and top reasons come from the counts, over any range." },
   { tag: "type: gauge", title: "Gauges", body: "Readings like active users or queue depth keep the latest value per interval instead of adding up." },
   { tag: "value", title: "Durations and amounts", body: "Attach a number to any event and read its sum and average next to the count." },
-  { tag: "buckets", title: "One bucket per app", body: "Separate apps and environments, each with its own ingest key and storage. Group them into projects." },
+  { tag: "buckets", title: "One bucket per app", body: "Separate apps and environments, each with its own storage and revocable ingest keys. Group them into projects." },
   { tag: "by=prop:plan", title: "Breakdowns", body: "Split counts by failure reason or by any property you sent, such as plan or format." },
   { tag: "websocket", title: "Realtime", body: "New counts reach the dashboard over a WebSocket seconds after they happen, without polling, so you can watch a release land." },
   { tag: "/embed", title: "Embeddable charts", body: "Read-only keys render a chart in an iframe, limited to the sites you allow." },

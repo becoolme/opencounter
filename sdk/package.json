@@ -1,0 +1,43 @@
+{
+  "name": "opencounter",
+  "version": "0.1.0",
+  "description": "Client for OpenCounter: count product events, successes and failures. Sends to opencounter.app or your own Worker.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "analytics",
+    "metrics",
+    "events",
+    "counter",
+    "cloudflare-workers",
+    "opencounter"
+  ],
+  "homepage": "https://opencounter.app/docs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/becoolme/opencounter.git",
+    "directory": "sdk"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "prepublishOnly": "cd .. && node scripts/build-sdk.mjs"
+  }
+}
