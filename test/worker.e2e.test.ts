@@ -508,6 +508,7 @@ describe("worker", () => {
     expect((await put({ buckets: ["shop-web", "shop-ios"] })).status).toBe(200);
     const list = (await (await admin("/v1/projects")).json()) as { projects: { name: string; buckets: string[] }[] };
     expect(list.projects.filter((p) => p.name === "shop")).toEqual([expect.objectContaining({ name: "shop", buckets: ["shop-web", "shop-ios"] })]);
+    expect(list.projects.find((p) => p.name === "shop")).not.toHaveProperty("generation");
 
     const series = (await (await admin("/v1/projects/shop/series?name=checkout&range=6h&by=bucket")).json()) as {
       summary: { total: number; ok: number; fail: number; successRate: number; valueAvg: number };
@@ -1539,6 +1540,7 @@ describe("worker", () => {
     expect(await ping(keyed.access_token)).toBe(401);
     expect((await token({ grant_type: "refresh_token", refresh_token: keyed.refresh_token })).status).toBe(400);
     expect(await ping(tm.access_token)).toBe(200);
+    expect((await token({ grant_type: "refresh_token", refresh_token: tm.refresh_token })).status).toBe(200);
     expect((await listOf("oauthb")).result.isError).toBe(true);
     expect(await ping(account.access_token)).toBe(200);
 
@@ -1561,6 +1563,7 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/oauth-p1?project=oauthp", { method: "PUT" })).status).toBeLessThan(300);
     expect(await ping(tm.access_token)).toBe(401);
     expect(await ping(account.access_token)).toBe(200);
+    expect((await token({ grant_type: "refresh_token", refresh_token: account.refresh_token })).status).toBe(200);
 
     // A client that asked for read alone gets read, whatever the admin picks.
     expect(pickHtml).toContain('name="all" value="1"');

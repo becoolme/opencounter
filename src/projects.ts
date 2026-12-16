@@ -198,6 +198,11 @@ export interface BucketRecord {
   createdAt: string;
 }
 
+/** A project row together with its owner, for authorization checks rather than the public API. */
+export interface ProjectRecord extends Project {
+  owner: string;
+}
+
 function parseOverride(v: string | null | undefined): RetentionOverride {
   if (!v) return {};
   try {
@@ -572,6 +577,14 @@ export class RegistryStore {
       .exec<ProjectRow>(`SELECT name, buckets, public, public_ranges, created_at, updated_at, generation FROM projects WHERE name = ?`, name)
       .toArray()[0];
     return row ? project(row) : null;
+  }
+
+  /** The project and its owner in one read; null when there is no such project. */
+  getProjectRecord(name: string): ProjectRecord | null {
+    const row = this.sql
+      .exec<ProjectRow & { owner: string | null }>(`SELECT name, buckets, public, public_ranges, owner, created_at, updated_at, generation FROM projects WHERE name = ?`, name)
+      .toArray()[0];
+    return row ? { ...project(row), owner: row.owner ?? "" } : null;
   }
 
   /** Every project, or with `owner` only that owner's. */

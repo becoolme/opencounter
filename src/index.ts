@@ -174,6 +174,12 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   });
 }
 
+/** Resource generations identify OAuth consent internally; they are not part of the REST API. */
+const withoutGeneration = <T extends { generation: number }>(resource: T) => {
+  const { generation: _generation, ...out } = resource;
+  return out;
+};
+
 const FAVICON_ICO = Uint8Array.from(atob(FAVICON_ICO_BASE64), (c) => c.charCodeAt(0));
 const OG_PNG = Uint8Array.from(atob(OG_PNG_BASE64), (c) => c.charCodeAt(0));
 
@@ -347,7 +353,8 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
     const all = await registry.list(tenant(who) ?? undefined);
-    return json(200, { buckets: who.kind === "multi" ? all.filter((b) => who.buckets.includes(b.name)) : all });
+    const visible = who.kind === "multi" ? all.filter((b) => who.buckets.includes(b.name)) : all;
+    return json(200, { buckets: visible.map(withoutGeneration) });
   }
   if (!BUCKET_RE.test(bucket)) {
     return error(400, "invalid_bucket", "Bucket names are 1-63 lowercase letters, digits or dashes");
@@ -1059,7 +1066,8 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     if (who.kind !== "admin" && who.kind !== "all" && who.kind !== "multi") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
     const all = await registry.listProjects(tenant(who) ?? undefined);
-    return json(200, { projects: who.kind === "multi" ? all.filter((p) => who.projects.includes(p.name)) : all });
+    const visible = who.kind === "multi" ? all.filter((p) => who.projects.includes(p.name)) : all;
+    return json(200, { projects: visible.map(withoutGeneration) });
   }
   if (!BUCKET_RE.test(project)) {
     return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
@@ -1153,11 +1161,11 @@ async function projectAction(
       }
       if ("tooMany" in result) throw bad(`A project holds at most ${MAX_PROJECT_BUCKETS} buckets`);
       await pushRetention(env, result.push);
-      return json(result.created ? 201 : 200, result.project);
+      return json(result.created ? 201 : 200, withoutGeneration(result.project));
     }
     case "GET /": {
       const p = await registry.getProject(project);
-      return p ? json(200, p) : missing();
+      return p ? json(200, withoutGeneration(p)) : missing();
     }
     case "DELETE /": {
       const result = await registry.deleteProject(project);
@@ -1178,7 +1186,7 @@ async function projectAction(
         ranges = parsed;
       }
       const p = await registry.setProjectPublic(project, body.public, ranges);
-      return p ? json(200, p) : missing();
+      return p ? json(200, withoutGeneration(p)) : missing();
     }
     case "GET /retention": {
       const r = await registry.getProjectRetention(project);

@@ -53,9 +53,9 @@ export async function resolveGrant(grant: Grant, env: Env): Promise<McpScope | n
     }
     const tenant = owner || undefined;
     const [buckets, projects] = await Promise.all([registry.list(tenant), registry.listProjects(tenant)]);
-    const liveProjects = projects.filter((p) => grant.pj!.some((r) => r.n === p.name && r.g === p.generation));
+    const liveProjects = projects.filter((p) => (grant.pj ?? []).some((r) => r.n === p.name && r.g === p.generation));
     const explicit = new Set(
-      grant.bk!.flatMap((r) => {
+      (grant.bk ?? []).flatMap((r) => {
         const b = buckets.find((x) => x.name === r.n && x.generation === r.g);
         return b ? [r.n] : [];
       }),
@@ -76,7 +76,7 @@ export async function resolveGrant(grant: Grant, env: Env): Promise<McpScope | n
   }
 
   if (grant.h && !(await registry.useProjectKey(grant.name, grant.h))) return null;
-  const current = (await registry.listProjects(grant.o || undefined)).find((p) => p.name === grant.name);
-  if (!current || current.generation !== grant.g) return null;
+  const [current, owners] = await Promise.all([registry.getProject(grant.name), registry.ownerOf(grant.name)]);
+  if (!current || current.generation !== grant.g || (grant.o && owners.project !== grant.o)) return null;
   return { kind: "project", name: grant.name, buckets: current.buckets, access };
 }

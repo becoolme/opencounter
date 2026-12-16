@@ -60,7 +60,7 @@ describe("RegistryStore", () => {
 
     // Rows from before generations existed are given one when the store opens.
     const sql = memorySql();
-    new RegistryStore(sql);
+    sql.exec(`CREATE TABLE buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`);
     sql.exec(`INSERT INTO buckets (name, created_at) VALUES ('old', ?)`, T0);
     const migrated = new RegistryStore(sql);
     const old = migrated.getBucket("old")!.generation;
