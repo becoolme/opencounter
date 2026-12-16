@@ -15,17 +15,14 @@ const MARK = "#1FCB8E";
 
 const logo = `<svg width="44" height="44" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#fff" stroke="#E3E6E4"/><g stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M5.5 25.5v-4M11.5 25.5v-9M16.5 25.5v-6M21.5 25.5v-12"/></g><path d="M26.5 25.5v-19" stroke="${MARK}" stroke-width="3" stroke-linecap="round"/></svg>`;
 
-// Two weeks of page views and visitors for the card on the right: made-up, rising numbers.
-const pv = [210, 236, 228, 262, 251, 290, 312, 298, 336, 351, 342, 384, 402, 431];
-const uv = [88, 95, 92, 104, 99, 113, 121, 117, 128, 134, 131, 142, 149, 158];
-const W = 388, H = 150, top = Math.max(...pv) * 1.08;
-const pts = (a) => a.map((v, i) => `${((i / (a.length - 1)) * W).toFixed(1)},${(H - (v / top) * H).toFixed(1)}`).join(" ");
-const chart = `<svg width="${W}" height="${H + 8}" viewBox="-4 -4 ${W + 8} ${H + 8}">
-<polygon points="0,${H} ${pts(pv)} ${W},${H}" fill="${GREEN}" opacity=".09"/>
-<polyline points="${pts(pv)}" fill="none" stroke="${GREEN}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
-<polyline points="${pts(uv)}" fill="none" stroke="#7C5CE0" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="${W}" cy="${(H - (pv.at(-1) / top) * H).toFixed(1)}" r="5" fill="${GREEN}" stroke="#fff" stroke-width="2"/>
-<circle cx="${W}" cy="${(H - (uv.at(-1) / top) * H).toFixed(1)}" r="5" fill="#7C5CE0" stroke="#fff" stroke-width="2"/></svg>`;
+// The card on the right: an agent asking which feature to fix, as on the landing page.
+const rows = [
+  ["import_csv", "18.8%", "invalid_csv", true],
+  ["checkout", "6.1%", "card_declined", false],
+  ["export_run", "2.6%", "timeout", false],
+];
+const table = rows.map(([name, fail, reason, hot]) =>
+  `<div class="tr"><span>${name}</span><span${hot ? ' class="hot"' : ""}>${fail}</span><span>${reason}</span></div>`).join("");
 
 const html = `<!doctype html><html><head><meta charset="utf-8">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=block" rel="stylesheet">
@@ -38,12 +35,16 @@ body{background:#FAFAF8;color:${INK};font-family:'IBM Plex Sans',sans-serif;font
 .row{flex:1;display:flex;align-items:center;justify-content:space-between;gap:48px}
 h1{margin:0;font-size:62px;line-height:1.08;font-weight:500;letter-spacing:-.025em;max-width:600px}
 h1 span{display:block;margin-top:22px;font-size:32px;line-height:1.2;letter-spacing:-.01em;color:${GREEN}}
-.card{width:452px;background:#fff;border:1px solid #E3E6E4;border-radius:10px;padding:26px 32px 28px;box-shadow:0 12px 40px rgba(17,22,20,.07)}
-.l{font-size:17px;color:#6E7873}
-.nums{display:flex;align-items:baseline;gap:30px;margin:6px 0 18px}
-.n{font-size:46px;font-weight:500;letter-spacing:-.02em}
-.k{display:inline-flex;align-items:center;gap:8px;font:500 16px 'IBM Plex Mono',monospace;color:#6E7873;margin-left:10px}
-.k i{display:inline-block;width:14px;height:3px;border-radius:2px}
+.card{width:480px;background:#fff;border:1px solid #E3E6E4;border-radius:10px;box-shadow:0 12px 40px rgba(17,22,20,.07);overflow:hidden;font-family:'IBM Plex Mono',monospace}
+.bar{display:flex;justify-content:space-between;padding:12px 24px;border-bottom:1px solid #EEF0EF;font-size:15px;color:#9AA39F}
+.ask{padding:20px 24px 4px;font:500 21px/1.35 'IBM Plex Sans',sans-serif;display:flex;gap:12px}
+.ask i{font-style:normal;color:#9AA39F}
+.calls{padding:10px 24px 16px;font-size:16px;color:#3B4541;display:flex;flex-direction:column;gap:4px}
+.calls b{color:${GREEN};font-weight:400;margin-right:8px}.calls em{font-style:normal;color:#9AA39F}
+.tbl{margin:0 24px 22px;border:1px solid #EEF0EF;border-radius:6px;font-size:17px}
+.tr{display:grid;grid-template-columns:1.25fr .75fr 1.3fr;padding:9px 14px;border-top:1px solid #EEF0EF}
+.tr:first-child{border-top:0;color:#9AA39F;font-size:14px;padding:7px 14px}
+.hot{color:#D4493F;font-weight:500}
 .foot{display:flex;justify-content:space-between;font:400 21px 'IBM Plex Mono',monospace;color:#6E7873}
 .foot b{font-weight:500;color:${INK}}
 </style></head><body><div class="page">
@@ -51,9 +52,10 @@ h1 span{display:block;margin-top:22px;font-size:32px;line-height:1.2;letter-spac
 <div class="row">
 <h1>Realtime product<br>metrics for your<br>AI agent.<span>Iterate on usage, not guesses.</span></h1>
 <div class="card">
-<div class="l">Page views · Visitors, last 14 days</div>
-<div class="nums"><span class="n">4,333<span class="k"><i style="background:${GREEN}"></i>PV</span></span><span class="n">1,771<span class="k"><i style="background:#7C5CE0"></i>UV</span></span></div>
-${chart}
+<div class="bar"><span>agent session</span><span>mcp · opencounter</span></div>
+<div class="ask"><i>›</i><span>Which feature should we fix first?</span></div>
+<div class="calls"><span><b>●</b>success_rate<em>(range: "7d")</em></span><span><b>●</b>breakdown<em>(by: "reason")</em></span></div>
+<div class="tbl"><div class="tr"><span>event</span><span>fail</span><span>top reason</span></div>${table}</div>
 </div>
 </div>
 <div class="foot"><span>Open source · MIT · Cloudflare Workers · MCP</span><b>opencounter.app</b></div>
