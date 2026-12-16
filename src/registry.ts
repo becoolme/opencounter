@@ -80,14 +80,15 @@ export class Registry extends DurableObject<Env> {
 
   /**
    * Every registered bucket's owner, the subset usage still reads live, what deleted buckets received
-   * in `month` by owner, and a deletion handoff version. Once a deletion's totals have transferred,
-   * its bucket is left out of `counted` so it is counted exactly once while local cleanup is pending.
+   * in `month` by owner, and a deletion handoff version; with `owner`, only that owner's rows. Once a
+   * deletion's totals have transferred, its bucket is left out of `counted` so it is counted exactly
+   * once while local cleanup is pending.
    */
-  async usageOwners(month: string) {
+  async usageOwners(month: string, owner?: string) {
     return {
-      buckets: Object.fromEntries(this.store.bucketOwners()),
-      counted: Object.fromEntries(this.store.countedBucketOwners()),
-      retired: Object.fromEntries(this.store.retiredUsage(month)),
+      buckets: Object.fromEntries(this.store.bucketOwners(owner)),
+      counted: Object.fromEntries(this.store.countedBucketOwners(owner)),
+      retired: Object.fromEntries(this.store.retiredUsage(month, owner)),
       version: this.store.usageVersion(),
     };
   }

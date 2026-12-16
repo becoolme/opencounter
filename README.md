@@ -433,6 +433,11 @@ accounting: they do not keep event names, times, properties or per-visitor data.
 and the contents of a deleted bucket, cannot be reconstructed from them later; use the R2 archive when raw history must
 survive retention.
 
+Usage reads the registry once, then each live bucket in the caller's scope once, at most 20 at a time. Aggregation is
+O(B + R) for B bucket rows and R retired-owner rows in scope, rather than owners times buckets. Owner totals, including
+retired-only owners, are accumulated in one pass. If a bucket read fails, the request fails instead of counting that
+bucket as zero.
+
 ```bash
 curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
 {"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],"owners":[{"owner":"","events":120431}]}

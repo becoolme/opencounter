@@ -206,6 +206,7 @@ describe("RegistryStore owners", () => {
     expect(reg.listBuckets("").map((b) => b.name)).toEqual(["self"]);
     // Without an owner the list is everything: the admin token's view.
     expect(reg.listBuckets().map((b) => b.name)).toEqual(["api", "self", "web"]);
+    expect(reg.bucketOwners("")).toEqual(new Map([["self", ""]]));
     expect(reg.listProjects("u1").map((p) => p.name)).toEqual(["web"]);
     expect(reg.bucketOwner("web")).toBe("u1");
     expect(reg.bucketOwner("self")).toBe("");
@@ -323,5 +324,30 @@ describe("RegistryStore owners", () => {
     expect(reg.transferDeletionUsage("self", "del_1", { "2026-12": 3 }, T0)).toBe(true);
     expect(reg.finishDeletion("self", "del_1", T0)).toBe(true);
     expect(reg.retiredUsage("2026-12")).toEqual(new Map([["", 3]]));
+  });
+
+  it("reads usage ownership for one owner", () => {
+    const reg = memoryRegistryStore();
+    reg.addBucket("kept", T0, undefined, "u1");
+    reg.addBucket("other", T0, undefined, "u2");
+    reg.addBucket("gone", T0, undefined, "u1");
+    reg.addBucket("plain", T0);
+    for (const [name, events] of [["gone", 40], ["plain", 3]] as const) {
+      reg.beginDeletion(name, `del_${name}`, T0);
+      expect(reg.transferDeletionUsage(name, `del_${name}`, { "2026-12": events }, T0)).toBe(true);
+      expect(reg.finishDeletion(name, `del_${name}`, T0)).toBe(true);
+    }
+    expect(reg.retiredUsage("2026-12", "u1")).toEqual(new Map([["u1", 40]]));
+    expect(reg.retiredUsage("2026-12", "")).toEqual(new Map([["", 3]]));
+    expect(reg.retiredUsage("2026-12", "u2")).toEqual(new Map());
+    expect(reg.bucketOwners("u1")).toEqual(new Map([["kept", "u1"]]));
+    expect(reg.bucketOwners("u3")).toEqual(new Map());
+
+    // A transferred but unfinished deletion is left out of the owner's live buckets too.
+    reg.beginDeletion("kept", "del_kept", T0);
+    expect(reg.countedBucketOwners("u1")).toEqual(new Map([["kept", "u1"]]));
+    expect(reg.transferDeletionUsage("kept", "del_kept", { "2026-12": 1 }, T0)).toBe(true);
+    expect(reg.countedBucketOwners("u1")).toEqual(new Map());
+    expect(reg.countedBucketOwners()).toEqual(new Map([["other", "u2"]]));
   });
 });

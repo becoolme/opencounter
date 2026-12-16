@@ -458,6 +458,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <div class="ep"><span class="m GET">GET</span>/v1/usage<span class="who">admin</span></div>
 <p>How many events were received in a UTC month: this one by default, or <code>?month=2026-12</code>. Events are counted one by one, so a batch of 50 counts 50; imported events count too. <code>buckets</code> lists each existing bucket's events; <code>deleted</code> is the part of the queried month's events that belonged to buckets deleted since then, whenever the deletion happened, and stays in <code>events</code>.</p>
 <p>Monthly usage accounting is separate from raw events and the count tiers. Deleting a bucket moves every monthly total it still has into owner-level accounting before its storage is removed; those totals are accounting only and cannot reconstruct detailed history.</p>
+<p>Reading it scans the registry once, then reads each live bucket in the caller's scope once, at most 20 at a time. Aggregation is O(B + R) for B bucket rows and R retired-owner rows in scope, rather than owners times buckets. Owner totals, including retired-only owners, are accumulated in one pass. If a bucket read fails, the request fails instead of counting that bucket as zero.</p>
 <pre><code>curl ${o}/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
 {"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],
  "owners":[{"owner":"","events":120431}]}</code></pre>

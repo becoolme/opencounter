@@ -563,33 +563,35 @@ export class RegistryStore {
       .map((r) => ({ name: r.name, createdAt: new Date(Number(r.created_at)).toISOString() }));
   }
 
-  /** Every bucket's owner, by bucket name. */
-  bucketOwners(): Map<string, string> {
-    return new Map(
-      this.sql.exec<{ name: string; owner: string | null }>(`SELECT name, owner FROM buckets`).toArray().map((r) => [r.name, r.owner ?? ""]),
-    );
+  /** Every bucket's owner, by bucket name, or with `owner` only that owner's buckets. */
+  bucketOwners(owner?: string): Map<string, string> {
+    const rows =
+      owner === undefined
+        ? this.sql.exec<{ name: string; owner: string | null }>(`SELECT name, owner FROM buckets`).toArray()
+        : this.sql.exec<{ name: string; owner: string | null }>(`SELECT name, owner FROM buckets WHERE COALESCE(owner, '') = ?`, owner).toArray();
+    return new Map(rows.map((r) => [r.name, r.owner ?? ""]));
   }
 
   /**
-   * The buckets usage reads live. A pending deletion still counts until its frozen totals transfer;
-   * after that only its owner-level totals count, so it is counted exactly once while cleanup finishes.
+   * The buckets usage reads live, or with `owner` only that owner's. A pending deletion still counts
+   * until its frozen totals transfer; after that only its owner-level totals count, so it is counted
+   * exactly once while cleanup finishes.
    */
-  countedBucketOwners(): Map<string, string> {
-    const owners = this.bucketOwners();
+  countedBucketOwners(owner?: string): Map<string, string> {
+    const owners = this.bucketOwners(owner);
     for (const pending of this.pendingDeletions()) {
       if (pending.usage !== null) owners.delete(pending.name);
     }
     return owners;
   }
 
-  /** What deleted buckets received in `month`, by owner. */
-  retiredUsage(month: string): Map<string, number> {
-    return new Map(
-      this.sql
-        .exec<{ owner: string; events: number }>(`SELECT owner, events FROM retired_usage WHERE month = ?`, month)
-        .toArray()
-        .map((r) => [r.owner, Number(r.events)]),
-    );
+  /** What deleted buckets received in `month`, by owner, or with `owner` only that owner's. */
+  retiredUsage(month: string, owner?: string): Map<string, number> {
+    const rows =
+      owner === undefined
+        ? this.sql.exec<{ owner: string; events: number }>(`SELECT owner, events FROM retired_usage WHERE month = ?`, month).toArray()
+        : this.sql.exec<{ owner: string; events: number }>(`SELECT owner, events FROM retired_usage WHERE month = ? AND owner = ?`, month, owner).toArray();
+    return new Map(rows.map((r) => [r.owner, Number(r.events)]));
   }
 
   /**
