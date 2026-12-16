@@ -6,6 +6,7 @@ import { renderLanding } from "./landing";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
+import { OG_PNG_BASE64 } from "./og";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
   generateAllKey,
@@ -173,6 +174,7 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 }
 
 const FAVICON_ICO = Uint8Array.from(atob(FAVICON_ICO_BASE64), (c) => c.charCodeAt(0));
+const OG_PNG = Uint8Array.from(atob(OG_PNG_BASE64), (c) => c.charCodeAt(0));
 
 // Page-view analytics on the public pages (landing and docs).
 const ANALYTICS_CSP = "script-src https://click.pageview.click; connect-src https://click.pageview.click";
@@ -217,6 +219,13 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
         "x-content-type-options": "nosniff",
         "cache-control": "public, max-age=86400",
       },
+    });
+  }
+
+  // The share card linked from the public pages' og:image and twitter:image.
+  if (path === "/og.png" && (req.method === "GET" || req.method === "HEAD")) {
+    return new Response(OG_PNG, {
+      headers: { "content-type": "image/png", "x-content-type-options": "nosniff", "cache-control": "public, max-age=86400" },
     });
   }
 

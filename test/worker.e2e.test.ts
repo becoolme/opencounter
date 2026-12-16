@@ -139,6 +139,22 @@ describe("worker", () => {
     expect(await svg.text()).toContain("<svg");
   });
 
+  it("serves the share image and links it from the public pages", async () => {
+    const og = await fetch(`${base}/og.png`);
+    expect(og.status).toBe(200);
+    expect(og.headers.get("content-type")).toBe("image/png");
+    const bytes = new Uint8Array(await og.arrayBuffer());
+    expect([...bytes.slice(1, 4)]).toEqual([0x50, 0x4e, 0x47]);
+    // The PNG header gives the size: 1200×630.
+    const view = new DataView(bytes.buffer);
+    expect([view.getUint32(16), view.getUint32(20)]).toEqual([1200, 630]);
+    for (const page of ["/", "/docs"]) {
+      const html = await (await fetch(`${base}${page}`)).text();
+      expect(html).toContain(`<meta property="og:image" content="${base}/og.png">`);
+      expect(html).toContain(`<meta name="twitter:card" content="summary_large_image">`);
+    }
+  });
+
   it("creates a bucket, ingests through the SDK and answers queries", async () => {
     expect((await fetch(`${base}/v1/buckets`)).status).toBe(401);
 

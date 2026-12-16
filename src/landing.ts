@@ -1,5 +1,5 @@
 import { escapeHtml as esc } from "./embed";
-import { ANALYTICS, FONTS, REPO, SITE_CSS, siteFooter, siteHeader } from "./site";
+import { ANALYTICS, FONTS, REPO, SITE_CSS, shareMeta, siteFooter, siteHeader } from "./site";
 
 /**
  * The page at `/`: what OpenCounter is for, with examples that use this Worker's own URL.
@@ -183,6 +183,7 @@ export function renderLanding(origin: string): string {
 <title>OpenCounter · realtime product metrics for your AI agent</title>
 <meta name="description" content="Open-source, MIT-licensed event counter on Cloudflare Workers. Track feature use, success and failure in real time; your coding agent reads the numbers over MCP.">
 <link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
+${shareMeta(origin, "/", "OpenCounter · realtime product metrics for your AI agent", "Open-source, MIT-licensed event counter on Cloudflare Workers. Track feature use, success and failure in real time; your coding agent reads the numbers over MCP.")}
 ${FONTS}
 <style>${SITE_CSS}${CSS}</style>
 ${ANALYTICS}

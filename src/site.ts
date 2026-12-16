@@ -10,6 +10,18 @@ export const LOGO = `<svg width="24" height="18" viewBox="0 0 30 22" aria-hidden
 export const FONTS = `<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap">`;
 
+/** Share-card tags: the title and description shown where a link unfurls, with the 1200×630 image at /og.png. */
+export function shareMeta(origin: string, path: string, title: string, description: string): string {
+  const e = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const image = e(origin + "/og.png");
+  return `<link rel="canonical" href="${e(origin + path)}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="OpenCounter">
+<meta property="og:url" content="${e(origin + path)}"><meta property="og:title" content="${e(title)}"><meta property="og:description" content="${e(description)}">
+<meta property="og:image" content="${image}"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="OpenCounter: realtime product metrics for your AI agent">
+<meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${e(title)}"><meta name="twitter:description" content="${e(description)}"><meta name="twitter:image" content="${image}">`;
+}
+
 export const ANALYTICS = `<script defer data-domain="opencounter.app" src="https://click.pageview.click/js/script.js"></script>`;
 
 /** The site header. On the landing page the section links stay in-page; elsewhere they lead back to it. */

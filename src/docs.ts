@@ -4,7 +4,7 @@ import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
 import { MAX_SHARE_LINKS } from "./projects";
 import { MAX_STATS, MAX_STAT_WHERE } from "./stats";
-import { ANALYTICS, FONTS, SITE_CSS, siteFooter, siteHeader } from "./site";
+import { ANALYTICS, FONTS, SITE_CSS, shareMeta, siteFooter, siteHeader } from "./site";
 
 /** The API reference served at `/docs`. Examples use the origin the page was requested from. */
 export function renderDocs(origin: string): string {
@@ -41,6 +41,7 @@ export function renderDocs(origin: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenCounter API</title>
 <link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
+${shareMeta(origin, "/docs", "OpenCounter API", "The OpenCounter HTTP API: send events, query counts, success rates and unique visitors, embed charts, and connect your coding agent over MCP.")}
 ${FONTS}
 <style>${SITE_CSS}${DOCS_CSS}</style>
 ${ANALYTICS}
