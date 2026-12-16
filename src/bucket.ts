@@ -6,7 +6,7 @@ import { StatStore, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { archiveKey, gzipLines } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type SqlLike, type UsageTotals } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
 import type { NormalizedEvent } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
@@ -404,12 +404,17 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.usage(month) : null;
   }
 
+  /** Events received per UTC day in a month, and since when daily detail exists; null when the bucket does not exist. */
+  async usageDays(month: string) {
+    return this.store.isReady() ? this.store.usageDays(month) : null;
+  }
+
   /**
    * Freezes ingest and takes every monthly usage total for the deletion identified by `deletionId`.
    * Repeating it with the same id is a no-op; false means there is no bucket, and "conflict" that
    * another deletion id is in progress.
    */
-  async prepareDestroy(deletionId: string): Promise<{ usage: UsageTotals } | false | "conflict"> {
+  async prepareDestroy(deletionId: string): Promise<DeletionSnapshot | false | "conflict"> {
     if (!this.store.isReady()) return false;
     return this.store.prepareDeletion(deletionId);
   }

@@ -49,6 +49,18 @@ export interface Counts {
  */
 export const UNIQUE_DAYS = 8;
 
+/** Events received on one UTC day ("2026-12-09"). */
+export interface UsageDay {
+  day: string;
+  events: number;
+}
+
+/** Daily receipt counts for one month and since when they are available. */
+export interface UsageDays {
+  since: number | null;
+  days: UsageDay[];
+}
+
 /** The UTC month a time falls in, as "2026-12": the period usage is counted over. */
 export function usageMonth(t: number): string {
   return new Date(t).toISOString().slice(0, 7);
@@ -70,6 +82,46 @@ export function parseUsageTotals(raw: string | null): UsageTotals | null {
   } catch {
     return null;
   }
+}
+
+/** Daily receipt rows from a frozen deletion snapshot, or null when the snapshot has none. */
+export function parseUsageDays(raw: string | null): UsageDays | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { since?: unknown; days?: unknown };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.days)) return null;
+    const since = typeof parsed.since === "number" && Number.isFinite(parsed.since) ? parsed.since : null;
+    const days: UsageDay[] = [];
+    for (const d of parsed.days as { day?: unknown; events?: unknown }[]) {
+      if (typeof d?.day === "string" && typeof d.events === "number" && Number.isInteger(d.events) && d.events >= 0) days.push({ day: d.day, events: d.events });
+    }
+    return { since, days };
+  } catch {
+    return null;
+  }
+}
+
+/** What a deletion moves to its owner: every monthly total, and the daily receipt rows behind them. */
+export interface DeletionSnapshot {
+  usage: UsageTotals;
+  daily: UsageDays;
+}
+
+/** The UTC day a time falls in, as "2026-12-09". */
+export function usageDay(t: number): string {
+  return new Date(t).toISOString().slice(0, 10);
+}
+/** The first UTC day of `month`, as "2026-12-01". */
+export function monthStart(month: string): string {
+  return `${month}-01`;
+}
+/** The UTC month after `month`, as "2027-01". */
+export function nextMonth(month: string): string {
+  const year = Number(month.slice(0, 4));
+  const monthNumber = Number(month.slice(5, 7));
+  if (monthNumber !== 12) return `${month.slice(0, 4)}-${String(monthNumber + 1).padStart(2, "0")}`;
+  // 9999-12 is the last month a YYYY-MM date names; keep the upper bound above its days.
+  return year === 9999 ? "9999-13" : `${String(year + 1).padStart(4, "0")}-01`;
 }
 /** The event name under which a bucket's visitors over all events are counted. Not a valid event name. */
 const ALL = "";
@@ -297,6 +349,8 @@ const MIGRATIONS = [
   `ALTER TABLE api_keys ADD COLUMN access TEXT`,
   // Events received per UTC month ("2026-12"), for usage limits; an import counts too.
   `CREATE TABLE IF NOT EXISTS usage (month TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
+  // Events received per UTC day ("2026-12-09"), for opt-in daily usage breakdowns; an import counts too.
+  `CREATE TABLE IF NOT EXISTS usage_daily (day TEXT PRIMARY KEY, events INTEGER NOT NULL) WITHOUT ROWID`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -418,16 +472,20 @@ export class Store {
         this.sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'`).toArray().length > 0;
       if (this.ready) {
         this.sql.exec(API_KEYS_TABLE);
-        this.transaction(() => this.migrate());
+        this.transaction(() => this.migrate(Date.now()));
       }
     }
     return this.ready;
   }
 
-  /** Counts `n` more events received in `month`. */
-  addUsage(month: string, n: number): void {
+  /**
+   * Counts `n` more events received in `month` and in the UTC day of `at` (the receipt time).
+   * Imports use receipt time too, not the event's `ts`.
+   */
+  addUsage(month: string, n: number, at: number = Date.now()): void {
     if (n <= 0) return;
     this.sql.exec(`INSERT INTO usage (month, events) VALUES (?, ?) ON CONFLICT (month) DO UPDATE SET events = events + excluded.events`, month, n);
+    this.sql.exec(`INSERT INTO usage_daily (day, events) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET events = events + excluded.events`, usageDay(at), n);
   }
 
   /** Events received in `month`. */
@@ -449,23 +507,60 @@ export class Store {
    * Freezes usage accounting for deletion and remembers every monthly total under `deletionId`.
    * Repeating it with the same id returns the same snapshot; another id means another deletion is in progress.
    */
-  prepareDeletion(deletionId: string): { usage: UsageTotals } | "conflict" {
+  prepareDeletion(deletionId: string): DeletionSnapshot | "conflict" {
     return this.transaction(() => {
       const existing = this.getMeta("deletion_id");
       if (existing !== null) {
         if (existing !== deletionId) return "conflict";
-        return { usage: parseUsageTotals(this.getMeta("deletion_usage")) ?? this.usageByMonth() };
+        // Usage is frozen once a deletion is prepared, so reading the rows again gives the same snapshot.
+        return {
+          usage: parseUsageTotals(this.getMeta("deletion_usage")) ?? this.usageByMonth(),
+          daily: parseUsageDays(this.getMeta("deletion_usage_daily")) ?? this.allUsageDays(),
+        };
       }
       const usage = this.usageByMonth();
+      const daily = this.allUsageDays();
       this.setMeta("deletion_id", deletionId);
       this.setMeta("deletion_usage", JSON.stringify(usage));
-      return { usage };
+      this.setMeta("deletion_usage_daily", JSON.stringify(daily));
+      return { usage, daily };
     });
   }
 
   /** Whether usage accounting is frozen for a deletion in progress. */
   isDeleting(): boolean {
     return this.getMeta("deletion_id") !== null;
+  }
+
+  /**
+   * From when daily receipt counts are kept in this bucket, as ms since the epoch, or null for a
+   * bucket that has not recorded them yet. Days before it have no detail, rather than zero.
+   */
+  usageDailySince(): number | null {
+    const since = this.getMeta("usage_daily_since");
+    return since === null ? null : Number(since);
+  }
+
+  /** Every daily receipt row the bucket still has, and since when they were recorded. */
+  allUsageDays(): UsageDays {
+    const days = this.sql
+      .exec<{ day: string; events: number }>(`SELECT day, events FROM usage_daily ORDER BY day`)
+      .toArray()
+      .map((row) => ({ day: row.day, events: Number(row.events) }));
+    return { since: this.usageDailySince(), days };
+  }
+
+  /** Events received per UTC day in `month`, and since when those daily rows were recorded. */
+  usageDays(month: string): UsageDays {
+    const days = this.sql
+      .exec<{ day: string; events: number }>(
+        `SELECT day, events FROM usage_daily WHERE day >= ? AND day < ? ORDER BY day`,
+        monthStart(month),
+        monthStart(nextMonth(month)),
+      )
+      .toArray()
+      .map((row) => ({ day: row.day, events: Number(row.events) }));
+    return { since: this.usageDailySince(), days };
   }
 
   /** Call after the storage was wiped. */
@@ -477,7 +572,7 @@ export class Store {
   initialize(keyHash: string, now: number): boolean {
     return this.transaction(() => {
       for (const statement of SCHEMA) this.sql.exec(statement);
-      this.migrate();
+      this.migrate(now);
       this.ready = true;
       if (this.getMeta("key_hash") !== null) return false;
       this.setMeta("key_hash", keyHash);
@@ -490,10 +585,12 @@ export class Store {
    * Brings a bucket's tables up to date; `meta.schema` counts the migrations applied. Call it
    * inside a transaction.
    */
-  private migrate(): void {
+  private migrate(now: number): void {
     const done = Number(this.getMeta("schema") ?? 0);
     if (done >= MIGRATIONS.length) return;
     for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
+    // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
+    if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
     this.setMeta("schema", String(MIGRATIONS.length));
   }
 
@@ -809,7 +906,7 @@ export class Store {
           );
         }
       }
-      this.addUsage(usageMonth(receivedAt), events.length);
+      this.addUsage(usageMonth(receivedAt), events.length, receivedAt);
     });
     return seen.size > 0;
   }

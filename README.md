@@ -422,9 +422,11 @@ The dashboard edits the same settings under **Settings → Data retention** and 
 ### Usage
 
 `GET /v1/usage` returns how many events were received in a UTC month, this one by default or `?month=2026-12`.
-Events are counted one by one, so a batch of 50 counts 50; imported events count too. `buckets` lists each existing
-bucket's events, and `deleted` is the part of the queried month's events that belonged to buckets that have since
-been deleted, whenever the deletion happened. Deleted events stay included in `events`. It needs the admin token.
+Events are counted one by one, so a batch of 50 counts 50; imported events count too. Usage is **receipt-based**: an
+event counts on the UTC day and month the bucket receives it, not on its `ts`, so a late import of old events counts
+today. `buckets` lists each existing bucket's events, and `deleted` is the part of the queried month's events that
+belonged to buckets that have since been deleted, whenever the deletion happened. Deleted events stay included in
+`events`. It needs the admin token.
 
 Usage accounting is separate from raw events and the count tiers: a monthly total is written when events are received,
 so it survives even when raw retention is `0` or detailed data has since been removed. Deleting a bucket moves every
@@ -442,6 +444,59 @@ bucket as zero.
 curl https://<worker>/v1/usage -H "authorization: Bearer $ADMIN_TOKEN"
 {"month":"2026-12","events":120431,"deleted":0,"buckets":[{"bucket":"web","events":120431}],"owners":[{"owner":"","events":120431}]}
 ```
+
+The response above is the default and unchanged. The query parameters below add detail; requests without `daily`
+or `by` read and write nothing extra:
+
+| Parameter | |
+| --- | --- |
+| `daily=1` | Split the month into its UTC calendar days. |
+| `by=project` | Group existing buckets by the project they are in now. |
+| `owner=<owner>` | For the unscoped admin token, report one owner instead of the ownerless admin-token resources (`owner` `""`); a caller confined to an owner may only name itself (`403` otherwise). |
+
+**Range limits.** One UTC month per request (`month=YYYY-MM`); `daily` returns that month's 28 to 31 entries for the
+selected owner, never an unbounded range. Per-bucket rows cover existing buckets; deleted buckets are kept in
+`daily.deleted`. `by=project` is limited to the selected owner's existing projects and buckets.
+
+**Daily breakdown.** `daily` carries `events`, `availableFrom`, `days` (`{"day":"2026-12-09","events":n}`; `events` is `null`
+for a day before daily tracking began; `partial: true` when some receipts that day are not in daily rows),
+`unallocated`, `buckets` (one entry per existing bucket, same fields plus
+`bucket`) and `deleted`. `null` means the detail is unavailable, not that the count was zero; once `availableFrom`
+has passed and the day is not `partial`, a day with no receipts is `0`. Every part reconciles as
+`events = sum(days where events !== null) + unallocated`. `unallocated` holds receipts not covered by a daily row:
+monthly totals recorded before daily tracking started, the part of the first tracked day before `availableFrom`,
+and legacy deleted-bucket totals without daily rows. `daily.deleted` is separate from `daily.buckets` and is
+included in the owner-level `daily.days`.
+
+**Projects.** `by=project` adds `projects`, each with `project`, `events`, and its `buckets`, plus `unallocated` at
+the top level. Projects use the project a bucket belongs to at query time: moving a bucket to another project
+reattributes its whole month (and earlier history) to the new project. Deleted buckets no longer belong to a
+project, so their receipts, like any bucket missing a project, are outside `projects` and reconcile as
+`events = sum(projects[].events) + unallocated`. With `daily=1` each project row also has `events`, `unallocated`,
+`availableFrom` and `days` covering its existing buckets; the top-level `unallocated` still covers deleted buckets.
+
+```bash
+curl "https://<worker>/v1/usage?month=2026-12&daily=1&by=project" -H "authorization: Bearer $ADMIN_TOKEN"
+{"month":"2026-12","events":120431,"deleted":10,"buckets":[{"bucket":"web","events":120421}],
+ "daily":{"events":120431,"availableFrom":"2026-12-16T09:10:00.000Z","unallocated":120,
+  "days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":120311}],
+  "buckets":[{"bucket":"web","events":120421,"unallocated":120,"availableFrom":"2026-12-16T09:10:00.000Z",
+   "days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":120301}]}],
+  "deleted":{"events":10,"unallocated":0,"availableFrom":"2026-12-16T10:00:00.000Z",
+   "days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":10}]}},
+ "projects":[{"project":"shop","events":120421,"buckets":[{"bucket":"web","events":120421}],"unallocated":120,
+  "availableFrom":"2026-12-16T09:10:00.000Z","days":[{"day":"2026-12-01","events":null},…,{"day":"2026-12-16","events":120301}]}],
+ "unallocated":10,"owners":[{"owner":"","events":120431}]}
+```
+
+**Upgrading and write cost.** Daily receipt counts use one row per bucket and UTC day in a new `usage_daily` table.
+An existing bucket creates it and starts daily tracking (`availableFrom`) the first time it is opened after
+upgrading; earlier monthly totals in `usage` are kept but cannot be split by day retrospectively, so their days are
+`null` and their receipts are `unallocated`. A new bucket tracks from its creation. Each ingest or import batch with
+events performs one extra upsert into `usage_daily` alongside the monthly `usage` upsert: a constant per-batch write,
+not per event, and the daily table is never purged (at most one tiny row per bucket per day). Deleting a bucket
+moves all of its daily rows to the registry's retired tables together with its monthly totals. Reading `daily=1` adds one request to each
+of the selected owner's buckets and `by=project` reads the registry; requests without those parameters do neither.
 
 **Upgrading** from a version that kept 5-minute counts forever: the bucket fills its hourly and daily counts from the
 5-minute ones the first time it is opened, then removes 5-minute counts older than 90 days, unless a setting keeps

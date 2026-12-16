@@ -227,3 +227,122 @@ describe("owners", () => {
     expect((await rpc("list_events", { bucket: "o-theirs" })).isError).toBe(true);
   });
 });
+
+describe("usage reporting", () => {
+  const DAY = 86_400_000;
+
+  it("reports opt-in daily receipt usage, including late imports, and unavailable history as null", async () => {
+    const u = as("usage-daily");
+    const { ingestKey } = (await (await u("/v1/buckets/u-daily", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await send(ingestKey, 3)).status).toBeLessThan(300);
+    // An old event timestamp still counts on the UTC day it was received.
+    const oldTs = new Date(Date.now() - 10 * DAY).toISOString();
+    expect((await u("/v1/buckets/u-daily/import", { method: "POST", body: JSON.stringify([{ name: "tick", ts: oldTs }]) })).status).toBe(200);
+    const month = new Date().toISOString().slice(0, 7);
+    const today = new Date().toISOString().slice(0, 10);
+
+    const plain = (await (await u(`/v1/usage?month=${month}`)).json()) as any;
+    expect(plain.events).toBe(4);
+    expect(plain).not.toHaveProperty("daily");
+    expect(plain).not.toHaveProperty("projects");
+    expect(plain).not.toHaveProperty("unallocated");
+
+    const body = (await (await u(`/v1/usage?month=${month}&daily=1`)).json()) as any;
+    expect(body.events).toBe(4);
+    expect(body.daily).toMatchObject({ events: 4, unallocated: 0 });
+    expect(body.daily.availableFrom).not.toBeNull();
+    expect(body.daily.days.find((d: any) => d.day === today)).toEqual({ day: today, events: 4 });
+    // Days before tracking began are null, not zero.
+    for (const d of body.daily.days) if (d.day < today) expect(d.events).toBeNull();
+    const row = body.daily.buckets.find((b: any) => b.bucket === "u-daily");
+    expect(row).toMatchObject({ events: 4, unallocated: 0 });
+    expect(row.days.find((d: any) => d.day === today)).toEqual({ day: today, events: 4 });
+    expect(body.daily.days.reduce((n: number, d: any) => n + (d.events ?? 0), 0) + body.daily.unallocated).toBe(4);
+
+    // A month before any instrumentation has no daily rows: null days, not zeroes.
+    const old = (await (await u("/v1/usage?month=2001-01&daily=1")).json()) as any;
+    expect(old.events).toBe(0);
+    expect(old.daily.days.every((d: any) => d.events === null)).toBe(true);
+    expect(old.daily.unallocated).toBe(0);
+    expect(old.daily.buckets[0]).toMatchObject({ bucket: "u-daily", events: 0, unallocated: 0 });
+    expect(old.daily.buckets[0].days.every((d: any) => d.events === null)).toBe(true);
+  });
+
+  it("groups usage by current project, reattributes moved buckets and reconciles deleted buckets", async () => {
+    const u = as("usage-proj");
+    const { ingestKey: webKey } = (await (await u("/v1/buckets/u-web?project=usage-shop", { method: "PUT" })).json()) as { ingestKey: string };
+    const { ingestKey: iosKey } = (await (await u("/v1/buckets/u-ios?project=usage-shop", { method: "PUT" })).json()) as { ingestKey: string };
+    await send(webKey, 5);
+    await send(iosKey, 2);
+    const month = new Date().toISOString().slice(0, 7);
+    const today = new Date().toISOString().slice(0, 10);
+
+    const grouped = (await (await u(`/v1/usage?month=${month}&by=project`)).json()) as any;
+    expect(grouped.events).toBe(7);
+    expect(grouped.projects).toEqual([
+      {
+        project: "usage-shop",
+        events: 7,
+        buckets: [{ bucket: "u-ios", events: 2 }, { bucket: "u-web", events: 5 }],
+      },
+    ]);
+    expect(grouped.unallocated).toBe(0);
+    expect(grouped.projects[0]).not.toHaveProperty("days");
+
+    // Moving the bucket moves its whole month's usage to the new project.
+    expect((await u("/v1/projects/usage-apps", put({ buckets: ["u-web"] }))).status).toBe(201);
+    const moved = (await (await u(`/v1/usage?month=${month}&by=project`)).json()) as any;
+    expect(moved.projects.map((p: any) => [p.project, p.events])).toEqual([["usage-apps", 5], ["usage-shop", 2]]);
+    expect(moved.unallocated).toBe(0);
+
+    // Deleting a bucket keeps its monthly and daily usage, outside any project.
+    expect((await u("/v1/buckets/u-web", { method: "DELETE" })).status).toBe(200);
+    const after = (await (await u(`/v1/usage?month=${month}&by=project&daily=1`)).json()) as any;
+    expect(after).toMatchObject({ events: 7, deleted: 5, unallocated: 5 });
+    expect(after.buckets).toEqual([{ bucket: "u-ios", events: 2 }]);
+    expect(after.projects.map((p: any) => [p.project, p.events])).toEqual([["usage-shop", 2]]);
+    expect(after.projects[0].days.find((d: any) => d.day === today)).toEqual({ day: today, events: 2 });
+
+    expect(after.daily.events).toBe(7);
+    expect(after.daily.days.find((d: any) => d.day === today)).toEqual({ day: today, events: 7 });
+    expect(after.daily.unallocated).toBe(0);
+    expect(after.daily.buckets).toEqual([
+      expect.objectContaining({ bucket: "u-ios", events: 2, unallocated: 0 }),
+    ]);
+    expect(after.daily.deleted).toMatchObject({ events: 5, unallocated: 0 });
+    expect(after.daily.deleted.days.find((d: any) => d.day === today)).toEqual({ day: today, events: 5 });
+    expect(after.daily.days.reduce((n: number, d: any) => n + (d.events ?? 0), 0) + after.daily.unallocated).toBe(7);
+  });
+
+  it("keeps breakdowns to the caller's owner and rejects another owner", async () => {
+    const a = as("usage-iso-a");
+    const b = as("usage-iso-b");
+    const { ingestKey: keyA } = (await (await a("/v1/buckets/u-iso-a", { method: "PUT" })).json()) as { ingestKey: string };
+    const { ingestKey: keyB } = (await (await b("/v1/buckets/u-iso-b", { method: "PUT" })).json()) as { ingestKey: string };
+    await send(keyA, 3);
+    await send(keyB, 4);
+    const month = new Date().toISOString().slice(0, 7);
+
+    const mine = (await (await a(`/v1/usage?month=${month}&daily=1&by=project`)).json()) as any;
+    expect(mine.events).toBe(3);
+    expect(mine.buckets.map((x: any) => x.bucket)).toEqual(["u-iso-a"]);
+    expect(mine.projects.map((p: any) => p.project)).toEqual(["u-iso-a"]);
+    expect(mine.daily.buckets.map((x: any) => x.bucket)).toEqual(["u-iso-a"]);
+    expect(mine.owners).toBeUndefined();
+
+    const denied = await a(`/v1/usage?month=${month}&owner=usage-iso-b&daily=1`);
+    expect([denied.status, await code(denied)]).toEqual([403, "forbidden"]);
+    expect((await a(`/v1/usage?month=${month}&owner=usage-iso-a`)).status).toBe(200);
+
+    // The unscoped admin can select one owner without receiving the others' buckets.
+    const other = (await (await admin(`/v1/usage?month=${month}&owner=usage-iso-b&daily=1&by=project`)).json()) as any;
+    expect(other.events).toBe(4);
+    expect(other.buckets.map((x: any) => x.bucket)).toEqual(["u-iso-b"]);
+    expect(other.projects.map((p: any) => p.project)).toEqual(["u-iso-b"]);
+    expect(other.daily.buckets.map((x: any) => x.bucket)).toEqual(["u-iso-b"]);
+    expect(other.owners).toContainEqual({ owner: "usage-iso-b", events: 4 });
+
+    expect((await a(`/v1/usage?daily=maybe`)).status).toBe(400);
+    expect((await a(`/v1/usage?by=week`)).status).toBe(400);
+  });
+});

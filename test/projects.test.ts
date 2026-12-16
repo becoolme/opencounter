@@ -260,7 +260,7 @@ describe("RegistryStore owners", () => {
     bucketStore.addUsage("2026-12", 11);
     bucketStore.addUsage("2027-01", 13);
     const prepared = bucketStore.prepareDeletion("del_1");
-    expect(prepared).toEqual({ usage: { "2026-11": 7, "2026-12": 11, "2027-01": 13 } });
+    expect(prepared).toMatchObject({ usage: { "2026-11": 7, "2026-12": 11, "2027-01": 13 } });
     if (prepared === "conflict") throw new Error("unexpected deletion conflict");
     const usage = prepared.usage;
 
@@ -349,5 +349,49 @@ describe("RegistryStore owners", () => {
     expect(reg.transferDeletionUsage("kept", "del_kept", { "2026-12": 1 }, T0)).toBe(true);
     expect(reg.countedBucketOwners("u1")).toEqual(new Map());
     expect(reg.countedBucketOwners()).toEqual(new Map([["other", "u2"]]));
+  });
+});
+
+describe("RegistryStore retired usage details", () => {
+  function retire(reg: RegistryStore, name: string, usage: Record<string, number>, daily?: { since: number | null; days: { day: string; events: number }[] }) {
+    reg.beginDeletion(name, `del_${name}`, T0);
+    expect(reg.transferDeletionUsage(name, `del_${name}`, usage, T0, daily)).toBe(true);
+    expect(reg.finishDeletion(name, `del_${name}`, T0)).toBe(true);
+  }
+
+  it("keeps retired monthly and daily usage together", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("gone", T0, undefined, "u1");
+    reg.addBucket("gone2", T0, undefined, "u1");
+    retire(reg, "gone", { "2026-12": 5 }, { since: T0, days: [{ day: "2026-12-09", events: 3 }, { day: "2026-12-10", events: 2 }] });
+    retire(reg, "gone2", { "2026-12": 4 }, { since: T0 + DAY, days: [{ day: "2026-12-10", events: 4 }] });
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 9]]));
+    expect(reg.retiredUsageDaily("u1", "2026-12")).toEqual({
+      since: T0,
+      days: [
+        { day: "2026-12-09", events: 3 },
+        { day: "2026-12-10", events: 6 },
+      ],
+    });
+    expect(reg.retiredUsageDaily("u1", "2026-11")).toEqual({ since: null, days: [] });
+    // A legacy retired month has a monthly total but no daily start time.
+    reg.addBucket("gone3", T0, undefined, "u2");
+    retire(reg, "gone3", { "2026-12": 8 });
+    expect(reg.retiredUsageDaily("u2", "2026-12")).toEqual({ since: null, days: [] });
+  });
+
+  it("moves the daily rows of every retained month, without detail before tracking began", () => {
+    const reg = new RegistryStore(memorySql());
+    reg.addBucket("old", T0, undefined, "u1");
+    const since = Date.UTC(2026, 10, 20, 12);
+    const daily = { since, days: [{ day: "2026-11-21", events: 4 }, { day: "2027-01-02", events: 1 }] };
+    retire(reg, "old", { "2026-10": 9, "2026-11": 6, "2027-01": 1 }, daily);
+    expect(reg.retiredUsage("2026-10")).toEqual(new Map([["u1", 9]]));
+    expect(reg.retiredUsageDaily("u1", "2026-10")).toEqual({ since: null, days: [] });
+    expect(reg.retiredUsageDaily("u1", "2026-11")).toEqual({ since, days: [{ day: "2026-11-21", events: 4 }] });
+    expect(reg.retiredUsageDaily("u1", "2027-01")).toEqual({ since, days: [{ day: "2027-01-02", events: 1 }] });
+    // A repeated transfer after a lost response does not add the daily rows again.
+    expect(reg.transferDeletionUsage("old", "del_old", { "2026-11": 6 }, T0, daily)).toBe(false);
+    expect(reg.retiredUsageDaily("u1", "2026-11").days).toEqual([{ day: "2026-11-21", events: 4 }]);
   });
 });

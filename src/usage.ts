@@ -51,6 +51,8 @@ export interface MonthlyUsageReport {
   month: string;
   buckets: UsageBucketCount[];
   owners: UsageOwnerTotal[];
+  /** The ownership version the report was read at, when the source has one. */
+  version?: number;
 }
 
 /**
@@ -103,7 +105,7 @@ export class UsageService {
     });
     if (scope.kind === "owner" && !totals.has(scope.owner)) totals.set(scope.owner, { owner: scope.owner, events: 0, retired: 0 });
     const owners = [...totals.values()].sort((x, y) => y.events - x.events || x.owner.localeCompare(y.owner));
-    return { month, buckets, owners };
+    return ownership.version === undefined ? { month, buckets, owners } : { month, buckets, owners, version: ownership.version };
   }
 }
 

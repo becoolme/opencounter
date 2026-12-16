@@ -3,7 +3,7 @@ import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { MAX_SHARE_LINKS, RegistryStore, type PublicRange } from "./projects";
 import { defaultRetention, type Retention, type RetentionOverride } from "./retention";
-import type { Access, KeyScope, SqlLike, UsageTotals } from "./store";
+import type { Access, KeyScope, SqlLike, UsageDays, UsageTotals } from "./store";
 
 /**
  * A single instance that remembers which buckets exist and which projects group them.
@@ -58,9 +58,9 @@ export class Registry extends DurableObject<Env> {
     return this.store.beginDeletion(name, crypto.randomUUID(), Date.now());
   }
 
-  /** Durably moves the frozen monthly totals of a pending deletion to its owner. */
-  async transferDeletionUsage(name: string, deletionId: string, usage: UsageTotals) {
-    return this.store.transferDeletionUsage(name, deletionId, usage, Date.now());
+  /** Durably moves the frozen monthly totals, and their daily rows, of a pending deletion to its owner. */
+  async transferDeletionUsage(name: string, deletionId: string, usage: UsageTotals, daily?: UsageDays) {
+    return this.store.transferDeletionUsage(name, deletionId, usage, Date.now(), daily);
   }
 
   /** Removes the bucket registration once its local storage has been destroyed. */
@@ -91,6 +91,11 @@ export class Registry extends DurableObject<Env> {
       retired: Object.fromEntries(this.store.retiredUsage(month, owner)),
       version: this.store.usageVersion(),
     };
+  }
+
+  /** Daily detail of an owner's deleted buckets in `month`. */
+  async retiredUsageDaily(owner: string, month: string) {
+    return this.store.retiredUsageDaily(owner, month);
   }
 
   /** Also returns what the buckets it adds or drops keep now. A new project is `owner`'s. */

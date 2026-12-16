@@ -551,16 +551,81 @@ describe("Store", () => {
     expect(usageMonth(Date.UTC(2026, 11, 31, 23, 59, 59, 999))).toBe("2026-12");
     expect(usageMonth(Date.UTC(2027, 0, 1))).toBe("2027-01");
     // Three UTC months of accounting, with no raw events at all.
-    store.addUsage("2026-11", 5);
-    store.addUsage("2026-12", 11);
-    store.addUsage("2027-01", 7);
+    store.addUsage("2026-11", 5, Date.UTC(2026, 10, 3));
+    store.addUsage("2026-12", 11, Date.UTC(2026, 11, 31, 23, 59));
+    store.addUsage("2027-01", 7, Date.UTC(2027, 0, 1));
 
-    const prepared = { usage: { "2026-11": 5, "2026-12": 11, "2027-01": 7 } };
+    // The daily rows behind those totals travel with them, so the owner keeps the day breakdown.
+    const daily = {
+      since: store.usageDailySince(),
+      days: [
+        { day: "2026-11-03", events: 5 },
+        { day: "2026-12-31", events: 11 },
+        { day: "2027-01-01", events: 7 },
+      ],
+    };
+    const prepared = { usage: { "2026-11": 5, "2026-12": 11, "2027-01": 7 }, daily };
     expect(store.prepareDeletion("del_1")).toEqual(prepared);
     expect(store.isDeleting()).toBe(true);
     // A retry with the same deletion id returns the frozen snapshot, even if the table changes underneath it.
     store.addUsage("2027-01", 100);
     expect(store.prepareDeletion("del_1")).toEqual(prepared);
     expect(store.prepareDeletion("del_2")).toBe("conflict");
+  });
+});
+
+describe("Store usage", () => {
+  it("counts received events by UTC month and day separately from event time", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    // 23:59 UTC on Dec 9 and 00:00 UTC on Dec 10 are different UTC days despite being a minute apart.
+    store.addUsage("2026-12", 3, T0 + 23 * 60 * MIN + 59 * MIN);
+    store.addUsage("2026-12", 2, T0 + DAY);
+    store.addUsage("2026-12", 0, T0 + DAY + 1);
+    store.addUsage("2026-12", 1, Date.UTC(2026, 11, 31, 23, 59, 59));
+    store.addUsage("2027-01", 4, Date.UTC(2027, 0, 1, 0, 0, 0));
+    expect(store.usage("2026-12")).toBe(6);
+    expect(store.usageDays("2026-12")).toEqual({
+      since: T0,
+      days: [
+        { day: "2026-12-09", events: 3 },
+        { day: "2026-12-10", events: 2 },
+        { day: "2026-12-31", events: 1 },
+      ],
+    });
+    expect(store.usageDays("2027-01").days).toEqual([{ day: "2027-01-01", events: 4 }]);
+    expect(store.usageDays("2026-11")).toEqual({ since: T0, days: [] });
+  });
+
+  it("starts daily detail on upgrade while keeping earlier monthly totals", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), (fn) => fn());
+    expect(store.initialize("hash", T0)).toBe(true);
+    // Make it look like a bucket from before daily usage: no table, no start time, one migration behind.
+    const schema = Number(store.getMeta("schema"));
+    db.exec(`DROP TABLE usage_daily`);
+    db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
+    db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
+    db.exec(`UPDATE meta SET v = '${schema - 1}' WHERE k = 'schema'`);
+
+    const before = Date.now();
+    const upgraded = new Store(memorySql(db), (fn) => fn());
+    expect(upgraded.isReady()).toBe(true);
+    expect(upgraded.usage("2001-01")).toBe(7);
+    const since = upgraded.usageDailySince();
+    expect(since).not.toBeNull();
+    expect(since!).toBeGreaterThanOrEqual(before);
+    expect(since!).toBeLessThanOrEqual(Date.now());
+    // The legacy month has a total but no daily rows: null days, not zeroes.
+    expect(upgraded.usageDays("2001-01").days).toEqual([]);
+  });
+
+  it("keeps monthly and daily usage when retention purges data", () => {
+    const store = readyStore();
+    // Inserting counts usage on the receipt day.
+    store.insert([ev("a", T0 + 1), ev("b", T0 + 2)], T0, true);
+    store.purge({ raw: 0, "5m": 1, "1h": 1, "1d": 1 }, T0 + 30 * DAY, 100);
+    expect(store.usage("2026-12")).toBe(2);
+    expect(store.usageDays("2026-12").days).toEqual([{ day: "2026-12-09", events: 2 }]);
   });
 });

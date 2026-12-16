@@ -47,8 +47,9 @@ import type { ConsentView } from "./oauth";
 import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
-import { createUsageService, USAGE_MONTH_RE } from "./usage";
-import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult } from "./store";
+import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
+import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
+import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
 
 export { Bucket, Registry };
@@ -471,28 +472,80 @@ async function allKeys(req: Request, env: Env, path: string, as?: Principal): Pr
 
 /**
  * `GET /v1/usage[?month=2026-12]`: events received in a UTC month (this one by default), counted
- * per event, so a batch of 50 counts 50; imports count too. Events of buckets deleted since the
- * queried month still count under `deleted`, whenever the deletion happened. The admin token also
- * gets every owner's total under `owners`.
+ * per event, so a batch of 50 counts 50; imports count as received too. Events of buckets deleted
+ * since the queried month still count under `deleted`, whenever the deletion happened. The admin token also gets every owner's total under `owners`;
+ * a caller confined to one owner (and `?owner=` for the unscoped admin) gets that owner's report.
+ *
+ * Opt-in `?daily=1` splits the month into UTC receipt days (`availableFrom`, null before tracking
+ * and `unallocated` for totals with no daily row). Opt-in `?by=project` groups existing buckets by
+ * their project now, leaving deleted or otherwise ungrouped events in `unallocated`. Default
+ * responses are unchanged and do not read either breakdown.
  */
 async function usage(req: Request, env: Env, url: URL, as?: Principal): Promise<Response> {
   const who = as ?? (await principal(bearer(req), env));
   if (who instanceof Response) return who;
   if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can read usage");
   if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-  const month = url.searchParams.get("month") ?? usageMonth(Date.now());
+  const q = url.searchParams;
+  const month = q.get("month") ?? usageMonth(Date.now());
   if (!USAGE_MONTH_RE.test(month)) throw bad("month must look like 2026-12");
-  const all = tenant(who) === null;
-  const own = ownerFor(who);
-  const report = await createUsageService(env.REGISTRY, env.BUCKET).report(month, all ? { kind: "global" } : { kind: "owner", owner: own });
-  const mine = report.owners.find((o) => o.owner === own);
+  const daily = q.get("daily");
+  if (daily !== null && daily !== "0" && daily !== "1" && daily !== "false" && daily !== "true") throw bad("daily must be 1 or 0");
+  const wantDaily = daily === "1" || daily === "true";
+  const by = q.get("by") ?? "bucket";
+  if (by !== "bucket" && by !== "project") throw bad('by must be "bucket" or "project"');
+  const wantProjects = by === "project";
+  const restricted = tenant(who);
+  const requestedOwner = q.get("owner");
+  if (restricted !== null && requestedOwner !== null && requestedOwner !== restricted) {
+    return error(403, "forbidden", "This caller can only read its own usage");
+  }
+  const owner = restricted ?? requestedOwner ?? "";
+  const all = restricted === null;
+  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+  const service = createUsageService(env.REGISTRY, env.BUCKET);
+  const scope = all ? ({ kind: "global" } as const) : ({ kind: "owner", owner } as const);
+  let report = await service.report(month, scope);
+  let dailyByBucket: Map<string, UsageDailySource> | null = null;
+  let retiredDays: UsageDays | null = null;
+  if (wantDaily) {
+    // Daily rows are read after the monthly report. A deletion that moves usage in between would
+    // split the same receipts between a bucket and `deleted`, so read both again until it holds still.
+    for (let attempt = 1; ; attempt++) {
+      const mine = report.buckets.filter((b) => b.owner === owner);
+      const [infos, retiredInfo] = await Promise.all([
+        Promise.all(mine.map(async (b) => (await env.BUCKET.get(env.BUCKET.idFromName(b.bucket)).usageDays(month)) ?? null)),
+        registry.retiredUsageDaily(owner, month),
+      ]);
+      dailyByBucket = new Map(mine.map((b, i) => [b.bucket, { events: b.events, since: infos[i]?.since ?? null, days: infos[i]?.days ?? [] }]));
+      retiredDays = retiredInfo;
+      if ((await registry.usageOwners(month, owner)).version === report.version) break;
+      if (attempt >= USAGE_STABLE_ATTEMPTS) throw new Error("Usage accounting kept changing while it was read");
+      report = await service.report(month, scope);
+    }
+  }
+  const mine = report.owners.find((o) => o.owner === owner);
+  const ownBuckets = report.buckets.filter((b) => b.owner === owner);
+  const events = mine?.events ?? 0;
+  const deleted = mine?.retired ?? 0;
   const body: Record<string, unknown> = {
     month: report.month,
-    events: mine?.events ?? 0,
-    deleted: mine?.retired ?? 0,
-    buckets: report.buckets.flatMap((b) => (b.owner === own ? [{ bucket: b.bucket, events: b.events }] : [])),
+    events,
+    deleted,
+    buckets: ownBuckets.map((b) => ({ bucket: b.bucket, events: b.events })),
   };
   if (all) body.owners = report.owners.map(({ owner, events }) => ({ owner, events }));
+  if (wantDaily && dailyByBucket && retiredDays) {
+    const sources = ownBuckets.map((b) => ({ bucket: b.bucket, ...dailyByBucket!.get(b.bucket)! }));
+    body.daily = buildDaily(month, sources, { events: deleted, since: retiredDays.since, days: retiredDays.days });
+  }
+  if (wantProjects) {
+    const projects = await registry.listProjects(owner);
+    const ownEvents = new Map(ownBuckets.map((b) => [b.bucket, b.events]));
+    const rows = buildProjects(projects, ownEvents, wantDaily && dailyByBucket ? { month, byBucket: dailyByBucket } : undefined);
+    body.projects = rows;
+    body.unallocated = events - rows.reduce((n, p) => n + p.events, 0);
+  }
   return json(200, body, { "cache-control": "no-store" });
 }
 
@@ -780,7 +833,7 @@ async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: st
   if (pending.usage === null) {
     const prepared = await retryRpc(() => stub.prepareDestroy(pending.deletionId));
     if (prepared === false || prepared === "conflict") throw new Error(`Could not prepare bucket "${bucket}" for deletion`);
-    if (!(await retryRpc(() => registry.transferDeletionUsage(bucket, pending.deletionId, prepared.usage)))) {
+    if (!(await retryRpc(() => registry.transferDeletionUsage(bucket, pending.deletionId, prepared.usage, prepared.daily)))) {
       throw new Error(`Could not transfer usage for bucket "${bucket}"`);
     }
   }

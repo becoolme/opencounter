@@ -1,6 +1,6 @@
 import { MARKS_SCHEMA } from "./marks";
 import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
-import { apiKey, parseUsageTotals, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike, type Transaction, type UsageTotals } from "./store";
+import { apiKey, monthStart, nextMonth, parseUsageTotals, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike, type Transaction, type UsageDays, type UsageTotals } from "./store";
 
 /** A named group of buckets whose counts are read together, e.g. one product's web, iOS and API buckets. */
 export interface Project {
@@ -132,6 +132,19 @@ const SCHEMA = [
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  // Daily detail for deleted buckets, with the earliest time daily counts were kept for that month.
+  `CREATE TABLE IF NOT EXISTS retired_usage_daily (
+    owner TEXT NOT NULL,
+    day TEXT NOT NULL,
+    events INTEGER NOT NULL,
+    PRIMARY KEY (owner, day)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS retired_usage_daily_from (
+    owner TEXT NOT NULL,
+    month TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (owner, month)
+  ) WITHOUT ROWID`,
 ];
 
 /** Columns added after the first release: [table, column, definition]. */
@@ -518,7 +531,7 @@ export class RegistryStore {
    * Durably adds a frozen usage snapshot to the owner's totals. Repeating the same deletion is a
    * no-op, so a caller cannot tell whether an earlier attempt committed before its response was lost.
    */
-  transferDeletionUsage(name: string, deletionId: string, usage: UsageTotals, now: number): boolean {
+  transferDeletionUsage(name: string, deletionId: string, usage: UsageTotals, now: number, daily?: UsageDays): boolean {
     const pending = this.pendingDeletion(name);
     if (!pending || pending.deletionId !== deletionId) return false;
     if (pending.usage !== null) return true;
@@ -531,6 +544,29 @@ export class RegistryStore {
           month,
           events,
         );
+      }
+      for (const d of daily?.days ?? []) {
+        if (!/^\d{4}-(0[1-9]|1[0-2])-\d{2}$/.test(d.day) || !Number.isInteger(d.events) || d.events <= 0) continue;
+        this.sql.exec(
+          `INSERT INTO retired_usage_daily (owner, day, events) VALUES (?, ?, ?) ON CONFLICT (owner, day) DO UPDATE SET events = events + excluded.events`,
+          pending.owner,
+          d.day,
+          d.events,
+        );
+      }
+      // Daily detail exists for each moved month that ends after the bucket started recording it.
+      const since = daily?.since ?? null;
+      if (since !== null) {
+        for (const month of Object.keys(usage)) {
+          if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || Date.parse(`${nextMonth(month)}-01T00:00:00.000Z`) <= since) continue;
+          this.sql.exec(
+            `INSERT INTO retired_usage_daily_from (owner, month, since) VALUES (?, ?, ?)
+             ON CONFLICT (owner, month) DO UPDATE SET since = MIN(since, excluded.since)`,
+            pending.owner,
+            month,
+            since,
+          );
+        }
       }
       this.sql.exec(`UPDATE pending_deletions SET usage = ?, updated_at = ? WHERE name = ?`, JSON.stringify(usage), now, name);
       this.bumpDeletionVersion();
@@ -592,6 +628,23 @@ export class RegistryStore {
         ? this.sql.exec<{ owner: string; events: number }>(`SELECT owner, events FROM retired_usage WHERE month = ?`, month).toArray()
         : this.sql.exec<{ owner: string; events: number }>(`SELECT owner, events FROM retired_usage WHERE month = ? AND owner = ?`, month, owner).toArray();
     return new Map(rows.map((r) => [r.owner, Number(r.events)]));
+  }
+
+  /** Daily detail of what an owner's deleted buckets received in `month`, and since when it was kept. */
+  retiredUsageDaily(owner: string, month: string): UsageDays {
+    const since = this.sql
+      .exec<{ since: number }>(`SELECT since FROM retired_usage_daily_from WHERE owner = ? AND month = ?`, owner, month)
+      .toArray()[0]?.since;
+    const days = this.sql
+      .exec<{ day: string; events: number }>(
+        `SELECT day, events FROM retired_usage_daily WHERE owner = ? AND day >= ? AND day < ? ORDER BY day`,
+        owner,
+        monthStart(month),
+        monthStart(nextMonth(month)),
+      )
+      .toArray()
+      .map((r) => ({ day: r.day, events: Number(r.events) }));
+    return { since: since === undefined ? null : Number(since), days };
   }
 
   /**
