@@ -44,6 +44,7 @@ import {
   type Grant,
 } from "./oauth";
 import type { ConsentView } from "./oauth";
+import { identifyResources, resolveGrant } from "./grants";
 import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
@@ -545,45 +546,13 @@ async function mcpScope(token: string, env: Env): Promise<McpScope | null> {
   if (token.startsWith("oca_")) {
     if (!env.ADMIN_TOKEN) return null;
     const grant = await verifyAccessToken(await oauthSecret(env.ADMIN_TOKEN), token, Date.now());
-    return grant ? grantScope(grant, env) : null;
+    return grant ? resolveGrant(grant, env) : null;
   }
   if (!isAllKey(token) && !parseApiKey(token) && !parseProjectKey(token)) return null;
   const who = await principal(token, env);
   return who instanceof Response || who.kind === "admin" ? null : who;
 }
 
-/**
- * What a grant reaches now, or null when it lapsed: one made with a key lasts as long as the key,
- * one made with the admin token as long as its bucket or project.
- */
-async function grantScope(grant: Grant, env: Env): Promise<McpScope | null> {
-  const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-  const access = grant.a === "manage" ? "manage" : "read";
-  const owned = grant.o ? { owner: grant.o } : {};
-  if (grant.kind === "all") {
-    if (!grant.h) return { kind: "all", access, ...owned };
-    const use = await registry.useAllKey(grant.h);
-    if (!use) return null;
-    const owner = use.owner ? { owner: use.owner } : {};
-    return use.key.scope && use.reach ? { kind: "multi", projects: use.key.scope.projects, buckets: use.reach, access, ...owner } : { kind: "all", access, ...owner };
-  }
-  if (grant.kind === "multi") {
-    // Projects resolve to the buckets they hold now; names deleted since drop out, and with none left the grant lapses.
-    const [buckets, projects] = await Promise.all([registry.list(grant.o), registry.listProjects(grant.o)]);
-    const ps = projects.filter((p) => grant.pj!.includes(p.name));
-    const reach = new Set(grant.bk!.filter((b) => buckets.some((x) => x.name === b)));
-    for (const p of ps) for (const b of p.buckets) reach.add(b);
-    if (!ps.length && !reach.size) return null;
-    return { kind: "multi", projects: ps.map((p) => p.name), buckets: [...reach], access, ...owned };
-  }
-  if (grant.kind === "bucket") {
-    const stub = env.BUCKET.get(env.BUCKET.idFromName(grant.name));
-    const alive = grant.h ? Boolean(await stub.useApiKey(grant.h)) : (await stub.info()) !== null;
-    return alive ? { kind: "bucket", name: grant.name, access } : null;
-  }
-  const buckets = grant.h ? (await registry.useProjectKey(grant.name, grant.h))?.buckets : (await registry.getProject(grant.name))?.buckets;
-  return buckets ? { kind: "project", name: grant.name, buckets, access } : null;
-}
 
 const OAUTH_CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
@@ -653,7 +622,7 @@ async function oauth(req: Request, env: Env, url: URL, path: string, as?: Princi
       resource: `${o}/mcp`,
       now,
       claim: (id, expiresAt) => registry.claimOnce(id, expiresAt),
-      alive: async (grant) => (await grantScope(grant, env)) !== null,
+      alive: async (grant) => (await resolveGrant(grant, env)) !== null,
     });
     return result.ok ? oauthJson(200, result.body) : oauthError(result.status, result.error, result.description);
   }
@@ -675,9 +644,11 @@ async function oauth(req: Request, env: Env, url: URL, path: string, as?: Princi
     return Response.redirect(redirectWith(ar.redirectUri, { error: "access_denied", error_description: "The request was cancelled", state: ar.state }), 302);
   }
   const credential = (params.get("credential") ?? "").trim();
-  const approve = async (grant: Grant) =>
-    Response.redirect(redirectWith(ar.redirectUri, { code: await issueCode(secret, ar, grant, now), state: ar.state, iss: o }), 302);
   const retry = (message: string) => page(consent({ req: ar, error: message }), 401);
+  const approve = async (grant: Grant) => {
+    if (!(await resolveGrant(grant, env))) return retry("That access no longer exists. Connect it again.");
+    return Response.redirect(redirectWith(ar.redirectUri, { code: await issueCode(secret, ar, grant, now), state: ar.state, iss: o }), 302);
+  };
   if (signedIn) return adminConsent(ar, params, env, registry, { owner: signedIn.owner ?? "" }, approve, (html) => page(html), consent);
   if (credential && safeEqual(await sha256Hex(credential), await sha256Hex(env.ADMIN_TOKEN))) {
     return adminConsent(ar, params, env, registry, null, approve, (html) => page(html), consent);
@@ -687,17 +658,25 @@ async function oauth(req: Request, env: Env, url: URL, path: string, as?: Princi
   const a = (access: Access) => (access === "manage" && mayManage(ar) ? { a: "manage" as const } : {});
   if (isAllKey(credential)) {
     const use = await registry.useAllKey(hash);
-    return use ? approve({ kind: "all", name: "*", h: hash, ...a(use.key.access) }) : retry("That key is not valid.");
+    if (!use) return retry("That key is not valid.");
+    if (!use.key.scope) return approve({ kind: "all", name: "*", h: hash, ...a(use.key.access) });
+    const picked = await identifyResources(registry, use.key.scope, use.owner);
+    if (!picked.projects.length && !picked.buckets.length) return retry("That key no longer reaches anything.");
+    return approve({ kind: "multi", name: "*", pj: picked.projects, bk: picked.buckets, h: hash, ...a(use.key.access) });
   }
   const apiKey = parseApiKey(credential);
   if (apiKey) {
     const key = await env.BUCKET.get(env.BUCKET.idFromName(apiKey.bucket)).useApiKey(hash);
-    return key ? approve({ kind: "bucket", name: apiKey.bucket, h: hash, ...a(key.access) }) : retry("That key is not valid.");
+    const current = key ? await registry.getBucket(apiKey.bucket) : null;
+    return key && current ? approve({ kind: "bucket", name: apiKey.bucket, g: current.generation, h: hash, ...a(key.access) }) : retry("That key is not valid.");
   }
   const projectKey = parseProjectKey(credential);
   if (projectKey) {
     const use = await registry.useProjectKey(projectKey.project, hash);
-    return use ? approve({ kind: "project", name: projectKey.project, h: hash, ...a(use.key.access) }) : retry("That key is not valid.");
+    const current = use ? await registry.getProject(projectKey.project) : null;
+    return use && current
+      ? approve({ kind: "project", name: projectKey.project, g: current.generation, h: hash, ...a(use.key.access) })
+      : retry("That key is not valid.");
   }
   if (parseIngestKey(credential)) return retry("That is an ingest key, which can only send events. Use an API key (ocr_…) instead.");
   return retry("Paste a key (ocr_…, ocp_… or ocg_…) or the admin token.");
@@ -729,9 +708,11 @@ async function adminConsent(
     const ps = [...new Set(params.getAll("project"))].filter((p) => projects.some((x) => x.name === p));
     const covered = new Set(projects.filter((p) => ps.includes(p.name)).flatMap((p) => p.buckets));
     const bs = [...new Set(params.getAll("bucket"))].filter((b) => buckets.some((x) => x.name === b) && !covered.has(b));
-    if (ps.length === 1 && !bs.length) return approve({ kind: "project", name: ps[0]!, ...a });
-    if (!ps.length && bs.length === 1) return approve({ kind: "bucket", name: bs[0]!, ...a });
-    if (ps.length || bs.length) return approve({ kind: "multi", name: "*", pj: ps, bk: bs, ...a });
+    const projectRef = (name: string) => ({ n: name, g: projects.find((p) => p.name === name)!.generation });
+    const bucketRef = (name: string) => ({ n: name, g: buckets.find((b) => b.name === name)!.generation });
+    if (ps.length === 1 && !bs.length) return approve({ kind: "project", name: ps[0]!, g: projectRef(ps[0]!).g, ...a });
+    if (!ps.length && bs.length === 1) return approve({ kind: "bucket", name: bs[0]!, g: bucketRef(bs[0]!).g, ...a });
+    if (ps.length || bs.length) return approve({ kind: "multi", name: "*", pj: ps.map(projectRef), bk: bs.map(bucketRef), ...a });
     error = "Pick all projects, or at least one project or bucket.";
   }
   return page(

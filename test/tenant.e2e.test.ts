@@ -183,5 +183,16 @@ describe("owners", () => {
     // "All projects" granted by an owner means all of theirs.
     expect((await rpc("list_events", { bucket: "o-mine" })).isError).toBeFalsy();
     expect((await rpc("list_events", { bucket: "o-theirs" })).isError).toBe(true);
+
+    // A grant to one bucket dies with it, even when another owner then takes the same name.
+    const one = await submit({ bucket: "o-mine" });
+    expect(one.status).toBe(302);
+    const oneCode = new URL(one.headers.get("location")!).searchParams.get("code")!;
+    const oneTok = (await (await fetch(`${base}/oauth/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: oneCode, redirect_uri: redirect, code_verifier: verifier, client_id }) })).json()) as { access_token: string };
+    const ping = () => fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${oneTok.access_token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }) });
+    expect((await ping()).status).toBe(200);
+    expect((await u1("/v1/buckets/o-mine", { method: "DELETE" })).status).toBe(200);
+    expect((await u2("/v1/buckets/o-mine", { method: "PUT" })).status).toBe(201);
+    expect((await ping()).status).toBe(401);
   });
 });

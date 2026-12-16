@@ -1471,8 +1471,11 @@ describe("worker", () => {
     expect(pickHtml).toContain("All projects");
     const pick = { decision: "allow", credential: ADMIN, step: "pick" };
     const codeOf = async (res: Response) => {
+      expect(res.status).toBe(302);
       const c = new URL(res.headers.get("location")!).searchParams.get("code")!;
-      return (await (await token({ grant_type: "authorization_code", code: c, redirect_uri: redirect, code_verifier: verifier })).json()) as { access_token: string; scope: string };
+      const issued = await token({ grant_type: "authorization_code", code: c, redirect_uri: redirect, code_verifier: verifier });
+      expect(issued.status).toBe(200);
+      return (await issued.json()) as { access_token: string; refresh_token: string; scope: string };
     };
     const t3 = await codeOf(await submit({ ...pick, bucket: "oauthb" }));
     const events = (await (await rpc("tools/call", { name: "list_events", arguments: {} }, t3.access_token)).json()) as any;
@@ -1493,6 +1496,71 @@ describe("worker", () => {
     await admin("/v1/buckets/oauth-p2", { method: "PUT" });
     expect((await admin("/v1/projects/oauthp", { method: "PUT", body: JSON.stringify({ buckets: ["oauth-p1", "oauth-p2"] }) })).status).toBeLessThan(300);
     expect((await listOf("oauth-p2")).result.isError).toBeFalsy();
+
+    // Specific grants name one incarnation. Deleting it ends them, and a same-name replacement needs new consent.
+    const ping = async (token: string) => (await rpc("ping", {}, token)).status;
+    const account = await codeOf(await submit({ ...pick, all: "1" }));
+    const projectScope = async (token: string, bucket: string) =>
+      (await (await rpc("tools/call", { name: "list_events", arguments: { bucket } }, token)).json()) as any;
+
+    // A key that reaches only picked names becomes the same kind of generation-bound multi-grant.
+    const keyResponse = await admin("/v1/keys", { method: "POST", body: JSON.stringify({ buckets: ["oauthb"] }) });
+    expect(keyResponse.status).toBe(201);
+    const scopedKey = (await keyResponse.json()) as { id: string; key: string };
+    const keyed = await codeOf(await submit({ decision: "allow", credential: scopedKey.key }));
+    expect(await ping(keyed.access_token)).toBe(200);
+
+    // Revoking an all-scope key still ends OAuth access granted through it.
+    const revokedKey = (await (await admin("/v1/keys", { method: "POST", body: JSON.stringify({ buckets: ["oauthb"] }) })).json()) as { id: string; key: string };
+    const revoked = await codeOf(await submit({ decision: "allow", credential: revokedKey.key }));
+    expect(await ping(revoked.access_token)).toBe(200);
+    expect((await admin(`/v1/keys/${revokedKey.id}`, { method: "DELETE" })).status).toBe(200);
+    expect(await ping(revoked.access_token)).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: revoked.refresh_token })).status).toBe(400);
+
+    // So does revoking the project key a grant was made with.
+    expect((await admin("/v1/buckets/oauth-keyed-b?project=oauth-keyed", { method: "PUT" })).status).toBeLessThan(300);
+    const projectKey = (await (await admin("/v1/projects/oauth-keyed/keys", { method: "POST", body: "{}" })).json()) as { id: string; key: string };
+    const projectKeyed = await codeOf(await submit({ decision: "allow", credential: projectKey.key }));
+    expect(await ping(projectKeyed.access_token)).toBe(200);
+    expect((await admin(`/v1/projects/oauth-keyed/keys/${projectKey.id}`, { method: "DELETE" })).status).toBe(200);
+    expect(await ping(projectKeyed.access_token)).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: projectKeyed.refresh_token })).status).toBe(400);
+
+    await admin("/v1/buckets/oauth-alone-b?project=oauth-alone", { method: "PUT" });
+    const projectOnly = await codeOf(await submit({ ...pick, project: "oauth-alone" }));
+    expect(await ping(projectOnly.access_token)).toBe(200);
+    expect(await ping(t3.access_token)).toBe(200);
+    expect(await ping(account.access_token)).toBe(200);
+
+    expect((await admin("/v1/buckets/oauthb", { method: "DELETE" })).status).toBe(200);
+    expect(await ping(t3.access_token)).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: t3.refresh_token })).status).toBe(400);
+    expect(await ping(keyed.access_token)).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: keyed.refresh_token })).status).toBe(400);
+    expect(await ping(tm.access_token)).toBe(200);
+    expect((await listOf("oauthb")).result.isError).toBe(true);
+    expect(await ping(account.access_token)).toBe(200);
+
+    expect((await admin("/v1/buckets/oauthb", { method: "PUT" })).status).toBeLessThan(300);
+    expect(await ping(t3.access_token)).toBe(401);
+    expect(await ping(keyed.access_token)).toBe(401);
+    expect((await listOf("oauthb")).result.isError).toBe(true);
+    expect((await projectScope(account.access_token, "oauthb")).result.isError).toBeFalsy();
+    const replacementConsent = await codeOf(await submit({ ...pick, bucket: "oauthb" }));
+    expect(await ping(replacementConsent.access_token)).toBe(200);
+
+    expect((await admin("/v1/buckets/oauth-alone-b", { method: "DELETE" })).status).toBe(200);
+    expect(await ping(projectOnly.access_token)).toBe(401);
+    expect((await token({ grant_type: "refresh_token", refresh_token: projectOnly.refresh_token })).status).toBe(400);
+    expect((await admin("/v1/buckets/oauth-alone-b?project=oauth-alone", { method: "PUT" })).status).toBeLessThan(300);
+    expect(await ping(projectOnly.access_token)).toBe(401);
+
+    for (const b of ["oauth-p1", "oauth-p2"]) expect((await admin(`/v1/buckets/${b}`, { method: "DELETE" })).status).toBe(200);
+    expect(await ping(tm.access_token)).toBe(401);
+    expect((await admin("/v1/buckets/oauth-p1?project=oauthp", { method: "PUT" })).status).toBeLessThan(300);
+    expect(await ping(tm.access_token)).toBe(401);
+    expect(await ping(account.access_token)).toBe(200);
 
     // A client that asked for read alone gets read, whatever the admin picks.
     expect(pickHtml).toContain('name="all" value="1"');
