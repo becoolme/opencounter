@@ -252,14 +252,24 @@ describe("RegistryStore owners", () => {
     // Before the handoff commits the pending bucket is still the one usage reads.
     expect(reg.countedBucketOwners()).toEqual(new Map([["gone", "u1"], ["kept", "u1"]]));
 
-    const usage = { "2026-10": 7, "2026-11": 11, "2026-12": 13 };
+    // Three retained UTC months, the last of them after a UTC year rollover, as the bucket snapshots them.
+    const bucketStore = memoryStore();
+    bucketStore.initialize("hash", T0);
+    bucketStore.addUsage("2026-11", 7);
+    bucketStore.addUsage("2026-12", 11);
+    bucketStore.addUsage("2027-01", 13);
+    const prepared = bucketStore.prepareDeletion("del_1");
+    expect(prepared).toEqual({ usage: { "2026-11": 7, "2026-12": 11, "2027-01": 13 } });
+    if (prepared === "conflict") throw new Error("unexpected deletion conflict");
+    const usage = prepared.usage;
+
     const version = reg.usageVersion();
-    expect(reg.transferDeletionUsage("gone", "del_1", usage, T0 + 2)).toBe(true);
+    expect(reg.transferDeletionUsage("gone", "del_1", usage, Date.UTC(2027, 0, 15))).toBe(true);
     expect(reg.pendingDeletions()).toEqual([{ name: "gone", deletionId: "del_1", owner: "u1", usage }]);
     expect(reg.usageVersion()).toBeGreaterThan(version);
-    expect(reg.retiredUsage("2026-10")).toEqual(new Map([["u1", 7]]));
-    expect(reg.retiredUsage("2026-11")).toEqual(new Map([["u1", 11]]));
-    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 13]]));
+    expect(reg.retiredUsage("2026-11")).toEqual(new Map([["u1", 7]]));
+    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 11]]));
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
     // Once the owner-level totals exist the still-registered bucket is no longer read live.
     expect(reg.countedBucketOwners()).toEqual(new Map([["kept", "u1"]]));
 
@@ -267,7 +277,7 @@ describe("RegistryStore owners", () => {
     const transferred = reg.usageVersion();
     expect(reg.transferDeletionUsage("gone", "del_1", usage, T0 + 3)).toBe(true);
     expect(reg.usageVersion()).toBe(transferred);
-    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 13]]));
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
 
     expect(reg.finishDeletion("gone", "del_1", T0 + 4)).toBe(true);
     expect(reg.finishDeletion("gone", "del_1", T0 + 5)).toBe(true);
@@ -277,7 +287,7 @@ describe("RegistryStore owners", () => {
     // The name is free again once deletion finishes, without giving the reused bucket the old totals.
     expect(reg.addBucket("gone", T0 + 6, undefined, "u2")).toBe("gone");
     expect(reg.bucketOwner("gone")).toBe("u2");
-    expect(reg.retiredUsage("2026-12")).toEqual(new Map([["u1", 13]]));
+    expect(reg.retiredUsage("2027-01")).toEqual(new Map([["u1", 13]]));
   });
 
   it("rolls a failed transfer back so its retry still counts exactly once", () => {

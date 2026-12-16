@@ -1519,6 +1519,8 @@ describe("usage", () => {
   it("counts events, not requests, and keeps deleted buckets' events", async () => {
     const usage = async (q = "") => (await (await admin(`/v1/usage${q}`)).json()) as any;
     const { ingestKey } = (await (await admin("/v1/buckets/metered", { method: "PUT" })).json()) as { ingestKey: string };
+    // Usage accounting does not depend on keeping any raw events.
+    expect((await admin("/v1/buckets/metered/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
     const send = (n: number) =>
       fetch(`${base}/v1/events`, {
         method: "POST",

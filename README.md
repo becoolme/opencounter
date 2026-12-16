@@ -423,8 +423,8 @@ The dashboard edits the same settings under **Settings → Data retention** and 
 
 `GET /v1/usage` returns how many events were received in a UTC month, this one by default or `?month=2026-12`.
 Events are counted one by one, so a batch of 50 counts 50; imported events count too. `buckets` lists each existing
-bucket's events, and `deleted` is the part of the month's events that belonged to buckets deleted since then. Deleted
-events stay included in `events`. It needs the admin token.
+bucket's events, and `deleted` is the part of the queried month's events that belonged to buckets that have since
+been deleted, whenever the deletion happened. Deleted events stay included in `events`. It needs the admin token.
 
 Usage accounting is separate from raw events and the count tiers: a monthly total is written when events are received,
 so it survives even when raw retention is `0` or detailed data has since been removed. Deleting a bucket moves every
