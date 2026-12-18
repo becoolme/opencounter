@@ -915,17 +915,31 @@ function spark(points, key, color, relative) {
   const low = relative ? Math.min(...real) : 0;
   const span = Math.max(...real, 0) - low;
   const n = vals.length;
-  const pts = [];
   // A relative line that never moves sits in the middle rather than on the floor.
   const y = (v) => relative && !span ? 12 : 22 - (20 * (v - low)) / (span || 1);
-  vals.forEach((v, i) => { if (v !== null) pts.push([(i / (n - 1)) * 120, y(v)]); });
-  const line = pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  // A null point has no value (missing data), so it breaks the line rather than reading as zero.
+  const segments = [];
+  let seg = [];
+  vals.forEach((v, i) => {
+    if (v === null) { if (seg.length) { segments.push(seg); seg = []; } return; }
+    seg.push([(i / (n - 1)) * 120, y(v)]);
+  });
+  if (seg.length) segments.push(seg);
   const s = svg("svg", { viewBox: "0 0 120 24", preserveAspectRatio: "none", "aria-hidden": "true" });
-  s.append(svg("polygon", { points: line + " " + pts[pts.length - 1][0].toFixed(1) + ",24 " + pts[0][0].toFixed(1) + ",24", fill: color, opacity: "0.1" }));
-  s.append(svg("polyline", { points: line, fill: "none", stroke: color, "stroke-width": "1.5", "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
+  let last = null;
+  for (const seg of segments) {
+    last = seg[seg.length - 1];
+    if (seg.length < 2) {
+      s.append(svg("circle", { cx: seg[0][0].toFixed(1), cy: seg[0][1].toFixed(1), r: "1.5", fill: color }));
+      continue;
+    }
+    const line = seg.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+    s.append(svg("polygon", { points: line + " " + seg[seg.length - 1][0].toFixed(1) + ",24 " + seg[0][0].toFixed(1) + ",24", fill: color, opacity: "0.1" }));
+    s.append(svg("polyline", { points: line, fill: "none", stroke: color, "stroke-width": "1.5", "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
+  }
   const dot = el("span", { class: "dot" });
   dot.style.background = color;
-  dot.style.top = ((pts[pts.length - 1][1] / 24) * 100).toFixed(1) + "%";
+  if (last) dot.style.top = ((last[1] / 24) * 100).toFixed(1) + "%";
   return el("span", { class: "spark" }, s, dot);
 }
 
@@ -2245,6 +2259,7 @@ async function load(main, quiet, keepLive) {
     if (seq !== loadSeq) return;
     for (const it of items) {
       pulse[PULSE_BINS - 1] += it.total;
+      if (statsUi) statsUi.saw(it, bucket);
       if (isGauge(it)) {
         const row = d.names.find((n) => n.name === it.name);
         if (row && it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
@@ -2257,7 +2272,6 @@ async function load(main, quiet, keepLive) {
         const bb = d.series.byBucket && d.series.byBucket.find((x) => x.bucket === bucket);
         if (bb) addToSeries(bb, it, step);
       }
-      if (statsUi) statsUi.saw(it, bucket);
       if (openDrill && openDrill.name === it.name && openDrill.root === root) openDrill.el.refresh();
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
@@ -2464,12 +2478,25 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   /** Where a stat lives: its own bucket. */
   const home = (b) => project ? "/v1/buckets/" + encodeURIComponent(b) : root;
   const same = (a, b) => !!a && !!b && a.id === b.id && (a.bucket || "") === (b.bucket || "");
-  const STATUS = { all: "all", ok: "ok", fail: "fail" };
+  const METRIC_LABELS = { total: "events", ok: "succeeded", fail: "failed", successRate: "success rate", valueSum: "value sum", valueAvg: "average value", lastValue: "latest value" };
+  const METRIC_OPTIONS = [
+    { value: "total", text: "Event count" },
+    { value: "ok", text: "Succeeded count" },
+    { value: "fail", text: "Failed count" },
+    { value: "successRate", text: "Success rate" },
+    { value: "valueSum", text: "Value sum" },
+    { value: "valueAvg", text: "Average value" },
+    { value: "lastValue", text: "Latest value (gauge)" },
+  ];
   const grid = el("div", { class: "stats" });
   const sub = el("span", { class: "s" });
   let editing = null;
 
-  const query = (st) => [st.name].concat(Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" ? [] : [st.status]).join(" · ");
+  const query = (st) => {
+    const metric = st.metric || "total";
+    return (metric === "total" ? [] : [METRIC_LABELS[metric] || metric])
+      .concat([st.name], Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" || metric !== "total" ? [] : [st.status]).join(" · ");
+  };
   const pvTile = () => {
     const p = pageViews ? pageViews() : null;
     if (!p) return [];
@@ -2485,18 +2512,24 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       el("span", { class: "q" }, two ? el("i", { class: "key pv" }) : null, "pv", " / ", two ? el("i", { class: "key uv" }) : null, "uv"))];
   };
   const draw = () => {
-    grid.replaceChildren(...pvTile(), ...list.map((st) => el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
-      title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
-      onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
-      el("span", { class: "l", text: st.label }),
-      el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
-      st.trend ? spark(st.trend.map((v) => ({ total: v })), "total", st.status === "fail" ? "var(--fail)" : "var(--green)") : null,
-      el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))),
-      ...gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
-        el("span", { class: "l", text: g.name }),
-        el("span", { class: "v" }, num("sg:" + g.name, g.lastValue, "lastValue")),
-        g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,
-        el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), " · latest value"))));
+    const tiles = list.map((st) => {
+      const metric = st.metric || "total";
+      const bad = metric === "fail" || (metric === "total" && st.status === "fail");
+      const color = bad ? "var(--fail)" : metric === "lastValue" ? "var(--gauge)" : "var(--green)";
+      return el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
+        title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
+        onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
+        el("span", { class: "l", text: st.label }),
+        el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric)),
+        st.trend ? spark(st.trend.map((v) => ({ value: v })), "value", color, metric === "successRate") : null,
+        el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")));
+    });
+    const gaugeTiles = gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
+      el("span", { class: "l", text: g.name }),
+      el("span", { class: "v" }, num("sg:" + g.name, g.lastValue, "lastValue")),
+      g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,
+      el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), " · latest value")));
+    grid.replaceChildren(...pvTile(), ...tiles, ...gaugeTiles);
     const shown = grid.children.length;
     grid.hidden = !shown;
     sub.textContent = shown ? RANGE_NAMES[prefs.range] : "";
@@ -2518,11 +2551,12 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   // The form, for a new stat or the one being edited. The event, each property and each value are
   // picked from what the bucket has seen in the range on screen.
   const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); } });
-  let autoLabel = true, ev = "", filters = [], status = "all", propSeq = 0, bucket = multi ? multi[0] : "";
+  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", propSeq = 0, bucket = multi ? multi[0] : "";
   const keyCache = new Map(), valCache = new Map();
   const fields = el("div", { class: "sfields" });
   const MAX_FILTERS = 3;
-  const autoText = () => [ev].concat(filters.filter((f) => f.key && f.has).map((f) => propText(f.value)), status === "all" ? [] : [status === "ok" ? "succeeded" : "failed"]).join(" · ").slice(0, 60);
+  const autoText = () => (metric === "total" ? [] : [METRIC_LABELS[metric] || metric])
+    .concat([ev], filters.filter((f) => f.key && f.has).map((f) => propText(f.value)), status === "all" || metric !== "total" ? [] : [status === "ok" ? "succeeded" : "failed"]).join(" · ").slice(0, 60);
   const syncLabel = () => { if (autoLabel) label.value = autoText(); };
   // Known properties of the event, and the values seen for one of them; cached while the form is open.
   const propKeys = (name) => {
@@ -2539,17 +2573,29 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const my = ++propSeq;
     const names = eventNames().slice();
     if (ev && !names.includes(ev)) names.unshift(ev);
+    const isGauge = (name) => gauges().some((g) => g.name === name);
     const evPick = pickOne({ label: "Event", value: ev, groups: [{ items: [{ value: "", text: names.length ? "Pick an event" : "No events in this range" }].concat(names.map((n) => ({ value: n, text: n }))) }],
-      onChange: (val) => { ev = val; filters = []; syncLabel(); renderFields(); } });
-    const statusPick = pickOne({ label: "Count", value: status, groups: [{ items: [{ value: "all", text: "All events" }, { value: "ok", text: "Succeeded only" }, { value: "fail", text: "Failed only" }] }],
+      onChange: (val) => {
+        ev = val;
+        filters = [];
+        if (metric === "lastValue" && !isGauge(val)) metric = "total";
+        if (metric !== "total") status = "all";
+        syncLabel();
+        renderFields();
+      } });
+    const metricPick = pickOne({ label: "Metric", value: metric,
+      groups: [{ items: METRIC_OPTIONS.filter((o) => o.value !== "lastValue" || isGauge(ev) || metric === "lastValue") }],
+      onChange: (val) => { metric = val; if (metric !== "total") status = "all"; syncLabel(); renderFields(); } });
+    const statusPick = pickOne({ label: "Outcome", value: status, groups: [{ items: [{ value: "all", text: "All events" }, { value: "ok", text: "Succeeded only" }, { value: "fail", text: "Failed only" }] }],
       onChange: (val) => { status = val; syncLabel(); renderFields(); } });
-    const top = el("div", { class: "two" }, el("div", { class: "fl" }, el("span", { text: "Event" }), evPick), el("div", { class: "fl" }, el("span", { text: "Count" }), statusPick));
+    const top = el("div", { class: "two" }, el("div", { class: "fl" }, el("span", { text: "Event" }), evPick), el("div", { class: "fl" }, el("span", { text: "Metric" }), metricPick));
+    const outcome = el("div", { class: "fl" }, el("span", { text: "Outcome" }), statusPick);
     // With several buckets on screen, the stat goes to one of them; an existing stat stays where it is.
     const bucketRow = project ? el("div", { class: "fl" }, el("span", { text: "Bucket" }),
       pickOne({ label: "Bucket", value: bucket, disabled: !!editing, title: editing ? "A stat stays in its bucket" : null, groups: [{ items: multi.map((b) => ({ value: b, text: b })) }],
         onChange: (val) => { bucket = val; keyCache.clear(); valCache.clear(); filters = []; syncLabel(); renderFields(); } })) : null;
     const where = el("div", { class: "fl" }, el("span", { text: "Only where (optional)" }));
-    fields.replaceChildren(...[bucketRow, top, ev ? where : null].filter(Boolean));
+    fields.replaceChildren(...[bucketRow, top, metric === "total" ? outcome : null, ev ? where : null].filter(Boolean));
     if (!ev) return;
     const known = await propKeys(ev);
     if (my !== propSeq) return;
@@ -2594,7 +2640,8 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     if (project) bucket = st.bucket && multi.includes(st.bucket) ? st.bucket : bucket && multi.includes(bucket) ? bucket : multi[0];
     ev = st.name || "";
     filters = (st.where || []).map((w) => ({ key: w.key, value: w.value, has: true }));
-    status = st.status || "all";
+    metric = st.metric || "total";
+    status = metric === "total" ? st.status || "all" : "all";
     label.value = st.label || "";
     autoLabel = !st.id && (!label.value || label.value === autoText());
     syncLabel();
@@ -2640,36 +2687,43 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     if (filters.some((f) => f.key && !f.has)) { msg.className = "msg bad"; msg.textContent = "Pick a value for each property, or remove the filter."; return; }
     const where = {};
     for (const f of filters) if (f.key) where[f.key] = f.value;
-    const body = { label: label.value.trim(), name: ev, where, status };
+    const body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric };
     send(() => editing ? api(home(editing.bucket) + "/stats/" + editing.id, "PATCH", body) : api(home(bucket) + "/stats", "POST", body));
   } },
     fields,
     el("label", {}, "Label", label),
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
-    el("span", { class: "msg", text: "Counts over the range picked above. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
+    el("span", { class: "msg", text: "The chosen metric over the range picked above. Ratios combine counts; a missing value shows —. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
   const addBtn = readOnly ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
-  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show counts here: one event, filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
+  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), addBtn),
     hint, grid, form);
   draw();
 
-  // Live: a stat without property filters adds the pushed counts up right away. One with filters
-  // needs the raw events, so it is fetched again, at most every STATS_MS.
+  // Live: a stat without property filters and with an additive metric adds the pushed counts up
+  // right away. Filtered stats and ratios, averages and latest readings need the server to combine
+  // them, so they are fetched again, at most every STATS_MS.
   let timer = 0, frame = 0;
   const saw = (it, bucket) => {
-    let moved = false, filtered = false;
+    let moved = false, refreshNeeded = false;
     for (const st of list) {
       if (st.name !== it.name || (project && st.bucket !== bucket)) continue;
-      if (Object.keys(st.where).length) { filtered = true; continue; }
-      const n = st.status === "ok" ? it.ok : st.status === "fail" ? it.fail : it.total;
+      if (Object.keys(st.where).length) { refreshNeeded = true; continue; }
+      const metric = st.metric || "total";
+      let n;
+      if (metric === "total") n = st.status === "ok" ? it.ok : st.status === "fail" ? it.fail : it.total;
+      else if (metric === "ok") n = it.ok;
+      else if (metric === "fail") n = it.fail;
+      else if (metric === "valueSum") n = it.valueSum;
+      else { refreshNeeded = true; continue; }
       if (!n) continue;
-      st.value += n;
+      st.value = (st.value ?? 0) + n;
       if (st.trend && st.trend.length) st.trend[st.trend.length - 1] = (st.trend[st.trend.length - 1] ?? 0) + n;
       moved = true;
     }
     if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
-    if (filtered && !timer) timer = setTimeout(() => { timer = 0; if (current() && !holdWhileHidden()) refresh(); }, STATS_MS);
+    if (refreshNeeded && !timer) timer = setTimeout(() => { timer = 0; if (current() && !holdWhileHidden()) refresh(); }, STATS_MS);
   };
   const pin = ({ name, where }) => {
     open({ name, where, status: "all" });

@@ -59,8 +59,9 @@ describe("Store", () => {
     db.exec(`DELETE FROM ingest_keys`);
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 3));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 4));
     db.exec(`DROP TABLE ingest_keys`);
+    db.exec(`ALTER TABLE stats DROP COLUMN metric`);
 
     const reopened = new Store(sql, transaction);
     expect(reopened.isReady()).toBe(true);
@@ -439,8 +440,103 @@ describe("Store", () => {
       });
     }
     expect(store.names({ from, to, limit: 10 })).toMatchObject([{ name: "a", total: expected(from, to) }]);
-    const [stat] = store.countStats([{ name: "a", where: [], status: "all" }], from, to);
+    const [stat] = store.countStats([{ name: "a", where: [], status: "all", metric: "total" }], from, to);
     expect(stat!.value).toBe(expected(from, to));
+  });
+
+  it("aggregates each stat metric with combined ratios and null for missing data", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    store.insert(
+      [
+        ev("job", T0 + MIN, { value: 738 }),
+        ev("job", T0 + 2 * MIN, { value: 616 }),
+        ev("mix", T0 + 1 * MIN, { ok: true, value: 2 }),
+        ev("mix", T0 + 2 * MIN, { ok: true, value: 4 }),
+        ev("mix", T0 + 3 * MIN, { ok: true, value: 6 }),
+        ev("mix", T0 + 4 * MIN, { ok: true }),
+        ev("mix", T0 + 6 * MIN, { ok: false, value: 10 }),
+      ],
+      T0,
+      true,
+    );
+    const stat = (name: string, metric: "total" | "valueSum" | "valueAvg" | "lastValue" | "successRate" | "ok" | "fail", status: "all" | "ok" | "fail" = "all") => {
+      const [r] = store.countStats([{ name, where: [], status, metric }], T0, T0 + HOUR);
+      return r!;
+    };
+
+    // Ordinary values 738 and 616: count 2, sum 1354, average 677.
+    expect(stat("job", "total")).toMatchObject({ value: 2 });
+    expect(stat("job", "valueSum")).toMatchObject({ value: 1354 });
+    expect(stat("job", "valueAvg")).toMatchObject({ value: 677 });
+
+    // Ratios combine numerators and denominators across unequal sample counts.
+    expect(stat("mix", "total")).toMatchObject({ value: 5 });
+    expect(stat("mix", "ok")).toMatchObject({ value: 4 });
+    expect(stat("mix", "fail")).toMatchObject({ value: 1 });
+    expect(stat("mix", "successRate")).toMatchObject({ value: 4 / 5, trend: [1, 0, null, ...Array(9).fill(null)] });
+    expect(stat("mix", "valueAvg")).toMatchObject({ value: 22 / 4, trend: [4, 10, ...Array(10).fill(null)] });
+    expect(stat("mix", "valueSum")).toMatchObject({ value: 22, trend: [12, 10, ...Array(10).fill(0)] });
+    expect(stat("mix", "total", "ok")).toMatchObject({ value: 4 });
+    expect(stat("mix", "total", "fail")).toMatchObject({ value: 1 });
+
+    // Empty denominators are null, distinct from zero counts and sums.
+    store.insert([ev("empty", T0 + 1)], T0, true);
+    expect(stat("empty", "total")).toMatchObject({ value: 1 });
+    expect(stat("empty", "valueSum")).toMatchObject({ value: 0, trend: Array(12).fill(0) });
+    expect(stat("empty", "valueAvg")).toMatchObject({ value: null, trend: Array(12).fill(null) });
+    expect(stat("empty", "successRate")).toMatchObject({ value: null, trend: Array(12).fill(null) });
+    expect(stat("empty", "ok")).toMatchObject({ value: 0 });
+    expect(stat("empty", "fail")).toMatchObject({ value: 0 });
+  });
+
+  it("reads a gauge's latest stat value, including zero and filtered raw readings", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const g = (ts: number, value: number, props: Record<string, string> | null = null) => ev("queue", ts, { type: "gauge", value, props });
+    store.insert([g(T0 + MIN, 12, { region: "us" }), g(T0 + 10 * MIN, 0, { region: "us" }), g(T0 + 9 * MIN, 5, { region: "eu" })], T0, true);
+    const [last] = store.countStats([{ name: "queue", where: [], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
+    expect(last!.value).toBe(0);
+    expect(last!.trend).toHaveLength(12);
+    expect(last!.trend[0]).toBe(12);
+    expect(last!.trend.slice(2).every((v) => v === 0)).toBe(true);
+    // A later range carries the last reading forward.
+    const [carried] = store.countStats([{ name: "queue", where: [], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR);
+    expect(carried!.value).toBe(0);
+    expect(carried!.trend.every((v) => v === 0)).toBe(true);
+    // A raw, property-filtered gauge stat uses only matching readings; an empty one is null.
+    const [filtered] = store.countStats([{ name: "queue", where: [{ key: "region", value: "us" }], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
+    expect(filtered!.value).toBe(0);
+    expect(filtered!.trend[0]).toBe(12);
+    expect(filtered!.trend[2]).toBe(0);
+    const [none] = store.countStats([{ name: "queue", where: [{ key: "region", value: "eu" }], status: "all", metric: "valueAvg" }], T0, T0 + HOUR);
+    expect(none!.value).toBe(5);
+    const [missing] = store.countStats([{ name: "queue", where: [{ key: "region", value: "nowhere" }], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
+    expect(missing!.value).toBeNull();
+  });
+
+  it("computes filtered raw stat metrics with the same semantics", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    store.insert(
+      [
+        ev("api", T0 + MIN, { ok: true, value: 738, props: { region: "us" } }),
+        ev("api", T0 + 2 * MIN, { ok: false, value: 616, props: { region: "eu" } }),
+        ev("api", T0 + 3 * MIN, { ok: true, props: { region: "us" } }),
+      ],
+      T0,
+      true,
+    );
+    const where = [{ key: "region", value: "us" }];
+    const at = (metric: "total" | "valueSum" | "valueAvg" | "lastValue" | "successRate" | "ok" | "fail") =>
+      store.countStats([{ name: "api", where, status: "all", metric }], T0, T0 + HOUR)[0]!;
+    expect(at("total").value).toBe(2);
+    expect(at("ok").value).toBe(2);
+    expect(at("fail").value).toBe(0);
+    expect(at("successRate").value).toBe(1);
+    expect(at("valueSum").value).toBe(738);
+    expect(at("valueAvg").value).toBe(738);
+    expect(at("lastValue").value).toBeNull();
   });
 
   it("carries a gauge reading forward from a coarser tier", () => {
@@ -671,7 +767,8 @@ describe("Store usage", () => {
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
+    db.exec(`ALTER TABLE stats DROP COLUMN metric`);
 
     const before = Date.now();
     const upgraded = new Store(memorySql(db), (fn) => fn());

@@ -1,6 +1,6 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
-import { STATS_SCHEMA, type StatQuery } from "./stats";
+import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
 import type { EventType, NormalizedEvent, PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
@@ -394,6 +394,7 @@ const MIGRATIONS = [
     SELECT '${FIRST_INGEST_KEY}', v, 'oc_', NULL, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'created_at'), 0)
     FROM meta WHERE k = 'key_hash'`,
   `DELETE FROM meta WHERE k = 'key_hash'`,
+  ...STATS_MIGRATIONS,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -1198,65 +1199,166 @@ export class Store {
   }
 
   /**
-   * How many events of each query fell in [from, to). A query without property filters reads the
-   * stored counts, like the chart; one with filters reads raw events, so only within the retention
-   * period. Queries that differ only in status are counted once.
+   * Each stat's value over [from, to), and the same metric in equal steps of `step` ms from
+   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property filters
+   * reads raw events; one without reads the finest rollups that cover the range. Queries that
+   * differ only in status or metric are read once.
    */
-  /**
-   * Each stat's count over [from, to), and the same count in equal steps of `step` ms from
-   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property
-   * filters counts raw events; one without counts the finest rollups that cover the range.
-   */
-  countStats(queries: StatQuery[], from: number, to: number): { value: number; trend: number[]; step: number }[] {
+  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number }[] {
     const t = TIER_TABLES[this.tierFor(from)];
     const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
     const n = Math.max(1, Math.ceil((to - from) / step));
-    type Counts = { total: number[]; ok: number[]; fail: number[] };
-    const done = new Map<string, Counts>();
-    return queries.map((q) => {
-      const key = JSON.stringify([q.name, q.where]);
-      let c = done.get(key);
-      if (!c) {
-        const rows = q.where.length
-          ? (() => {
-              const f = propWhere(q.where);
-              return this.sql
-                .exec<{ i: number; total: number; ok: number | null; fail: number | null }>(
-                  `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail FROM events
-                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
-                  from,
-                  step,
-                  q.name,
-                  from,
-                  to,
-                  ...f.bindings,
-                )
-                .toArray();
-            })()
-          : (() => {
-              // Hourly or daily rows in the middle of a long range; a step that is not whole
-              // hours reads the finest rows. A coarse slot counts in the step it starts in.
-              const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name);
-              return this.sql
-                .exec<{ slot: number; total: number | null; ok: number | null; fail: number | null }>(
-                  `SELECT slot, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${src.sql} GROUP BY slot`,
-                  ...src.bindings,
-                )
-                .toArray();
-            })()
-              .map((r) => ({ ...r, i: Math.floor((r.slot - from) / step) }));
-        c = { total: Array(n).fill(0), ok: Array(n).fill(0), fail: Array(n).fill(0) };
+    type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
+    type Bin = { total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
+    type Base = { bins: Bin[]; before: number | null };
+    const list: Query[] = queries.map((q) => ({ ...q, metric: q.metric ?? "total" }));
+    const keyOf = (q: Query) => JSON.stringify([q.name, q.where]);
+    const gaugeLast = (q: Query) => q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
+    const needLast = new Set(list.filter(gaugeLast).map(keyOf));
+    const done = new Map<string, Base>();
+    const emptyBin = (): Bin => ({ total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null, lastTs: null });
+    const base = (q: Query): Base => {
+      const key = keyOf(q);
+      const cached = done.get(key);
+      if (cached) return cached;
+      const bins = Array.from({ length: n }, emptyBin);
+      const wantLast = needLast.has(key);
+      let before: number | null = null;
+      if (q.where.length) {
+        const f = propWhere(q.where);
+        const rows = this.sql
+          .exec<{ i: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
+            `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+               SUM(value) AS value_sum, COUNT(value) AS value_count
+             FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
+            from,
+            step,
+            q.name,
+            from,
+            to,
+            ...f.bindings,
+          )
+          .toArray();
         for (const r of rows) {
-          // A rollup slot that starts before `from` counts in the first step.
           const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
-          c.total[i]! += Number(r.total ?? 0);
-          c.ok[i]! += Number(r.ok ?? 0);
-          c.fail[i]! += Number(r.fail ?? 0);
+          const b = bins[i]!;
+          b.total += Number(r.total ?? 0);
+          b.ok += Number(r.ok ?? 0);
+          b.fail += Number(r.fail ?? 0);
+          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueCount += Number(r.value_count ?? 0);
         }
-        done.set(key, c);
+        if (wantLast) {
+          const last = this.sql
+            .exec<{ i: number; value: number }>(
+              `SELECT i, value FROM (
+                 SELECT i, value, ROW_NUMBER() OVER (PARTITION BY i ORDER BY ts DESC, id DESC) AS rn
+                 FROM (
+                   SELECT (events.ts - ?) / ? AS i, events.value AS value, events.ts AS ts, events.id AS id
+                   FROM events
+                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
+                 )
+               ) WHERE rn = 1`,
+              from,
+              step,
+              q.name,
+              from,
+              to,
+              ...f.bindings,
+            )
+            .toArray();
+          for (const r of last) {
+            const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
+            bins[i]!.lastValue = Number(r.value);
+          }
+          const prev = this.sql
+            .exec<{ value: number }>(
+              `SELECT value FROM events WHERE events.name = ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
+               ORDER BY events.ts DESC, events.id DESC LIMIT 1`,
+              q.name,
+              from,
+              ...f.bindings,
+            )
+            .toArray()[0];
+          if (prev) before = Number(prev.value);
+        }
+      } else {
+        // Hourly or daily rows in the middle of a long range; a step that is not whole hours
+        // reads the finest rows. A coarse slot counts in the step it starts in.
+        const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name);
+        const rows = this.sql
+          .exec<{
+            slot: number;
+            total: number | null;
+            ok: number | null;
+            fail: number | null;
+            value_sum: number | null;
+            value_count: number | null;
+            value_last: number | null;
+            value_last_ts: number | null;
+          }>(`SELECT slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts FROM ${src.sql}`, ...src.bindings)
+          .toArray();
+        for (const r of rows) {
+          const i = Math.min(n - 1, Math.max(0, Math.floor((Number(r.slot) - from) / step)));
+          const b = bins[i]!;
+          b.total += Number(r.total ?? 0);
+          b.ok += Number(r.ok ?? 0);
+          b.fail += Number(r.fail ?? 0);
+          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueCount += Number(r.value_count ?? 0);
+          if (r.value_last !== null && r.value_last_ts !== null) {
+            const ts = Number(r.value_last_ts);
+            if (b.lastTs === null || ts >= b.lastTs) {
+              b.lastValue = Number(r.value_last);
+              b.lastTs = ts;
+            }
+          }
+        }
+        if (wantLast) before = this.latestBefore(q.name, floorTo(from, t.size));
       }
-      const trend = q.status === "ok" ? c.ok : q.status === "fail" ? c.fail : c.total;
-      return { value: trend.reduce((a, b) => a + b, 0), trend, step };
+      const value = { bins, before };
+      done.set(key, value);
+      return value;
+    };
+    return list.map((q) => {
+      const { bins, before } = base(q);
+      if (q.metric === "lastValue") {
+        if (this.typeOf(q.name) !== "gauge") return { value: null, trend: bins.map(() => null), step };
+        let carried = before;
+        const trend = bins.map((b) => {
+          if (b.lastValue !== null) carried = b.lastValue;
+          return carried;
+        });
+        return { value: carried, trend, step };
+      }
+      let total = 0;
+      let ok = 0;
+      let fail = 0;
+      let valueSum = 0;
+      let valueCount = 0;
+      for (const b of bins) {
+        total += b.total;
+        ok += b.ok;
+        fail += b.fail;
+        valueSum += b.valueSum;
+        valueCount += b.valueCount;
+      }
+      if (q.metric === "successRate") {
+        return { value: rate(ok, fail), trend: bins.map((b) => rate(b.ok, b.fail)), step };
+      }
+      if (q.metric === "valueAvg") {
+        return {
+          value: valueCount ? valueSum / valueCount : null,
+          trend: bins.map((b) => (b.valueCount ? b.valueSum / b.valueCount : null)),
+          step,
+        };
+      }
+      if (q.metric === "valueSum") return { value: valueSum, trend: bins.map((b) => b.valueSum), step };
+      if (q.metric === "ok") return { value: ok, trend: bins.map((b) => b.ok), step };
+      if (q.metric === "fail") return { value: fail, trend: bins.map((b) => b.fail), step };
+      // total, with the existing status filter choosing which outcome is counted.
+      const trend = bins.map((b) => (q.status === "ok" ? b.ok : q.status === "fail" ? b.fail : b.total));
+      return { value: q.status === "ok" ? ok : q.status === "fail" ? fail : total, trend, step };
     });
   }
 
