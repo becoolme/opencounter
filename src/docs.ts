@@ -363,8 +363,8 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <h2 id="marks">Marks</h2>
 <p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> lists them next to the counts, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/marks<span class="who">admin · ingest key</span></div>
-<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/marks<span class="who">admin</span></div>
-<p>Adds a mark (<code>201</code>). A bucket's ingest key can add marks to it, so a deploy script needs only that key.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/marks<span class="who">admin · project manage key</span></div>
+<p>Adds a mark (<code>201</code>). A bucket's ingest key can add marks to it, so a deploy script needs only that key. With <code>idempotencyKey</code>, replaying the same fields in the same bucket or project returns the existing mark with <code>200</code> instead of adding another; reusing the key with different fields is <code>409 mark_conflict</code>. A key is scoped to its bucket or project and is freed when its mark is deleted. A complete Vibeploy deployment adapter example lives in <code>examples/vibeploy</code> in the repository.</p>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>title</code></td><td>string</td><td>Required, 1 to 200 characters</td></tr>
@@ -372,6 +372,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td><code>note</code></td><td>string</td><td>Up to 2000 characters</td></tr>
 <tr><td><code>name</code></td><td>string</td><td>The event it is about. Leave out for the whole bucket or project</td></tr>
 <tr><td><code>url</code></td><td>string</td><td>An http(s) link of up to 500 characters, such as the pull request or release</td></tr>
+<tr><td><code>idempotencyKey</code></td><td>string</td><td>Optional 1 to 200 visible ASCII characters without spaces; retries with the same key and fields return the existing mark</td></tr>
 </table>
 <pre><code>curl -X POST ${o}/v1/buckets/myapp/marks -H "authorization: Bearer oc_myapp_…" \\
   -d '{"title": "Shipped v2 onboarding", "name": "signup", "url": "https://github.com/acme/app/pull/42"}'
@@ -534,7 +535,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
 <tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 <tr><td>426</td><td><code>upgrade_required</code>: a <a href="#live">live</a> URL opened without a WebSocket</td></tr>
 <tr><td>500</td><td><code>internal_error</code></td></tr>

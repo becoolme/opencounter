@@ -1037,7 +1037,8 @@ async function bucketAction(
       const added = await stub.addMark(`mk_${randomHex(8)}`, await markBody(req, now));
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_marks", `A bucket can have at most ${MAX_MARKS} marks`);
-      return json(201, { bucket, ...added });
+      if (added === "conflict") return error(409, "mark_conflict", "A mark with this idempotencyKey already exists with different fields");
+      return json(added.duplicate ? 200 : 201, { bucket, ...added.mark });
     }
     case "GET /marks": {
       // The bucket's own marks, then those pinned to a project that holds it: a project mark is
@@ -1357,7 +1358,8 @@ async function projectAction(
       const added = await registry.addProjectMark(project, `mk_${randomHex(8)}`, await markBody(req, Date.now()));
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_marks", `A project can have at most ${MAX_MARKS} marks`);
-      return json(201, { project, bucket: null, ...added });
+      if (added === "conflict") return error(409, "mark_conflict", "A mark with this idempotencyKey already exists with different fields");
+      return json(added.duplicate ? 200 : 201, { project, bucket: null, ...added.mark });
     }
     case "GET /names":
     case "GET /series":
