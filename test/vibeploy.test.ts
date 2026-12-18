@@ -122,6 +122,7 @@ describe("Vibeploy adapter handler", () => {
     expect(mock.calls).toHaveLength(1);
     expect(mock.calls[0]!.url).toBe("https://counter.test/v1/projects/shop/marks");
     expect(mock.calls[0]!.init.method).toBe("POST");
+    expect(mock.calls[0]!.init.redirect).toBe("error");
     expect(mock.calls[0]!.init.headers).toMatchObject({ authorization: `Bearer ${OPENCounter_KEY}` });
     expect(mock.calls[0]!.body).toEqual({
       title: "Deploy shop-web to production (3f9a2c7)",

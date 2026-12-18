@@ -269,6 +269,8 @@ export async function handleVibeployWebhook(request: Request, env: VibeployEnv, 
         url: mapped.url,
         idempotencyKey: mapped.idempotencyKey,
       }),
+      // Never follow a redirect with the destination key attached.
+      redirect: "error",
     });
   } catch {
     return error(502, "opencounter_unreachable", "Could not reach OpenCounter");

@@ -329,10 +329,10 @@ curl -X POST https://<worker>/v1/buckets/myapp/marks -H "authorization: Bearer o
 everything), `url` and `idempotencyKey` are optional. `idempotencyKey` is 1 to 200 visible ASCII characters without
 spaces and makes retries safe: posting the same key again in the same bucket or project with the same fields returns
 the existing mark with `200` and adds nothing, while reusing it with different fields answers `409 mark_conflict`.
-The key is scoped to its bucket or project, and deleting a mark frees its key; marks without one work as before. `GET
-/v1/buckets/:b/marks` lists them oldest first (`range` or `from`/`to`, default 90 days; `name`; `limit`) with the admin
-token or an API key, together with the marks of every project that holds the bucket, each with the `project` it is
-pinned to; and `DELETE /v1/buckets/:b/marks/:id` removes one with the admin token. Projects have the same endpoints
+The key is scoped to its bucket or project, and deleting a mark frees its key; marks without one work as before.
+`GET /v1/buckets/:b/marks` lists them oldest first (`range` or `from`/`to`, default 90 days; `name`; `limit`) with the
+admin token or an API key, together with the marks of every project that holds the bucket, each with the `project` it
+is pinned to; and `DELETE /v1/buckets/:b/marks/:id` removes one with the admin token. Projects have the same endpoints
 under `/v1/projects/:project/marks`; adding one needs the admin token or a project manage key, and listing returns the
 project's own marks plus those of its buckets, each with the `bucket` it is kept in. Up to 5000 marks per bucket or
 project; retention never removes them. Older marks read with `idempotencyKey: null`; the nullable column and its
