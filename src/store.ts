@@ -303,7 +303,7 @@ function rollupTable(name: string): string {
   return `CREATE TABLE IF NOT EXISTS ${name} (
     name TEXT NOT NULL,
     slot INTEGER NOT NULL,
-    total REAL NOT NULL,
+    total INTEGER NOT NULL,
     ok INTEGER NOT NULL,
     fail INTEGER NOT NULL,
     value_sum REAL NOT NULL,
@@ -429,7 +429,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS rollups (
     name TEXT NOT NULL,
     slot INTEGER NOT NULL,
-    total REAL NOT NULL,
+    total INTEGER NOT NULL,
     ok INTEGER NOT NULL,
     fail INTEGER NOT NULL,
     value_sum REAL NOT NULL,
