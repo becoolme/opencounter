@@ -253,8 +253,8 @@ daily counts.
 
 API keys belong to one bucket and are read-only by default. A read key can call `names`, `series` and `breakdown` (from a
 browser too: CORS is open), and renders charts for an `<iframe>`. It cannot list raw events, read bucket info or manage
-keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention and keys (see
-[Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
+keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention, keys and
+deleting one event's data (see [Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -363,9 +363,10 @@ the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per
 API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
 `manage`:
 
-- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, and deleting it;
+- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, deleting one event's
+  data, and deleting the bucket;
 - a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
-  retention and keys of its buckets, but does not create, delete or regroup them;
+  retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
 - an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
   what the admin token can, including creating buckets and projects and setting the global retention;
 - an all-scope key made with `projects` and/or `buckets` reaches only those. A listed project's buckets are resolved on

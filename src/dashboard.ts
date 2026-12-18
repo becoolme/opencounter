@@ -1509,7 +1509,7 @@ function keysPage(main) {
   reload();
   main.replaceChildren(el("div", { class: "stack kp" },
     el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: "API keys" }),
-      el("p", { class: "lede", text: "Pick what each key reaches: all projects, or some projects and buckets. All projects and a project's all buckets also cover the ones made later. Read keys chart and count, and can embed charts on the origins you list; manage keys can also change stats, marks and retention." })),
+      el("p", { class: "lede", text: "Pick what each key reaches: all projects, or some projects and buckets. All projects and a project's all buckets also cover the ones made later. Read keys chart and count, and can embed charts on the origins you list; manage keys can also change stats, marks and retention and delete event data." })),
     el("section", { class: "panel", "aria-label": "API keys" },
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Keys" }), count), toggle),
       fresh, list, form,
@@ -2066,7 +2066,7 @@ async function load(main, quiet, keepLive) {
       : null;
     const go = await dialog({
       title: "Delete event data?",
-      message: "This permanently deletes every stored reading, aggregate, cached gauge value and type of one exact event name in one bucket. Other events and buckets, and usage already counted, are not changed.",
+      message: "This removes one exact event name's readings, aggregates, cached gauge value and type in one bucket, and hides its archived readings up to the deletion. Other events and buckets, and usage already counted, are not changed.",
       body: [
         el("div", { class: "lbl", text: "Project" }),
         el("p", { class: "mono", text: v.name }),
@@ -2095,7 +2095,7 @@ async function load(main, quiet, keepLive) {
   const top = el("div", { class: "meta" },
     bucketChips(v),
     v.event ? el("button", { type: "button", class: "chip", "aria-pressed": "true", title: "Show all events", onclick: () => focus(v.event) }, el("span", { text: "event: " + v.event }), el("span", { class: "x", "aria-hidden": "true", text: "×" })) : null,
-    v.event && !PUB ? el("button", { type: "button", class: "chip danger", title: "Delete every stored reading of " + v.event + " in one bucket", onclick: () => removeEventData(v.event), text: "delete data" }) : null,
+    v.event && !PUB ? el("button", { type: "button", class: "chip danger", title: "Delete the readings of " + v.event + " in one bucket", onclick: () => removeEventData(v.event), text: "delete data" }) : null,
     el("div", { class: "share" }, meta && !PUB ? shareControl(meta) : null, updated));
   const head = [top];
   if (series.interval !== interval) {

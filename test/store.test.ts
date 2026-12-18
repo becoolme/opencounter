@@ -71,6 +71,29 @@ describe("Store", () => {
     ]);
   });
 
+  it("starts explicit raw-event ids above archived rows when an older bucket upgrades", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => fn();
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    first.setMeta("archived_id", "7");
+
+    // Put the bucket one migration back, with a raw row id below what was already archived.
+    const schema = Number(first.getMeta("schema"));
+    db.exec(`DROP TABLE event_deletions`);
+    db.exec(`DELETE FROM meta WHERE k = 'events_next_id'`);
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 1));
+    db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'old')`).run(T0, T0);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    upgraded.insert([ev("fresh", T0 + 1)], T0 + 1, true);
+    const fresh = upgraded.recent({ name: "fresh", before: null, limit: 1 });
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]!.id).toBe(8);
+  });
+
   it("keeps the generation immutable when storage is reopened", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
@@ -186,6 +209,7 @@ describe("Store", () => {
       ["a", "b", "a", "a"],
     );
     const beforeUsage = store.usage(usageMonth(T0));
+    const beforeUsageDays = store.allUsageDays();
     expect(beforeUsage).toBe(4);
 
     const deleted = store.deleteEvent("export", T0 + 1000);
@@ -203,10 +227,17 @@ describe("Store", () => {
     expect(store.series({ ...span, name: "export_run" }).summary.total).toBe(1);
     expect(store.series({ ...span, name: "signup" }).summary.total).toBe(1);
     expect(store.usage(usageMonth(T0))).toBe(beforeUsage);
+    expect(store.allUsageDays()).toEqual(beforeUsageDays);
     expect(store.rangeUniques(T0, T0 + DAY).total).toBe(1);
     // The shared visitor still counts once for the bucket after the deleted event's rows go.
     expect(store.series({ ...span, name: null }).summary.uniques).toBe(1);
     expect(store.series({ ...span, name: "signup" }).summary.uniques).toBe(1);
+
+    // Repeating the delete before anything new arrives is a no-op apart from its timestamp,
+    // and still records the watermark an archived copy may need.
+    const repeated = store.deleteEvent("export", T0 + 2000);
+    expect(repeated).toMatchObject({ raw: 0, rollups: 0, reasons: 0, uniqueDays: 0, typeMetadata: false });
+    expect(repeated.throughId).toBe(deleted.throughId);
 
     // A new event of the same name is a new counter with only its own history; its raw id is past
     // the deletion watermark even when the delete emptied the raw table for that name.
