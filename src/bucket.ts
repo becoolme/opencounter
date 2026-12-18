@@ -6,7 +6,7 @@ import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, S
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
-import type { NormalizedEvent } from "./validate";
+import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
 const PURGE_BATCH = 10_000;
@@ -209,7 +209,13 @@ export class Bucket extends DurableObject<Env> {
    * browser request the request's IP address and user agent. It is only hashed with the day's
    * salt, never stored.
    */
-  async ingest(keyHash: string, events: NormalizedEvent[], anons: (string | null)[] = [], name: string | null = null): Promise<"ok" | "unauthorized" | "deleting"> {
+  async ingest(
+    keyHash: string,
+    events: NormalizedEvent[],
+    anons: (string | null)[] = [],
+    name: string | null = null,
+    fingerprints?: (string | null)[],
+  ): Promise<{ accepted: number; duplicates: number } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
     if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
@@ -218,16 +224,20 @@ export class Bucket extends DurableObject<Env> {
     // Check again after the async hashing: an ingest that started before deletion was prepared
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
-    const counted = this.store.insert(events, now, retention.raw !== 0, visitors);
-    if (this.ctx.getWebSockets(LIVE_TAG).length) {
-      this.live.add(events);
+    const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints });
+    if (!outcome.ok) return { conflicts: outcome.errors };
+    const stored = outcome.stored.map((i) => events[i]!);
+    if (this.ctx.getWebSockets(LIVE_TAG).length && stored.length) {
+      this.live.add(stored);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
     }
-    if ((hasLimit(retention) || counted) && !this.alarmSet) {
+    const keyed = stored.some((e) => e.idempotencyKey !== undefined);
+    if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
-    return "ok";
+    return { accepted: outcome.accepted, duplicates: outcome.duplicates };
   }
 
   /**
@@ -235,7 +245,17 @@ export class Bucket extends DurableObject<Env> {
    * its time; an event older than the daily counts reach is refused, and so is the whole batch.
    * Null when the bucket does not exist.
    */
-  async importEvents(events: NormalizedEvent[], anons: (string | null)[] = []): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | "deleting" | null> {
+  async importEvents(
+    events: NormalizedEvent[],
+    anons: (string | null)[] = [],
+    fingerprints?: (string | null)[],
+  ): Promise<
+    | { accepted: number; raw: number; duplicates: number }
+    | { tooOld: ValidationError[] }
+    | { conflicts: ValidationError[] }
+    | "deleting"
+    | null
+  > {
     if (!this.store.isReady()) return null;
     const retention = this.retention();
     const now = Date.now();
@@ -247,12 +267,16 @@ export class Bucket extends DurableObject<Env> {
     const visitors = await this.visitors(events, anons, now);
     // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
     if (this.store.isDeleting()) return "deleting";
-    const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from);
-    if ((hasLimit(retention) || counted) && !this.alarmSet) {
+    const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints });
+    if (!outcome.ok) return { conflicts: outcome.errors };
+    const stored = outcome.stored.map((i) => events[i]!);
+    const keyed = stored.some((e) => e.idempotencyKey !== undefined);
+    if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
-    return { accepted: events.length, raw: events.filter((e) => e.ts >= from.raw).length };
+    return { accepted: outcome.accepted, raw: stored.filter((e) => e.ts >= from.raw).length, duplicates: outcome.duplicates };
   }
 
   /**

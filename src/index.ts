@@ -67,7 +67,7 @@ import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
+import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -1026,11 +1026,20 @@ async function bucketAction(
       const body = await readImportBody(req);
       const batch = parseBatch(body, now, "import");
       if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
-      const result = await stub.importEvents(batch.events, batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)));
+      const result = await stub.importEvents(
+        batch.events,
+        batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)),
+        await eventFingerprints(batch.events),
+      );
       if (!result) return missing();
       if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
+      }
+      if ("conflicts" in result) {
+        return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", {
+          details: result.conflicts,
+        });
       }
       return json(200, { bucket, ...result });
     }
@@ -1755,10 +1764,13 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
-  if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  return json(202, { accepted: batch.events.length }, INGEST_CORS);
+  if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if ("conflicts" in result) {
+    return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
+  }
+  return json(202, { accepted: result.accepted, duplicates: result.duplicates }, INGEST_CORS);
 }
 
 function tooLarge(): Response {

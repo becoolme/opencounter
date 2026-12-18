@@ -123,7 +123,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
   {"name": "user_signed_up", "distinctId": "u_123", "props": {"plan": "free"}},
   {"name": "export_run", "ok": false, "reason": "timeout", "value": 1240}
 ]'
-{"accepted":2}</code></pre>
+{"accepted":2,"duplicates":0}</code></pre>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
@@ -135,13 +135,14 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server</td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
+<tr><td><code>idempotencyKey</code></td><td>string</td><td>Optional opaque key of 1 to ${LIMITS.maxIdempotencyKeyLength} characters. Collapses identical retries for 24 hours from first acceptance, scoped to the bucket and its current generation, and reports them in <code>duplicates</code>. Reusing a key with different normalized content is a <code>400 invalid_events</code> error with an indexed <code>details</code> entry, and nothing in the batch is stored. A server-assigned <code>ts</code> is ignored when comparing. Events without a key are unchanged.</td></tr>
 </table>
-<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n}</code>.</p>
+<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n, "duplicates": m}</code>: <code>accepted</code> counts newly stored events and <code>duplicates</code> counts identical keyed retries collapsed into earlier acceptances. Duplicates add no rollups, raw events, archive entries, live notifications or usage receipts. The deduplication window is 24 hours from first acceptance; after it a key may be used again, and deleting and recreating a bucket starts a new generation and window. Imports use the same key rules; unkeyed imports still count each time. Existing buckets create the deduplication table automatically when opened, with no rewrite or configuration; events without a key behave exactly as before.</p>
 <p>The <a href="https://www.npmjs.com/package/opencounter"><code>opencounter</code></a> package (Node 18+, Workers, Deno, Bun, browsers; no dependencies) batches, retries on network errors, 429 and 5xx, and flushes on shutdown. <code>key</code> is required; <code>endpoint</code> defaults to <code>https://opencounter.app</code>, so set it when you run your own Worker:</p>
 <pre><code>npm install opencounter</code></pre>
 <pre><code>import { createClient } from "opencounter";
 const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" ? "" : `, endpoint: "${o}"`} });
-counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" }, idempotencyKey: "signup-123" });
 counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
 counter.gauge("users_total", 12873);
@@ -188,15 +189,15 @@ await counter.shutdown();</code></pre>
   {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
   {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
 ]'
-{"bucket":"myapp","accepted":2,"raw":0}</code></pre>
+{"bucket":"myapp","accepted":2,"raw":0,"duplicates":0}</code></pre>
 <ul>
 <li>Each event is counted into every tier that still covers its time: 5-minute counts within their retention, hourly within theirs, daily as far back as they reach. Charts of older ranges read the coarser tier, and hourly or daily intervals read the hourly or daily counts, with the partial hours at either end of the range taken from the finer counts.</li>
 <li>It is kept as a raw event, for breakdowns by property, only within raw retention. <code>raw</code> in the response is how many were.</li>
 <li>A <code>distinctId</code> counts as a <a href="#uniques">unique visitor</a> only within the last 7 days; older days get no visitor counts.</li>
 <li>An event older than the bucket's daily counts is refused with its <code>index</code>, and then nothing in the batch is stored.</li>
-<li>Imports add to the counts. Sending the same events twice counts them twice, so import each range once.</li>
+<li>Imports add to the counts. Without <code>idempotencyKey</code>, sending the same events twice counts them twice, so import each range once. Keyed events share the same 24-hour deduplication as live ingest (across both endpoints) and are reported in <code>duplicates</code>; a conflicting key is rejected with an indexed <code>details</code> error and nothing is stored.</li>
 </ul>
-<p>Returns <code>200 {"bucket", "accepted", "raw"}</code>. Send more than ${LIMITS.maxBatch} events in several requests.</p>
+<p>Returns <code>200 {"bucket", "accepted", "raw", "duplicates"}</code>, where <code>accepted</code> and <code>raw</code> count newly stored events and <code>duplicates</code> counts collapsed retries. Send more than ${LIMITS.maxBatch} events in several requests.</p>
 
 <h2 id="query">Query</h2>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>

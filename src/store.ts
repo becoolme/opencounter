@@ -1,10 +1,12 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
 import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
-import { totalIncrement, type EventType, type NormalizedEvent, type PropValue } from "./validate";
+import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
+/** How long an accepted idempotency key collapses retries (the default deduplication window). */
+export const IDEMPOTENCY_WINDOW_MS = 24 * HOUR;
 /** Counts are stored per 5-minute slot, the smallest interval a series can use. */
 export const SLOT = 300_000;
 
@@ -398,6 +400,15 @@ const MIGRATIONS = [
   `DELETE FROM meta WHERE k = 'key_hash'`,
   ...STATS_MIGRATIONS,
   `ALTER TABLE events ADD COLUMN increment REAL NOT NULL DEFAULT 1`,
+  // Accepted idempotency keys, scoped to a bucket generation and kept for IDEMPOTENCY_WINDOW_MS.
+  `CREATE TABLE IF NOT EXISTS idempotency_keys (
+    generation TEXT NOT NULL,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (generation, key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS idempotency_keys_expires ON idempotency_keys (expires_at)`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -499,6 +510,36 @@ export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const valueSum = Number(row.value_sum ?? 0);
   const valueCount = Number(row.value_count ?? 0);
   return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
+}
+
+/** What an insert did with a batch, including duplicate and conflict reporting for idempotency keys. */
+export type InsertResult =
+  | {
+      ok: true;
+      /** Whether any visitor was recorded. */
+      counted: boolean;
+      /** Events newly stored (duplicates excluded). */
+      accepted: number;
+      /** Retried events collapsed into earlier acceptances. */
+      duplicates: number;
+      /** Indexes into the input events that were newly stored. */
+      stored: number[];
+    }
+  | { ok: false; errors: ValidationError[] };
+
+export interface InsertOptions {
+  /** Bucket generation that scopes idempotency keys; defaults to the bucket's stored generation. */
+  generation?: string;
+  /** Precomputed event fingerprints (see eventFingerprints), for events crossing a Durable Object RPC. */
+  fingerprints?: (string | null)[];
+}
+
+/** Thrown by `insert` when a batch reuses an idempotency key with different content. */
+export class IdempotencyConflictError extends Error {
+  constructor(readonly errors: ValidationError[]) {
+    super("idempotencyKey was already used with different content");
+    this.name = "IdempotencyConflictError";
+  }
 }
 
 /**
@@ -845,7 +886,7 @@ export class Store {
    * set, and to the month's usage accounting. `visitors[i]` is the salted hash of who sent event
    * `i`, or null to leave it out of the unique counts. An event goes into a tier only from
    * `from[tier]` on, so an import leaves out what a tier no longer keeps. Returns whether any
-   * visitor was recorded.
+   * visitor was recorded; throws when an idempotency key was reused with different content.
    */
   insert(
     events: NormalizedEvent[],
@@ -853,60 +894,124 @@ export class Store {
     keepRaw: boolean,
     visitors: (string | null)[] = [],
     from: Partial<Record<Tier, number>> = {},
+    options: InsertOptions = {},
   ): boolean {
-    type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
-    // Aggregate the batch first so each (name, slot) is written once per tier.
-    const tiers = ROLLUP_TIERS.map((tier) => ({
-      ...TIER_TABLES[tier],
-      from: from[tier] ?? -Infinity,
-      rows: new Map<string, Rollup>(),
-      reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
-    }));
-    const gauges = new Set<string>();
-    for (const e of events) {
-      if (e.type === "gauge") gauges.add(e.name);
-      for (const t of tiers) {
-        if (e.ts < t.from) continue;
-        const slot = floorTo(e.ts, t.size);
-        const key = `${slot}\u0000${e.name}`;
-        let r = t.rows.get(key);
-        if (!r) {
-          r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
-          t.rows.set(key, r);
+    const result = this.insertIdempotent(events, receivedAt, keepRaw, visitors, from, options);
+    if (!result.ok) throw new IdempotencyConflictError(result.errors);
+    return result.counted;
+  }
+
+  /**
+   * Inserts a batch atomically, together with the acceptance records of any idempotency keys in
+   * it. Events whose key was already accepted for this bucket generation within
+   * IDEMPOTENCY_WINDOW_MS are collapsed when their normalized content matches, or reported as
+   * indexed conflicts (and nothing is written) when it differs. Unkeyed events behave as before.
+   */
+  insertIdempotent(
+    events: NormalizedEvent[],
+    receivedAt: number,
+    keepRaw: boolean,
+    visitors: (string | null)[] = [],
+    from: Partial<Record<Tier, number>> = {},
+    options: InsertOptions = {},
+  ): InsertResult {
+    return this.transaction((): InsertResult => {
+      const generation = options.generation ?? this.getMeta("generation") ?? "";
+      const conflict = "idempotencyKey was already used with different content";
+      const batchKeys = new Map<string, string>();
+      const newKeys = new Map<string, string>();
+      const stored: number[] = [];
+      const errors: ValidationError[] = [];
+      let duplicates = 0;
+      for (let i = 0; i < events.length; i++) {
+        const e = events[i]!;
+        if (e.idempotencyKey === undefined) {
+          stored.push(i);
+          continue;
         }
-        r.total += totalIncrement(e);
-        if (e.ok === true) r.ok += 1;
-        if (e.ok === false) r.fail += 1;
-        if (e.value !== null) {
-          r.value_sum += e.value;
-          r.value_count += 1;
-          // Later in the batch wins a tie, as it would across batches.
-          if (r.lastTs === null || e.ts >= r.lastTs) {
-            r.last = e.value;
-            r.lastTs = e.ts;
+        if (!options.fingerprints?.[i] && e.idempotencyIp) throw new Error("Expected a precomputed digest");
+        const fingerprint = options.fingerprints?.[i] ?? eventFingerprint(e);
+        const key = e.idempotencyKey;
+        const earlier = batchKeys.get(key);
+        if (earlier !== undefined) {
+          if (earlier !== fingerprint) errors.push({ index: i, message: conflict });
+          else duplicates++;
+          continue;
+        }
+        const row = this.sql
+          .exec<{ fingerprint: string; expires_at: number }>(
+            `SELECT fingerprint, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`,
+            generation,
+            key,
+          )
+          .toArray()[0];
+        if (row && Number(row.expires_at) > receivedAt) {
+          if (row.fingerprint !== fingerprint) errors.push({ index: i, message: conflict });
+          else duplicates++;
+          batchKeys.set(key, row.fingerprint);
+          continue;
+        }
+        batchKeys.set(key, fingerprint);
+        newKeys.set(key, fingerprint);
+        stored.push(i);
+      }
+      if (errors.length) return { ok: false, errors: errors.slice(0, 20) };
+      if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored };
+
+      const storedEvents = stored.map((i) => events[i]!);
+      const storedVisitors = stored.map((i) => visitors[i] ?? null);
+      type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
+      // Aggregate the batch first so each (name, slot) is written once per tier.
+      const tiers = ROLLUP_TIERS.map((tier) => ({
+        ...TIER_TABLES[tier],
+        from: from[tier] ?? -Infinity,
+        rows: new Map<string, Rollup>(),
+        reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
+      }));
+      const gauges = new Set<string>();
+      for (const e of storedEvents) {
+        if (e.type === "gauge") gauges.add(e.name);
+        for (const t of tiers) {
+          if (e.ts < t.from) continue;
+          const slot = floorTo(e.ts, t.size);
+          const key = `${slot}\u0000${e.name}`;
+          let r = t.rows.get(key);
+          if (!r) {
+            r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
+            t.rows.set(key, r);
+          }
+          r.total += totalIncrement(e);
+          if (e.ok === true) r.ok += 1;
+          if (e.ok === false) r.fail += 1;
+          if (e.value !== null) {
+            r.value_sum += e.value;
+            r.value_count += 1;
+            // Later in the batch wins a tie, as it would across batches.
+            if (r.lastTs === null || e.ts >= r.lastTs) {
+              r.last = e.value;
+              r.lastTs = e.ts;
+            }
+          }
+          if (e.reason !== null) {
+            const rk = `${key}\u0000${e.reason}`;
+            const rr = t.reasonRows.get(rk);
+            if (rr) rr.total += 1;
+            else t.reasonRows.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
           }
         }
-        if (e.reason !== null) {
-          const rk = `${key}\u0000${e.reason}`;
-          const rr = t.reasonRows.get(rk);
-          if (rr) rr.total += 1;
-          else t.reasonRows.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
-        }
       }
-    }
 
-    // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
-    const seen = new Map<string, { day: number; name: string; h: string }>();
-    let firstDay: number | null = null;
-    events.forEach((e, i) => {
-      const h = visitors[i];
-      if (!h || e.type === "gauge") return;
-      const day = floorTo(e.ts, DAY);
-      for (const name of [e.name, ALL]) seen.set(`${day}\u0000${name}\u0000${h}`, { day, name, h });
-      if (firstDay === null || day < firstDay) firstDay = day;
-    });
+      // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
+      const seen = new Map<string, { day: number; name: string; h: string }>();
+      let firstDay: number | null = null;
+      storedEvents.forEach((e, i) => {
+        const h = storedVisitors[i];
+        if (!h || e.type === "gauge") return;
+        const day = floorTo(e.ts, DAY);
+        for (const name of [e.name, ALL]) seen.set(`${day}\u0000${name}\u0000${h}`, { day, name, h });
+        if (firstDay === null || day < firstDay) firstDay = day;
+      });
 
-    this.transaction(() => {
       if (seen.size) {
         const added = new Map<string, { name: string; day: number; n: number }>();
         for (const v of seen.values()) {
@@ -934,9 +1039,9 @@ export class Store {
       if (keepRaw) {
         let firstTs: number | null = null;
         const rawFrom = from.raw ?? -Infinity;
-        events.forEach((e, i) => {
+        storedEvents.forEach((e, i) => {
           if (e.ts < rawFrom) return;
-          const h = visitors[i] ?? null;
+          const h = storedVisitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
             `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -995,9 +1100,20 @@ export class Store {
           );
         }
       }
-      this.addUsage(usageMonth(receivedAt), events.length, receivedAt);
+      const expiresAt = receivedAt + IDEMPOTENCY_WINDOW_MS;
+      for (const [key, fingerprint] of newKeys) {
+        this.sql.exec(
+          `INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (generation, key) DO UPDATE SET fingerprint = excluded.fingerprint, expires_at = excluded.expires_at`,
+          generation,
+          key,
+          fingerprint,
+          expiresAt,
+        );
+      }
+      this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
+      return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored };
     });
-    return seen.size > 0;
   }
 
   /**
@@ -1545,6 +1661,24 @@ export class Store {
       this.sql.exec(`DELETE FROM meta WHERE k LIKE 'uv_salt:%' AND CAST(substr(k, 9) AS INTEGER) < ?`, dayCutoff);
       const firstSeen = oldest("uniques_seen", "day");
       if (firstSeen !== null) soonest(firstSeen + UNIQUE_DAYS * DAY);
+      // Expired idempotency keys are forgotten, in bounded batches, once their window ends.
+      const expiredKeys = Number(
+        this.sql
+          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM idempotency_keys WHERE expires_at <= ? LIMIT ?)`, now, limit)
+          .toArray()[0]?.n ?? 0,
+      );
+      if (expiredKeys > 0) {
+        this.sql.exec(
+          `DELETE FROM idempotency_keys WHERE (generation, key) IN (
+             SELECT generation, key FROM idempotency_keys WHERE expires_at <= ? LIMIT ?
+           )`,
+          now,
+          limit,
+        );
+      }
+      if (expiredKeys === limit) more = true;
+      const firstKeyExpiry = oldest("idempotency_keys", "expires_at");
+      if (firstKeyExpiry !== null) soonest(firstKeyExpiry);
     });
     return { more, nextExpiry };
   }
