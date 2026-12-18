@@ -204,6 +204,17 @@ export interface BreakdownRow {
   uniques?: number | null;
 }
 
+/** What deleting one event removed, and how far into the raw-event ids the deletion reaches. */
+export interface DeleteEventResult {
+  deletedAt: number;
+  throughId: number;
+  raw: number;
+  rollups: number;
+  reasons: number;
+  uniqueDays: number;
+  typeMetadata: boolean;
+}
+
 /** A raw event as it is written to the archive. */
 export interface ArchivedEvent {
   id: number;
@@ -394,6 +405,12 @@ const MIGRATIONS = [
     SELECT '${FIRST_INGEST_KEY}', v, 'oc_', NULL, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'created_at'), 0)
     FROM meta WHERE k = 'key_hash'`,
   `DELETE FROM meta WHERE k = 'key_hash'`,
+  // Event names whose archived rows are hidden up to a raw-event id, so a name can start fresh.
+  `CREATE TABLE IF NOT EXISTS event_deletions (
+    name TEXT PRIMARY KEY,
+    deleted_at INTEGER NOT NULL,
+    through_id INTEGER NOT NULL
+  ) WITHOUT ROWID`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -406,6 +423,10 @@ const API_KEYS_TABLE = `CREATE TABLE IF NOT EXISTS api_keys (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
   )`;
+
+/** The next raw-event id. Ids are handed out explicitly so deleting every row cannot make SQLite reuse one:
+ * an archive deletion watermark must keep meaning only the events received before it. */
+const EVENT_ID_COUNTER = "events_next_id";
 
 const SCHEMA = [
   API_KEYS_TABLE,
@@ -636,6 +657,23 @@ export class Store {
     // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
     if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
     this.setMeta("schema", String(MIGRATIONS.length));
+    this.ensureEventIdCounter();
+  }
+
+  /** Starts the explicit raw-event id counter above every row present or archived so far. */
+  private ensureEventIdCounter(): void {
+    if (this.getMeta(EVENT_ID_COUNTER) !== null) return;
+    const newest = Number(this.sql.exec<{ id: number | null }>(`SELECT MAX(id) AS id FROM events`).toArray()[0]?.id ?? 0);
+    const archived = Number(this.getMeta("archived_id") ?? 0);
+    this.setMeta(EVENT_ID_COUNTER, String(Math.max(newest, archived) + 1));
+  }
+
+  /** Takes `n` raw-event ids that no deletion or reuse can ever give to an older event. */
+  private takeEventIds(n: number): number {
+    this.ensureEventIdCounter();
+    const first = Number(this.getMeta(EVENT_ID_COUNTER));
+    this.setMeta(EVENT_ID_COUNTER, String(first + n));
+    return first;
   }
 
   /** Event names reported as gauges. */
@@ -649,6 +687,92 @@ export class Store {
     return this.sql.exec(`SELECT 1 AS x FROM event_types WHERE name = ? AND type = 'gauge'`, name).toArray().length
       ? "gauge"
       : "counter";
+  }
+
+  /** Archived rows hidden by event deletions: each name through the raw-event id it was deleted at. */
+  eventDeletions(): Record<string, number> {
+    return Object.fromEntries(
+      this.sql
+        .exec<{ name: string; through_id: number }>(`SELECT name, through_id FROM event_deletions`)
+        .toArray()
+        .map((r) => [r.name, Number(r.through_id)]),
+    );
+  }
+
+  /**
+   * Removes every stored row of exactly `name`, without touching usage accounting. Archive objects
+   * are immutable, so the deletion also records the raw-event id it reached; archive reads hide this
+   * name up to there, while ids handed out afterwards let the same name start fresh.
+   */
+  deleteEvent(name: string, now: number): DeleteEventResult {
+    return this.transaction(() => {
+      this.ensureEventIdCounter();
+      const throughId = Number(this.getMeta(EVENT_ID_COUNTER)) - 1;
+      const countIn = (table: string) => Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE name = ?`, name).toArray()[0]?.n ?? 0);
+      const raw = countIn("events");
+      const uniqueDays = countIn("uniques_1d");
+      let rollups = 0;
+      let reasons = 0;
+      for (const tier of ROLLUP_TIERS) {
+        rollups += countIn(TIER_TABLES[tier].rollups);
+        reasons += countIn(TIER_TABLES[tier].reasons);
+      }
+      const typeMetadata = countIn("event_types") > 0;
+      const seenDays = this.sql
+        .exec<{ day: number }>(`SELECT DISTINCT day FROM uniques_seen WHERE name = ?`, name)
+        .toArray()
+        .map((r) => Number(r.day));
+
+      this.sql.exec(
+        `INSERT INTO event_deletions (name, deleted_at, through_id) VALUES (?, ?, ?)
+         ON CONFLICT (name) DO UPDATE SET deleted_at = excluded.deleted_at, through_id = excluded.through_id`,
+        name,
+        now,
+        throughId,
+      );
+      this.sql.exec(`DELETE FROM events WHERE name = ?`, name);
+      for (const tier of ROLLUP_TIERS) {
+        this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].rollups} WHERE name = ?`, name);
+        this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].reasons} WHERE name = ?`, name);
+      }
+      this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM event_types WHERE name = ?`, name);
+
+      // The bucket-wide visitor count overlaps other events, so rebuild it while who was seen is
+      // still known. Older days keep their count: only the daily numbers remain by design, and
+      // subtracting this event's count could count a shared visitor one time too few.
+      for (const day of seenDays) {
+        this.sql.exec(`DELETE FROM uniques_seen WHERE day = ? AND name = ?`, day, ALL);
+        this.sql.exec(
+          `INSERT OR IGNORE INTO uniques_seen (day, name, h)
+           SELECT ?, ?, h FROM uniques_seen WHERE day = ? AND name != ? GROUP BY h`,
+          day,
+          ALL,
+          day,
+          ALL,
+        );
+        const n = Number(
+          this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT h) AS n FROM uniques_seen WHERE day = ? AND name != ?`, day, ALL).toArray()[0]?.n ?? 0,
+        );
+        if (n) {
+          this.sql.exec(`INSERT INTO uniques_1d (name, slot, n) VALUES (?, ?, ?) ON CONFLICT (name, slot) DO UPDATE SET n = excluded.n`, ALL, day, n);
+        } else {
+          this.sql.exec(`DELETE FROM uniques_1d WHERE name = ? AND slot = ?`, ALL, day);
+        }
+      }
+
+      // These starts describe what is stored now; leaving a deleted event's first reading in them
+      // would make empty results look merely unknown instead of absent.
+      const firstUnique = this.sql.exec<{ slot: number | null }>(`SELECT MIN(slot) AS slot FROM uniques_1d`).toArray()[0]?.slot;
+      if (firstUnique === null || firstUnique === undefined) this.sql.exec(`DELETE FROM meta WHERE k = 'uniques_since'`);
+      else this.setMeta("uniques_since", String(firstUnique));
+      const firstVisitor = this.sql.exec<{ ts: number | null }>(`SELECT MIN(ts) AS ts FROM events WHERE visitor IS NOT NULL`).toArray()[0]?.ts;
+      if (firstVisitor === null || firstVisitor === undefined) this.sql.exec(`DELETE FROM meta WHERE k = 'raw_visitors_since'`);
+      else this.setMeta("raw_visitors_since", String(firstVisitor));
+
+      return { deletedAt: now, throughId, raw, rollups, reasons, uniqueDays, typeMetadata };
+    });
   }
 
   /**
@@ -930,12 +1054,15 @@ export class Store {
       if (keepRaw) {
         let firstTs: number | null = null;
         const rawFrom = from.raw ?? -Infinity;
+        const kept = events.reduce((n, e) => n + (e.ts >= rawFrom ? 1 : 0), 0);
+        let nextId = kept ? this.takeEventIds(kept) : 0;
         events.forEach((e, i) => {
           if (e.ts < rawFrom) return;
           const h = visitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
-            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            nextId++,
             e.ts,
             receivedAt,
             e.name,

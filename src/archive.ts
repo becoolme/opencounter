@@ -194,10 +194,14 @@ export interface ArchiveFilter {
   where: PropFilter[];
   from: number;
   to: number;
+  /** Raw-event ids per event name hidden by a deletion. Objects are immutable, so reads filter them. */
+  deletedThrough?: Record<string, number>;
 }
 
 function matches(e: ArchivedEvent, f: ArchiveFilter): boolean {
   if (f.name !== null && e.name !== f.name) return false;
+  const deletedThrough = f.deletedThrough?.[e.name];
+  if (deletedThrough !== undefined && e.id <= deletedThrough) return false;
   const t = Date.parse(e.ts);
   if (t < f.from || t >= f.to) return false;
   // As in raw breakdowns: null matches a missing property too.

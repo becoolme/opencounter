@@ -990,7 +990,7 @@ async function bucketAction(
         if (!(await stub.info())) return missing();
         const objects = await archiveObjects(r2, stub, registry, bucket, from, to);
         if (objects === null) return missing();
-        const rows = await archiveBreakdown(r2, objects, { name, key, where, from, to, limit });
+        const rows = await archiveBreakdown(r2, objects, { name, key, where, from, to, limit, deletedThrough: (await stub.eventDeletions()) ?? {} });
         return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source, objects: objects.length, rows });
       }
       const r = await stub.byProp({ name, key, where, from, to, limit });
@@ -1010,7 +1010,7 @@ async function bucketAction(
       const where = whereParam(q);
       const objects = await archiveObjects(r2, stub, registry, bucket, from, to);
       if (objects === null) return missing();
-      return new Response(archivedNdjson(r2, objects, { name, where, from, to }), {
+      return new Response(archivedNdjson(r2, objects, { name, where, from, to, deletedThrough: (await stub.eventDeletions()) ?? {} }), {
         headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
       });
     }
@@ -1081,6 +1081,25 @@ async function bucketAction(
       if (!ok) return error(404, "stat_not_found", "No such stat");
       const r = await stub.listStats({ from: now, to: now });
       return json(200, { stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, ...st }) => st) });
+    }
+    case "DELETE /events": {
+      const name = nameParam(q, true)!;
+      const deleted = await stub.deleteEvent(name);
+      if (!deleted) return missing();
+      return json(200, {
+        bucket,
+        name,
+        deletedAt: iso(deleted.deletedAt),
+        removed: {
+          rawEvents: deleted.raw,
+          rollupRows: deleted.rollups,
+          reasonRows: deleted.reasons,
+          uniqueDays: deleted.uniqueDays,
+          typeMetadata: deleted.typeMetadata,
+        },
+        // Archive objects are immutable; reads hide this name's rows through the deletion watermark.
+        archive: { rewritten: false, filteredThroughId: deleted.throughId },
+      });
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;

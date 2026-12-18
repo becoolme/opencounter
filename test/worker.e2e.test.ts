@@ -1278,6 +1278,76 @@ describe("worker", () => {
     expect(await embed("signup")).toContain("1 events");
   });
 
+  it("deletes one event by exact name with a manage key and lets it start fresh", async () => {
+    const target = "test/event";
+    const created = (await (await admin("/v1/buckets/del-web", { method: "PUT", body: JSON.stringify({ project: "del-shop" }) })).json()) as { ingestKey: string };
+    const other = (await (await admin("/v1/buckets/del-other", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await send(created.ingestKey, [
+      { name: target, type: "gauge", value: 42, ok: false, reason: "sample", props: { kind: "old" }, distinctId: "u1" },
+      { name: target, type: "gauge", value: 50, props: { kind: "new" } },
+      { name: "test/eventual", ok: true },
+      { name: "other", ok: true },
+    ])).status).toBe(202);
+    expect((await send(other.ingestKey, [{ name: target, type: "gauge", value: 99 }])).status).toBe(202);
+
+    const usageOf = async (bucket: string) => {
+      const usage = (await (await admin("/v1/usage")).json()) as { buckets: { bucket: string; events: number }[] };
+      return usage.buckets.find((b) => b.bucket === bucket)?.events ?? 0;
+    };
+    const beforeUsage = await usageOf("del-web");
+    expect(beforeUsage).toBe(4);
+    const series = async (bucket: string, name = target) =>
+      (await (await admin(`/v1/buckets/${bucket}/series?name=${encodeURIComponent(name)}&range=24h`)).json()) as {
+        type: string;
+        summary: { total: number; lastValue: number | null };
+      };
+    expect(await series("del-web")).toMatchObject({ type: "gauge", summary: { total: 2, lastValue: 50 } });
+
+    const path = `/v1/buckets/del-web/events?name=${encodeURIComponent(target)}`;
+    const readKey = ((await (await admin("/v1/buckets/del-web/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const asKey = (key: string, p: string, init: RequestInit = {}) => fetch(`${base}${p}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    expect((await asKey(readKey, path, { method: "DELETE" })).status).toBe(403);
+    expect((await admin("/v1/buckets/del-web/events", { method: "DELETE" })).status).toBe(400);
+
+    const projectKey = ((await (await admin("/v1/projects/del-shop/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    expect((await asKey(projectKey, `/v1/buckets/del-other/events?name=${encodeURIComponent(target)}`, { method: "DELETE" })).status).toBe(403);
+    const res = await asKey(projectKey, path, { method: "DELETE" });
+    expect(res.status).toBe(200);
+    const deleted = (await res.json()) as {
+      bucket: string;
+      name: string;
+      removed: { rawEvents: number; rollupRows: number; reasonRows: number; typeMetadata: boolean };
+      archive: { rewritten: boolean; filteredThroughId: number };
+    };
+    expect(deleted).toMatchObject({
+      bucket: "del-web",
+      name: target,
+      removed: { rawEvents: 2, typeMetadata: true },
+      archive: { rewritten: false },
+    });
+    expect(deleted.removed.rollupRows).toBeGreaterThan(0);
+    expect(deleted.removed.reasonRows).toBeGreaterThan(0);
+
+    // Raw events, rollups, failure reasons, properties, the cached gauge reading and type go.
+    expect(await series("del-web")).toMatchObject({ type: "counter", summary: { total: 0, lastValue: null } });
+    expect(((await (await admin(`/v1/buckets/del-web/events?name=${encodeURIComponent(target)}`)).json()) as { events: unknown[] }).events).toEqual([]);
+    expect(((await (await admin(`/v1/buckets/del-web/breakdown?name=${encodeURIComponent(target)}&by=prop:kind`)).json()) as { rows: unknown[] }).rows).toEqual([]);
+    expect(((await (await admin(`/v1/buckets/del-web/breakdown?name=${encodeURIComponent(target)}`)).json()) as { rows: unknown[] }).rows).toEqual([]);
+
+    // Exact matching, unrelated events, the other bucket and receipt-based usage stay intact.
+    expect(await series("del-web", "test/eventual")).toMatchObject({ summary: { total: 1 } });
+    expect(await series("del-web", "other")).toMatchObject({ summary: { total: 1 } });
+    expect(await series("del-other")).toMatchObject({ type: "gauge", summary: { total: 1, lastValue: 99 } });
+    expect(await usageOf("del-web")).toBe(beforeUsage);
+
+    expect((await send(created.ingestKey, [{ name: target, ok: true }])).status).toBe(202);
+    expect(await series("del-web")).toMatchObject({ type: "counter", summary: { total: 1, lastValue: null } });
+    expect(((await (await admin(`/v1/buckets/del-web/events?name=${encodeURIComponent(target)}`)).json()) as { events: unknown[] }).events).toHaveLength(1);
+    expect(await usageOf("del-web")).toBe(beforeUsage + 1);
+  });
+
   it("pushes new counts to live WebSockets opened with a ticket", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/livebucket", { method: "PUT" })).json()) as { ingestKey: string };
     const wsBase = base.replace(/^http/, "ws");
@@ -1382,6 +1452,58 @@ describe("worker", () => {
     expect(events).not.toContain("first");
     const breakdown = (await (await admin("/v1/buckets/reused/breakdown?name=release&by=prop:label&source=archive&range=400d")).json()) as { rows: { key: string; total: number }[] };
     expect(breakdown.rows.map((r) => [r.key, r.total])).toEqual([["second", 1]]);
+  });
+
+  it("filters a deleted event out of archive reads without hiding data ingested later", async () => {
+    const target = "arch/event";
+    const created = (await (await admin("/v1/buckets/delarch", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+    expect((await send([
+      { name: target, props: { phase: "old" } },
+      { name: "arch/keep", props: { phase: "keep" } },
+    ])).status).toBe(202);
+    expect((await admin("/v1/buckets/delarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+
+    const objects = async () => ((await (await admin("/v1/buckets/delarch/archive?range=400d")).json()) as { objects: unknown[] }).objects;
+    const waitForObjects = async (count: number) => {
+      for (let i = 0; i < 30; i++) {
+        const listed = await objects();
+        if (listed.length >= count) return listed;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      throw new Error("archive write did not finish");
+    };
+    const archivedText = async () => (await admin("/v1/buckets/delarch/archive/events?range=400d")).text();
+
+    await waitForObjects(1);
+    const before = await archivedText();
+    expect(before).toContain('"name":"arch/event"');
+    expect(before).toContain('"phase":"old"');
+    expect(before).toContain('"phase":"keep"');
+
+    const path = `/v1/buckets/delarch/events?name=${encodeURIComponent(target)}`;
+    expect((await admin(path, { method: "DELETE" })).status).toBe(200);
+    const filtered = await archivedText();
+    expect(filtered).not.toContain('"name":"arch/event"');
+    expect(filtered).toContain('"name":"arch/keep"');
+
+    // The immutable object is not rewritten, but the deletion watermark only covers what was
+    // received before it. Raw ids keep increasing even when the raw table was emptied, so the
+    // same name can be archived again afterwards.
+    expect((await admin("/v1/buckets/delarch/retention", { method: "PUT", body: JSON.stringify({ raw: 90 }) })).status).toBe(200);
+    expect((await send([{ name: target, props: { phase: "new" } }])).status).toBe(202);
+    expect((await admin("/v1/buckets/delarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+    await waitForObjects(2);
+
+    const after = await archivedText();
+    expect(after).toContain('"phase":"new"');
+    expect(after).not.toContain('"phase":"old"');
+    expect(after).toContain('"phase":"keep"');
+    const breakdown = (await (await admin(`/v1/buckets/delarch/breakdown?name=${encodeURIComponent(target)}&by=prop:phase&source=archive&range=400d`)).json()) as {
+      rows: { key: string; total: number }[];
+    };
+    expect(breakdown.rows.map((r) => [r.key, r.total])).toEqual([["new", 1]]);
   });
 
   it("resolves retention from global, project and bucket settings and pushes it to buckets", async () => {

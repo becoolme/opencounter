@@ -59,7 +59,7 @@ describe("Store", () => {
     db.exec(`DELETE FROM ingest_keys`);
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 3));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 4));
     db.exec(`DROP TABLE ingest_keys`);
 
     const reopened = new Store(sql, transaction);
@@ -170,6 +170,94 @@ describe("Store", () => {
       { key: "pdf", total: 3, ok: 1, fail: 2, successRate: 1 / 3, uniques: null },
       { key: "png", total: 1, ok: 0, fail: 1, successRate: 0, uniques: null },
     ]);
+  });
+
+  it("deletes exactly one event's stored data and lets the name start fresh", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("export", T0 + 1, { ok: false, reason: "timeout", props: { format: "pdf" } }),
+        ev("export", T0 + 2, { ok: true, props: { format: "png" } }),
+        ev("export_run", T0 + 3, { ok: true }),
+        ev("signup", T0 + 4),
+      ],
+      T0,
+      true,
+      ["a", "b", "a", "a"],
+    );
+    const beforeUsage = store.usage(usageMonth(T0));
+    expect(beforeUsage).toBe(4);
+
+    const deleted = store.deleteEvent("export", T0 + 1000);
+    expect(deleted).toMatchObject({ raw: 2, rollups: 3, reasons: 3, uniqueDays: 1, typeMetadata: false });
+    expect(deleted.throughId).toBeGreaterThan(0);
+
+    const span = { from: T0, to: T0 + DAY, interval: "1d" as const, offsetMinutes: 0 };
+    expect(store.series({ ...span, name: "export" }).summary).toMatchObject({ total: 0, lastValue: null });
+    expect(store.recent({ name: "export", before: null, limit: 10 })).toEqual([]);
+    expect(store.reasons({ name: "export", from: T0, to: T0 + DAY, limit: 10 })).toEqual([]);
+    expect(store.byProp({ name: "export", key: "format", from: T0, to: T0 + DAY, limit: 10 })).toEqual([]);
+    expect(store.series({ ...span, name: "export" }).summary.uniques).toBe(0);
+
+    // Exact matching: a prefixed name, an unrelated event and usage accounting are untouched.
+    expect(store.series({ ...span, name: "export_run" }).summary.total).toBe(1);
+    expect(store.series({ ...span, name: "signup" }).summary.total).toBe(1);
+    expect(store.usage(usageMonth(T0))).toBe(beforeUsage);
+    expect(store.rangeUniques(T0, T0 + DAY).total).toBe(1);
+    // The shared visitor still counts once for the bucket after the deleted event's rows go.
+    expect(store.series({ ...span, name: null }).summary.uniques).toBe(1);
+    expect(store.series({ ...span, name: "signup" }).summary.uniques).toBe(1);
+
+    // A new event of the same name is a new counter with only its own history; its raw id is past
+    // the deletion watermark even when the delete emptied the raw table for that name.
+    store.insert([ev("export", T0 + 10, { ok: true })], T0 + 1, true, ["c"]);
+    const fresh = store.series({ ...span, name: "export" });
+    expect(fresh.type).toBe("counter");
+    expect(fresh.summary).toMatchObject({ total: 1, ok: 1, fail: 0 });
+    const freshRaw = store.recent({ name: "export", before: null, limit: 10 });
+    expect(freshRaw).toHaveLength(1);
+    expect(freshRaw[0]!.id).toBeGreaterThan(store.eventDeletions().export!);
+    expect(store.usage(usageMonth(T0))).toBe(beforeUsage + 1);
+  });
+
+  it("never reuses a raw-event id after deleting every raw row", () => {
+    const store = readyStore();
+    store.insert([ev("only", T0)], T0, true);
+    const first = store.deleteEvent("only", T0 + 1000);
+    expect(store.recent({ name: null, before: null, limit: 10 })).toEqual([]);
+
+    // With the raw table empty, SQLite would hand the next rowid out from 1 again. The explicit
+    // counter keeps the id above the deletion watermark, which is what archive filtering relies on.
+    store.insert([ev("only", T0 + 10)], T0 + 1, true);
+    const fresh = store.recent({ name: "only", before: null, limit: 10 });
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]!.id).toBeGreaterThan(first.throughId);
+
+    const second = store.deleteEvent("only", T0 + 2000);
+    expect(second.throughId).toBeGreaterThan(first.throughId);
+    expect(store.eventDeletions().only).toBe(second.throughId);
+  });
+
+  it("clears a gauge's cached reading and type metadata when it is deleted", () => {
+    const store = readyStore();
+    const g = (ts: number, value: number) => ev("users", ts, { type: "gauge", value });
+    store.insert([g(T0 + 1, 100), g(T0 + 10, 130), ev("users_online", T0 + 11)], T0, true);
+    expect(store.series({ name: "users", from: T0, to: T0 + DAY, interval: "1h", offsetMinutes: 0 }).summary.lastValue).toBe(130);
+    expect(store.typeOf("users")).toBe("gauge");
+
+    const deleted = store.deleteEvent("users", T0 + 1000);
+    expect(deleted.typeMetadata).toBe(true);
+    const gone = store.series({ name: "users", from: T0, to: T0 + DAY, interval: "1h", offsetMinutes: 0 });
+    expect(gone.type).toBe("counter");
+    expect(gone.summary).toMatchObject({ total: 0, lastValue: null });
+    expect(store.typeOf("users")).toBe("counter");
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 }).map((n) => n.name)).toEqual(["users_online"]);
+
+    // The same name can be ingested again with a fresh type instead of remaining a gauge.
+    store.insert([ev("users", T0 + 20)], T0 + 1, true);
+    const fresh = store.series({ name: "users", from: T0, to: T0 + DAY, interval: "1h", offsetMinutes: 0 });
+    expect(fresh.type).toBe("counter");
+    expect(fresh.summary).toMatchObject({ total: 1, lastValue: null });
   });
 
   it("counts visitors over an exact range from raw events", () => {
@@ -666,12 +754,12 @@ describe("Store usage", () => {
     const store = new Store(memorySql(db), (fn) => fn());
     expect(store.initialize("hash", T0)).toBe(true);
     // Make it look like a bucket from before daily usage: no table, no start time, and behind by
-    // that migration and the three ingest-key ones after it.
+    // that migration, the three ingest-key ones and the event-deletion one after it.
     const schema = Number(store.getMeta("schema"));
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
 
     const before = Date.now();
     const upgraded = new Store(memorySql(db), (fn) => fn());
