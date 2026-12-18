@@ -273,7 +273,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>host</code></td><td><code>web.url</code></td><td>yes</td><td>Lowercase hostname without userinfo or port</td></tr>
 <tr><td><code>path</code></td><td><code>web.url</code></td><td>yes</td><td>Case-sensitive pathname without query or fragment</td></tr>
 <tr><td><code>route</code></td><td><code>web.route</code>, else <code>path</code></td><td>yes</td><td>Configured canonical route for dynamic paths</td></tr>
-<tr><td><code>referrerHost</code></td><td><code>web.referrer</code></td><td>yes</td><td>External referrer host; null for internal, direct or missing referrers</td></tr>
+<tr><td><code>referrerHost</code></td><td><code>web.referrer</code></td><td>yes</td><td>External referrer host, kept with campaigns too; null when there is no external referrer</td></tr>
 <tr><td><code>source</code></td><td>UTMs, referrer, URL</td><td>no</td><td>Campaign source, external referrer host, <code>direct</code> or <code>Unknown</code></td></tr>
 <tr><td><code>channel</code></td><td>UTMs, referrer, URL</td><td>no</td><td>Campaign medium, <code>referral</code>, <code>direct</code> or <code>Unknown</code></td></tr>
 <tr><td><code>utmSource</code>, <code>utmMedium</code>, <code>utmCampaign</code>, <code>utmContent</code>, <code>utmTerm</code></td><td>page URL query</td><td>yes</td><td>Only the five allowed UTMs, each up to 100 characters</td></tr>

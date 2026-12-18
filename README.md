@@ -288,7 +288,7 @@ are bounded; attribution `source` and `channel` are non-null strings and all oth
 | `host` | `web.url` | yes | Lowercase hostname without userinfo or port |
 | `path` | `web.url` | yes | Case-sensitive pathname without query or fragment |
 | `route` | `web.route`, else `path` | yes | Configured canonical route for dynamic paths |
-| `referrerHost` | `web.referrer` | yes | External referrer host; null for internal, direct, missing or campaign-only referrers |
+| `referrerHost` | `web.referrer` | yes | External referrer host, kept with campaigns too; null when there is no external referrer |
 | `source` | UTMs, referrer, URL | no | Campaign source, referrer host, `direct` or `Unknown` |
 | `channel` | UTMs, referrer, URL | no | Campaign medium, `referral`, `direct` or `Unknown` |
 | `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters |
