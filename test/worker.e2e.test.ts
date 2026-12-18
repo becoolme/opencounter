@@ -1775,6 +1775,21 @@ describe("worker", () => {
     const project = (await (await admin("/v1/projects/active-proj/overview?range=24h")).json()) as { active: Record<string, unknown> };
     expect(project.active).toMatchObject({ windowSeconds: 300, activeVisitors: 4, pageviews: 5 });
     expect(project.active).not.toHaveProperty("pages");
+
+    // Deleting a bucket removes its active state; recreating the name starts another generation clean.
+    const gen = (await (await admin("/v1/buckets/active-gen", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await send(gen.ingestKey, [{ name: "$pv", ip: "203.0.113.8", props: { page: "/old" } }])).status).toBe(202);
+    expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({ activeVisitors: 1, pageviews: 1 });
+    expect((await admin("/v1/buckets/active-gen", { method: "DELETE" })).status).toBe(200);
+    expect((await admin("/v1/buckets/active-gen", { method: "PUT" })).status).toBe(201);
+    expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({
+      activeVisitors: 0,
+      pageviews: 0,
+      pages: { rows: [], otherVisitors: 0, unknownVisitors: 0 },
+    });
+
+    const docs = await (await fetch(`${base}/docs`)).text();
+    expect(docs).toContain("/active?window=5m");
   });
 });
 

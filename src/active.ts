@@ -78,10 +78,6 @@ export function activePage(props: Record<string, PropValue> | null): string | nu
   return path ? path : null;
 }
 
-export function compactActive(a: ActiveResult): ActiveSummary {
-  return { asOf: a.asOf, windowSeconds: a.windowSeconds, activeVisitors: a.activeVisitors, pageviews: a.pageviews, coverage: a.coverage };
-}
-
 /** A project's active field: sums its buckets' counts and keeps the narrowest coverage. */
 export function mergeActiveSummaries(list: ActiveSummary[]): ActiveSummary | null {
   if (!list.length) return null;
