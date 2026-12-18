@@ -1839,8 +1839,7 @@ function mix(p, it, sign) {
   p.valueSum += sign * it.valueSum; p.valueCount += sign * it.valueCount;
   p.successRate = p.ok + p.fail ? p.ok / (p.ok + p.fail) : null;
   p.valueAvg = p.valueCount ? p.valueSum / p.valueCount : null;
-  if (it.timing) {
-    if (!p.timing) p.timing = emptyTiming(it.timing);
+  if (it.timing && p.timing) {
     const dst = p.timing, src = it.timing;
     dst.count += sign * src.count;
     if (src.sum !== null) dst.sum = (dst.sum === null ? 0 : dst.sum) + sign * src.sum;
@@ -2324,7 +2323,12 @@ async function load(main, quiet, keepLive) {
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
       let row = d.names.find((n) => n.name === it.name);
-      if (!row) { row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", lastSeen: new Date(it.last).toISOString() }, emptyPoint(0)); delete row.start; d.names.push(row); }
+      if (!row) {
+        row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", lastSeen: new Date(it.last).toISOString() }, emptyPoint(0));
+        if (it.type === "timing" && it.timing) row.timing = emptyTiming(it.timing);
+        delete row.start;
+        d.names.push(row);
+      }
       mix(row, it, 1);
       if (it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
     }
