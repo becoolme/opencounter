@@ -240,7 +240,7 @@ export async function archiveBreakdown(r2: ArchiveBucket, objects: ArchiveObject
     const k = JSON.stringify(v);
     let g = groups.get(k);
     if (!g) groups.set(k, (g = { key: v, total: 0, ok: 0, fail: 0, who: new Set(), known: false }));
-    g.total += 1;
+    g.total += e.increment ?? 1;
     if (e.ok === true) g.ok += 1;
     if (e.ok === false) g.fail += 1;
     const who = e.distinctId !== null ? `d:${e.distinctId}` : e.visitor;

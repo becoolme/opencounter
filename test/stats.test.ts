@@ -61,6 +61,7 @@ describe("StatStore", () => {
     expect(store.initialize("hash", T0)).toBe(true);
     // Put the stats table back the way releases before metric stored it, behind by one migration.
     db.exec(`DROP TABLE stats`);
+    db.exec(`ALTER TABLE events DROP COLUMN increment`);
     db.exec(`CREATE TABLE stats (
       id TEXT PRIMARY KEY,
       position INTEGER NOT NULL,
@@ -73,7 +74,7 @@ describe("StatStore", () => {
     db.prepare(`INSERT INTO stats VALUES (?, ?, ?, ?, ?, ?, ?)`).run("st_old", 0, "Old count", "fetch", JSON.stringify([{ key: "plan", value: "pro" }]), "fail", T0);
     db.prepare(`INSERT INTO stats VALUES (?, ?, ?, ?, ?, ?, ?)`).run("st_next", 1, "Old second", "fetch", "[]", "all", T0 + 1);
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 1));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 2));
 
     const upgraded = new Store(sql, transaction);
     expect(upgraded.isReady()).toBe(true);

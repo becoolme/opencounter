@@ -33,6 +33,46 @@ export interface DashboardSession {
   links?: { label: string; href: string }[];
 }
 
+export const STATS_ORDER_SCRIPT = `
+function normalizeStatsSortMode(mode) {
+  return mode === "name-asc" || mode === "name-desc" || mode === "value-asc" || mode === "value-desc" ? mode : "manual";
+}
+function statsSortStorageKey(project) {
+  return "opencounter.statsOrder." + project;
+}
+function orderStatCards(cards, mode) {
+  const sort = mode === "name-asc" || mode === "name-desc" || mode === "value-asc" || mode === "value-desc" ? mode : "manual";
+  const indexed = cards.map((card, index) => ({ card, index }));
+  if (sort === "manual") return indexed.map(({ card }) => card);
+  const desc = sort.endsWith("-desc");
+  const byName = sort.startsWith("name");
+  const nameOrder = (a, b) => {
+    const folded = a.label.localeCompare(b.label, undefined, { sensitivity: "base", numeric: true });
+    return folded || a.label.localeCompare(b.label);
+  };
+  const number = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+  indexed.sort((x, y) => {
+    const a = x.card, b = y.card;
+    let c = 0;
+    if (byName) {
+      c = nameOrder(a, b);
+      if (desc) c = -c;
+    } else {
+      const av = number(a.value), bv = number(b.value);
+      if (av === null && bv !== null) return 1;
+      if (av !== null && bv === null) return -1;
+      if (av !== null && bv !== null) {
+        c = av === bv ? 0 : av < bv ? -1 : 1;
+        if (desc) c = -c;
+      }
+      if (!c) c = nameOrder(a, b);
+    }
+    return c || x.index - y.index;
+  });
+  return indexed.map(({ card }) => card);
+}
+`;
+
 export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
   const title = pub && "project" in pub ? `${pub.project} · OpenCounter` : "OpenCounter dashboard";
   // Project and bucket names are lowercase letters, digits and dashes; escape "<" all the same.
@@ -325,7 +365,9 @@ button.ev:hover{background:var(--sel)}
 .st .q .key{display:inline-block;width:8px;height:2px;border-radius:1px;margin-right:5px;vertical-align:middle}.st .q .key.pv{background:var(--green)}.st .q .key.uv{background:var(--uv)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.statp .phead .acts2{display:flex;gap:8px;align-items:center}
+.statp .phead .acts2{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
+.statp .phead .acts2 .ssort{min-width:150px}
+.statp .phead .acts2 .ssort .dd-btn{height:26px;font-size:12.5px}
 .msg{font-size:12.5px;color:var(--muted)}
 .msg.bad{color:var(--fail-ink)}
 .brow{display:grid;grid-template-columns:minmax(0,1fr) 72px 56px 80px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
@@ -457,6 +499,7 @@ let pollTimer = 0;
 /** How long a hidden tab keeps its live sockets, so a quick switch away and back costs nothing. */
 const HIDDEN_CLOSE_MS = 60000;
 const PREFS = "opencounter.dashboard";
+${STATS_ORDER_SCRIPT}
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
@@ -2491,6 +2534,8 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const grid = el("div", { class: "stats" });
   const sub = el("span", { class: "s" });
   let editing = null;
+  const orderKey = statsSortStorageKey(view.name);
+  let sortMode = normalizeStatsSortMode(read(orderKey));
 
   const query = (st) => {
     const metric = st.metric || "total";
@@ -2499,37 +2544,40 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   };
   const pvTile = () => {
     const p = pageViews ? pageViews() : null;
-    if (!p) return [];
+    if (!p) return null;
     // Daily page views and visitors as two lines, where there are at least two days to draw.
     const two = !!p.days && p.days.filter((x) => x.uniques !== null).length >= 2;
-    return [el("button", { type: "button", class: "st", "aria-pressed": String(p.charted),
+    return { label: "Page views · Visitors", value: p.pv, node: el("button", { type: "button", class: "st", "aria-pressed": String(p.charted),
       title: "$pv · page views and unique visitors" + (p.daily ? " (daily uniques summed, UTC)" : "") + (two ? " · lines: per UTC day, last " + p.days.length + " days" : "") + " · click to " + (p.charted ? "show all events" : "show only $pv"), onclick: () => chart("$pv") },
       el("span", { class: "l", text: "Page views · Visitors" }),
       // "/ uv" moves to a second line as one piece when both numbers do not fit.
       el("span", { class: "v pvuv" }, el("span", {}, num("pv:pv", p.pv, "total")), el("span", {}, el("span", { class: "sep", text: "/" }), p.uv === null ? "—" : num("pv:uv", p.uv, "total"))),
       two ? spark2(p.days) : p.points ? spark(p.points, "total", "var(--green)") : null,
       // Names the two numbers, and the line colors where both lines are drawn.
-      el("span", { class: "q" }, two ? el("i", { class: "key pv" }) : null, "pv", " / ", two ? el("i", { class: "key uv" }) : null, "uv"))];
+      el("span", { class: "q" }, two ? el("i", { class: "key pv" }) : null, "pv", " / ", two ? el("i", { class: "key uv" }) : null, "uv")) };
   };
   const draw = () => {
-    const tiles = list.map((st) => {
+    const tiles = [];
+    const pv = pvTile();
+    if (pv) tiles.push(pv);
+    for (const st of list) {
       const metric = st.metric || "total";
       const bad = metric === "fail" || (metric === "total" && st.status === "fail");
       const color = bad ? "var(--fail)" : metric === "lastValue" ? "var(--gauge)" : "var(--green)";
-      return el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
+      tiles.push({label:st.label,value:st.value,node:el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
         title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
         onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
         el("span", { class: "l", text: st.label }),
         el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric)),
         st.trend ? spark(st.trend.map((v) => ({ value: v })), "value", color, metric === "successRate") : null,
-        el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")));
-    });
-    const gaugeTiles = gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
+        el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : ""))) });
+    }
+    for (const g of gauges()) tiles.push({ label: g.name, value: g.lastValue, node: el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
       el("span", { class: "l", text: g.name }),
       el("span", { class: "v" }, num("sg:" + g.name, g.lastValue, "lastValue")),
       g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,
-      el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), " · latest value")));
-    grid.replaceChildren(...pvTile(), ...tiles, ...gaugeTiles);
+      el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), " · latest value")) });
+    grid.replaceChildren(...orderStatCards(tiles, sortMode).map((tile) => tile.node));
     const shown = grid.children.length;
     grid.hidden = !shown;
     sub.textContent = shown ? RANGE_NAMES[prefs.range] : "";
@@ -2542,7 +2590,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     busy = true;
     try {
       const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range }));
-      if (current()) { list = r.stats; draw(); }
+      if (current()) { list = r.stats; syncMove(); draw(); }
     } catch (x) { soft(x); }
     busy = false;
     if (again) { again = false; refresh(); }
@@ -2550,7 +2598,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
 
   // The form, for a new stat or the one being edited. The event, each property and each value are
   // picked from what the bucket has seen in the range on screen.
-  const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); } });
+  const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); if (editing) syncMove(); } });
   let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", propSeq = 0, bucket = multi ? multi[0] : "";
   const keyCache = new Map(), valCache = new Map();
   const fields = el("div", { class: "sfields" });
@@ -2629,8 +2677,8 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   };
   const msg = el("span", { class: "msg" });
   const save = el("button", { class: "btn primary small", type: "submit", text: "Add stat" });
-  const moveL = el("button", { class: "btn small", type: "button", text: "Move left", onclick: () => move(-1) });
-  const moveR = el("button", { class: "btn small", type: "button", text: "Move right", onclick: () => move(1) });
+  const moveL = el("button", { class: "btn small", type: "button", text: "Move left", "aria-label": "Move stat left", onclick: () => move(-1) });
+  const moveR = el("button", { class: "btn small", type: "button", text: "Move right", "aria-label": "Move stat right", onclick: () => move(1) });
   const del = el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
     if (!editing || !(await ask("Delete the stat \u201c" + editing.label + "\u201d?", "Delete"))) return;
     await send(() => api(home(editing.bucket) + "/stats/" + editing.id, "DELETE"));
@@ -2651,15 +2699,14 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     editing = st && st.id ? st : null;
     fill(st && st.id ? Object.assign({}, st, { where: Object.entries(st.where).map(([key, value]) => ({ key, value })) }) : st || {});
     save.textContent = editing ? "Save" : "Add stat";
-    for (const b of [moveL, moveR, del]) b.hidden = !editing;
-    if (editing) { const g = group(); const i = g.findIndex((x) => same(x, editing)); moveL.disabled = i <= 0; moveR.disabled = i >= g.length - 1; }
+    syncMove();
     msg.className = "msg"; msg.textContent = "";
     form.hidden = false; addBtn.hidden = true;
     draw();
     label.focus();
     label.select();
   };
-  const close = () => { editing = null; form.hidden = true; addBtn.hidden = false; draw(); };
+  const close = () => { editing = null; syncMove(); form.hidden = true; addBtn.hidden = false; draw(); };
   const send = async (call) => {
     save.disabled = true;
     msg.className = "msg"; msg.textContent = "Saving…";
@@ -2669,17 +2716,49 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   };
   // Stats are ordered within their bucket, so a move swaps places with the next stat of the same bucket.
   const group = () => list.filter((x) => (x.bucket || "") === (editing.bucket || ""));
-  const move = (by) => {
+  let ordering = false;
+  const syncMove = () => {
+    for (const b of [moveL, moveR, del]) b.hidden = !editing;
+    del.disabled = ordering;
+    if (!editing) return;
     const g = group();
     const i = g.findIndex((x) => same(x, editing));
+    const manual = sortMode === "manual";
+    const statLabel = label.value.trim() || editing.label;
+    moveL.setAttribute("aria-label", "Move " + statLabel + " left");
+    moveR.setAttribute("aria-label", "Move " + statLabel + " right");
+    moveL.disabled = !manual || ordering || i < 0 || i <= 0;
+    moveR.disabled = !manual || ordering || i < 0 || i >= g.length - 1;
+    for (const b of [moveL, moveR]) {
+      const why = manual ? ordering ? "Saving the custom order…" : "" : "Switch to Custom order to move stats";
+      if (why) b.title = why; else b.removeAttribute("title");
+    }
+  };
+  const move = (by) => {
+    if (ordering || sortMode !== "manual") return;
+    const g = group();
+    const i = g.findIndex((x) => same(x, editing));
+    if (i < 0) return;
     const j = i + by;
     if (j < 0 || j >= g.length) return;
     const a = list.indexOf(g[i]), b = list.indexOf(g[j]);
     [list[a], list[b]] = [list[b], list[a]];
     [g[i], g[j]] = [g[j], g[i]];
-    moveL.disabled = j <= 0; moveR.disabled = j >= g.length - 1;
+    ordering = true;
+    syncMove();
     draw();
-    api(home(editing.bucket) + "/stats/order", "PUT", { ids: g.map((x) => x.id) }).catch((x) => { if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; } });
+    const done = () => { ordering = false; syncMove(); };
+    api(home(editing.bucket) + "/stats/order", "PUT", { ids: g.map((x) => x.id) }).then(() => {
+      done();
+      refresh();
+    }, (x) => {
+      done();
+      if (!fail(x)) {
+        msg.className = "msg bad";
+        msg.textContent = x.message;
+        refresh();
+      }
+    });
   };
   const form = el("form", { class: "mform", hidden: true, onsubmit: (e) => {
     e.preventDefault();
@@ -2695,9 +2774,30 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
     el("span", { class: "msg", text: "The chosen metric over the range picked above. Ratios combine counts; a missing value shows —. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
   const addBtn = readOnly ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
+  let sortPick = null;
+  const makeSortPick = () => dropdown({ cls: "ssort", label: "Sort stats", value: sortMode, align: "end", title: "Sort the Stats cards. Value sorting puts missing readings last.",
+    groups: [{ items: [
+      { value: "manual", text: "Custom order" },
+      { value: "name-asc", text: "Name A to Z" },
+      { value: "name-desc", text: "Name Z to A" },
+      { value: "value-asc", text: "Value low to high" },
+      { value: "value-desc", text: "Value high to low" },
+    ] }],
+    onChange: (val) => {
+      sortMode = normalizeStatsSortMode(val);
+      write(orderKey, sortMode === "manual" ? null : sortMode);
+      const next = makeSortPick();
+      sortPick.replaceWith(next);
+      sortPick = next;
+      const btn = sortPick.querySelector("button");
+      if (btn) btn.focus();
+      syncMove();
+      draw();
+    } });
+  sortPick = makeSortPick();
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), addBtn),
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, sortPick, addBtn)),
     hint, grid, form);
   draw();
 

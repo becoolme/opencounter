@@ -127,6 +127,35 @@ describe("worker", () => {
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
   });
 
+  it("uses value as the increment for explicitly typed counters", async () => {
+    const created = (await (await admin("/v1/buckets/explicit-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    expect((await send([{ name: "jobs", type: "counter", value: 738, ts }, { name: "jobs", type: "counter", value: 0, ts: ts + 1 }, { name: "jobs", type: "counter", ts: ts + 2 }, { name: "jobs_exact", type: "counter", value: 738, ts }, { name: "latency", value: 100, ts }])).status).toBe(202);
+    expect((await send([{ name: "jobs", type: "counter", value: 616, ts: ts + 1000 }, { name: "jobs_exact", type: "counter", value: 616, ts: ts + 1000 }, { name: "latency", value: 200, ts: ts + 1000 }])).status).toBe(202);
+
+    for (const interval of ["1h", "1d"]) {
+      const series = (await (await admin(`/v1/buckets/explicit-counter/series?name=jobs&range=24h&interval=${interval}`)).json()) as {
+        summary: { total: number; valueSum: number; valueCount: number };
+      };
+      expect(series.summary).toMatchObject({ total: 1355, valueSum: 1354, valueCount: 3 });
+    }
+    // The reported regression, isolated from the zero and omitted-value cases: 738 + 616.
+    const exact = (await (await admin("/v1/buckets/explicit-counter/series?name=jobs_exact&range=24h&interval=1h")).json()) as { summary: { total: number } };
+    expect(exact.summary.total).toBe(1354);
+    const names = (await (await admin("/v1/buckets/explicit-counter/names?range=24h")).json()) as { names: { name: string; total: number }[] };
+    expect(names.names.find((n) => n.name === "jobs")).toMatchObject({ total: 1355 });
+    expect(names.names.find((n) => n.name === "jobs_exact")).toMatchObject({ total: 1354 });
+
+    // An untyped value is still a measurement: two latency events count as two, however large their values are.
+    const latency = (await (await admin("/v1/buckets/explicit-counter/series?name=latency&range=24h&interval=1h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
+  });
+
   it("serves the favicon as ICO and SVG", async () => {
     const ico = await fetch(`${base}/favicon.ico`);
     expect(ico.status).toBe(200);
@@ -1446,6 +1475,18 @@ describe("worker", () => {
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
       { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+    ]);
+
+    // An explicit counter reaches a live push as a weighted increment, not as one event.
+    const counterRes = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([{ name: "jobs", type: "counter", value: 738, ts: new Date(ts + 2000).toISOString() }]),
+    });
+    expect(counterRes.status).toBe(202);
+    const counterPush = JSON.parse(await next((m) => m.includes('"jobs"'))) as { items: unknown[] };
+    expect(counterPush.items).toEqual([
+      { name: "jobs", slot: hour, total: 738, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.

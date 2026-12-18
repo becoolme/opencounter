@@ -1,7 +1,7 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
 import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
-import type { EventType, NormalizedEvent, PropValue } from "./validate";
+import { totalIncrement, type EventType, type NormalizedEvent, type PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -24,6 +24,7 @@ export interface SqlLike {
 export type Transaction = <T>(fn: () => T) => T;
 
 export interface Counts {
+  /** Explicit counter increments added up; otherwise one per event or gauge report. */
   total: number;
   ok: number;
   fail: number;
@@ -206,6 +207,7 @@ export interface BreakdownRow {
 
 /** A raw event as it is written to the archive. */
 export interface ArchivedEvent {
+  increment?: number;
   id: number;
   ts: string;
   receivedAt: string;
@@ -395,6 +397,7 @@ const MIGRATIONS = [
     FROM meta WHERE k = 'key_hash'`,
   `DELETE FROM meta WHERE k = 'key_hash'`,
   ...STATS_MIGRATIONS,
+  `ALTER TABLE events ADD COLUMN increment REAL NOT NULL DEFAULT 1`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -871,7 +874,7 @@ export class Store {
           r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
           t.rows.set(key, r);
         }
-        r.total += 1;
+        r.total += totalIncrement(e);
         if (e.ok === true) r.ok += 1;
         if (e.ok === false) r.fail += 1;
         if (e.value !== null) {
@@ -936,7 +939,7 @@ export class Store {
           const h = visitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
-            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             e.ts,
             receivedAt,
             e.name,
@@ -946,6 +949,7 @@ export class Store {
             e.distinctId,
             h,
             e.props ? JSON.stringify(e.props) : null,
+            totalIncrement(e),
           );
         });
         // Raw events before this have no visitor, so breakdowns count visitors from here on.
@@ -1180,7 +1184,7 @@ export class Store {
     const counted = this.rawUniquesFrom(q.from, q.to) !== null;
     return this.sql
       .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null; uniques: number }>(
-        `SELECT json_extract(props, ?) AS v, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+        `SELECT json_extract(props, ?) AS v, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
            COUNT(DISTINCT ${VISITOR_KEY}) AS uniques
          FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v ORDER BY total DESC LIMIT ?`,
         `$."${q.key}"`,
@@ -1228,7 +1232,7 @@ export class Store {
         const f = propWhere(q.where);
         const rows = this.sql
           .exec<{ i: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
-            `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+            `SELECT (events.ts - ?) / ? AS i, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
                SUM(value) AS value_sum, COUNT(value) AS value_count
              FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
             from,
@@ -1397,9 +1401,10 @@ export class Store {
         value: number | null;
         distinct_id: string | null;
         visitor: string | null;
+        increment: number;
         props: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment FROM events
          WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
         before,
         afterId,
@@ -1416,6 +1421,7 @@ export class Store {
         value: r.value,
         distinctId: r.distinct_id,
         visitor: r.visitor,
+        ...(r.increment !== 1 ? { increment: r.increment } : {}),
         props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
       }));
   }
