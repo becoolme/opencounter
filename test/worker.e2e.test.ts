@@ -127,6 +127,31 @@ describe("worker", () => {
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
   });
 
+  it("uses value as the increment for explicitly typed counters", async () => {
+    const created = (await (await admin("/v1/buckets/explicit-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    expect((await send([{ name: "jobs", type: "counter", value: 738, ts }, { name: "jobs", type: "counter", value: 0, ts: ts + 1 }, { name: "jobs", type: "counter", ts: ts + 2 }, { name: "latency", value: 100, ts }])).status).toBe(202);
+    expect((await send([{ name: "jobs", type: "counter", value: 616, ts: ts + 1000 }, { name: "latency", value: 200, ts: ts + 1000 }])).status).toBe(202);
+
+    for (const interval of ["1h", "1d"]) {
+      const series = (await (await admin(`/v1/buckets/explicit-counter/series?name=jobs&range=24h&interval=${interval}`)).json()) as {
+        summary: { total: number; valueSum: number; valueCount: number };
+      };
+      expect(series.summary).toMatchObject({ total: 1355, valueSum: 1354, valueCount: 3 });
+    }
+    const names = (await (await admin("/v1/buckets/explicit-counter/names?range=24h")).json()) as { names: { name: string; total: number }[] };
+    expect(names.names.find((n) => n.name === "jobs")).toMatchObject({ total: 1355 });
+
+    // An untyped value is still a measurement: two latency events count as two, however large their values are.
+    const latency = (await (await admin("/v1/buckets/explicit-counter/series?name=latency&range=24h&interval=1h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
+  });
+
   it("serves the favicon as ICO and SVG", async () => {
     const ico = await fetch(`${base}/favicon.ico`);
     expect(ico.status).toBe(200);

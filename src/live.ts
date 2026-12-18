@@ -8,7 +8,7 @@
  */
 import { safeEqual } from "./keys";
 import { SLOT } from "./store";
-import type { NormalizedEvent } from "./validate";
+import { totalIncrement, type NormalizedEvent } from "./validate";
 
 export const TICKET_TTL_MS = 60_000;
 /** Open live sockets one bucket accepts. */
@@ -61,6 +61,7 @@ export interface LiveItem {
   name: string;
   /** Start of the 5-minute slot, ms since the epoch. */
   slot: number;
+  /** Explicit counter increments added up; otherwise one per event or gauge report. */
   total: number;
   ok: number;
   fail: number;
@@ -88,7 +89,7 @@ export class LiveBuffer {
         it = { name: e.name, slot, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: e.ts, lastValue: null, lastValueTs: null };
         this.items.set(k, it);
       }
-      it.total++;
+      it.total += totalIncrement(e);
       if (e.ok === true) it.ok++;
       else if (e.ok === false) it.fail++;
       if (e.value !== null) {

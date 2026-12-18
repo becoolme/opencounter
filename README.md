@@ -99,6 +99,22 @@ and never stored.
 Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
 index of each bad event.
 
+### Counters and measurements
+
+Without `type`, every event counts once in `total`. Its `value` is then a measurement, such as a duration in ms, and is
+summed and averaged without changing the count. Send `"type": "counter"` when `value` itself is the amount to count:
+`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. This choice is per event, so one
+batch can hold counted events, explicit counters and gauges.
+
+`ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
+carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
+count.
+
+Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
+untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
+counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
+`value` as a measurement should omit `type`; one that wants the amount accumulated can keep sending it.
+
 ### With or without an outcome
 
 `ok` is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that

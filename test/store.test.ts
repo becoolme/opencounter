@@ -113,6 +113,45 @@ describe("Store", () => {
     expect(all.summary.total).toBe(4);
   });
 
+  it("uses an explicit counter's value as its increment across batches and time boundaries", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("jobs", T0 + 1, { type: "counter", value: 738, ok: true }),
+        ev("jobs", T0 + 2, { type: "counter", value: 0, ok: false }),
+        ev("jobs", T0 + 3, { type: "counter" }),
+        ev("latency", T0 + 4, { value: 100 }),
+        ev("latency", T0 + HOUR + 2, { value: 200 }),
+      ],
+      T0,
+      false,
+    );
+    // A second batch adds its increment to the same hourly and daily totals, in another hour.
+    store.insert([ev("jobs", T0 + HOUR + 1, { type: "counter", value: 616, ok: true })], T0 + HOUR, false);
+
+    const q = { name: "jobs", from: T0, to: T0 + 2 * HOUR, offsetMinutes: 0 };
+    const five = store.series({ ...q, interval: "5m" });
+    expect(five.points[0]!.total).toBe(739);
+    expect(five.points[12]!.total).toBe(616);
+    const hourly = store.series({ ...q, interval: "1h" });
+    expect(hourly.points.map((p) => p.total)).toEqual([739, 616]);
+    expect(hourly.summary).toMatchObject({ total: 1355, ok: 2, fail: 1, successRate: 2 / 3, valueSum: 1354, valueCount: 3 });
+    expect(store.series({ name: "jobs", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(1355);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 }).find((n) => n.name === "jobs")!.total).toBe(1355);
+
+    // Without an explicit type, value remains a measurement and each event still counts once.
+    const duration = store.series({ name: "latency", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(duration.summary).toMatchObject({ total: 2, valueSum: 300, valueCount: 2, valueAvg: 150 });
+    expect(store.usage(usageMonth(T0))).toBe(6);
+  });
+
+  it("keeps fractional counter increments", () => {
+    const store = readyStore();
+    store.insert([ev("usage_units", T0, { type: "counter", value: 1.5 })], T0, false);
+    store.insert([ev("usage_units", T0 + 1, { type: "counter", value: 0.25 })], T0, false);
+    expect(store.series({ name: "usage_units", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.total).toBe(1.75);
+  });
+
   it("answers 5, 15 and 30 minute intervals from the same counts", () => {
     const store = readyStore();
     const MIN = 60_000;
