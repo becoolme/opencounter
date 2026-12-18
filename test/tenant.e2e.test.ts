@@ -208,6 +208,31 @@ describe("owners", () => {
     expect((await u1("/v1/buckets/legacy-owned/names")).status).toBe(404);
   });
 
+  it("keeps active visitor reads inside the caller's owner", async () => {
+    const one = (await (await u1("/v1/buckets/t-active-one", { method: "PUT" })).json()) as { ingestKey: string };
+    const two = (await (await u2("/v1/buckets/t-active-two", { method: "PUT" })).json()) as { ingestKey: string };
+    const pv = (key: string) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify({ name: "$pv", ip: "203.0.113.7", props: { page: "/owner" } }),
+      });
+    expect((await pv(one.ingestKey)).status).toBe(202);
+    expect((await pv(two.ingestKey)).status).toBe(202);
+
+    const mine = await u1("/v1/buckets/t-active-one/active?window=5m");
+    expect(mine.status).toBe(200);
+    expect(await mine.json()).toMatchObject({ activeVisitors: 1, pageviews: 1, pages: { rows: [{ path: "/owner", visitors: 1 }] } });
+    const denied = await u2("/v1/buckets/t-active-one/active?window=5m");
+    expect([denied.status, await code(denied)]).toEqual([404, "bucket_not_found"]);
+    const overview = await u2("/v1/buckets/t-active-one/overview?range=24h");
+    expect([overview.status, await code(overview)]).toEqual([404, "bucket_not_found"]);
+    // A read key scoped to the bucket works; the owner's key does not reach another owner.
+    const readKey = ((await (await u1("/v1/buckets/t-active-one/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await withKey(readKey)("/v1/buckets/t-active-one/active?window=5m")).status).toBe(200);
+    expect((await withKey(readKey)("/v1/buckets/t-active-two/active?window=5m")).status).toBe(401);
+  });
+
   it("serves the dashboard signed in, without a token", async () => {
     const signed = await (await u1("/dashboard")).text();
     expect(signed).toContain('const SESSION = {"who":"u1@example.com","signIn":"/signin","signOut":"/signout","limit":100};');

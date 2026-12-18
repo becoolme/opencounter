@@ -10,6 +10,16 @@ describe("dashboard", () => {
     expect(() => new Function(scripts[0]!)).not.toThrow();
   });
 
+  it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {
+    const html = renderDashboard("n");
+    expect(html).toContain("Active now");
+    expect(html).toContain("Other / Unknown");
+    expect(html).toContain("ACTIVE_POLL_MS = 20000");
+    expect(html).toContain("/active?window=5m");
+    expect(html).toContain("active visitors / views");
+    expect(html).toContain("if (!document.hidden) refreshActive();");
+  });
+
   it("escapes a signed-in person's name in the page", () => {
     const html = renderDashboard("n", null, { who: "</script><b>", signIn: "/in", signOut: "/out", limit: 10 });
     const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;

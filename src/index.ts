@@ -38,6 +38,7 @@ import {
   sha256Hex,
 } from "./keys";
 import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive, newArchiveGeneration } from "./archive";
+import { ACTIVE_EVENT, ACTIVE_WINDOW_MS, mergeActiveSummaries, parseActiveWindow } from "./active";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { readTicket, signTicket } from "./live";
@@ -89,7 +90,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -969,6 +970,14 @@ async function bucketAction(
       const series = await stub.series(seriesParams(q, now, false));
       return series ? json(200, series) : missing();
     }
+    case "GET /active": {
+      const windowMs = parseActiveWindow(q.get("window"));
+      if (windowMs === null) throw bad("window must look like 30s, 5m or 1h (at most 1h)");
+      const name = q.has("name") ? nameParam(q, false) ?? ACTIVE_EVENT : ACTIVE_EVENT;
+      const identifiedOnly = boolParam(q, ["identified", "identifiedOnly"]);
+      const active = await stub.active({ name, windowMs, identifiedOnly, asOf: now });
+      return active ? json(200, active) : missing();
+    }
     case "GET /breakdown": {
       const name = nameParam(q, true)!;
       const by = q.get("by") ?? "reason";
@@ -1574,6 +1583,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   const daily = !pub || span > DAY;
   const ask: OverviewAsk = {
     series: params,
+    // Rolling active visitors are global to the bucket, never tied to the chart range.
+    active: { name: ACTIVE_EVENT, windowMs: ACTIVE_WINDOW_MS, identifiedOnly: false, asOf: now },
     ...(pub ? {} : { prev: { ...params, from: from - span, to: from } }),
     names: { from, to, limit: nameLimit },
     ...(daily
@@ -1644,6 +1655,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
       : { ...series, byBucket: found.flatMap((p) => (p.series ? [{ bucket: p.bucket, type: p.series.type, points: p.series.points, summary: p.series.summary }] : [])) },
     prev: ask.prev ? { summary: seriesOf(found.map((p) => p.prev), ask.prev).summary } : null,
     names,
+    active: mergeActiveSummaries(found.map((p) => p.active).filter((a): a is NonNullable<typeof a> => a !== null)),
     perEvent,
     reasons: reasons && failing ? { name: reasons.name, fail: failing.fail, rows: reasons.rows } : null,
     marks: marks.slice(-OVERVIEW_MARKS),
@@ -1884,6 +1896,7 @@ function latestRawFrom(parts: { rawFrom: number }[], from: number): number {
   return parts.reduce((acc, p) => Math.max(acc, p.rawFrom), from);
 }
 
+/** `name` parameter for events; absent or empty means the default. */
 function nameParam(q: URLSearchParams, required: boolean): string | null {
   const name = q.get("name");
   if (!name) {
@@ -1892,6 +1905,18 @@ function nameParam(q: URLSearchParams, required: boolean): string | null {
   }
   if (!NAME_RE.test(name)) throw bad("name is not a valid event name");
   return name;
+}
+
+/** A boolean query flag: `1`/`true`/`yes` or `0`/`false`/`no`; absent is false. */
+function boolParam(q: URLSearchParams, keys: string[]): boolean {
+  for (const key of keys) {
+    if (!q.has(key)) continue;
+    const raw = q.get(key)!.trim().toLowerCase();
+    if (raw === "" || raw === "1" || raw === "true" || raw === "yes") return true;
+    if (raw === "0" || raw === "false" || raw === "no") return false;
+    throw bad(`${key} must be true or false`);
+  }
+  return false;
 }
 
 /** `tz=+08:00`, `tz=-05:00`, `tz=+05:30` or `tz=Z`. A multiple of 5 minutes, because counts are stored per 5 minutes. */

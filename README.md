@@ -11,6 +11,8 @@ account. One Worker, one Durable Object (with SQLite) per bucket.
   and the daily ones forever; see [Data retention](#data-retention).
 - **Page views** have a built-in event, [`$pv`](#page-views-pv): the dashboard shows page views and unique visitors
   side by side.
+- **Active visitors** are counted over a rolling five-minute window with [`GET /v1/buckets/:b/active`](#active-visitors),
+  and the dashboard's Active now card refreshes while visible; see [Active visitors](#active-visitors).
 
 This README is an overview. The full API reference, with every field, limit and error code, is at
 [opencounter.app/docs](https://opencounter.app/docs); every deployment also serves it at `/docs`.
@@ -175,7 +177,8 @@ counts back from `to`.
 | `GET /v1/buckets/:b` | Bucket info |
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by `props.page` (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -247,6 +250,46 @@ curl "https://<worker>/v1/buckets/myapp/breakdown?name=subscribed&by=prop:varian
 The dashboard shows them as the Visitors tile, with its daily trend, and a column in the events table. For 1h and 24h
 both count the range itself, from raw events, so they match the event totals beside them; a week or more adds up the
 daily counts.
+
+## Active visitors
+
+The dashboard's **Active now** card shows how many people are on the site right now: distinct visitors with at least
+one accepted `$pv` in the rolling five-minute window `(asOf - 300 seconds, asOf]`. It counts recent visits, not open
+sockets or tabs, and is independent of the historical range picked for the charts. The card refreshes every 20 seconds
+while its tab is visible. Click it to show each active visitor's latest page aggregated by `props.page` path, with a
+bounded Other/Unknown row.
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/active?window=5m" -H "authorization: Bearer $KEY"
+# {"asOf":"…","windowSeconds":300,"activeVisitors":2,"pageviews":3,
+#  "coverage":{"from":"…","to":"…","complete":true},
+#  "pages":{"rows":[{"path":"/b","visitors":2}],"otherVisitors":0,"unknownVisitors":0}}
+```
+
+- `window` is `30s`, `5m`, `1h` and so on, from 1 second to 1 hour (default `5m`). `name` selects another event to count
+  recent product activity (default `$pv`); `identified=1` counts only visitors whose events carried a `distinctId`.
+- `activeVisitors` is distinct visitors in the window; `pageviews` is matching events. A visitor with several tabs or
+  views counts once as a visitor and every event counts as a view. `pages` lists at most 8 latest paths per visitor;
+  visitors on other paths are added to `otherVisitors`, and those without a string `props.page` to `unknownVisitors`.
+  No visitor hashes, IP addresses, `distinctId`s or individual visitors are returned.
+- Only live ingest events are counted. Imports are historical and never enter active state; gauges are excluded; other
+  event names never enter the default `$pv` count. Do not send background jobs, heartbeats or engagement pings as
+  `$pv`; select a product event with `name` instead.
+- Out-of-order events cannot move a visitor's latest page or last-seen time backwards; events with a future `ts` stay
+  out until `asOf` reaches them; idle visitors expire on reads without needing a new event.
+- Anonymous visitors reuse the bucket's daily salted visitor hash. Around UTC midnight, the neighbouring day's hash is
+  linked only for this short rolling window (and then removed), so a visitor active across midnight counts once. The
+  estimate treats a shared IP or device as one visitor; server events with neither `distinctId` nor `ip` cannot be
+  attributed to a visitor (they still count in `pageviews`).
+- `coverage` says which part of the window active state covers (`from`, `to`, `complete`). Tracking starts when a
+  bucket is first opened on a version with active state; earlier events are not backfilled, so the first window after
+  creating or upgrading a bucket can be partial.
+- Read keys can call it for their bucket; project, limited and all-scope keys follow the same reach as other reads.
+  `overview` includes the same fields except `pages` as a compact `active` object; a project adds up its buckets'
+  active counts, so one person seen in two buckets counts twice.
+- Compatibility: buckets gain two short-lived local tables (`active_events` and `active_aliases`) when first opened
+  after upgrading. Existing stored counts, raw events, keys, archives and API responses keep their formats; the new
+  `overview.active` field is additive.
 
 ## API keys and embedded charts
 
