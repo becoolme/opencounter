@@ -167,7 +167,7 @@ export function normalizeEvent(
   if (type !== undefined && type !== null && type !== "counter" && type !== "gauge") return 'type must be "counter" or "gauge"';
   if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
   if (type === "gauge" && name === PAGE_VIEW) return "$pv is a counter";
-  if (web !== undefined && web !== null && name !== PAGE_VIEW) return "web is only allowed on $pv";
+  if (web !== undefined && name !== PAGE_VIEW) return "web is only allowed on $pv";
   let cleanWeb: WebContext | null = null;
   if (name === PAGE_VIEW) {
     const normalized = normalizeWeb(web, options);

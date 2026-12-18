@@ -308,6 +308,11 @@ describe("parseBatch", () => {
       ok: false,
       errors: [{ message: "web is only allowed on $pv" }],
     });
+    expect(parseBatch({ name: "signup", web: null }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web is only allowed on $pv" }],
+    });
+    expect(parseBatch({ name: "$pv", ip: "203.0.113.7", web: null }, NOW)).toMatchObject({ ok: true });
     expect(webOf({ route: "/products/:id" })).toMatchObject({ route: "/products/:id", path: null });
     const bad: [unknown, string][] = [
       ["web", "web must be an object"],
