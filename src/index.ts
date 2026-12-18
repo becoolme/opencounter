@@ -871,6 +871,7 @@ async function bucketAction(
       return (await stub.deleteStat(id)) ? json(200, { deleted: id }) : error(404, "stat_not_found", "No such stat");
     }
     const updated = await stub.updateStat(id, (await statBody(req, true)) as Partial<StatInput>);
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
 
@@ -1069,6 +1070,7 @@ async function bucketAction(
       const added = await stub.addStat(`st_${randomHex(8)}`, (await statBody(req, false)) as StatInput);
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_stats", `A bucket can have at most ${MAX_STATS} stats`);
+      if ("error" in added) throw new HttpError(400, "invalid_stat", added.error);
       return json(201, { bucket, ...added });
     }
     case "PUT /stats/order": {

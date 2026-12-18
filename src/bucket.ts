@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { StatStore, statQuery, type StatInput } from "./stats";
+import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
@@ -430,15 +430,27 @@ export class Bucket extends DurableObject<Env> {
     };
   }
 
-  /** Null when the bucket does not exist; "full" when it has as many stats as it may. */
+  /** Null when the bucket does not exist; "full" when it has as many stats as it may; an error for an unsupported combination. */
   async addStat(id: string, s: StatInput) {
     if (!this.store.isReady()) return null;
-    return this.stats.add(id, s, Date.now()) ?? "full";
+    const metric = s.metric ?? "total";
+    const problem = statProblem(metric, s.status, this.store.typeOf(s.name) === "gauge");
+    if (problem) return { error: problem };
+    return this.stats.add(id, { ...s, metric }, Date.now()) ?? "full";
   }
 
-  /** Null when the bucket or the stat does not exist. */
+  /** Null when the bucket or the stat does not exist; an error for an unsupported combination. */
   async updateStat(id: string, s: Partial<StatInput>) {
-    return this.store.isReady() ? this.stats.update(id, s) : null;
+    if (!this.store.isReady()) return null;
+    const current = this.stats.list().find((x) => x.id === id);
+    if (!current) return null;
+    const problem = statProblem(
+      s.metric ?? current.metric,
+      s.status ?? current.status,
+      this.store.typeOf(s.name ?? current.name) === "gauge",
+    );
+    if (problem) return { error: problem };
+    return this.stats.update(id, s);
   }
 
   /** Null when the bucket does not exist; false when an id is unknown. */
