@@ -1178,6 +1178,15 @@ describe("worker", () => {
     expect(manualBody.idempotencyKey).toBeNull();
     expect(manualAgainBody.id).not.toBe(manualBody.id);
 
+    // A retry that omits at (defaulted to now) still replays instead of conflicting on a new time.
+    const noAtBody = { title: "Keyed default time", idempotencyKey: "vibeploy:project:keyed-project:dep-no-at" };
+    const noAtFirst = await post("/v1/projects/keyed-project/marks", noAtBody);
+    expect(noAtFirst.status).toBe(201);
+    const noAtMark = (await noAtFirst.json()) as { id: string };
+    const noAtReplay = await post("/v1/projects/keyed-project/marks", noAtBody);
+    expect(noAtReplay.status).toBe(200);
+    expect((await noAtReplay.json()) as unknown).toMatchObject({ id: noAtMark.id });
+
     // Deleting a mark frees its key.
     expect((await admin(`/v1/projects/keyed-project/marks/${created.id}`, { method: "DELETE" })).status).toBe(200);
     const afterDelete = await post("/v1/projects/keyed-project/marks", body);

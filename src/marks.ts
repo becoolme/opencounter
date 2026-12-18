@@ -24,6 +24,8 @@ export interface Mark {
 
 export interface MarkInput {
   at: number;
+  /** False when `at` was omitted and defaulted to now; an omitted time is not compared on replay. */
+  atExplicit?: boolean;
   title: string;
   note: string | null;
   name: string | null;
@@ -91,7 +93,8 @@ function mark(r: MarkRow): Mark {
 }
 
 function sameMark(existing: MarkRow, m: MarkInput): boolean {
-  return Number(existing.ts) === m.at && existing.title === m.title && existing.note === m.note && existing.name === m.name && existing.url === m.url;
+  if (m.atExplicit !== false && Number(existing.ts) !== m.at) return false;
+  return existing.title === m.title && existing.note === m.note && existing.name === m.name && existing.url === m.url;
 }
 
 export class MarkStore {
@@ -169,7 +172,8 @@ const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,200}$/;
 /** A mark from a request body, or an error message. `at` is ms or ISO 8601 and defaults to now. */
 export function parseMark(body: Record<string, unknown>, now: number): MarkInput | string {
   let at = now;
-  if (body.at !== undefined && body.at !== null) {
+  const atExplicit = body.at !== undefined && body.at !== null;
+  if (atExplicit) {
     const raw = body.at;
     at = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN;
     if (!Number.isFinite(at)) return "at must be milliseconds since the epoch or an ISO 8601 time";
@@ -190,6 +194,7 @@ export function parseMark(body: Record<string, unknown>, now: number): MarkInput
   }
   return {
     at,
+    atExplicit,
     title,
     note: (note as string | null) || null,
     name: name as string | null,

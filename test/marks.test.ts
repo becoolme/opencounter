@@ -9,6 +9,7 @@ import {
   type MarkInput,
 } from "../src/marks";
 import { RegistryStore } from "../src/projects";
+import { Store } from "../src/store";
 import { memorySql, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0);
@@ -44,6 +45,30 @@ describe("marks idempotency", () => {
     expect(otherScope).toMatchObject({ duplicate: false, mark: { id: "mk_4" } });
   });
 
+  it("ignores a defaulted time when replaying a keyed mark but rejects an explicit different time", () => {
+    const db = markDb();
+    const store = new MarkStore(memorySql(db));
+    const first = parseMark({ title: "Keyed release", idempotencyKey: "deploy:default-time" }, T0);
+    expect(typeof first).not.toBe("string");
+    if (typeof first === "string") return;
+    expect(first.atExplicit).toBe(false);
+    expect(store.add("", "mk_1", first, T0)).toMatchObject({ duplicate: false, mark: { at: new Date(T0).toISOString() } });
+
+    const retry = parseMark({ title: "Keyed release", idempotencyKey: "deploy:default-time" }, T0 + 5_000);
+    if (typeof retry === "string") return;
+    expect(store.add("", "mk_2", retry, T0 + 5_000)).toMatchObject({
+      duplicate: true,
+      mark: { id: "mk_1", at: new Date(T0).toISOString() },
+    });
+
+    const explicitOther = parseMark(
+      { title: "Keyed release", idempotencyKey: "deploy:default-time", at: new Date(T0 + 6_000).toISOString() },
+      T0 + 6_000,
+    );
+    if (typeof explicitOther === "string") return;
+    expect(store.add("", "mk_3", explicitOther, T0 + 6_000)).toBe("conflict");
+  });
+
   it("keeps unkeyed manual marks repeatable", () => {
     const db = markDb();
     const store = new MarkStore(memorySql(db));
@@ -73,6 +98,42 @@ describe("marks idempotency", () => {
       mark: { id: "mk_first" },
     });
     expect(store.add("full", "mk_new", input({ title: "Late", idempotencyKey: "key-late" }), T0 + 2)).toBe("full");
+  });
+
+  it("migrates an older bucket marks table when the bucket opens", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    sql.exec(`CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
+    sql.exec(`INSERT INTO meta (k, v) VALUES ('schema', '9999')`);
+    sql.exec(
+      `CREATE TABLE marks (
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, ts INTEGER NOT NULL, title TEXT NOT NULL,
+        note TEXT, name TEXT, url TEXT, created_at INTEGER NOT NULL
+      )`,
+    );
+    sql.exec(`CREATE INDEX marks_scope_ts ON marks (scope, ts)`);
+    sql.exec(
+      `INSERT INTO marks (id, scope, ts, title, note, name, url, created_at) VALUES ('mk_old', '', ?, 'Old bucket mark', NULL, NULL, NULL, ?)`,
+      T0,
+      T0,
+    );
+    const store = new Store(sql, memoryTransaction(db));
+    expect(store.isReady()).toBe(true);
+    const marks = new MarkStore(sql);
+    expect(marks.list("", { from: 0, to: T0 + 1, name: null, limit: 10 })).toEqual([
+      {
+        id: "mk_old",
+        at: new Date(T0).toISOString(),
+        title: "Old bucket mark",
+        note: null,
+        name: null,
+        url: null,
+        idempotencyKey: null,
+        createdAt: new Date(T0).toISOString(),
+      },
+    ]);
+    const added = marks.add("", "mk_new", input({ title: "New", idempotencyKey: "deploy:1" }), T0 + 1);
+    expect(added).toMatchObject({ duplicate: false, mark: { idempotencyKey: "deploy:1" } });
   });
 
   it("migrates an older registry marks table without losing marks", () => {

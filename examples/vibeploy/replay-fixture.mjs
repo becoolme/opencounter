@@ -25,6 +25,7 @@ async function send() {
     headers: {
       "content-type": "application/json",
       "x-vibeploy-event": event.event,
+      "x-vibeploy-delivery": String(event.deliveryId ?? ""),
       "x-vibeploy-signature-256": signature,
     },
     body,

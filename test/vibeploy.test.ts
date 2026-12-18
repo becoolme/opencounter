@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import {
+import vibeployWorker, {
   handleVibeployWebhook,
   mapDeploymentMark,
   verifyVibeploySignature,
@@ -110,6 +110,16 @@ describe("Vibeploy adapter mapping", () => {
     badCreds.data.commitUrl = "https://user:pass@git.example.com/acme/app/commit/abc1234";
     delete badCreds.data.deploymentUrl;
     expect(mapDeploymentMark(badCreds, { kind: "project", name: "shop" })).toMatch(/commitUrl/);
+  });
+});
+
+describe("Vibeploy adapter Worker entry", () => {
+  it("answers health checks and rejects other methods", async () => {
+    const health = await vibeployWorker.fetch(new Request("https://adapter.test/health"), {});
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({ ok: true, service: "opencounter-vibeploy-adapter" });
+    const get = await vibeployWorker.fetch(new Request("https://adapter.test/"), {});
+    expect(get.status).toBe(405);
   });
 });
 
