@@ -29,6 +29,13 @@ export interface TrackOptions {
   ts?: number | string | Date;
 }
 
+export interface GaugeOptions extends Pick<TrackOptions, "props" | "ts"> {
+  expectedInterval?: string | number;
+  expectedIntervalMs?: number;
+  grace?: string | number;
+  graceMs?: number;
+}
+
 /** Where events go unless `endpoint` names your own deployment. */
 export const DEFAULT_ENDPOINT = "https://opencounter.app";
 
@@ -62,11 +69,31 @@ interface WireEvent {
   distinctId?: string;
   ip?: string;
   props?: Record<string, PropValue>;
+  expectedIntervalMs?: number;
+  graceMs?: number;
 }
 
 interface Queued {
   event: WireEvent;
   attempts: number;
+}
+
+const UNITS: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+const DURATION_RE = /^\s*\d+(?:\.\d+)?(?:ms|s|m|h|d)(?:\s*\d+(?:\.\d+)?(?:ms|s|m|h|d))*\s*$/i;
+const PART_RE = /(\d+(?:\.\d+)?)(ms|s|m|h|d)/gi;
+
+function durationMs(raw: string | number | undefined, label: string): number | undefined {
+  if (raw === undefined) return undefined;
+  let ms: number;
+  if (typeof raw === "number") ms = raw;
+  else if (DURATION_RE.test(raw)) {
+    ms = 0;
+    for (const part of raw.matchAll(PART_RE)) ms += Number(part[1]) * UNITS[part[2]!.toLowerCase()]!;
+    if (Math.abs(ms - Math.round(ms)) > 1e-6) throw new TypeError(`[opencounter] ${label} must normalize to a whole number of milliseconds`);
+    ms = Math.round(ms);
+  } else throw new TypeError(`[opencounter] ${label} must be milliseconds or a duration such as "30s", "5m", "1h" or "7d"`);
+  if (!Number.isSafeInteger(ms) || ms < 0) throw new TypeError(`[opencounter] ${label} must be a whole number of milliseconds`);
+  return ms;
 }
 
 /** Matches the server's per-request limit. */
@@ -103,7 +130,7 @@ export class OpenCounter {
     this.push({ ...options, name });
   }
 
-  private push(e: TrackOptions & { name: string; type?: "gauge" }): void {
+  private push(e: TrackOptions & { name: string; type?: "gauge"; expectedIntervalMs?: number; graceMs?: number }): void {
     if (this.options.disabled) return;
     if (this.queue.length >= this.maxQueueSize) {
       this.onError(new Error("queue is full"), 1);
@@ -129,8 +156,19 @@ export class OpenCounter {
    * Reports a reading, such as total users or queue depth. Charts show the latest reading
    * instead of adding readings up.
    */
-  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts"> = {}): void {
-    this.push({ ...options, name, type: "gauge", value });
+  gauge(name: string, value: number, options: GaugeOptions = {}): void {
+    const compact = durationMs(options.expectedInterval, "expectedInterval");
+    const millis = durationMs(options.expectedIntervalMs, "expectedIntervalMs");
+    if (compact !== undefined && millis !== undefined && compact !== millis) throw new TypeError("[opencounter] expectedInterval and expectedIntervalMs disagree");
+    const expectedIntervalMs = compact ?? millis;
+    if (expectedIntervalMs !== undefined && expectedIntervalMs <= 0) throw new TypeError("[opencounter] expectedInterval must be longer than zero");
+    const graceCompact = durationMs(options.grace, "grace");
+    const graceMillis = durationMs(options.graceMs, "graceMs");
+    if (graceCompact !== undefined && graceMillis !== undefined && graceCompact !== graceMillis) throw new TypeError("[opencounter] grace and graceMs disagree");
+    const graceMs = graceCompact ?? graceMillis;
+    if (graceMs !== undefined && expectedIntervalMs === undefined) throw new TypeError("[opencounter] grace needs expectedInterval");
+    const { expectedInterval: _expectedInterval, grace: _grace, ...rest } = options;
+    this.push({ ...rest, name, type: "gauge", value, ...(expectedIntervalMs !== undefined ? { expectedIntervalMs, graceMs: graceMs ?? 0 } : {}) });
   }
 
   result(name: string, ok: boolean, options: Omit<TrackOptions, "ok"> = {}): void {

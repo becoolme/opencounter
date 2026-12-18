@@ -17,7 +17,7 @@ counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // built-in p
 counter.success("export_run", { value: 1240 }); // value: e.g. duration in ms
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
-counter.gauge("users_total", 12873); // a reading: the latest one is shown
+counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // a reading, monitored for freshness
 
 await counter.shutdown(); // flush before a short-lived process exits
 ```
@@ -47,6 +47,11 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `disabled` | `false` | Turns the client into a no-op, for tests and local development |
 | `onError` | `console.warn` | Called with the error and the number of events dropped |
 | `fetch` | global `fetch` | A custom fetch |
+
+`gauge()` accepts an optional freshness monitor. `expectedInterval` and `grace` may be milliseconds or compact
+durations such as `"30s"`, `"5m"`, `"1h"` or `"7d"`; they are normalized to `expectedIntervalMs` and `graceMs` on the
+wire. A manager's setting wins over later SDK declarations, and a monitor cleared by a manager stays off until a
+manager sets it again.
 
 Events are batched and retried on network errors, 429 and 5xx. A 4xx (a wrong key, an invalid event) is not retried.
 

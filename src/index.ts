@@ -68,6 +68,7 @@ import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usa
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
+import { durationField } from "./monitor";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -89,7 +90,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -837,6 +838,34 @@ async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: st
   return true;
 }
 
+function monitorBad(message: string): HttpError {
+  return new HttpError(400, "invalid_monitoring", message);
+}
+
+function monitorName(body: Record<string, unknown>, url: URL): string {
+  const query = url.searchParams.get("name");
+  const named = body.name ?? query;
+  if (query !== null && body.name !== undefined && body.name !== query) throw monitorBad("name in the query and body disagree");
+  if (typeof named !== "string" || !NAME_RE.test(named)) throw monitorBad("name must be an event name");
+  return named;
+}
+
+async function parseMonitorWrite(req: Request, url: URL): Promise<{ name: string; expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }> {
+  const body = await readJson(req);
+  for (const key of Object.keys(body)) {
+    if (!["name", "type", "expectedInterval", "expectedIntervalMs", "grace", "graceMs"].includes(key)) throw monitorBad(`Unknown field "${key}"`);
+  }
+  const name = monitorName(body, url);
+  const expected = durationField(body, "expectedInterval", "expectedIntervalMs");
+  if (typeof expected === "string") throw monitorBad(expected);
+  if (expected === undefined || expected <= 0) throw monitorBad("expectedInterval must be longer than zero");
+  const grace = durationField(body, "grace", "graceMs");
+  if (typeof grace === "string") throw monitorBad(grace);
+  if (body.type !== undefined && body.type !== "counter" && body.type !== "gauge") throw monitorBad('type must be "counter" or "gauge"');
+  if (body.type === "gauge" && name === "$pv") throw monitorBad("$pv is a counter");
+  return { name, expectedIntervalMs: expected, graceMs: grace ?? 0, ...(body.type ? { type: body.type as "counter" | "gauge" } : {}) };
+}
+
 async function bucketAction(
   req: Request,
   stub: BucketStub,
@@ -911,6 +940,29 @@ async function bucketAction(
     case "GET /": {
       const info = await stub.info();
       return info ? json(200, { bucket, ...info }) : missing();
+    }
+    case "GET /monitoring": {
+      const monitors = await stub.listMonitoring();
+      if (!monitors) return missing();
+      const name = q.get("name");
+      if (name !== null) {
+        if (!NAME_RE.test(name)) return error(400, "invalid_monitoring", "name must be an event name");
+        const monitor = monitors.find((m) => m.name === name);
+        return monitor ? json(200, { bucket, ...monitor }) : error(404, "monitoring_not_found", `No freshness monitor for "${name}"`);
+      }
+      return json(200, { bucket, monitors });
+    }
+    case "PUT /monitoring": {
+      const input = await parseMonitorWrite(req, url);
+      const monitor = await stub.setMonitoring(input.name, input);
+      return monitor ? json(200, { bucket, ...monitor }) : missing();
+    }
+    case "DELETE /monitoring": {
+      const body = await readJson(req);
+      const name = monitorName(body, url);
+      const cleared = await stub.clearMonitoring(name);
+      if (cleared === null) return missing();
+      return cleared ? json(200, { bucket, cleared: name }) : error(404, "monitoring_not_found", `No freshness monitor for "${name}"`);
     }
     case "DELETE /": {
       if (!(await deleteBucket(stub, registry, bucket))) return missing();

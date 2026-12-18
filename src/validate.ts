@@ -1,3 +1,5 @@
+import { durationField } from "./monitor";
+
 export const LIMITS = {
   maxBatch: 500,
   maxBodyBytes: 256 * 1024,
@@ -40,6 +42,8 @@ export interface NormalizedEvent {
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  expectedIntervalMs?: number;
+  graceMs?: number;
 }
 
 export interface ValidationError {
@@ -59,7 +63,7 @@ export interface BatchOptions {
   browser?: boolean;
 }
 
-const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip"]);
+const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "expectedInterval", "expectedIntervalMs", "grace", "graceMs"]);
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
@@ -119,6 +123,12 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
   }
 
   const { name, type, ts, ok, reason, value, distinctId, props, ip } = raw;
+  const expectedIntervalMs = durationField(raw, "expectedInterval", "expectedIntervalMs");
+  if (typeof expectedIntervalMs === "string") return expectedIntervalMs;
+  const graceMs = durationField(raw, "grace", "graceMs");
+  if (typeof graceMs === "string") return graceMs;
+  if (expectedIntervalMs !== undefined && expectedIntervalMs <= 0) return "expectedInterval must be longer than zero";
+  if (graceMs !== undefined && expectedIntervalMs === undefined) return "grace needs expectedInterval";
   if (typeof name !== "string" || !NAME_RE.test(name)) {
     return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
   }
@@ -191,6 +201,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     value: typeof value === "number" ? value : null,
     distinctId: typeof distinctId === "string" ? distinctId : null,
     props: cleanProps,
+    ...(expectedIntervalMs !== undefined ? { expectedIntervalMs, graceMs: graceMs ?? 0 } : {}),
     ...(cleanIp !== null ? { ip: cleanIp } : {}),
   };
 }

@@ -317,6 +317,18 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.names(q) : null;
   }
 
+  async listMonitoring() {
+    return this.store.isReady() ? this.store.listMonitoring() : null;
+  }
+
+  async setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }) {
+    return this.store.isReady() ? this.store.setMonitoring(name, settings) : null;
+  }
+
+  async clearMonitoring(name: string) {
+    return this.store.isReady() ? this.store.clearMonitoring(name) : null;
+  }
+
   async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }) {
     return this.store.isReady() ? this.store.series(q) : null;
   }

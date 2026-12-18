@@ -211,7 +211,7 @@ const TOOLS: Tool[] = [
     name: "list_events",
     chart: true,
     description:
-      "Every event name seen in the range with its type (counter or gauge), totals, ok and fail counts, success rate, value sum and average, when it was last seen, and uniques: unique visitors summed over the UTC days in the range (null when none were counted). Most used first.",
+      "Every event name seen in the range with its type (counter or gauge), totals, ok and fail counts, success rate, value sum and average, freshness (lastSeenAt, staleAt and state never_seen, fresh, stale or unmonitored), and uniques: unique visitors summed over the UTC days in the range (null when none were counted). Most used first.",
     inputSchema: {
       type: "object",
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 100 } },

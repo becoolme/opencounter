@@ -112,7 +112,7 @@ dialog.dlg label.check input{accent-color:var(--ink);margin:0}
 dialog.dlg .msg.bad{color:var(--fail-ink)}
 dialog.dlg.wide{width:min(560px,calc(100vw - 32px))}
 dialog.dlg .lbl{font-size:12px;color:var(--ink2);margin-bottom:-6px}
-dialog.dlg input[type=text]{width:100%;height:34px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
+dialog.dlg input[type=text],dialog.dlg select{width:100%;height:34px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel);color:var(--ink);font:inherit}
 dialog.dlg .links{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:4px;max-height:50vh;overflow:auto}
 dialog.dlg .link{display:flex;align-items:center;gap:10px;padding:10px 12px;border-top:1px solid var(--line)}
 dialog.dlg .link:first-child{border-top:0}
@@ -219,6 +219,8 @@ button.ev:hover{background:var(--sel)}
 .ev .type.g{color:var(--gauge)}
 .ev .r{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:13px}
 .ev .seen{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.ev .seen.stale{color:var(--muted)}
+.num.stale{color:var(--muted)}
 .meter{display:flex;align-items:center;gap:10px}
 .meter .bar{flex:1 1 auto;height:4px;background:var(--track);position:relative}
 .meter .bar.f{background:var(--fail-soft)}
@@ -891,6 +893,31 @@ function num(key, v, metric) {
   }
   return n.wrap;
 }
+function monitorStateOf(n, now) {
+  if (!n || n.expectedIntervalMs === null || n.expectedIntervalMs === undefined) return "unmonitored";
+  if (!n.lastSeenAt) return "never_seen";
+  return (now || Date.now()) >= Date.parse(n.lastSeenAt) + n.expectedIntervalMs + (n.graceMs || 0) ? "stale" : "fresh";
+}
+function monitorNum(key, n, metric) {
+  if (monitorStateOf(n) === "never_seen") return el("span", { class: "dash", text: "—" });
+  const value = num(key, n.lastValue, metric);
+  value.classList.toggle("stale", monitorStateOf(n) === "stale");
+  return value;
+}
+function bumpSeen(row, ts) {
+  const at = new Date(ts).toISOString();
+  if (!row.lastSeen || ts > Date.parse(row.lastSeen)) row.lastSeen = at;
+  if (!row.lastSeenAt || ts > Date.parse(row.lastSeenAt)) row.lastSeenAt = at;
+}
+function monitorAge(n) {
+  const t = Date.parse(n.lastSeenAt);
+  return el("span", { class: "mon-age", "data-t": String(t), text: ago(t) });
+}
+function durationText(ms) {
+  for (const [unit, size] of [["d", 86400000], ["h", 3600000], ["m", 60000], ["s", 1000]]) if (ms % size === 0) return Math.round(ms / size) + unit;
+  return ms + "ms";
+}
+
 /** Sets the queued values once the elements are in the page, so the change can animate. */
 function flushNums() {
   for (const [f, v, metric] of numQueue) {
@@ -2009,7 +2036,7 @@ async function load(main, quiet, keepLive) {
   // Gauges show their latest reading as cards next to the stats; a click charts the gauge.
   const gaugeCards = () => {
     const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
-    return d.names.filter((n) => n.type === "gauge").map((n) => ({ name: n.name, lastValue: n.lastValue, points: sparkOf.get(n.name)?.points || null, charted: v.event === n.name }));
+    return d.names.filter((n) => n.type === "gauge").map((n) => Object.assign({}, n, { points: sparkOf.get(n.name)?.points || null, charted: v.event === n.name }));
   };
   // The built-in $pv event: page views and their unique visitors, side by side in one card.
   const pvCard = () => {
@@ -2053,6 +2080,39 @@ async function load(main, quiet, keepLive) {
     openDrill = null;
     if (was !== name) openPanel(name);
     placeDrill();
+  };
+
+  const monitorPicker = (value, choices) => {
+    const select = el("select");
+    const values = new Set(choices.map(([v]) => String(v)));
+    if (!values.has(String(value))) select.append(el("option", { value: String(value), text: durationText(Number(value)) + " (current)" }));
+    for (const [v, text] of choices) select.append(el("option", { value: String(v), text }));
+    select.value = String(value);
+    return select;
+  };
+  const editMonitor = async (n) => {
+    const interval = monitorPicker(n.expectedIntervalMs || "", [["", "Off"], [60_000, "1m"], [300_000, "5m"], [900_000, "15m"], [1_800_000, "30m"], [3_600_000, "1h"], [21_600_000, "6h"], [86_400_000, "1d"]]);
+    const grace = monitorPicker(n.graceMs ?? 0, [[0, "none"], [60_000, "1m"], [300_000, "5m"], [900_000, "15m"], [3_600_000, "1h"]]);
+    const go = await dialog({
+      title: "Freshness monitor · " + n.name,
+      message: "Mark the reading stale when no newer sample arrives within the expected interval plus grace. Off clears the monitor; the newest sample time is still kept.",
+      body: [el("div", { class: "lbl", text: "Expected interval" }), interval, el("div", { class: "lbl", text: "Grace" }), grace],
+      ok: n.expectedIntervalMs ? "Save" : "Start monitoring",
+    });
+    if (!go) return;
+    const q = "?name=" + encodeURIComponent(n.name);
+    try {
+      if (!interval.value) {
+        if (n.expectedIntervalMs) await api(root + "/monitoring" + q, "DELETE");
+        Object.assign(n, { expectedIntervalMs: null, graceMs: null, staleAt: null, state: "unmonitored" });
+      } else {
+        const monitor = await api(root + "/monitoring" + q, "PUT", { type: n.type, expectedIntervalMs: Number(interval.value), graceMs: Number(grace.value) });
+        Object.assign(n, monitor);
+      }
+      render();
+    } catch (x) {
+      if (!fail(x)) notice(x.message);
+    }
   };
 
   const updated = el("span", { class: "metatext" });
@@ -2170,14 +2230,25 @@ async function load(main, quiet, keepLive) {
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
         el("span", { class: "name" }, el("span", { text: n.name }), drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
         el("span", { class: "type" + (g ? " g" : ""), text: g ? "gauge" : "counter" }),
-        el("span", { class: "r", title: g ? "Latest value" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
+        el("span", { class: "r", title: g ? "Latest value" : null }, g ? monitorNum("r:" + n.name + ":last", n, "lastValue") : monitorStateOf(n) === "never_seen" ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":total", n.total, "total")),
         uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
         g || !rated ? el("span", { class: "dash", text: "—" })
           : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
               el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
         s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
-        el("span", { class: "seen", "data-t": String(Date.parse(n.lastSeen)), text: ago(Date.parse(n.lastSeen)) }));
-      onCtx(row, n.name, () => pinStat && !g ? [{ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) }] : null);
+        (() => {
+          const freshness = monitorStateOf(n);
+          const seen = n.lastSeenAt || n.lastSeen;
+          const t = seen ? Date.parse(seen) : NaN;
+          return el("span", { class: "seen" + (freshness === "stale" ? " stale" : ""), "data-t": Number.isNaN(t) ? null : String(t),
+            title: freshness === "stale" && n.staleAt ? "Stale since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
+            text: freshness === "never_seen" ? "never seen" : Number.isNaN(t) ? "—" : ago(t) });
+        })());
+      onCtx(row, n.name, () => {
+        const items = pinStat && !g ? [{ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) }] : [];
+        if (!PUB && single) items.push({ text: n.expectedIntervalMs ? "Edit freshness monitor" : "Monitor freshness", onClick: () => editMonitor(n) });
+        return items.length ? items : null;
+      });
       rowEls.set(n.name, row);
       return row;
     });
@@ -2234,8 +2305,9 @@ async function load(main, quiet, keepLive) {
         else d.perEvent.push({ name, series: s });
         if (v.event === name) d.series = s;
         const row = d.names.find((n) => n.name === name);
-        if (row) Object.assign(row, { lastValue: s.summary.lastValue });
-        else d.names.push(Object.assign({ name, type: "gauge", lastSeen: new Date().toISOString() }, s.summary));
+        const freshness = { lastSeenAt: s.lastSeenAt, staleAt: s.staleAt, state: s.state, expectedIntervalMs: s.expectedIntervalMs, graceMs: s.graceMs };
+        if (row) Object.assign(row, { lastValue: s.summary.lastValue }, freshness);
+        else d.names.push(Object.assign({ name, type: "gauge", lastSeen: s.lastSeenAt || new Date().toISOString() }, freshness, s.summary));
       }));
       if (seq === loadSeq && !frame) frame = requestAnimationFrame(() => whenReleased(() => { frame = 0; if (seq === loadSeq) render(); }));
     }, Math.max(250, gaugeAt + GAUGE_MS - Date.now()));
@@ -2247,7 +2319,7 @@ async function load(main, quiet, keepLive) {
       pulse[PULSE_BINS - 1] += it.total;
       if (isGauge(it)) {
         const row = d.names.find((n) => n.name === it.name);
-        if (row && it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
+        if (row) bumpSeen(row, it.last);
         gaugesDue.add(it.name);
         refreshGauges();
         continue;
@@ -2262,9 +2334,13 @@ async function load(main, quiet, keepLive) {
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
       let row = d.names.find((n) => n.name === it.name);
-      if (!row) { row = Object.assign({ name: it.name, type: "counter", lastSeen: new Date(it.last).toISOString() }, emptyPoint(0)); delete row.start; d.names.push(row); }
+      if (!row) {
+        row = Object.assign({ name: it.name, type: "counter", lastSeen: new Date(it.last).toISOString(), lastSeenAt: new Date(it.last).toISOString(), staleAt: null, state: "unmonitored", expectedIntervalMs: null, graceMs: null }, emptyPoint(0));
+        delete row.start;
+        d.names.push(row);
+      }
       mix(row, it, 1);
-      if (it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
+      bumpSeen(row, it.last);
     }
     d.names.sort((a, b) => b.total - a.total);
     d.updated = Date.now();
@@ -2276,6 +2352,7 @@ async function load(main, quiet, keepLive) {
   // The window keeps moving with the clock when no events arrive: a new point opens at the end
   // and the oldest drops off, and "last seen" ages. After a long gap, fetch again instead.
   clearInterval(clockTimer);
+  let freshnessAt = Date.now();
   clockTimer = setInterval(() => {
     if (seq !== loadSeq) { clearInterval(clockTimer); return; }
     const t = Date.now();
@@ -2294,8 +2371,12 @@ async function load(main, quiet, keepLive) {
         return;
       }
     }
+    const freshnessChanged = d.names.some((n) => monitorStateOf(n, freshnessAt) !== monitorStateOf(n, t));
+    freshnessAt = t;
+    if (freshnessChanged) { render(); return; }
     // Only the ages change: update them in place so an open menu stays open.
     for (const s of box.querySelectorAll(".seen[data-t]")) s.textContent = ago(Number(s.dataset.t));
+    for (const s of box.querySelectorAll(".mon-age[data-t]")) s.textContent = ago(Number(s.dataset.t));
   }, CLOCK_MS);
   const onStatus = () => drawPulse();
   const onResync = () => load(main, true);
@@ -2492,11 +2573,15 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       el("span", { class: "v" + (st.status === "fail" && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, "total")),
       st.trend ? spark(st.trend.map((v) => ({ total: v })), "total", st.status === "fail" ? "var(--fail)" : "var(--green)") : null,
       el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : "")))),
-      ...gauges().map((g) => el("button", { type: "button", class: "st", "aria-pressed": String(g.charted), title: g.name + " · latest reading · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
-        el("span", { class: "l", text: g.name }),
-        el("span", { class: "v" }, num("sg:" + g.name, g.lastValue, "lastValue")),
-        g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,
-        el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), " · latest value"))));
+      ...gauges().map((g) => {
+        const state = monitorStateOf(g);
+        return el("button", { type: "button", class: "st" + (state === "stale" ? " stale" : ""), "aria-pressed": String(g.charted),
+          title: g.name + " · " + (state === "never_seen" ? "no sample yet" : state === "stale" ? "stale latest reading" : "latest reading") + " · click to " + (g.charted ? "show all events" : "show only it"), onclick: () => chart(g.name) },
+          el("span", { class: "l", text: g.name }),
+          el("span", { class: "v" }, monitorNum("sg:" + g.name, g, "lastValue")),
+          g.points ? spark(g.points, "lastValue", "var(--gauge)") : null,
+          el("span", { class: "q" }, el("span", { class: "gq", text: "gauge" }), state === "never_seen" ? " · never seen" : state === "stale" ? [" · stale · last seen ", monitorAge(g)] : " · latest value"));
+      }));
     const shown = grid.children.length;
     grid.hidden = !shown;
     sub.textContent = shown ? RANGE_NAMES[prefs.range] : "";

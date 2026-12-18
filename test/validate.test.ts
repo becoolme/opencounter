@@ -26,6 +26,24 @@ describe("parseBatch", () => {
     });
   });
 
+  it("normalizes freshness monitor durations and rejects invalid settings", () => {
+    const r = parseBatch({ name: "pool", type: "gauge", value: 0, expectedInterval: "5m", grace: "1m" }, NOW);
+    expect(r).toMatchObject({ ok: true, events: [{ expectedIntervalMs: 300_000, graceMs: 60_000 }] });
+    expect(parseBatch({ name: "pool", expectedIntervalMs: "1h30m", graceMs: 0 }, NOW)).toMatchObject({
+      ok: true,
+      events: [{ expectedIntervalMs: 5_400_000, graceMs: 0 }],
+    });
+    for (const event of [
+      { name: "pool", expectedInterval: "soon" },
+      { name: "pool", expectedInterval: 0 },
+      { name: "pool", expectedInterval: "5m", grace: -1 },
+      { name: "pool", grace: "1m" },
+      { name: "pool", expectedInterval: "5m", expectedIntervalMs: 300_001 },
+    ]) {
+      expect(parseBatch(event, NOW).ok, JSON.stringify(event)).toBe(false);
+    }
+  });
+
   it("marks gauges, which need a value", () => {
     expect(parseBatch({ name: "users", type: "gauge", value: 12873 }, NOW)).toEqual({
       ok: true,
