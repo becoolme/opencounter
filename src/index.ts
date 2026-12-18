@@ -1031,6 +1031,11 @@ async function bucketAction(
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
       }
+      if ("conflicts" in result) {
+        return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", {
+          details: result.conflicts,
+        });
+      }
       return json(200, { bucket, ...result });
     }
     case "POST /marks": {
@@ -1755,8 +1760,11 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
   const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
-  if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  return json(202, { accepted: batch.events.length }, INGEST_CORS);
+  if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if ("conflicts" in result) {
+    return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
+  }
+  return json(202, { accepted: result.accepted, duplicates: result.duplicates }, INGEST_CORS);
 }
 
 function tooLarge(): Response {

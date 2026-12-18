@@ -107,7 +107,7 @@ describe("worker", () => {
     const res = await post(manageKey, { events });
     expect(res.status).toBe(200);
     // The 120-day-old events are past raw retention (90 days), so only the recent one is a raw event.
-    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1 });
+    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1, duplicates: 0 });
 
     const from = new Date(old - 3_600_000).toISOString();
     const to = new Date(old + 2 * 3_600_000).toISOString();
@@ -125,6 +125,102 @@ describe("worker", () => {
     expect(((await tooOld.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([0]);
     const names = (await (await admin(`/v1/buckets/history/names?from=${new Date(now - 800 * day).toISOString()}`)).json()) as { names: { name: string }[] };
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
+  });
+
+  it("deduplicates retried event submissions by idempotencyKey", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, key = ingestKey) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    type Summary = { total: number; valueSum: number };
+    const summary = async (name: string, bucket = "idem") =>
+      ((await (await admin(`/v1/buckets/${bucket}/series?name=${name}&interval=1h&range=24h`)).json()) as { summary: Summary }).summary;
+
+    // Concurrent identical requests collapse to one increment of 618.
+    const job = { name: "increment", value: 618, idempotencyKey: "job-1" };
+    const concurrent = await Promise.all([send(job), send(job), send(job)]);
+    expect(concurrent.map((r) => r.status)).toEqual([202, 202, 202]);
+    const bodies = (await Promise.all(concurrent.map((r) => r.json()))) as { accepted: number; duplicates: number }[];
+    expect(bodies.reduce((n, b) => n + b.accepted, 0)).toBe(1);
+    expect(bodies.reduce((n, b) => n + b.duplicates, 0)).toBe(2);
+    expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    // Mixed new, duplicate and unkeyed events are reported separately.
+    const mixed = await send({
+      events: [
+        job,
+        { name: "increment", value: 618, idempotencyKey: "job-2" },
+        { name: "increment", value: 618, idempotencyKey: "job-2" },
+        { name: "unkeyed", value: 1 },
+      ],
+    });
+    expect(mixed.status).toBe(202);
+    expect(await mixed.json()).toEqual({ accepted: 2, duplicates: 2 });
+    expect(await summary("increment")).toMatchObject({ total: 2, valueSum: 1236 });
+    expect(await summary("unkeyed")).toMatchObject({ total: 1 });
+
+    // A conflicting payload rejects the whole batch with an indexed validation error and stores nothing.
+    const conflict = await send({
+      events: [
+        { name: "fresh", idempotencyKey: "fresh-1" },
+        { name: "increment", value: 999, idempotencyKey: "job-1" },
+      ],
+    });
+    expect(conflict.status).toBe(400);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 1, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect((await summary("fresh")).total).toBe(0);
+    expect(await summary("increment")).toMatchObject({ total: 2, valueSum: 1236 });
+
+    // Explicit time formats normalize, while server-assigned timestamps do not break retries.
+    const at = Date.now() - 60_000;
+    expect(await (await send({ name: "normalized", ts: new Date(at).toISOString(), idempotencyKey: "ts-1" })).json()).toMatchObject({
+      accepted: 1,
+      duplicates: 0,
+    });
+    expect(await (await send({ name: "normalized", ts: at, idempotencyKey: "ts-1" })).json()).toMatchObject({
+      accepted: 0,
+      duplicates: 1,
+    });
+    expect((await (await send({ name: "server-ts", idempotencyKey: "server-1" })).json())).toMatchObject({ accepted: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await (await send({ name: "server-ts", idempotencyKey: "server-1" })).json())).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect(await summary("server-ts")).toMatchObject({ total: 1 });
+
+    // No duplicate raw events were kept.
+    const raw = (await (await admin("/v1/buckets/idem/events?name=increment&limit=50")).json()) as { events: { value: number }[] };
+    expect(raw.events.map((e) => e.value)).toEqual([618, 618]);
+
+    // Another bucket, and a recreated version of this one, start their own key scope.
+    const other = (await (await admin("/v1/buckets/idem-other", { method: "PUT" })).json()) as { ingestKey: string };
+    expect(await (await send(job, other.ingestKey)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await summary("increment", "idem-other")).toMatchObject({ total: 1, valueSum: 618 });
+    expect((await admin("/v1/buckets/idem", { method: "DELETE" })).status).toBe(200);
+    const recreated = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
+    expect(await (await send(job, recreated.ingestKey)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    // Imports share the same key semantics: retries collapse, conflicts reject the batch.
+    await admin("/v1/buckets/idem-import", { method: "PUT" });
+    const importEvents = (body: unknown) =>
+      admin("/v1/buckets/idem-import/import", { method: "POST", body: JSON.stringify(body) });
+    const importedTs = new Date(Date.now() - 3_600_000).toISOString();
+    const imported = await importEvents([{ name: "history", ts: importedTs, idempotencyKey: "import-1" }]);
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toEqual({ bucket: "idem-import", accepted: 1, raw: 1, duplicates: 0 });
+    const importRetry = await importEvents([
+      { name: "history", ts: importedTs, idempotencyKey: "import-1" },
+      { name: "history", ts: importedTs, idempotencyKey: "import-1" },
+    ]);
+    expect(await importRetry.json()).toEqual({ bucket: "idem-import", accepted: 0, raw: 0, duplicates: 2 });
+    const importConflict = await importEvents([
+      { name: "history", ts: importedTs, value: 5, idempotencyKey: "import-1" },
+    ]);
+    expect(importConflict.status).toBe(400);
+    expect(await importConflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect(await summary("history", "idem-import")).toMatchObject({ total: 1 });
   });
 
   it("serves the favicon as ICO and SVG", async () => {
@@ -1326,14 +1422,30 @@ describe("worker", () => {
       method: "POST",
       headers: { authorization: `Bearer ${ingestKey}` },
       body: JSON.stringify([
-        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString() },
-        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString() },
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString(), idempotencyKey: "live-1" },
+        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString(), idempotencyKey: "live-2" },
       ]),
     });
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
       { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+    ]);
+
+    // A duplicate keyed event is not pushed again; a new one beside it is.
+    messages.length = 0;
+    const retried = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString(), idempotencyKey: "live-1" },
+        { name: "signup", ok: true, value: 5, ts: new Date(ts + 2000).toISOString(), idempotencyKey: "live-3" },
+      ]),
+    });
+    expect(await retried.json()).toEqual({ accepted: 1, duplicates: 1 });
+    const pushed2 = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
+    expect(pushed2.items).toEqual([
+      { name: "signup", slot: hour, total: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.

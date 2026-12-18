@@ -3,6 +3,8 @@ export const LIMITS = {
   maxBodyBytes: 256 * 1024,
   maxReasonLength: 200,
   maxDistinctIdLength: 200,
+  /** Opaque client key for collapsing retries, up to this many characters. */
+  maxIdempotencyKeyLength: 200,
   maxProps: 25,
   maxPropStringLength: 500,
   /** Events may arrive up to this late (queued SDKs, offline clients). */
@@ -40,6 +42,12 @@ export interface NormalizedEvent {
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  /** Optional opaque key that collapses identical retries within the deduplication window. */
+  idempotencyKey?: string;
+  /** Internal: `ts` was filled by the server because the event named none; it is not part of the event's content. */
+  serverTs?: true;
+  /** Internal: the explicit visitor IP, kept only to compare keyed content; never stored. */
+  idempotencyIp?: string;
 }
 
 export interface ValidationError {
@@ -59,7 +67,7 @@ export interface BatchOptions {
   browser?: boolean;
 }
 
-const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip"]);
+const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "idempotencyKey"]);
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
@@ -118,7 +126,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, type, ts, ok, reason, value, distinctId, props, ip } = raw;
+  const { name, type, ts, ok, reason, value, distinctId, props, ip, idempotencyKey } = raw;
   if (typeof name !== "string" || !NAME_RE.test(name)) {
     return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
   }
@@ -129,6 +137,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
   }
 
   let time = now;
+  let tsDefaulted = false;
   if (mode === "import" && (ts === undefined || ts === null)) return "ts is required when importing";
   if (ts !== undefined && ts !== null) {
     if (typeof ts === "number") time = ts;
@@ -141,6 +150,20 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     if (time < now - LIMITS.maxImportPastMs) return "ts is more than 3650 days in the past";
     if (time > now + LIMITS.maxFutureMs) return "ts is in the future";
     time = Math.floor(time);
+  } else {
+    tsDefaulted = true;
+  }
+
+  let key: string | null = null;
+  if (idempotencyKey !== undefined && idempotencyKey !== null) {
+    if (
+      typeof idempotencyKey !== "string" ||
+      idempotencyKey.length === 0 ||
+      idempotencyKey.length > LIMITS.maxIdempotencyKeyLength
+    ) {
+      return `idempotencyKey must be a string of 1-${LIMITS.maxIdempotencyKeyLength} characters`;
+    }
+    key = idempotencyKey;
   }
 
   if (ok !== undefined && ok !== null && typeof ok !== "boolean") return "ok must be true or false";
@@ -192,5 +215,31 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     distinctId: typeof distinctId === "string" ? distinctId : null,
     props: cleanProps,
     ...(cleanIp !== null ? { ip: cleanIp } : {}),
+    ...(key !== null ? { idempotencyKey: key } : {}),
+    ...(key !== null && tsDefaulted ? { serverTs: true as const } : {}),
+    ...(key !== null && cleanIp !== null ? { idempotencyIp: cleanIp } : {}),
   };
+}
+
+/**
+ * Canonical content of a normalized event for idempotency comparisons. Property key order,
+ * omitted-versus-null fields and explicit time formats normalize away; the server-assigned `ts`
+ * of an event that named no time is ignored. The key itself is identity, not content.
+ */
+export function eventFingerprint(event: NormalizedEvent): string {
+  const props =
+    event.props === null
+      ? null
+      : Object.fromEntries(Object.keys(event.props).sort().map((key) => [key, event.props![key]]));
+  return JSON.stringify([
+    event.name,
+    event.type ?? "counter",
+    event.serverTs ? null : event.ts,
+    event.ok,
+    event.reason,
+    event.value,
+    event.distinctId,
+    props,
+    event.idempotencyIp ?? null,
+  ]);
 }

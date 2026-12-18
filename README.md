@@ -84,20 +84,44 @@ await counter.shutdown(); // flush before a short-lived process exits
 
 Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx. `key` is
 required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
+Pass an `idempotencyKey` in the event options (`track`, `success`, `failure`, `result` or `gauge`) to collapse
+retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:
 
 ```json
 { "name": "export_run", "ok": false, "reason": "timeout", "value": 1240,
-  "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z" }
+  "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z",
+  "idempotencyKey": "export-7f3a" }
 ```
 
 `ip` (the visitor's address, from a server) is used only to count [unique visitors](#unique-visitors): it is hashed
 and never stored.
 
-Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
-index of each bad event.
+Only `name` is required. Returns `202 {"accepted": n, "duplicates": m}`; an invalid event rejects the whole batch with
+`400` and the index of each bad event.
+
+### Idempotency keys
+
+An event may carry an optional `idempotencyKey`: an opaque string of 1 to 200 characters. The key is scoped to the
+bucket and its current generation, and its acceptance is remembered for 24 hours from the first time it is stored
+(the default deduplication window). Within that window:
+
+- Retrying the same event with the same key and the same normalized content is collapsed. `accepted` counts the
+  events newly stored and `duplicates` counts the retries; a batch of retries answers `202 {"accepted": 0,
+  "duplicates": n}`. The duplicate adds no rollup, raw event, archive entry, live notification or usage receipt.
+- Reusing a key with different content is rejected with `400 invalid_events` and an indexed `details` entry for the
+  conflicting event; nothing in that batch is stored.
+- Content is compared after normalization: property key order, omitted versus null fields, and explicit `ts` formats
+  do not matter, while a server-assigned `ts` (an event sent without `ts`) is ignored so retries at different times
+  still match.
+- After the 24-hour window the key may be used again as a new event. Deleting a bucket removes its accepted keys and
+  recreating the name starts a new generation and window.
+
+Events without `idempotencyKey` are unchanged and count every time they are sent. Browser and server SDK calls
+accept `idempotencyKey` in their options. Imports (`POST /v1/buckets/:b/import`) follow the same key rules; an import
+without keys still counts every event each time it is sent.
 
 ### With or without an outcome
 
@@ -141,6 +165,7 @@ latest reading per slot, so gauge history lasts as long as the counts.
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
+| `idempotencyKey` | 1 to 200 characters; optional |
 
 ### Import past events
 
@@ -154,14 +179,16 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
   {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
   {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
 ]'
-# {"bucket":"myapp","accepted":2,"raw":0}
+# {"bucket":"myapp","accepted":2,"raw":0,"duplicates":0}
 ```
 
 - Each event goes into every tier of counts that still covers its time; charts of older ranges read the coarser tier.
 - It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
 - A `distinctId` counts as a unique visitor only within the last 7 days.
 - An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
-- Imports add to the counts: sending the same events twice counts them twice, so import each range once.
+- Imports add to the counts: without `idempotencyKey`, sending the same events twice counts them twice, so import
+  each range once. Keyed events are deduplicated across live ingest and imports within the same 24-hour window, and
+  `duplicates` reports the collapsed retries.
 
 ## Query
 

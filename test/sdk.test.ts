@@ -45,6 +45,29 @@ describe("sdk", () => {
     ]);
   });
 
+  it("passes idempotencyKey through event options and retries unchanged", async () => {
+    const onError = vi.fn();
+    const { fn, calls } = fakeFetch([503, 202]);
+    const c = createClient({ ...base, fetch: fn, onError });
+    c.track("signup", { idempotencyKey: "signup-1" });
+    c.success("export", { idempotencyKey: "export-1" });
+    c.failure("export", "timeout", { idempotencyKey: "export-2" });
+    c.result("import", false, { idempotencyKey: "import-1" });
+    c.gauge("users_total", 5, { idempotencyKey: "gauge-1" });
+    await c.flush();
+    await c.flush();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.events).toEqual(calls[1]!.events);
+    expect(calls[0]!.events.map((e) => (e as { idempotencyKey?: string }).idempotencyKey)).toEqual([
+      "signup-1",
+      "export-1",
+      "export-2",
+      "import-1",
+      "gauge-1",
+    ]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it("reports gauges with their value", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });

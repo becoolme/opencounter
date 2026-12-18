@@ -86,6 +86,30 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "$other" }, NOW)).toMatchObject({ ok: false });
   });
 
+  it("accepts a bounded opaque idempotencyKey and marks server-assigned timestamps", () => {
+    const keyed = parseBatch({ name: "a", idempotencyKey: "order-42", props: { b: 2, a: 1 } }, NOW);
+    expect(keyed).toMatchObject({
+      ok: true,
+      events: [{ name: "a", ts: NOW, idempotencyKey: "order-42", serverTs: true, props: { b: 2, a: 1 } }],
+    });
+    expect(keyed.ok && keyed.events[0]).not.toHaveProperty("ip");
+    const explicit = parseBatch({ name: "a", ts: "2026-12-09T11:00:00Z", idempotencyKey: "order-43" }, NOW);
+    expect(explicit.ok && explicit.events[0]).not.toHaveProperty("serverTs");
+    // Unkeyed events stay exactly as before, and null means no key.
+    expect(parseBatch({ name: "a", idempotencyKey: null }, NOW)).toEqual({
+      ok: true,
+      events: [{ name: "a", ts: NOW, ok: null, reason: null, value: null, distinctId: null, props: null }],
+      ips: [null],
+    });
+    expect(parseBatch({ name: "a", idempotencyKey: "" }, NOW)).toMatchObject({ ok: false, errors: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] });
+    expect(parseBatch({ name: "a", idempotencyKey: 7 }, NOW)).toMatchObject({ ok: false });
+    expect(parseBatch({ name: "a", idempotencyKey: "k".repeat(LIMITS.maxIdempotencyKeyLength) }, NOW).ok).toBe(true);
+    expect(parseBatch({ name: "a", idempotencyKey: "k".repeat(LIMITS.maxIdempotencyKeyLength + 1) }, NOW).ok).toBe(false);
+    const pv = parseBatch({ name: "$pv", ip: "203.0.113.7", idempotencyKey: "pv-1" }, NOW);
+    expect(pv.ok && pv.events[0]).not.toHaveProperty("ip");
+    expect(pv.ok && pv.events[0]).toMatchObject({ idempotencyIp: "203.0.113.7" });
+  });
+
   it("reads IPv4 and IPv6 addresses", () => {
     expect(parseIp("192.168.0.1")).toBe("192.168.0.1");
     expect(parseIp("256.1.1.1")).toBeNull();
