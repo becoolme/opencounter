@@ -973,8 +973,10 @@ async function bucketAction(
     case "GET /active": {
       const windowMs = parseActiveWindow(q.get("window"));
       if (windowMs === null) throw bad("window must look like 30s, 5m or 1h (at most 1h)");
-      const name = q.has("name") ? nameParam(q, false) ?? ACTIVE_EVENT : ACTIVE_EVENT;
-      const identifiedOnly = boolParam(q, ["identified", "identifiedOnly"]);
+      const chosen = q.has("name") ? nameParam(q, false) : q.has("event") ? q.get("event") : null;
+      if (q.has("event") && chosen !== null && chosen !== "" && !NAME_RE.test(chosen)) throw bad("event is not a valid event name");
+      const name = chosen || ACTIVE_EVENT;
+      const identifiedOnly = boolParam(q, ["identified", "identifiedOnly", "distinctIdOnly"]);
       const active = await stub.active({ name, windowMs, identifiedOnly, asOf: now });
       return active ? json(200, active) : missing();
     }

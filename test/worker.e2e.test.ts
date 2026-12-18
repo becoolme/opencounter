@@ -1781,6 +1781,7 @@ describe("worker", () => {
     expect((await send(gen.ingestKey, [{ name: "$pv", ip: "203.0.113.8", props: { page: "/old" } }])).status).toBe(202);
     expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({ activeVisitors: 1, pageviews: 1 });
     expect((await admin("/v1/buckets/active-gen", { method: "DELETE" })).status).toBe(200);
+    expect((await admin("/v1/buckets/active-gen/active")).status).toBe(404);
     expect((await admin("/v1/buckets/active-gen", { method: "PUT" })).status).toBe(201);
     expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({
       activeVisitors: 0,
