@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { createClient } from "../sdk/index";
 
 function fakeFetch(statuses: number[]) {
-  const calls: { url: string; headers: Record<string, string>; events: { name: string; ok?: boolean; reason?: string }[] }[] = [];
+  const calls: {
+    url: string;
+    headers: Record<string, string>;
+    events: { name: string; ok?: boolean; reason?: string; idempotencyKey?: string }[];
+  }[] = [];
   const fn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), headers: init!.headers as Record<string, string>, events: JSON.parse(String(init!.body)).events });
     const status = statuses.shift() ?? 202;
@@ -58,7 +62,7 @@ describe("sdk", () => {
     await c.flush();
     expect(calls).toHaveLength(2);
     expect(calls[0]!.events).toEqual(calls[1]!.events);
-    expect(calls[0]!.events.map((e) => (e as { idempotencyKey?: string }).idempotencyKey)).toEqual([
+    expect(calls[0]!.events.map((e) => e.idempotencyKey)).toEqual([
       "signup-1",
       "export-1",
       "export-2",

@@ -121,7 +121,8 @@ bucket and its current generation, and its acceptance is remembered for 24 hours
 
 Events without `idempotencyKey` are unchanged and count every time they are sent. Browser and server SDK calls
 accept `idempotencyKey` in their options. Imports (`POST /v1/buckets/:b/import`) follow the same key rules; an import
-without keys still counts every event each time it is sent.
+without keys still counts every event each time it is sent. Existing buckets gain the deduplication table
+automatically the next time they are opened; no data rewrite or configuration is needed.
 
 ### With or without an outcome
 
