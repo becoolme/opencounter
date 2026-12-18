@@ -163,7 +163,7 @@ Durations accept milliseconds or compact strings such as `"30s"`, `"5m"`, `"1h"`
 rejected. Read keys can list monitors with `GET /v1/buckets/:b/monitoring`; manage keys can change them. The dashboard
 shows a dash before the first sample, a real zero for a fresh zero, and a muted last value with its age when stale.
 It recomputes freshness on a timer even when no live traffic arrives. In a project, a stale or missing bucket makes the merged event stale, or `never_seen` when none of its
-monitored buckets has reported yet.
+monitored buckets has reported yet; the tightest interval and grace are shown.
 
 | Limit | Value |
 | --- | --- |

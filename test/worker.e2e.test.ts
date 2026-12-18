@@ -164,11 +164,11 @@ describe("worker", () => {
     expect(afterImport.names[0]).toMatchObject({ lastSeenAt: beforeImport, lastValue: 0, state: "fresh" });
 
     const list = (await (await asKey(readKey, "/v1/buckets/monitored/monitoring")).json()) as { monitors: unknown[] };
-    expect(list.monitors).toHaveLength(1);
+    expect(list.monitors).toMatchObject([{ name: "pool_size", type: "gauge", state: "fresh" }]);
     expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "DELETE", body: JSON.stringify({ name: "pool_size" }) })).status).toBe(403);
     expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring?name=pool_size", { method: "DELETE" })).status).toBe(200);
     const cleared = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
-    expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null });
+    expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null, lastSeenAt: beforeImport });
   });
 
   it("serves the favicon as ICO and SVG", async () => {

@@ -908,7 +908,14 @@ function monitorNum(key, n, metric) {
 function bumpSeen(row, ts) {
   const at = new Date(ts).toISOString();
   if (!row.lastSeen || ts > Date.parse(row.lastSeen)) row.lastSeen = at;
-  if (!row.lastSeenAt || ts > Date.parse(row.lastSeenAt)) row.lastSeenAt = at;
+  if (!row.lastSeenAt || ts > Date.parse(row.lastSeenAt)) {
+    row.lastSeenAt = at;
+    if (row.expectedIntervalMs !== null && row.expectedIntervalMs !== undefined) {
+      const staleAt = ts + row.expectedIntervalMs + (row.graceMs || 0);
+      row.staleAt = new Date(staleAt).toISOString();
+      row.state = Date.now() >= staleAt ? "stale" : "fresh";
+    }
+  }
 }
 function monitorAge(n) {
   const t = Date.parse(n.lastSeenAt);

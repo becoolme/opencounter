@@ -743,6 +743,33 @@ describe("Store freshness monitoring", () => {
     }
   });
 
+  it("does not change the observed time when a read fails", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), (fn) => fn());
+    store.initialize("hash", T0);
+    const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+    store.insert([ev("pool_size", noon, { type: "gauge", value: 0, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+    db.exec(`DROP TABLE rollups`);
+    expect(() => store.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })).toThrow();
+    expect((db.prepare(`SELECT last_seen_at AS ts FROM event_monitoring WHERE name = 'pool_size'`).get() as { ts: number }).ts).toBe(noon);
+  });
+
+  it("keeps last observed time after raw events and rollups expire", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon, { type: "gauge", value: 7, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+      vi.setSystemTime(noon + 3 * 86_400_000);
+      store.purge({ raw: 0, "5m": 1, "1h": 1, "1d": 1 }, noon + 3 * 86_400_000, 100);
+      const row = store.names({ from: noon + 3 * 86_400_000 - HOUR, to: noon + 3 * 86_400_000 + HOUR, limit: 10 }).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({ total: 0, lastValue: null, lastSeenAt: new Date(noon).toISOString(), state: "stale" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps exact observed times across reloads independently in each bucket", () => {
     vi.useFakeTimers();
     try {

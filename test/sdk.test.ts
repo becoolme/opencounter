@@ -61,6 +61,8 @@ describe("sdk", () => {
     expect(calls[0]!.events).toMatchObject([{ name: "pool_size", type: "gauge", value: 0, expectedIntervalMs: 300_000, graceMs: 60_000 }]);
     expect(() => c.gauge("pool_size", 1, { expectedInterval: "soon" })).toThrow(TypeError);
     expect(() => c.gauge("pool_size", 1, { expectedInterval: 0 })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "3651d" })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "5m", expectedIntervalMs: 60_000 })).toThrow(TypeError);
     expect(() => c.gauge("pool_size", 1, { grace: "1m" })).toThrow(TypeError);
   });
 

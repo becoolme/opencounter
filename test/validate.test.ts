@@ -36,6 +36,7 @@ describe("parseBatch", () => {
     for (const event of [
       { name: "pool", expectedInterval: "soon" },
       { name: "pool", expectedInterval: 0 },
+      { name: "pool", expectedInterval: "3651d" },
       { name: "pool", expectedInterval: "5m", grace: -1 },
       { name: "pool", grace: "1m" },
       { name: "pool", expectedInterval: "5m", expectedIntervalMs: 300_001 },

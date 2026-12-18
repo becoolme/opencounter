@@ -17,6 +17,20 @@ describe("dashboard", () => {
     expect(durationValue("90s")).toBe(90_000);
     expect(durationValue("300000")).toBe(300_000);
     expect(durationValue("soon")).toBeNull();
+    const bumpStart = scripts[0]!.indexOf("function bumpSeen");
+    const bumpEnd = scripts[0]!.indexOf("\nfunction monitorAge", bumpStart);
+    const bumpSeen = new Function(`${scripts[0]!.slice(bumpStart, bumpEnd)}; return bumpSeen`)() as (row: Record<string, unknown>, ts: number) => void;
+    const before = Date.now();
+    const row: Record<string, unknown> = { lastSeenAt: new Date(before - 400_000).toISOString(), staleAt: new Date(before - 40_000).toISOString(), state: "stale", expectedIntervalMs: 300_000, graceMs: 60_000 };
+    bumpSeen(row, before);
+    expect(row.state).toBe("fresh");
+    expect(Date.parse(String(row.staleAt))).toBe(before + 360_000);
+    const stateStart = scripts[0]!.indexOf("function monitorStateOf");
+    const stateEnd = scripts[0]!.indexOf("\nfunction monitorNum", stateStart);
+    const monitorStateOf = new Function(`${scripts[0]!.slice(stateStart, stateEnd)}; return monitorStateOf`)() as (row: Record<string, unknown>, now?: number) => string;
+    const sample = { lastSeenAt: new Date(before).toISOString(), staleAt: new Date(before + 360_000).toISOString(), expectedIntervalMs: 300_000, graceMs: 60_000 };
+    expect(monitorStateOf(sample, before + 359_999)).toBe("fresh");
+    expect(monitorStateOf(sample, before + 360_000)).toBe("stale");
   });
 
   it("escapes a signed-in person's name in the page", () => {

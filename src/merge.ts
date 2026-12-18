@@ -86,16 +86,14 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
     for (const row of rows) groups.set(row.name, [...(groups.get(row.name) ?? []), row]);
   }
   return [...groups.entries()]
-    .map(([name, rows]) => {
-      return {
-        name,
-        type: rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const),
-        ...sumCounts(rows),
-        lastSeen: rows.map((r) => r.lastSeen).filter((v): v is string => v !== null).sort().at(-1) ?? null,
-        ...mergeFreshness(rows),
-        uniques: sumNullable(rows.map((r) => r.uniques)),
-      };
-    })
+    .map(([name, rows]) => ({
+      name,
+      type: rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const),
+      ...sumCounts(rows),
+      lastSeen: rows.map((r) => r.lastSeen).filter((v): v is string => v !== null).sort().at(-1) ?? null,
+      ...mergeFreshness(rows),
+      uniques: sumNullable(rows.map((r) => r.uniques)),
+    }))
     .sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .slice(0, limit);
 }
