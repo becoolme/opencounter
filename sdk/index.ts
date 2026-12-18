@@ -78,6 +78,7 @@ interface Queued {
   attempts: number;
 }
 
+const MAX_DURATION_MS = 3650 * 86_400_000;
 const UNITS: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 const DURATION_RE = /^\s*\d+(?:\.\d+)?(?:ms|s|m|h|d)(?:\s*\d+(?:\.\d+)?(?:ms|s|m|h|d))*\s*$/i;
 const PART_RE = /(\d+(?:\.\d+)?)(ms|s|m|h|d)/gi;
@@ -92,7 +93,7 @@ function durationMs(raw: string | number | undefined, label: string): number | u
     if (Math.abs(ms - Math.round(ms)) > 1e-6) throw new TypeError(`[opencounter] ${label} must normalize to a whole number of milliseconds`);
     ms = Math.round(ms);
   } else throw new TypeError(`[opencounter] ${label} must be milliseconds or a duration such as "30s", "5m", "1h" or "7d"`);
-  if (!Number.isSafeInteger(ms) || ms < 0) throw new TypeError(`[opencounter] ${label} must be a whole number of milliseconds`);
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms > MAX_DURATION_MS) throw new TypeError(`[opencounter] ${label} must be a whole number of milliseconds from 0 to ${MAX_DURATION_MS}`);
   return ms;
 }
 

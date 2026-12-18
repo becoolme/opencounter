@@ -959,6 +959,9 @@ async function bucketAction(
     }
     case "DELETE /monitoring": {
       const body = await readJson(req);
+      for (const key of Object.keys(body)) {
+        if (key !== "name") throw monitorBad(`Unknown field "${key}"`);
+      }
       const name = monitorName(body, url);
       const cleared = await stub.clearMonitoring(name);
       if (cleared === null) return missing();

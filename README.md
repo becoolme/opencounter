@@ -159,7 +159,7 @@ curl -X DELETE "https://<worker>/v1/buckets/myapp/monitoring?name=pool_size" \
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
-Durations accept milliseconds or compact strings such as `"30s"`, `"5m"`, `"1h"` and `"7d"`; invalid settings are
+Durations accept milliseconds or compact strings such as `"30s"`, `"5m"`, `"1h"` and `"7d"`, up to 3650 days; invalid settings are
 rejected. Read keys can list monitors with `GET /v1/buckets/:b/monitoring`; manage keys can change them. The dashboard
 shows a dash before the first sample, a real zero for a fresh zero, and a muted last value with its age when stale.
 It recomputes freshness on a timer even when no live traffic arrives. In a project, a stale or missing bucket makes the merged event stale, or `never_seen` when none of its

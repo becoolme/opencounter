@@ -8,6 +8,15 @@ describe("dashboard", () => {
     expect(scripts).toHaveLength(1);
     // Compiles without running: a syntax error here would leave the page blank.
     expect(() => new Function(scripts[0]!)).not.toThrow();
+    expect(scripts[0]).toContain(String.raw`^\s*[0-9]+`);
+    expect(scripts[0]).toContain("Freshness monitor · ");
+    const start = scripts[0]!.indexOf("function durationValue");
+    const end = scripts[0]!.indexOf("\n\n/** Sets", start);
+    const durationValue = new Function(`${scripts[0]!.slice(start, end)}; return durationValue`)() as (text: string) => number | null;
+    expect(durationValue("5m")).toBe(300_000);
+    expect(durationValue("90s")).toBe(90_000);
+    expect(durationValue("300000")).toBe(300_000);
+    expect(durationValue("soon")).toBeNull();
   });
 
   it("escapes a signed-in person's name in the page", () => {

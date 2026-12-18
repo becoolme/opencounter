@@ -49,7 +49,7 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `fetch` | global `fetch` | A custom fetch |
 
 `gauge()` accepts an optional freshness monitor. `expectedInterval` and `grace` may be milliseconds or compact
-durations such as `"30s"`, `"5m"`, `"1h"` or `"7d"`; they are normalized to `expectedIntervalMs` and `graceMs` on the
+durations such as `"30s"`, `"5m"`, `"1h"` or `"7d"` up to `"3650d"`; they are normalized to `expectedIntervalMs` and `graceMs` on the
 wire. A manager's setting wins over later SDK declarations, and a monitor cleared by a manager stays off until a
 manager sets it again.
 

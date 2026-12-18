@@ -800,14 +800,20 @@ describe("Store freshness monitoring", () => {
     const store = new Store(memorySql(db), tx);
     store.initialize("hash", T0);
     store.useIngestKey("hash", T0);
-    store.insert([ev("jobs", T0 + 61_000), ev("pool_size", T0 + 62_000, { type: "gauge", value: 2 })], T0 + 62_000, true);
+    store.insert(
+      [ev("jobs", T0 + 61_000), ev("old_jobs", T0 + 6 * 60_000), ev("pool_size", T0 + 62_000, { type: "gauge", value: 2 })],
+      T0 + 62_000,
+      true,
+    );
 
     const schema = Number(store.getMeta("schema"));
+    db.exec(`DELETE FROM events WHERE name = 'old_jobs'`);
     db.exec(`DROP TABLE event_monitoring`);
     db.exec(`UPDATE meta SET v = '${schema - 3}' WHERE k = 'schema'`);
     const upgraded = new Store(memorySql(db), tx);
     expect(upgraded.isReady()).toBe(true);
-    expect(upgraded.monitoring("jobs")!.lastSeenAt).toBe(new Date(T0).toISOString());
+    expect(upgraded.monitoring("jobs")!.lastSeenAt).toBe(new Date(T0 + 61_000).toISOString());
+    expect(upgraded.monitoring("old_jobs")!.lastSeenAt).toBe(new Date(T0 + 5 * 60_000).toISOString());
     expect(upgraded.monitoring("pool_size")!.lastSeenAt).toBe(new Date(T0 + 62_000).toISOString());
   });
 });

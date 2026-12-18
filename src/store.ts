@@ -414,6 +414,7 @@ const MIGRATIONS = [
       SELECT name, slot, value_last_ts FROM rollups
       UNION ALL SELECT name, slot, value_last_ts FROM rollups_1h
       UNION ALL SELECT name, slot, value_last_ts FROM rollups_1d
+      UNION ALL SELECT name, ts AS slot, NULL AS value_last_ts FROM events
     ) AS r LEFT JOIN event_types AS et ON et.name = r.name
     GROUP BY r.name
     ON CONFLICT (name) DO UPDATE SET

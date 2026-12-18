@@ -896,7 +896,8 @@ function num(key, v, metric) {
 function monitorStateOf(n, now) {
   if (!n || n.expectedIntervalMs === null || n.expectedIntervalMs === undefined) return "unmonitored";
   if (!n.lastSeenAt) return "never_seen";
-  return (now || Date.now()) >= Date.parse(n.lastSeenAt) + n.expectedIntervalMs + (n.graceMs || 0) ? "stale" : "fresh";
+  const deadline = n.staleAt ? Date.parse(n.staleAt) : Date.parse(n.lastSeenAt) + n.expectedIntervalMs + (n.graceMs || 0);
+  return (now || Date.now()) >= deadline ? "stale" : "fresh";
 }
 function monitorNum(key, n, metric) {
   if (monitorStateOf(n) === "never_seen") return el("span", { class: "dash", text: "—" });
@@ -916,6 +917,21 @@ function monitorAge(n) {
 function durationText(ms) {
   for (const [unit, size] of [["d", 86400000], ["h", 3600000], ["m", 60000], ["s", 1000]]) if (ms % size === 0) return Math.round(ms / size) + unit;
   return ms + "ms";
+}
+function durationValue(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return null;
+  if (/^[0-9]+$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n <= 3650 * 86400000 ? n : null;
+  }
+  if (!/^\\s*[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h|d)(?:\\s*[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h|d))*\\s*$/i.test(raw)) return null;
+  const units = { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 };
+  let ms = 0;
+  for (const part of raw.matchAll(/([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h|d)/gi)) ms += Number(part[1]) * units[part[2].toLowerCase()];
+  if (Math.abs(ms - Math.round(ms)) > 1e-6) return null;
+  ms = Math.round(ms);
+  return ms <= 3650 * 86400000 ? ms : null;
 }
 
 /** Sets the queued values once the elements are in the page, so the change can animate. */
@@ -2084,11 +2100,22 @@ async function load(main, quiet, keepLive) {
 
   const monitorPicker = (value, choices) => {
     const select = el("select");
-    const values = new Set(choices.map(([v]) => String(v)));
-    if (!values.has(String(value))) select.append(el("option", { value: String(value), text: durationText(Number(value)) + " (current)" }));
+    const custom = el("input", { type: "text", placeholder: "5m, 90s or 300000", hidden: true });
+    const preset = choices.some(([v]) => String(v) === String(value));
     for (const [v, text] of choices) select.append(el("option", { value: String(v), text }));
-    select.value = String(value);
-    return select;
+    select.append(el("option", { value: "custom", text: "Custom…" }));
+    select.value = preset ? String(value) : "custom";
+    custom.value = preset ? "" : durationText(Number(value));
+    custom.hidden = preset;
+    select.addEventListener("change", () => {
+      custom.hidden = select.value !== "custom";
+      if (!custom.hidden) custom.focus();
+    });
+    return {
+      nodes: [select, custom],
+      valid: () => select.value !== "custom" || durationValue(custom.value) !== null,
+      value: () => select.value === "custom" ? durationValue(custom.value) : select.value === "" ? null : Number(select.value),
+    };
   };
   const editMonitor = async (n) => {
     const interval = monitorPicker(n.expectedIntervalMs || "", [["", "Off"], [60_000, "1m"], [300_000, "5m"], [900_000, "15m"], [1_800_000, "30m"], [3_600_000, "1h"], [21_600_000, "6h"], [86_400_000, "1d"]]);
@@ -2096,17 +2123,23 @@ async function load(main, quiet, keepLive) {
     const go = await dialog({
       title: "Freshness monitor · " + n.name,
       message: "Mark the reading stale when no newer sample arrives within the expected interval plus grace. Off clears the monitor; the newest sample time is still kept.",
-      body: [el("div", { class: "lbl", text: "Expected interval" }), interval, el("div", { class: "lbl", text: "Grace" }), grace],
+      body: [el("div", { class: "lbl", text: "Expected interval" }), ...interval.nodes, el("div", { class: "lbl", text: "Grace" }), ...grace.nodes],
       ok: n.expectedIntervalMs ? "Save" : "Start monitoring",
+      check: () => {
+        if (!interval.valid() || !grace.valid()) return "Use a duration such as 90s, 5m or 1h; bare numbers are milliseconds.";
+        const expected = interval.value();
+        return expected !== null && expected <= 0 ? "Expected interval must be longer than zero." : null;
+      },
     });
     if (!go) return;
     const q = "?name=" + encodeURIComponent(n.name);
     try {
-      if (!interval.value) {
+      const expected = interval.value();
+      if (expected === null) {
         if (n.expectedIntervalMs) await api(root + "/monitoring" + q, "DELETE");
         Object.assign(n, { expectedIntervalMs: null, graceMs: null, staleAt: null, state: "unmonitored" });
       } else {
-        const monitor = await api(root + "/monitoring" + q, "PUT", { type: n.type, expectedIntervalMs: Number(interval.value), graceMs: Number(grace.value) });
+        const monitor = await api(root + "/monitoring" + q, "PUT", { type: n.type, expectedIntervalMs: expected, graceMs: grace.value() });
         Object.assign(n, monitor);
       }
       render();
