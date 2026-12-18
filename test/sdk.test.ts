@@ -53,6 +53,42 @@ describe("sdk", () => {
     expect(calls[0]!.events).toEqual([{ name: "users_total", type: "gauge", value: 12873, ts: 1_800_000_000_000 }]);
   });
 
+  it("sends page view web context with original visitor context", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.track("$pv", {
+      ip: "203.0.113.7",
+      web: {
+        url: "https://shop.example/pricing?utm_source=newsletter",
+        referrer: "https://news.example/",
+        language: "en-CA",
+        viewportWidth: 1366,
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+        country: "CA",
+        region: "ON",
+      },
+      props: { variant: "B" },
+    });
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        web: {
+          url: "https://shop.example/pricing?utm_source=newsletter",
+          referrer: "https://news.example/",
+          language: "en-CA",
+          viewportWidth: 1366,
+          userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+          country: "CA",
+          region: "ON",
+        },
+        props: { variant: "B" },
+        ts: expect.any(Number),
+      },
+    ]);
+  });
+
   it("flushes on its own once flushAt events are queued", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn, flushAt: 2 });

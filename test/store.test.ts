@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { DAY, HOUR, Store, usageMonth } from "../src/store";
-import type { NormalizedEvent } from "../src/validate";
+import { parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
@@ -59,8 +59,9 @@ describe("Store", () => {
     db.exec(`DELETE FROM ingest_keys`);
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 3));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 4));
     db.exec(`DROP TABLE ingest_keys`);
+    db.exec(`ALTER TABLE events DROP COLUMN web`);
 
     const reopened = new Store(sql, transaction);
     expect(reopened.isReady()).toBe(true);
@@ -666,12 +667,13 @@ describe("Store usage", () => {
     const store = new Store(memorySql(db), (fn) => fn());
     expect(store.initialize("hash", T0)).toBe(true);
     // Make it look like a bucket from before daily usage: no table, no start time, and behind by
-    // that migration and the three ingest-key ones after it.
+    // that migration, the three ingest-key ones and the web-column one after it.
     const schema = Number(store.getMeta("schema"));
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
+    db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
 
     const before = Date.now();
     const upgraded = new Store(memorySql(db), (fn) => fn());
@@ -692,5 +694,86 @@ describe("Store usage", () => {
     store.purge({ raw: 0, "5m": 1, "1h": 1, "1d": 1 }, T0 + 30 * DAY, 100);
     expect(store.usage("2026-12")).toBe(2);
     expect(store.usageDays("2026-12").days).toEqual([{ day: "2026-12-09", events: 2 }]);
+  });
+});
+
+describe("Store web dimensions", () => {
+  it("stores normalized web context separately from user props, in raw events and archives", () => {
+    const store = readyStore();
+    const parsed = parseBatch(
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        props: { host: "user-value", source: "user-value" },
+        web: {
+          url: "https://Shop.Example/Pricing/Plan?utm_source=newsletter&utm_medium=email&secret=drop#frag",
+          referrer: "https://News.Example/?click=drop",
+          language: "en-CA",
+          viewportWidth: 800,
+        },
+      },
+      T0,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    store.insert(parsed.events, T0, true, ["v1"]);
+
+    const recent = store.recent({ name: "$pv", before: null, limit: 10 });
+    expect(recent).toHaveLength(1);
+    expect(recent[0]!.web).toEqual({
+      host: "shop.example",
+      path: "/Pricing/Plan",
+      route: "/Pricing/Plan",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      utmCampaign: null,
+      utmContent: null,
+      utmTerm: null,
+      language: "en-CA",
+      viewport: "md",
+      browser: null,
+      os: null,
+      device: null,
+      bot: null,
+      country: null,
+      region: null,
+    });
+    expect(recent[0]!.props).toEqual({ host: "user-value", source: "user-value" });
+    expect(JSON.stringify(recent)).not.toMatch(/secret|frag|click=drop|Shop\.Example|News\.Example/);
+
+    const archived = store.archivable(T0 + DAY, 0, 10);
+    expect(archived[0]!.web).toEqual(recent[0]!.web);
+    // Events without web context, and rows from before the column existed, read as null.
+    store.insert([ev("signup", T0 + 1)], T0, true);
+    expect(store.recent({ name: "signup", before: null, limit: 1 })[0]!.web).toBeNull();
+  });
+
+  it("counts one page view per $pv even when it carries a value", () => {
+    const store = readyStore();
+    const parsed = parseBatch({ name: "$pv", ip: "203.0.113.7", value: 9, web: { url: "https://shop.example/" } }, T0);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    store.insert(parsed.events, T0, true, ["v1"]);
+    const series = store.series({ name: "$pv", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 });
+    expect(series.summary).toMatchObject({ total: 1, valueSum: 9 });
+  });
+
+  it("adds the web column on upgrade with existing raw events reading web null", () => {
+    const db = new DatabaseSync(":memory:");
+    const transaction = <T>(fn: () => T): T => fn();
+    const store = new Store(memorySql(db), transaction);
+    expect(store.initialize("hash", T0)).toBe(true);
+    store.insert([ev("old", T0 + 1, { props: { plan: "pro" } })], T0, true);
+    const schema = Number(store.getMeta("schema"));
+    db.exec(`ALTER TABLE events DROP COLUMN web`);
+    db.exec(`UPDATE meta SET v = '${schema - 1}' WHERE k = 'schema'`);
+
+    const upgraded = new Store(memorySql(db), transaction);
+    expect(upgraded.isReady()).toBe(true);
+    const recent = upgraded.recent({ name: "old", before: null, limit: 1 });
+    expect(recent[0]).toMatchObject({ name: "old", props: { plan: "pro" }, web: null });
   });
 });

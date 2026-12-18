@@ -1,3 +1,7 @@
+import { normalizeWeb, type WebContext, type WebNormalizeOptions } from "./web";
+
+export type { WebContext } from "./web";
+
 export const LIMITS = {
   maxBatch: 500,
   maxBodyBytes: 256 * 1024,
@@ -40,6 +44,8 @@ export interface NormalizedEvent {
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  /** Normalized page-view dimensions, present on `$pv`. */
+  web?: WebContext;
 }
 
 export interface ValidationError {
@@ -55,11 +61,11 @@ export interface ValidationError {
 export type BatchResult = { ok: true; events: NormalizedEvent[]; ips: (string | null)[] } | { ok: false; errors: ValidationError[] };
 
 /** How the batch arrived: `browser` when the request's own IP address can stand in for a missing `ip`. */
-export interface BatchOptions {
+export interface BatchOptions extends WebNormalizeOptions {
   browser?: boolean;
 }
 
-const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip"]);
+const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "web"]);
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
@@ -95,14 +101,14 @@ export function parseBatch(body: unknown, now: number, mode: BatchMode = "live",
   const ips: (string | null)[] = [];
   const errors: ValidationError[] = [];
   list.forEach((raw, index) => {
-    const result = normalizeEvent(raw, now, mode);
+    const result = normalizeEvent(raw, now, mode, options);
     if (typeof result === "string") return errors.push({ index, message: result });
     const { ip, ...event } = result;
     if (event.name === PAGE_VIEW && ip === undefined && !options.browser) {
       return errors.push({ index, message: "$pv needs ip, the visitor's IP address; from a browser it is taken from the request" });
     }
     events.push(event);
-    ips.push(ip ?? null);
+    ips.push(options.browser ? null : (ip ?? null));
   });
   return errors.length ? { ok: false, errors: errors.slice(0, 20) } : { ok: true, events, ips };
 }
@@ -112,18 +118,24 @@ function fail(message: string): BatchResult {
 }
 
 /** Returns the event, with its `ip` when it has one, or a message saying what is wrong with it. */
-export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "live"): (NormalizedEvent & { ip?: string }) | string {
+export function normalizeEvent(
+  raw: unknown,
+  now: number,
+  mode: BatchMode = "live",
+  options: BatchOptions = {},
+): (NormalizedEvent & { ip?: string }) | string {
   if (!isObject(raw)) return "An event must be an object";
   for (const key of Object.keys(raw)) {
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, type, ts, ok, reason, value, distinctId, props, ip } = raw;
+  const { name, type, ts, ok, reason, value, distinctId, props, ip, web } = raw;
   if (typeof name !== "string" || !NAME_RE.test(name)) {
     return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
   }
+  // A browser request's own address is authoritative: an event's ip must not override it.
   let cleanIp: string | null = null;
-  if (ip !== undefined && ip !== null) {
+  if (!options.browser && ip !== undefined && ip !== null) {
     cleanIp = typeof ip === "string" ? parseIp(ip) : null;
     if (cleanIp === null) return "ip must be an IPv4 or IPv6 address";
   }
@@ -155,6 +167,13 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
   if (type !== undefined && type !== null && type !== "counter" && type !== "gauge") return 'type must be "counter" or "gauge"';
   if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
   if (type === "gauge" && name === PAGE_VIEW) return "$pv is a counter";
+  if (web !== undefined && web !== null && name !== PAGE_VIEW) return "web is only allowed on $pv";
+  let cleanWeb: WebContext | null = null;
+  if (name === PAGE_VIEW) {
+    const normalized = normalizeWeb(web, options);
+    if (typeof normalized === "string") return normalized;
+    cleanWeb = normalized;
+  }
   if (distinctId !== undefined && distinctId !== null) {
     if (typeof distinctId !== "string" || distinctId.length === 0 || distinctId.length > LIMITS.maxDistinctIdLength) {
       return `distinctId must be a string of 1-${LIMITS.maxDistinctIdLength} characters`;
@@ -191,6 +210,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     value: typeof value === "number" ? value : null,
     distinctId: typeof distinctId === "string" ? distinctId : null,
     props: cleanProps,
+    ...(cleanWeb !== null ? { web: cleanWeb } : {}),
     ...(cleanIp !== null ? { ip: cleanIp } : {}),
   };
 }

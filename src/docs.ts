@@ -132,7 +132,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, 1 to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
-<tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server</td></tr>
+<tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server; ignored on browser requests</td></tr>
+<tr><td><code>web</code></td><td>object</td><td>Optional on <code>$pv</code> only: page, attribution and audience context, normalized and stored separately from <code>props</code>; see <a href="#pageviews">Page views</a></td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
 </table>
@@ -255,9 +256,37 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 </ul>
 <p>Server-side events without a <code>distinctId</code> or <code>ip</code> are not counted, since their IP address is the server's. Gauges are not counted.</p>
 <h3 id="pageviews">Page views: <code>$pv</code></h3>
-<p><code>$pv</code> is a built-in event for page views. Send it once per page view; from a server it needs <code>ip</code>, the visitor's address, and from a browser the request's address is used. When a bucket has <code>$pv</code> events, the dashboard shows one card with page views (PV, the event count) and visitors (UV, its <code>uniques</code>) side by side, on public pages too. Props such as <code>{"page": "pricing"}</code> work as on any event.</p>
+<p><code>$pv</code> is a built-in event for page views. Send it once per page view; from a server it needs <code>ip</code>, the visitor's address, and from a browser the request's address is used (an <code>ip</code> field on a browser event is ignored). It is always a counter, never a gauge, and one <code>$pv</code> always adds one view even when it carries a <code>value</code>. When a bucket has <code>$pv</code> events, the dashboard shows one card with page views (PV, the event count) and visitors (UV, its <code>uniques</code>) side by side, on public pages too. Props such as <code>{"page": "pricing"}</code> work as on any event.</p>
 <pre><code>curl -X POST ${o}/v1/events -H "authorization: Bearer $INGEST_KEY" \\
   -d '{"name": "$pv", "ip": "203.0.113.7", "props": {"page": "home"}}'</code></pre>
+<p>Add an optional <code>web</code> object to record normalized page, attribution and audience dimensions, separate from user props:</p>
+<pre><code>{"name": "$pv", "ip": "203.0.113.7",
+ "web": {"url": "https://shop.example/pricing?utm_source=newsletter&amp;utm_medium=email",
+         "referrer": "https://news.example/", "language": "en-CA",
+         "viewportWidth": 1366, "route": "/pricing/:plan"},
+ "props": {"variant": "B"}}</code></pre>
+<p>Input fields are <code>url</code> and <code>referrer</code> (http/https URLs), <code>language</code> (a language tag or Accept-Language value), <code>viewportWidth</code> (integer), <code>route</code> (configured canonical route for dynamic paths, a path starting with <code>/</code>), and for server-request visitor context <code>userAgent</code>, <code>country</code> and <code>region</code>. <code>web</code> is rejected on events other than <code>$pv</code>; unknown fields, wrong types, overlong values and out-of-range viewport widths reject the batch as usual. Malformed URLs are treated as unavailable rather than stored.</p>
+<p><strong>Normalization and attribution.</strong> <code>host</code> is the lowercase hostname without userinfo or port; <code>path</code> is the case-sensitive pathname. Only <code>utm_source</code>, <code>utm_medium</code>, <code>utm_campaign</code>, <code>utm_content</code> and <code>utm_term</code> are extracted from the page URL query. Credentials, all other query parameters, click IDs and fragments are discarded; no raw URL or referrer is stored. Precedence is <strong>campaign</strong> (any UTM on the page URL; <code>source</code> = <code>utm_source</code> or <code>Unknown</code>, <code>channel</code> = <code>utm_medium</code> or <code>Unknown</code>), then <strong>external referral</strong> (no UTM and referrer on another host; <code>source</code> = referrer host, <code>channel</code> = <code>referral</code>, <code>referrerHost</code> kept), then <strong>internal navigation</strong> (same host; not an external referral, treated as direct), then <strong>direct</strong> (<code>direct</code> / <code>direct</code>). Missing or malformed URL/referrer data gives <code>Unknown</code> / <code>Unknown</code>. <code>route</code> uses <code>web.route</code> when configured, otherwise <code>path</code>.</p>
+<p><strong>Audience.</strong> Browser requests (<code>Origin</code> plus the request's own address) derive <code>browser</code>, <code>os</code>, <code>device</code> and <code>bot</code> from the request User-Agent and <code>country</code>/<code>region</code> from Cloudflare edge context when present. Server requests never attribute the server's own User-Agent or geography: pass the original visitor's <code>web.userAgent</code>, <code>web.country</code> and <code>web.region</code>. Viewport width is bucketed: <code>sm</code> (&lt;640), <code>md</code> (640–1023), <code>lg</code> (1024–1439), <code>xl</code> (≥1440). Raw user agents and IP addresses are never stored; no persistent visitor ID is added.</p>
+<table>
+<tr><th>Field</th><th>Source</th><th>Nullable</th><th>Meaning</th></tr>
+<tr><td><code>host</code></td><td><code>web.url</code></td><td>yes</td><td>Lowercase hostname without userinfo or port</td></tr>
+<tr><td><code>path</code></td><td><code>web.url</code></td><td>yes</td><td>Case-sensitive pathname without query or fragment</td></tr>
+<tr><td><code>route</code></td><td><code>web.route</code>, else <code>path</code></td><td>yes</td><td>Configured canonical route for dynamic paths</td></tr>
+<tr><td><code>referrerHost</code></td><td><code>web.referrer</code></td><td>yes</td><td>External referrer host; null for internal, direct or missing referrers</td></tr>
+<tr><td><code>source</code></td><td>UTMs, referrer, URL</td><td>no</td><td>Campaign source, external referrer host, <code>direct</code> or <code>Unknown</code></td></tr>
+<tr><td><code>channel</code></td><td>UTMs, referrer, URL</td><td>no</td><td>Campaign medium, <code>referral</code>, <code>direct</code> or <code>Unknown</code></td></tr>
+<tr><td><code>utmSource</code>, <code>utmMedium</code>, <code>utmCampaign</code>, <code>utmContent</code>, <code>utmTerm</code></td><td>page URL query</td><td>yes</td><td>Only the five allowed UTMs, each up to 100 characters</td></tr>
+<tr><td><code>language</code></td><td><code>web.language</code></td><td>yes</td><td>First normalized language tag</td></tr>
+<tr><td><code>viewport</code></td><td><code>web.viewportWidth</code></td><td>yes</td><td><code>sm</code>, <code>md</code>, <code>lg</code> or <code>xl</code></td></tr>
+<tr><td><code>browser</code></td><td>request UA or <code>web.userAgent</code></td><td>yes</td><td>Bounded browser family</td></tr>
+<tr><td><code>os</code></td><td>request UA or <code>web.userAgent</code></td><td>yes</td><td>Bounded operating system family</td></tr>
+<tr><td><code>device</code></td><td>request UA or <code>web.userAgent</code></td><td>yes</td><td><code>desktop</code>, <code>mobile</code>, <code>tablet</code> or <code>bot</code></td></tr>
+<tr><td><code>bot</code></td><td>request UA or <code>web.userAgent</code></td><td>yes</td><td>Crawler/automation classification; null without a UA</td></tr>
+<tr><td><code>country</code></td><td>edge context or <code>web.country</code></td><td>yes</td><td>ISO 3166-1 alpha-2 code</td></tr>
+<tr><td><code>region</code></td><td>edge context or <code>web.region</code></td><td>yes</td><td>Bounded region name or code</td></tr>
+</table>
+<p>The <code>web</code> object is returned on <code>GET /v1/buckets/:bucket/events</code> and in archived NDJSON lines (<code>null</code> for non-<code>$pv</code> events and events stored before it existed; older archive lines may omit it). It lasts as long as the raw event (90 days by default), and is written to the <a href="#archive">archive</a> before removal when configured; count tiers do not keep per-page dimensions. Migration is additive: opening a bucket adds the <code>web</code> column and keeps existing events with <code>web: null</code>.</p>
 <p>Where they appear, all as <code>uniques</code>:</p>
 <table>
 <tr><th>Field</th><th>Value</th></tr>
@@ -508,7 +537,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/archive<span class="who">admin</span></div>
 <p>The archive objects for UTC days in the range (default the last 30 days), with their day, size and event count.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/archive/events<span class="who">admin</span></div>
-<p>Archived events in the range (default the last day) as NDJSON, oldest first, optionally narrowed by <code>name</code> and <code>where</code>. Each line has <code>id</code>, <code>ts</code>, <code>receivedAt</code>, <code>name</code>, <code>ok</code>, <code>reason</code>, <code>value</code>, <code>distinctId</code>, <code>visitor</code> and <code>props</code>.</p>
+<p>Archived events in the range (default the last day) as NDJSON, oldest first, optionally narrowed by <code>name</code> and <code>where</code>. Each line has <code>id</code>, <code>ts</code>, <code>receivedAt</code>, <code>name</code>, <code>ok</code>, <code>reason</code>, <code>value</code>, <code>distinctId</code>, <code>visitor</code>, <code>props</code> and <code>web</code>.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/archive/events?name=checkout&amp;from=2026-09-01&amp;to=2026-10-01" \\
   -H "authorization: Bearer $ADMIN_TOKEN" &gt; checkout-sept.ndjson</code></pre>
 <p>A property breakdown with <code>source=archive</code> counts archived events the same way as raw ones, <code>uniques</code> included.</p>

@@ -2,6 +2,7 @@ import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./rete
 import { MARKS_SCHEMA } from "./marks";
 import { STATS_SCHEMA, type StatQuery } from "./stats";
 import type { EventType, NormalizedEvent, PropValue } from "./validate";
+import type { WebContext } from "./web";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -216,6 +217,8 @@ export interface ArchivedEvent {
   distinctId: string | null;
   visitor: string | null;
   props: Record<string, PropValue> | null;
+  /** Normalized `$pv` dimensions; null for other events and for events stored before this field. */
+  web: WebContext | null;
 }
 
 export interface StoredEvent {
@@ -228,6 +231,7 @@ export interface StoredEvent {
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  web: WebContext | null;
 }
 
 /** What a key may do: read counts, or also change settings within its scope. */
@@ -394,6 +398,8 @@ const MIGRATIONS = [
     SELECT '${FIRST_INGEST_KEY}', v, 'oc_', NULL, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'created_at'), 0)
     FROM meta WHERE k = 'key_hash'`,
   `DELETE FROM meta WHERE k = 'key_hash'`,
+  // Normalized web dimensions of a $pv, kept apart from user props.
+  `ALTER TABLE events ADD COLUMN web TEXT`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -935,7 +941,7 @@ export class Store {
           const h = visitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
-            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             e.ts,
             receivedAt,
             e.name,
@@ -945,6 +951,7 @@ export class Store {
             e.distinctId,
             h,
             e.props ? JSON.stringify(e.props) : null,
+            e.web ? JSON.stringify(e.web) : null,
           );
         });
         // Raw events before this have no visitor, so breakdowns count visitors from here on.
@@ -1296,8 +1303,9 @@ export class Store {
         distinct_id: string | null;
         visitor: string | null;
         props: string | null;
+        web: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, web FROM events
          WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
         before,
         afterId,
@@ -1315,6 +1323,7 @@ export class Store {
         distinctId: r.distinct_id,
         visitor: r.visitor,
         props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+        web: r.web ? (JSON.parse(r.web) as WebContext) : null,
       }));
   }
 
@@ -1359,8 +1368,9 @@ export class Store {
         value: number | null;
         distinct_id: string | null;
         props: string | null;
+        web: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, props FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, props, web FROM events
          ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ts DESC, id DESC LIMIT ?`,
         ...bindings,
         q.limit,
@@ -1376,6 +1386,7 @@ export class Store {
       value: r.value,
       distinctId: r.distinct_id,
       props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+      web: r.web ? (JSON.parse(r.web) as WebContext) : null,
     }));
   }
 
