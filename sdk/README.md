@@ -13,6 +13,7 @@ import { createClient } from "opencounter";
 const counter = createClient({ key: process.env.OPENCOUNTER_KEY! });
 
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
+counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // built-in page view; ip is needed from a server
 counter.success("export_run", { value: 1240 }); // value: e.g. duration in ms
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
@@ -22,7 +23,7 @@ await counter.shutdown(); // flush before a short-lived process exits
 ```
 
 `key` is a bucket's ingest key (`oc_<bucket>_…`). Make one on the dashboard's Keys page; give each app or script its
-own, so one can be revoked without stopping the others.
+own, so one can be revoked without stopping the others. Every field and limit is in the [API reference](https://opencounter.app/docs).
 
 ## Self-hosted
 

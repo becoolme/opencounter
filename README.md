@@ -9,6 +9,11 @@ account. One Worker, one Durable Object (with SQLite) per bucket.
 - **Counts** (total, ok, fail, value sum/count, failure reasons) are kept per 5 minutes, per hour and per day, so
   series keep working after raw events expire. By default the 5-minute counts last 90 days, the hourly ones 400 days
   and the daily ones forever; see [Data retention](#data-retention).
+- **Page views** have a built-in event, [`$pv`](#page-views-pv): the dashboard shows page views and unique visitors
+  side by side.
+
+This README is an overview. The full API reference, with every field, limit and error code, is at
+[opencounter.app/docs](https://opencounter.app/docs); every deployment also serves it at `/docs`.
 
 ## Deploy
 
@@ -72,6 +77,7 @@ counter.success("export_run", { value: 1240 });          // value: e.g. duration
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
 counter.gauge("users_total", 12873);                      // a reading: the latest one is shown
+counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
 
 await counter.shutdown(); // flush before a short-lived process exits
 ```
@@ -86,6 +92,9 @@ and a body of one event, an array, or `{ "events": [...] }`:
 { "name": "export_run", "ok": false, "reason": "timeout", "value": 1240,
   "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z" }
 ```
+
+`ip` (the visitor's address, from a server) is used only to count [unique visitors](#unique-visitors): it is hashed
+and never stored.
 
 Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
 index of each bad event.
@@ -128,7 +137,7 @@ latest reading per slot, so gauge history lasts as long as the counts.
 | --- | --- |
 | Events per request | 500 |
 | Request body | 256 KB |
-| `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}` |
+| `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
@@ -166,7 +175,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b` | Bucket info |
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors (and, for a range of a day or less, the range's own from raw events), stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -201,7 +210,8 @@ curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%
 Each person counts once per UTC day, for each event name and for the bucket as a whole. A person is the event's
 `distinctId`, or else, for browser requests (they send an `Origin` header), the IP address and user agent hashed with a
 random salt that changes every UTC day. The IP address is never stored, and each salt is deleted after 8 days.
-Server-side events without a `distinctId` are not counted, nor are gauges.
+Server-side events without a `distinctId` or an `ip` are not counted, since their address is the server's; nor are
+gauges.
 
 - `series` points: `uniques` is the visitors on that day for `interval=1d` with `tz` `+00:00`; null otherwise.
 - `series` summary and `names`: daily visitors added up over the UTC days the range touches.
@@ -211,6 +221,20 @@ Server-side events without a `distinctId` are not counted, nor are gauges.
   daily. `uniquesFrom` says from when visitors are known (null, with `uniques` null, for older events).
 - Days before the first counted visitor, or whose daily counts retention removed, are null. Events up to 7 days late
   still count once.
+
+### Page views: `$pv`
+
+`$pv` is a built-in event for page views: send it once per page view. From a server it needs `ip`, the visitor's
+address, or the request is rejected with `400`; from a browser the request's own address is used. It is always a
+counter, never a gauge. Props such as `{"page": "pricing"}` work as on any event.
+
+```bash
+curl -X POST https://<worker>/v1/events -H "authorization: Bearer $INGEST_KEY" \
+  -d '{"name": "$pv", "ip": "203.0.113.7", "props": {"page": "home"}}'
+```
+
+When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
+`uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day.
 
 **A/B tests.** Send the variant as a property on the exposure and the conversion event, break both down by it, and
 divide conversion visitors by exposure visitors per variant:
