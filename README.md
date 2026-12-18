@@ -355,8 +355,10 @@ A stat is a number pinned above a bucket's chart: how many events of one name fe
 only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
-project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. Each stat draws a small trend line of its count across
-the range under the number.
+project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. The panel's order menu
+sorts its cards by name or displayed value, ascending or descending, or returns them to their custom order; the browser remembers the
+choice for each project. In custom order, open a stat and use its keyboard-accessible Move left and Move right buttons. Cards without a
+reading sort after numbered cards in either direction. Each stat draws a small trend line of its count across the range under the number.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
