@@ -526,6 +526,8 @@ export type InsertResult =
 export interface InsertOptions {
   /** Bucket generation that scopes idempotency keys; defaults to the bucket's stored generation. */
   generation?: string;
+  /** Precomputed event fingerprints (see eventFingerprints), for events crossing a Durable Object RPC. */
+  fingerprints?: (string | null)[];
 }
 
 /** Thrown by `insert` when a batch reuses an idempotency key with different content. */
@@ -923,7 +925,7 @@ export class Store {
           stored.push(i);
           continue;
         }
-        const fingerprint = eventFingerprint(e);
+        const fingerprint = options.fingerprints?.[i] ?? eventFingerprint(e);
         const key = e.idempotencyKey;
         const earlier = batchKeys.get(key);
         if (earlier !== undefined) {

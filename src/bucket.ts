@@ -214,6 +214,7 @@ export class Bucket extends DurableObject<Env> {
     events: NormalizedEvent[],
     anons: (string | null)[] = [],
     name: string | null = null,
+    fingerprints?: (string | null)[],
   ): Promise<{ accepted: number; duplicates: number } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
     if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
     if (name !== null) this.rememberName(name);
@@ -224,7 +225,7 @@ export class Bucket extends DurableObject<Env> {
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
-    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation });
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints });
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
     if (this.ctx.getWebSockets(LIVE_TAG).length && stored.length) {
@@ -247,6 +248,7 @@ export class Bucket extends DurableObject<Env> {
   async importEvents(
     events: NormalizedEvent[],
     anons: (string | null)[] = [],
+    fingerprints?: (string | null)[],
   ): Promise<
     | { accepted: number; raw: number; duplicates: number }
     | { tooOld: ValidationError[] }
@@ -266,7 +268,7 @@ export class Bucket extends DurableObject<Env> {
     // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
-    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation });
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints });
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
     const keyed = stored.some((e) => e.idempotencyKey !== undefined);

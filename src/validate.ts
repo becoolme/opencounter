@@ -105,7 +105,8 @@ export function parseBatch(body: unknown, now: number, mode: BatchMode = "live",
   list.forEach((raw, index) => {
     const result = normalizeEvent(raw, now, mode);
     if (typeof result === "string") return errors.push({ index, message: result });
-    const { ip, ...event } = result;
+    const { ip, ...fields } = result;
+    const event = attachInternal(fields, result);
     if (event.name === PAGE_VIEW && ip === undefined && !options.browser) {
       return errors.push({ index, message: "$pv needs ip, the visitor's IP address; from a browser it is taken from the request" });
     }
@@ -205,7 +206,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     }
   }
 
-  return {
+  const event = {
     name,
     ...(type === "gauge" ? { type: "gauge" as const } : {}),
     ts: time,
@@ -216,9 +217,25 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     props: cleanProps,
     ...(cleanIp !== null ? { ip: cleanIp } : {}),
     ...(key !== null ? { idempotencyKey: key } : {}),
-    ...(key !== null && tsDefaulted ? { serverTs: true as const } : {}),
-    ...(key !== null && cleanIp !== null ? { idempotencyIp: cleanIp } : {}),
-  };
+  } as NormalizedEvent & { ip?: string };
+  return attachInternal(event, {
+    serverTs: key !== null && tsDefaulted,
+    idempotencyIp: key !== null && cleanIp !== null ? cleanIp : undefined,
+  });
+}
+
+/** Copies non-enumerable idempotency metadata onto an event (spreads and RPC clone drop it). */
+function attachInternal<T extends NormalizedEvent>(
+  event: T,
+  meta: { serverTs?: boolean; idempotencyIp?: string },
+): T {
+  if (meta.serverTs) {
+    Object.defineProperty(event, "serverTs", { value: true, enumerable: false, configurable: true });
+  }
+  if (meta.idempotencyIp !== undefined) {
+    Object.defineProperty(event, "idempotencyIp", { value: meta.idempotencyIp, enumerable: false, configurable: true });
+  }
+  return event;
 }
 
 /**
@@ -242,4 +259,9 @@ export function eventFingerprint(event: NormalizedEvent): string {
     props,
     event.idempotencyIp ?? null,
   ]);
+}
+
+/** Fingerprints for a whole batch, preserving metadata that RPC arguments would otherwise drop. */
+export function eventFingerprints(events: NormalizedEvent[]): (string | null)[] {
+  return events.map((event) => (event.idempotencyKey !== undefined ? eventFingerprint(event) : null));
 }

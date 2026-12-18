@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIMITS, parseBatch, parseIp } from "../src/validate";
+import { eventFingerprint, LIMITS, parseBatch, parseIp } from "../src/validate";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -90,11 +90,18 @@ describe("parseBatch", () => {
     const keyed = parseBatch({ name: "a", idempotencyKey: "order-42", props: { b: 2, a: 1 } }, NOW);
     expect(keyed).toMatchObject({
       ok: true,
-      events: [{ name: "a", ts: NOW, idempotencyKey: "order-42", serverTs: true, props: { b: 2, a: 1 } }],
+      events: [{ name: "a", ts: NOW, idempotencyKey: "order-42", props: { b: 2, a: 1 } }],
     });
     expect(keyed.ok && keyed.events[0]).not.toHaveProperty("ip");
+    // The internal timestamp marker is not enumerable, and server-assigned times are ignored.
+    if (keyed.ok) expect(Object.keys(keyed.events[0]!)).not.toContain("serverTs");
+    const later = parseBatch({ name: "a", idempotencyKey: "order-42", props: { b: 2, a: 1 } }, NOW + 5000);
+    expect(keyed.ok && later.ok && eventFingerprint(keyed.events[0]!)).toBe(later.ok && eventFingerprint(later.events[0]!));
     const explicit = parseBatch({ name: "a", ts: "2026-12-09T11:00:00Z", idempotencyKey: "order-43" }, NOW);
-    expect(explicit.ok && explicit.events[0]).not.toHaveProperty("serverTs");
+    const explicitLater = parseBatch({ name: "a", ts: "2026-12-09T12:00:00Z", idempotencyKey: "order-43" }, NOW);
+    expect(explicit.ok && explicitLater.ok && eventFingerprint(explicit.events[0]!)).not.toBe(
+      explicitLater.ok && eventFingerprint(explicitLater.events[0]!),
+    );
     // Unkeyed events stay exactly as before, and null means no key.
     expect(parseBatch({ name: "a", idempotencyKey: null }, NOW)).toEqual({
       ok: true,
@@ -106,8 +113,9 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a", idempotencyKey: "k".repeat(LIMITS.maxIdempotencyKeyLength) }, NOW).ok).toBe(true);
     expect(parseBatch({ name: "a", idempotencyKey: "k".repeat(LIMITS.maxIdempotencyKeyLength + 1) }, NOW).ok).toBe(false);
     const pv = parseBatch({ name: "$pv", ip: "203.0.113.7", idempotencyKey: "pv-1" }, NOW);
+    const pvOther = parseBatch({ name: "$pv", ip: "203.0.113.8", idempotencyKey: "pv-1" }, NOW);
     expect(pv.ok && pv.events[0]).not.toHaveProperty("ip");
-    expect(pv.ok && pv.events[0]).toMatchObject({ idempotencyIp: "203.0.113.7" });
+    expect(pv.ok && pvOther.ok && eventFingerprint(pv.events[0]!)).not.toBe(pvOther.ok && eventFingerprint(pvOther.events[0]!));
   });
 
   it("reads IPv4 and IPv6 addresses", () => {
