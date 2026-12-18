@@ -34,8 +34,8 @@ export type EventType = "counter" | "gauge";
 
 export interface NormalizedEvent {
   name: string;
-  /** Present only on gauges, so counter events stay as small as they were. */
-  type?: "gauge";
+  /** Present only when the event was sent with an explicit type. */
+  type?: EventType;
   ts: number;
   ok: boolean | null;
   reason: string | null;
@@ -48,6 +48,11 @@ export interface NormalizedEvent {
   serverTs?: true;
   /** Internal: the explicit visitor IP, kept only to compare keyed content; never stored. */
   idempotencyIp?: string;
+}
+
+/** What one event adds to `total`: an explicit counter's increment, otherwise one event or reading. */
+export function totalIncrement(e: Pick<NormalizedEvent, "type" | "value">): number {
+  return e.type === "counter" ? (e.value ?? 1) : 1;
 }
 
 export interface ValidationError {
@@ -208,7 +213,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
 
   const event = {
     name,
-    ...(type === "gauge" ? { type: "gauge" as const } : {}),
+    ...(type === "counter" || type === "gauge" ? { type } : {}),
     ts: time,
     ok: typeof ok === "boolean" ? ok : null,
     reason: typeof reason === "string" ? reason : null,
@@ -250,7 +255,7 @@ export function eventFingerprint(event: NormalizedEvent): string {
       : Object.fromEntries(Object.keys(event.props).sort().map((key) => [key, event.props![key]]));
   return JSON.stringify([
     event.name,
-    event.type ?? "counter",
+    event.type ?? null,
     event.serverTs ? null : event.ts,
     event.ok,
     event.reason,
@@ -262,6 +267,11 @@ export function eventFingerprint(event: NormalizedEvent): string {
 }
 
 /** Fingerprints for a whole batch, preserving metadata that RPC arguments would otherwise drop. */
-export function eventFingerprints(events: NormalizedEvent[]): (string | null)[] {
-  return events.map((event) => (event.idempotencyKey !== undefined ? eventFingerprint(event) : null));
+export async function eventFingerprints(events: NormalizedEvent[]): Promise<(string | null)[]> {
+  // Never persist the canonical input, which can contain an IP or arbitrary props.
+  return Promise.all(events.map(async (event) => {
+    if (event.idempotencyKey === undefined) return null;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(eventFingerprint(event)));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }));
 }

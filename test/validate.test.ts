@@ -26,14 +26,14 @@ describe("parseBatch", () => {
     });
   });
 
-  it("marks gauges, which need a value", () => {
+  it("keeps explicit types and marks gauges, which need a value", () => {
     expect(parseBatch({ name: "users", type: "gauge", value: 12873 }, NOW)).toEqual({
       ok: true,
       events: [{ name: "users", type: "gauge", ts: NOW, ok: null, reason: null, value: 12873, distinctId: null, props: null }],
       ips: [null],
     });
     const counter = parseBatch({ name: "a", type: "counter" }, NOW);
-    expect(counter.ok && counter.events[0]).not.toHaveProperty("type");
+    expect(counter.ok && counter.events[0]).toMatchObject({ type: "counter" });
     expect(parseBatch({ name: "users", type: "gauge" }, NOW)).toMatchObject({ ok: false, errors: [{ message: "a gauge needs a value" }] });
     expect(parseBatch({ name: "a", type: "sum" }, NOW)).toMatchObject({ ok: false });
   });
@@ -125,4 +125,10 @@ describe("parseBatch", () => {
     expect(parseIp("FE80::1")).toBe("fe80::1");
     expect(parseIp("1.2.3")).toBeNull();
   });
+});
+
+it("passes only digests of keyed payloads to storage",async()=>{
+  const {eventFingerprints}=await import("../src/validate");
+  const parsed=parseBatch({name:"$pv",ip:"203.0.113.7",idempotencyKey:"pv"},Date.now());
+  expect(parsed.ok && (await eventFingerprints(parsed.events))[0]).toMatch(/^[0-9a-f]{64}$/);
 });

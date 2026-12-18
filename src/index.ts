@@ -871,6 +871,7 @@ async function bucketAction(
       return (await stub.deleteStat(id)) ? json(200, { deleted: id }) : error(404, "stat_not_found", "No such stat");
     }
     const updated = await stub.updateStat(id, (await statBody(req, true)) as Partial<StatInput>);
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
 
@@ -1028,7 +1029,7 @@ async function bucketAction(
       const result = await stub.importEvents(
         batch.events,
         batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)),
-        eventFingerprints(batch.events),
+        await eventFingerprints(batch.events),
       );
       if (!result) return missing();
       if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
@@ -1078,6 +1079,7 @@ async function bucketAction(
       const added = await stub.addStat(`st_${randomHex(8)}`, (await statBody(req, false)) as StatInput);
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_stats", `A bucket can have at most ${MAX_STATS} stats`);
+      if ("error" in added) throw new HttpError(400, "invalid_stat", added.error);
       return json(201, { bucket, ...added });
     }
     case "PUT /stats/order": {
@@ -1762,7 +1764,7 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, eventFingerprints(batch.events));
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   if ("conflicts" in result) {
