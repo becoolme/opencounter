@@ -1,7 +1,7 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
 import { STATS_SCHEMA, type StatQuery } from "./stats";
-import type { EventType, NormalizedEvent, PropValue } from "./validate";
+import { totalIncrement, type EventType, type NormalizedEvent, type PropValue } from "./validate";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -24,6 +24,7 @@ export interface SqlLike {
 export type Transaction = <T>(fn: () => T) => T;
 
 export interface Counts {
+  /** Explicit counter increments added up; otherwise one per event or gauge report. */
   total: number;
   ok: number;
   fail: number;
@@ -870,7 +871,7 @@ export class Store {
           r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
           t.rows.set(key, r);
         }
-        r.total += 1;
+        r.total += totalIncrement(e);
         if (e.ok === true) r.ok += 1;
         if (e.ok === false) r.fail += 1;
         if (e.value !== null) {

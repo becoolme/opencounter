@@ -127,10 +127,10 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
-<tr><td><code>type</code></td><td><code>"gauge"</code> or <code>"counter"</code></td><td><code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave out (or send <code>counter</code>) for counted events</td></tr>
+<tr><td><code>type</code></td><td><code>"gauge"</code> or <code>"counter"</code></td><td><code>counter</code>: <code>value</code> is the increment to count; see <a href="#counters">counters and measurements</a>. <code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave <code>type</code> out for an event counted once whose <code>value</code> is a measurement</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, 1 to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
-<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
+<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms, summed and averaged; on an explicit counter, also the increment added to <code>total</code></td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server</td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
@@ -159,6 +159,11 @@ await counter.shutdown();</code></pre>
 <tr><td><code>fetch</code></td><td>global <code>fetch</code></td><td>A custom fetch</td></tr>
 </table>
 <p><code>await counter.flush()</code> sends what is queued now. In a Worker, set <code>flushIntervalMs: 0</code> and call <code>ctx.waitUntil(counter.flush())</code> at the end of each request.</p>
+
+<h3 id="counters">Counters and measurements</h3>
+<p>Without <code>type</code>, every event counts once in <code>total</code>. Its <code>value</code> is then a measurement, such as a duration in ms, and is summed and averaged without changing the count. Send <code>"type": "counter"</code> when <code>value</code> itself is the amount to count: <code>total</code> increases by <code>value</code>, or by 1 when <code>value</code> is omitted. A zero value adds zero. This choice is per event, so one batch can hold counted events, explicit counters and gauges.</p>
+<p><code>ok</code>, <code>fail</code> and <code>successRate</code> still count the events that carried an outcome, averages still use the events that carried a value, and usage accounting still counts received events; none of them uses the weighted <code>total</code> as a sample count.</p>
+<p>Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event counts before the upgrade and increment sums after it. A client that explicitly sends <code>"type": "counter"</code> but uses <code>value</code> as a measurement should omit <code>type</code>; one that wants the amount accumulated can keep sending it.</p>
 
 <h3 id="outcomes">With or without an outcome</h3>
 <p><code>ok</code> is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that simply happen (a page view, a click, a signup). <code>counter.track()</code> sends no <code>ok</code>; <code>success()</code>, <code>failure()</code> and <code>result()</code> do.</p>

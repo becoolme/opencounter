@@ -32,14 +32,19 @@ export type EventType = "counter" | "gauge";
 
 export interface NormalizedEvent {
   name: string;
-  /** Present only on gauges, so counter events stay as small as they were. */
-  type?: "gauge";
+  /** Present only when the event was sent with an explicit type. */
+  type?: EventType;
   ts: number;
   ok: boolean | null;
   reason: string | null;
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+}
+
+/** What one event adds to `total`: an explicit counter's increment, otherwise one event or reading. */
+export function totalIncrement(e: Pick<NormalizedEvent, "type" | "value">): number {
+  return e.type === "counter" ? (e.value ?? 1) : 1;
 }
 
 export interface ValidationError {
@@ -184,7 +189,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
 
   return {
     name,
-    ...(type === "gauge" ? { type: "gauge" as const } : {}),
+    ...(type === "counter" || type === "gauge" ? { type } : {}),
     ts: time,
     ok: typeof ok === "boolean" ? ok : null,
     reason: typeof reason === "string" ? reason : null,
