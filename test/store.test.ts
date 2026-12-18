@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { DAY, HOUR, Store, usageMonth } from "../src/store";
+import { binOf } from "../src/histogram";
+import { DAY, HOUR, Store, TypeConflictError, usageMonth } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
-import { memorySql, memoryStore } from "./memory-store";
+import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
 const GEN_A = `gen_${"a".repeat(32)}`;
@@ -10,6 +11,10 @@ const GEN_B = `gen_${"b".repeat(32)}`;
 
 function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
+}
+
+function timingEv(name: string, ts: number, value: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
+  return ev(name, ts, { type: "timing", histogram: "v1", unit: "ms", value, ...extra });
 }
 
 function readyStore() {
@@ -59,7 +64,7 @@ describe("Store", () => {
     db.exec(`DELETE FROM ingest_keys`);
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 3));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 10));
     db.exec(`DROP TABLE ingest_keys`);
 
     const reopened = new Store(sql, transaction);
@@ -596,6 +601,249 @@ describe("Store", () => {
     expect(store.keptFrom({ raw: 0, "5m": 30, "1h": 400, "1d": 730 }, T0)).toMatchObject({ raw: Infinity, "1d": T0 - 730 * DAY });
   });
 
+  it("stores timing distributions across tiers and exposes count, mean and percentiles", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    // Sorted samples: 0, 1, 350, 350, 1000 -> nearest ranks: P50=350 (bin 300), P95/P99=1000.
+    store.insert(
+      [
+        timingEv("request_duration", T0 + 1_000, 0, { ok: true, distinctId: "u1" }),
+        timingEv("request_duration", T0 + 2_000, 1),
+        timingEv("request_duration", T0 + 3_000, 350),
+        timingEv("request_duration", T0 + 4_000, 350, { ok: false }),
+        timingEv("request_duration", T0 + 5_000, 1000),
+      ],
+      T0,
+      true,
+    );
+    const series = store.series({ name: "request_duration", from: T0, to: T0 + 10 * MIN, interval: "5m", offsetMinutes: 0 });
+    expect(series.type).toBe("timing");
+    expect(series.points).toHaveLength(2);
+    expect(series.points[0]).toMatchObject({
+      total: 5,
+      ok: 1,
+      fail: 1,
+      valueCount: 5,
+      valueSum: 1701,
+      valueAvg: 340.2,
+      timing: {
+        count: 5,
+        sum: 1701,
+        mean: 340.2,
+        p50: 300,
+        p95: 1000,
+        p99: 1000,
+        unit: "ms",
+        histogram: "v1",
+        approximate: true,
+        incompatible: false,
+        bins: {
+          [String(binOf(0))]: 1,
+          [String(binOf(1))]: 1,
+          [String(binOf(350))]: 2,
+          [String(binOf(1000))]: 1,
+        },
+      },
+    });
+    expect(series.points[1]).toMatchObject({
+      total: 0,
+      timing: { count: 0, sum: 0, mean: null, p50: null, p95: null, p99: null, approximate: false, incompatible: false, bins: {} },
+    });
+    expect(series.summary).toMatchObject({
+      total: 5,
+      timing: { count: 5, sum: 1701, mean: 340.2, p50: 300, p95: 1000, p99: 1000, approximate: true },
+    });
+
+    const names = store.names({ from: T0, to: T0 + HOUR, limit: 10 });
+    expect(names.find((n) => n.name === "request_duration")).toMatchObject({
+      type: "timing",
+      total: 5,
+      timing: { count: 5, sum: 1701, mean: 340.2, p50: 300, p95: 1000, p99: 1000, approximate: true },
+    });
+    // Other series retain counter semantics and timing is null.
+    store.insert([ev("export_run", T0 + 6 * MIN, { value: 100 })], T0, true);
+    const counter = store.series({ name: "export_run", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(counter).toMatchObject({ type: "counter", summary: { total: 1, valueSum: 100, valueAvg: 100, timing: null } });
+    expect(counter.points[0]!.timing).toBeNull();
+    expect(store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "export_run")!.timing).toBeNull();
+  });
+
+  it("handles zero, exact boundaries, overflow, late inserts and coarser tiers for timings", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        timingEv("lat", T0 + 1, 0),
+        timingEv("lat", T0 + 2, 1),
+        timingEv("lat", T0 + 3, 1.25),
+        timingEv("lat", T0 + 4, 1.5),
+        timingEv("lat", T0 + 5, 3_600_000),
+        timingEv("lat", T0 + 6, 9_000_000),
+      ],
+      T0,
+      false,
+    );
+    const s = store.series({ name: "lat", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 });
+    const timing = s.summary.timing!;
+    expect(timing.count).toBe(6);
+    expect(timing.sum).toBe(3.75 + 3_600_000 + 9_000_000);
+    expect(timing.mean).toBeCloseTo((3.75 + 3_600_000 + 9_000_000) / 6, 9);
+    // Sorted ranks: 3rd is exact edge 1.25; 95th and 99th fall in overflow and report its lower edge.
+    expect(timing.p50).toBe(1.25);
+    expect(timing.p95).toBe(3_600_000);
+    expect(timing.p99).toBe(3_600_000);
+    expect(timing.bins[String(binOf(0))]).toBe(1);
+    expect(timing.bins["67"]).toBe(2);
+
+    // Late insert joins the existing bins and summary exactly.
+    store.insert([timingEv("late", T0 + 20 * 60_000, 1000)], T0, false);
+    store.insert([timingEv("late", T0 + 10 * 60_000, 350)], T0, false);
+    store.insert([timingEv("late", T0 + 15 * 60_000, 300)], T0, false);
+    const late = store.series({ name: "late", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0 });
+    expect(late.summary.timing).toMatchObject({
+      count: 3,
+      sum: 1650,
+      mean: 550,
+      p50: 300,
+      p95: 1000,
+      p99: 1000,
+      approximate: true,
+    });
+    expect(late.points[0]!.timing).toMatchObject({ count: 0, p50: null });
+    const combined = late.points.reduce((n, p) => n + (p.timing?.count ?? 0), 0);
+    expect(combined).toBe(3);
+
+    // All rollup tiers store the same combined bins; reading after finer tiers purge matches.
+    const five = store.series({ name: "lat", from: T0, to: T0 + DAY, interval: "5m", offsetMinutes: 0 }).summary.timing!;
+    const hourly = store.series({ name: "lat", from: T0, to: T0 + DAY, interval: "1h", offsetMinutes: 0 }).summary.timing!;
+    const daily = store.series({ name: "lat", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 });
+    const dailyTiming = daily.summary.timing!;
+    expect(hourly).toEqual(five);
+    expect(dailyTiming).toEqual(five);
+    expect(daily.type).toBe("timing");
+    store.insert([timingEv("late", T0 + 2 * DAY, 7)], T0, false);
+    const now = T0 + 2 * DAY;
+    store.purge({ raw: 1, "5m": 1, "1h": 1, "1d": null }, now, 100);
+    const old = store.series({ name: "late", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0 });
+    expect(old.resolution).toBe("1d");
+    expect(old.interval).toBe("1d");
+    expect(old.summary.timing).toMatchObject({ count: 3, sum: 1650, mean: 550, p50: 300, p95: 1000, p99: 1000 });
+  });
+
+  it("rejects accidental event type conflicts and leaves usage accounting unchanged for timings", () => {
+    const store = readyStore();
+    store.insert([timingEv("lat", T0 + 1, 10), timingEv("lat", T0 + 2, 20)], T0, false);
+    expect(store.typeOf("lat")).toBe("timing");
+    expect(store.usage("2026-12")).toBe(2);
+    expect(store.usageDays("2026-12").days).toEqual([{ day: "2026-12-09", events: 2 }]);
+
+    expect(store.typeConflicts([ev("lat", T0 + 3)])).toMatchObject([
+      { index: 0, message: expect.stringContaining("already a timing") },
+    ]);
+    expect(store.typeConflicts([ev("lat", T0 + 3, { type: "gauge", value: 1 })])).toMatchObject([{ index: 0 }]);
+    expect(
+      store.typeConflicts([
+        timingEv("lat", T0 + 3, 30, { histogram: "v2" as unknown as "v1" }),
+      ]),
+    ).toMatchObject([{ index: 0, message: expect.stringContaining("only v1 in ms") }]);
+    expect(() => store.insert([ev("lat", T0 + 3)], T0, false)).toThrow(TypeConflictError);
+    expect(store.usage("2026-12")).toBe(2);
+    expect(store.series({ name: "lat", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.timing!.count).toBe(2);
+
+    const counter = readyStore();
+    counter.insert([ev("plain", T0 + 1, { value: 5 })], T0, false);
+    expect(counter.typeConflicts([timingEv("plain", T0 + 2, 3)])).toMatchObject([{ index: 0, message: expect.stringContaining("already a counter") }]);
+    expect(() => counter.insert([timingEv("plain", T0 + 2, 3)], T0, false)).toThrow(TypeConflictError);
+    expect(counter.series({ name: "plain", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+      type: "counter",
+      summary: { total: 1, valueSum: 5, valueAvg: 5, timing: null },
+    });
+
+    const gauge = readyStore();
+    gauge.insert([ev("users", T0 + 1, { type: "gauge", value: 7 })], T0, false);
+    expect(gauge.typeConflicts([timingEv("users", T0 + 2, 3)])).toMatchObject([{ index: 0, message: expect.stringContaining("already a gauge") }]);
+    expect(() => gauge.insert([timingEv("users", T0 + 2, 3)], T0, false)).toThrow(TypeConflictError);
+    expect(gauge.typeConflicts([ev("users", T0 + 2, { type: "gauge", value: 8 })])).toEqual([]);
+
+    const batch = readyStore();
+    expect(() => batch.insert([timingEv("mix", T0 + 1, 1), ev("mix", T0 + 2)], T0, false)).toThrow(TypeConflictError);
+    expect(batch.usage("2026-12")).toBe(0);
+    expect(batch.names({ from: T0, to: T0 + DAY, limit: 10 })).toEqual([]);
+  });
+
+  it("keeps existing stored series readable when timing tables migrate, and withholds incompatible bins", () => {
+    const db = new DatabaseSync(":memory:");
+    const transaction = <T>(fn: () => T): T => fn();
+    const old = new Store(memorySql(db), transaction);
+    expect(old.initialize("hash", T0, GEN_A)).toBe(true);
+    const schema = Number(old.getMeta("schema"));
+    // Make it look like a bucket from before timing support: no timing tables, older schema count.
+    db.exec(`DROP TABLE timing_meta`);
+    db.exec(`DROP TABLE timing_rollups`);
+    db.exec(`DROP TABLE timing_rollups_1h`);
+    db.exec(`DROP TABLE timing_rollups_1d`);
+    db.exec(`UPDATE meta SET v = '${schema - 7}' WHERE k = 'schema'`);
+    db.exec(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('old', ${T0}, 2, 1, 1, 30, 2)`);
+    db.exec(`INSERT INTO event_types (name, type) VALUES ('users', 'gauge')`);
+    const upgraded = new Store(memorySql(db), transaction);
+    expect(upgraded.isReady()).toBe(true);
+    expect(upgraded.series({ name: "old", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0 }).summary).toMatchObject({
+      total: 2,
+      valueSum: 30,
+      valueAvg: 15,
+      timing: null,
+    });
+    expect(upgraded.typeOf("users")).toBe("gauge");
+    upgraded.insert([timingEv("lat", T0 + 10, 350)], T0, false);
+    expect(upgraded.series({ name: "lat", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.timing).toMatchObject({
+      count: 1,
+      sum: 350,
+      mean: 350,
+      p50: 300,
+      approximate: true,
+      incompatible: false,
+    });
+
+    // A stored timing with an unknown version/unit stays readable but withholds percentiles.
+    const badDb = new DatabaseSync(":memory:");
+    const badStore = new Store(memorySql(badDb), memoryTransaction(badDb));
+    expect(badStore.initialize("hash", T0)).toBe(true);
+    badStore.insert([timingEv("lat", T0 + 1, 350)], T0, false);
+    badDb.prepare(`UPDATE timing_meta SET histogram = 'v2' WHERE name = 'lat'`).run();
+    const bad = badStore.series({ name: "lat", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(bad.type).toBe("timing");
+    expect(bad.summary.timing).toMatchObject({
+      count: 1,
+      sum: 350,
+      mean: 350,
+      p50: null,
+      p95: null,
+      p99: null,
+      approximate: false,
+      incompatible: true,
+      bins: {},
+    });
+    expect(badStore.typeConflicts([timingEv("lat", T0 + 2, 10)])).toMatchObject([
+      { index: 0, message: expect.stringContaining("histogram v1 in ms") },
+    ]);
+  });
+
+  it("keeps timing percentiles when raw retention removes samples for property filtering", () => {
+    const store = readyStore();
+    store.insert([timingEv("fetch", T0 + 1, 350, { props: { route: "/home" } })], T0, true);
+    expect(store.byProp({ name: "fetch", key: "route", from: T0, to: T0 + HOUR, limit: 10 })).toMatchObject([
+      { key: "/home", total: 1 },
+    ]);
+    // Raw expires after one day; rollups stay forever.
+    store.purge({ raw: 1, "5m": null, "1h": null, "1d": null }, T0 + 2 * DAY, 100);
+    expect(store.byProp({ name: "fetch", key: "route", from: T0, to: T0 + HOUR, limit: 10 })).toEqual([]);
+    expect(store.series({ name: "fetch", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.timing).toMatchObject({
+      count: 1,
+      sum: 350,
+      p50: 300,
+      approximate: true,
+    });
+  });
+
   it("counts inserted events in usage atomically, even with no raw events", () => {
     const store = readyStore();
     const failUsage = vi.spyOn(store, "addUsage").mockImplementation(() => {
@@ -671,7 +919,7 @@ describe("Store usage", () => {
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 11}' WHERE k = 'schema'`);
 
     const before = Date.now();
     const upgraded = new Store(memorySql(db), (fn) => fn());

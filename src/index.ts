@@ -1028,6 +1028,9 @@ async function bucketAction(
       const result = await stub.importEvents(batch.events, batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)));
       if (!result) return missing();
       if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
+      if ("errors" in result) {
+        return error(400, "invalid_events", "Some events conflict with this bucket's event types; nothing was stored", { details: result.errors });
+      }
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
       }
@@ -1755,6 +1758,9 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
   const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
+  if (typeof result === "object") {
+    return error(400, "invalid_events", "Some events conflict with this bucket's event types; nothing was stored", { details: result.errors }, INGEST_CORS);
+  }
   if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   return json(202, { accepted: batch.events.length }, INGEST_CORS);
 }

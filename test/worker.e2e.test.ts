@@ -229,6 +229,111 @@ describe("worker", () => {
     expect(list.buckets.find((b) => b.name === "myapp")).not.toHaveProperty("generation");
   });
 
+  it("records timing distributions, merges project bins and rejects type conflicts", async () => {
+    const make = async (bucket: string) => {
+      const res = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { ingestKey: string }).ingestKey;
+    };
+    const post = (key: string, body: unknown) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    const keyA = await make("timing-a");
+    const keyB = await make("timing-b");
+    expect((await admin("/v1/projects/timingp", { method: "PUT", body: JSON.stringify({ buckets: ["timing-a", "timing-b"] }) })).status).toBe(201);
+
+    // A uses the documented wire format explicitly; B leaves unit/histogram to their defaults.
+    expect((await post(keyA, [
+      { name: "request_duration", type: "timing", value: 0, unit: "ms", histogram: "v1" },
+      { name: "request_duration", type: "timing", value: 1 },
+      { name: "request_duration", type: "timing", value: 350 },
+      { name: "request_duration", type: "timing", value: 350 },
+      { name: "request_duration", type: "timing", value: 1000 },
+    ])).status).toBe(202);
+    expect((await post(keyB, [
+      { name: "request_duration", type: "timing", value: 1200 },
+      { name: "request_duration", type: "timing", value: 1200 },
+    ])).status).toBe(202);
+
+    const one = (await (await admin("/v1/buckets/timing-a/series?name=request_duration&range=1h&interval=1h")).json()) as {
+      type: string;
+      points: { timing: { count: number; p50: number | null; approximate: boolean; bins: Record<string, number> } }[];
+      summary: { total: number; timing: { count: number; sum: number; mean: number; p50: number; p95: number; p99: number; unit: string; histogram: string; approximate: boolean; incompatible: boolean; bins: Record<string, number> } };
+    };
+    expect(one.type).toBe("timing");
+    expect(one.summary.total).toBe(5);
+    expect(one.summary.timing).toMatchObject({
+      count: 5,
+      sum: 1701,
+      mean: 340.2,
+      p50: 300,
+      p95: 1000,
+      p99: 1000,
+      unit: "ms",
+      histogram: "v1",
+      approximate: true,
+      incompatible: false,
+    });
+    expect(one.points.find((p) => p.timing.count === 5)!.timing).toMatchObject({ count: 5, p50: 300, approximate: true });
+
+    const names = (await (await admin("/v1/buckets/timing-a/names")).json()) as {
+      names: { name: string; type: string; total: number; timing: { count: number; p50: number | null } | null }[];
+    };
+    expect(names.names).toEqual([
+      expect.objectContaining({ name: "request_duration", type: "timing", total: 5, timing: expect.objectContaining({ count: 5, p50: 300 }) }),
+    ]);
+
+    // Empty intervals return null percentiles and mean with count zero.
+    const from = new Date(Date.now() - 3_600_000).toISOString();
+    const to = new Date(Date.now() - 3_000_000).toISOString();
+    const empty = (await (await admin(`/v1/buckets/timing-a/series?name=request_duration&from=${from}&to=${to}&interval=1h`)).json()) as {
+      summary: { timing: { count: number; mean: number | null; p50: number | null; p95: number | null; p99: number | null; approximate: boolean } };
+    };
+    expect(empty.summary.timing).toMatchObject({ count: 0, mean: null, p50: null, p95: null, p99: null, approximate: false });
+
+    // A project merges bins before computing percentiles; the average of the buckets' P50s would differ.
+    const project = (await (await admin("/v1/projects/timingp/series?name=request_duration&range=1h&interval=1h")).json()) as typeof one;
+    expect(project.summary.total).toBe(7);
+    expect(project.summary.timing).toMatchObject({
+      count: 7,
+      sum: 4101,
+      p50: 300,
+      p95: 1000,
+      p99: 1000,
+      approximate: true,
+      incompatible: false,
+    });
+
+    // Type conflicts reject the entire batch and store nothing.
+    const conflict = await post(keyA, { name: "request_duration" });
+    expect(conflict.status).toBe(400);
+    const conflictBody = (await conflict.json()) as { error: { code: string; details: { index: number; message: string }[] } };
+    expect(conflictBody.error.code).toBe("invalid_events");
+    expect(conflictBody.error.details[0]).toMatchObject({ index: 0, message: expect.stringContaining("already a timing") });
+    const inBatch = await post(keyA, [{ name: "mixed", type: "timing", value: 1 }, { name: "mixed" }]);
+    expect(inBatch.status).toBe(400);
+    expect(((await inBatch.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([1]);
+    const still = (await (await admin("/v1/buckets/timing-a/names")).json()) as { names: { name: string; total: number }[] };
+    expect(still.names.map((n) => [n.name, n.total])).toEqual([["request_duration", 5]]);
+
+    const keyC = await make("timing-c");
+    expect((await post(keyC, { name: "x" })).status).toBe(202);
+    expect((await post(keyC, { name: "x", type: "timing", value: 1 })).status).toBe(400);
+    expect((await post(keyC, { name: "x", type: "timing", value: -1 })).status).toBe(400);
+
+    // Imports carry timing samples into the tiers that cover them.
+    const old = Date.now() - 10 * 86_400_000;
+    const imported = await admin("/v1/buckets/timing-c/import", {
+      method: "POST",
+      body: JSON.stringify({ name: "lat", type: "timing", value: 350, ts: new Date(old).toISOString() }),
+    });
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toEqual({ bucket: "timing-c", accepted: 1, raw: 1 });
+    const importedSeries = (await (await admin(
+      `/v1/buckets/timing-c/series?name=lat&from=${new Date(old - 3_600_000).toISOString()}&to=${new Date(old + 3_600_000).toISOString()}&interval=1h`,
+    )).json()) as { summary: { timing: { count: number; p50: number | null; approximate: boolean } } };
+    expect(importedSeries.summary.timing).toMatchObject({ count: 1, p50: 300, approximate: true });
+  });
+
   it("refuses bad keys and invalid events", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/second", { method: "PUT" })).json()) as { ingestKey: string };
     const post = (key: string, body: unknown) =>

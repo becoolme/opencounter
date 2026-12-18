@@ -8,6 +8,12 @@ describe("dashboard", () => {
     expect(scripts).toHaveLength(1);
     // Compiles without running: a syntax error here would leave the page blank.
     expect(() => new Function(scripts[0]!)).not.toThrow();
+    // Timing summaries surface count, mean and approximate percentiles, with bin edges for live updates.
+    expect(scripts[0]!).toContain("P50 (");
+    expect(scripts[0]!).toContain("P95 (");
+    expect(scripts[0]!).toContain("P99 (");
+    expect(scripts[0]!).toContain("TIMING_BOUNDS");
+    expect(scripts[0]!).toContain("approx. bin lower edge");
   });
 
   it("escapes a signed-in person's name in the page", () => {

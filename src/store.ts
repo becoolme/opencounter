@@ -1,7 +1,15 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
 import { MARKS_SCHEMA } from "./marks";
 import { STATS_SCHEMA, type StatQuery } from "./stats";
-import type { EventType, NormalizedEvent, PropValue } from "./validate";
+import {
+  HISTOGRAM_UNIT,
+  HISTOGRAM_VERSION,
+  binOf,
+  timingStats,
+  type BinCounts,
+  type TimingStats,
+} from "./histogram";
+import type { EventType, NormalizedEvent, PropValue, ValidationError } from "./validate";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -142,12 +150,16 @@ export interface NameSummary extends Counts {
    * Null for gauges and when no visitor was counted on those days yet.
    */
   uniques: number | null;
+  /** Timing summaries for timing events; null for counters and gauges. */
+  timing: TimingStats | null;
 }
 
 export interface SeriesPoint extends Counts {
   start: string;
   /** Unique visitors on this UTC day. Only for 1d points in UTC (`tz` 0); null otherwise. */
   uniques: number | null;
+  /** Timing summaries for timing events; null for counters and gauges. */
+  timing: TimingStats | null;
 }
 
 export interface SeriesResult {
@@ -163,7 +175,7 @@ export interface SeriesResult {
   to: string;
   points: SeriesPoint[];
   /** `uniques` is summed over the UTC days the range touches, so a person counts once per day. */
-  summary: Counts & { uniques: number | null };
+  summary: Counts & { uniques: number | null; timing: TimingStats | null };
 }
 
 /** Keeps only raw events whose property `key` equals `value`; `null` matches a missing property too. */
@@ -292,11 +304,21 @@ export interface CountRow {
 /** About how many steps a stat's trend has over its range. */
 export const STAT_TREND_POINTS = 24;
 
-const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string }> = {
-  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups" },
-  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h" },
-  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d" },
+const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string; bins: string }> = {
+  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups", bins: "timing_rollups" },
+  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h", bins: "timing_rollups_1h" },
+  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d", bins: "timing_rollups_1d" },
 };
+
+function binTable(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+    name TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    bin INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (name, slot, bin)
+  ) WITHOUT ROWID`;
+}
 
 function rollupTable(name: string): string {
   return `CREATE TABLE IF NOT EXISTS ${name} (
@@ -394,6 +416,18 @@ const MIGRATIONS = [
     SELECT '${FIRST_INGEST_KEY}', v, 'oc_', NULL, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'created_at'), 0)
     FROM meta WHERE k = 'key_hash'`,
   `DELETE FROM meta WHERE k = 'key_hash'`,
+  // Timing histograms: version/unit per timing name and sparse bin counts per tier.
+  `CREATE TABLE IF NOT EXISTS timing_meta (
+    name TEXT PRIMARY KEY,
+    unit TEXT NOT NULL,
+    histogram TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  binTable("timing_rollups"),
+  `CREATE INDEX IF NOT EXISTS timing_rollups_slot ON timing_rollups (slot)`,
+  binTable("timing_rollups_1h"),
+  `CREATE INDEX IF NOT EXISTS timing_rollups_1h_slot ON timing_rollups_1h (slot)`,
+  binTable("timing_rollups_1d"),
+  `CREATE INDEX IF NOT EXISTS timing_rollups_1d_slot ON timing_rollups_1d (slot)`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -486,6 +520,14 @@ export function apiKey(row: ApiKeyRow): ApiKey {
 
 export function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
+}
+
+/** Thrown by `Store.insert` when events conflict with stored event types, before any write. */
+export class TypeConflictError extends Error {
+  constructor(readonly errors: ValidationError[]) {
+    super(errors[0]?.message ?? "event type conflict");
+    this.name = "TypeConflictError";
+  }
 }
 
 export function counts(row: CountRow, lastValue: number | null = null): Counts {
@@ -645,10 +687,98 @@ export class Store {
     );
   }
 
+  /** Typed event names (gauges and timings), with timing histogram metadata. */
+  private eventTypes(): Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }> {
+    const out = new Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }>();
+    for (const row of this.sql
+      .exec<{ name: string; type: string; unit: string | null; histogram: string | null }>(
+        `SELECT e.name, e.type, m.unit, m.histogram FROM event_types e
+         LEFT JOIN timing_meta m ON m.name = e.name
+         WHERE e.type IN ('gauge', 'timing')`,
+      )
+      .toArray()) {
+      out.set(row.name, { type: row.type as "gauge" | "timing", unit: row.unit ?? null, histogram: row.histogram ?? null });
+    }
+    return out;
+  }
+
   typeOf(name: string): EventType {
-    return this.sql.exec(`SELECT 1 AS x FROM event_types WHERE name = ? AND type = 'gauge'`, name).toArray().length
-      ? "gauge"
-      : "counter";
+    const row = this.sql.exec<{ type: string }>(`SELECT type FROM event_types WHERE name = ?`, name).toArray()[0];
+    if (row?.type === "gauge") return "gauge";
+    if (row?.type === "timing") return "timing";
+    return "counter";
+  }
+
+  /** The stored type and timing metadata of a name, or null when this bucket has never seen it. */
+  private storedType(name: string): { type: EventType; unit: string | null; histogram: string | null } | null {
+    const row = this.sql
+      .exec<{ type: string; unit: string | null; histogram: string | null }>(
+        `SELECT e.type, m.unit, m.histogram FROM event_types e
+         LEFT JOIN timing_meta m ON m.name = e.name
+         WHERE e.name = ?`,
+        name,
+      )
+      .toArray()[0];
+    if (row && (row.type === "gauge" || row.type === "timing" || row.type === "counter")) {
+      return { type: row.type as EventType, unit: row.unit ?? null, histogram: row.histogram ?? null };
+    }
+    for (const tier of ROLLUP_TIERS) {
+      if (this.sql.exec(`SELECT 1 AS x FROM ${TIER_TABLES[tier].rollups} WHERE name = ? LIMIT 1`, name).toArray().length) {
+        return { type: "counter", unit: null, histogram: null };
+      }
+    }
+    if (this.sql.exec(`SELECT 1 AS x FROM events WHERE name = ? LIMIT 1`, name).toArray().length) {
+      return { type: "counter", unit: null, histogram: null };
+    }
+    return null;
+  }
+
+  /**
+   * Events whose type conflicts with what the bucket already stores, or that use an unsupported
+   * histogram version/unit. Empty when every event can be stored.
+   */
+  typeConflicts(events: NormalizedEvent[]): ValidationError[] {
+    const errors: ValidationError[] = [];
+    const kinds = new Map<string, { type: EventType; unit: string | null; histogram: string | null }>();
+    for (let index = 0; index < events.length; index++) {
+      const e = events[index]!;
+      const type: EventType = e.type === "gauge" ? "gauge" : e.type === "timing" ? "timing" : "counter";
+      const unit = type === "timing" ? (e.unit ?? HISTOGRAM_UNIT) : null;
+      const histogram = type === "timing" ? (e.histogram ?? HISTOGRAM_VERSION) : null;
+      if (type === "timing" && (unit !== HISTOGRAM_UNIT || histogram !== HISTOGRAM_VERSION)) {
+        errors.push({
+          index,
+          message: `timing histograms support only ${HISTOGRAM_VERSION} in ${HISTOGRAM_UNIT}; got ${histogram ?? "unknown"} in ${unit ?? "unknown"}`,
+        });
+        continue;
+      }
+      let prev = kinds.get(e.name);
+      if (prev === undefined) {
+        const stored = this.storedType(e.name);
+        if (stored) {
+          prev = stored;
+          kinds.set(e.name, stored);
+        } else {
+          kinds.set(e.name, { type, unit, histogram });
+          continue;
+        }
+      }
+      if (prev.type !== type) {
+        errors.push({
+          index,
+          message: `event "${e.name}" is already a ${prev.type}; cannot store a ${type} event with the same name`,
+        });
+        continue;
+      }
+      if (type === "timing" && (prev.unit !== unit || prev.histogram !== histogram)) {
+        errors.push({
+          index,
+          message: `event "${e.name}" uses histogram ${histogram ?? "unknown"} in ${unit ?? "unknown"}, but this bucket stores ${prev.histogram ?? "unknown"} in ${prev.unit ?? "unknown"}`,
+        });
+        continue;
+      }
+    }
+    return errors;
   }
 
   /**
@@ -716,6 +846,17 @@ export class Store {
       bindings.push(p.lo, p.hi);
       if (name !== null) bindings.push(name);
       return `SELECT ${ROLLUP_COLUMNS} FROM ${p.t.rollups} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
+    });
+    return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
+  }
+
+  /** A subquery over the timing bin rows of `spans`, optionally of one name, and its bindings. */
+  private binRollupRows(spans: Span[], name: string | null): { sql: string; bindings: unknown[] } {
+    const bindings: unknown[] = [];
+    const parts = spans.map((p) => {
+      bindings.push(p.lo, p.hi);
+      if (name !== null) bindings.push(name);
+      return `SELECT name, slot, bin, count FROM ${p.t.bins} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
     });
     return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
   }
@@ -850,7 +991,9 @@ export class Store {
     visitors: (string | null)[] = [],
     from: Partial<Record<Tier, number>> = {},
   ): boolean {
-    type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
+    const conflicts = this.typeConflicts(events);
+    if (conflicts.length) throw new TypeConflictError(conflicts);
+    type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null; bins: BinCounts } & Record<keyof CountRow, number>;
     // Aggregate the batch first so each (name, slot) is written once per tier.
     const tiers = ROLLUP_TIERS.map((tier) => ({
       ...TIER_TABLES[tier],
@@ -859,15 +1002,19 @@ export class Store {
       reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
     }));
     const gauges = new Set<string>();
+    const timings = new Map<string, { unit: string; histogram: string }>();
     for (const e of events) {
       if (e.type === "gauge") gauges.add(e.name);
+      if (e.type === "timing") {
+        timings.set(e.name, { unit: e.unit ?? HISTOGRAM_UNIT, histogram: e.histogram ?? HISTOGRAM_VERSION });
+      }
       for (const t of tiers) {
         if (e.ts < t.from) continue;
         const slot = floorTo(e.ts, t.size);
         const key = `${slot}\u0000${e.name}`;
         let r = t.rows.get(key);
         if (!r) {
-          r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
+          r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null, bins: {} };
           t.rows.set(key, r);
         }
         r.total += 1;
@@ -880,6 +1027,10 @@ export class Store {
           if (r.lastTs === null || e.ts >= r.lastTs) {
             r.last = e.value;
             r.lastTs = e.ts;
+          }
+          if (e.type === "timing") {
+            const bin = String(binOf(e.value));
+            r.bins[bin] = (r.bins[bin] ?? 0) + 1;
           }
         }
         if (e.reason !== null) {
@@ -954,6 +1105,15 @@ export class Store {
       for (const name of gauges) {
         this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'gauge') ON CONFLICT (name) DO NOTHING`, name);
       }
+      for (const [name, meta] of timings) {
+        this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'timing') ON CONFLICT (name) DO NOTHING`, name);
+        this.sql.exec(
+          `INSERT INTO timing_meta (name, unit, histogram) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+          name,
+          meta.unit,
+          meta.histogram,
+        );
+      }
       for (const t of tiers) {
         for (const r of t.rows.values()) {
           this.sql.exec(
@@ -978,6 +1138,16 @@ export class Store {
             r.last,
             r.lastTs,
           );
+          for (const [bin, count] of Object.entries(r.bins)) {
+            this.sql.exec(
+              `INSERT INTO ${t.bins} (name, slot, bin, count) VALUES (?, ?, ?, ?)
+               ON CONFLICT (name, slot, bin) DO UPDATE SET count = count + excluded.count`,
+              r.name,
+              r.slot,
+              Number(bin),
+              count,
+            );
+          }
         }
         for (const r of t.reasonRows.values()) {
           this.sql.exec(
@@ -1053,7 +1223,8 @@ export class Store {
   /** Event names seen in [from, to), most frequent first. */
   names(q: { from: number; to: number; limit: number }): NameSummary[] {
     // Hourly rows at most, so "last seen" stays within the hour.
-    const src = this.rollupRows(this.spans(q.from, q.to, HOUR, 0), null);
+    const spans = this.spans(q.from, q.to, HOUR, 0);
+    const src = this.rollupRows(spans, null);
     const rows = this.sql
       .exec<CountRow & { name: string; last_seen: number }>(
         `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${src.sql}
@@ -1062,7 +1233,23 @@ export class Store {
         q.limit,
       )
       .toArray();
-    const gauges = this.gauges();
+    const types = this.eventTypes();
+    const timingNames = new Set(rows.filter((r) => types.get(r.name)?.type === "timing").map((r) => r.name));
+    const binsByName = new Map<string, BinCounts>();
+    if (timingNames.size) {
+      const binSrc = this.binRollupRows(spans, null);
+      for (const r of this.sql
+        .exec<{ name: string; bin: number; count: number }>(
+          `SELECT name, bin, SUM(count) AS count FROM ${binSrc.sql} GROUP BY name, bin`,
+          ...binSrc.bindings,
+        )
+        .toArray()) {
+        if (!timingNames.has(r.name)) continue;
+        const bins = binsByName.get(r.name) ?? {};
+        bins[String(r.bin)] = Number(r.count);
+        binsByName.set(r.name, bins);
+      }
+    }
     // Unique visitors per name over the UTC days the range touches, in one query.
     const known = this.uniquesFrom();
     const uStart = known === null ? q.to : Math.max(floorTo(q.from, DAY), known);
@@ -1080,13 +1267,25 @@ export class Store {
       }
     }
     return rows.map((row) => {
-      const gauge = gauges.has(row.name);
+      const meta = types.get(row.name);
+      const type: EventType = meta?.type ?? "counter";
+      const gauge = type === "gauge";
+      const timing =
+        type === "timing"
+          ? timingStats(
+              Number(row.value_count ?? 0),
+              row.value_sum === null || row.value_sum === undefined ? null : Number(row.value_sum),
+              binsByName.get(row.name) ?? {},
+              { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null },
+            )
+          : null;
       return {
         name: row.name,
-        type: gauge ? "gauge" : "counter",
+        type,
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
         uniques: gauge || uStart >= q.to ? null : (uniques.get(row.name) ?? 0),
+        timing,
       };
     });
   }
@@ -1102,8 +1301,12 @@ export class Store {
     const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
     const size = INTERVALS[interval];
     const offset = q.offsetMinutes * 60_000;
-    const gauge = q.name !== null && this.typeOf(q.name) === "gauge";
-    const src = this.rollupRows(this.spans(q.from, q.to, size, offset), q.name);
+    const meta = q.name !== null ? this.eventTypes().get(q.name) : undefined;
+    const type: EventType = meta?.type ?? "counter";
+    const gauge = type === "gauge";
+    const timingName = type === "timing" ? q.name : null;
+    const spans = this.spans(q.from, q.to, size, offset);
+    const src = this.rollupRows(spans, q.name);
     const rows = this.sql
       .exec<CountRow & { slot: number; value_last: number | null; value_last_ts: number | null }>(
         `SELECT slot, ${COUNT_COLUMNS}, ${gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts"}
@@ -1120,7 +1323,8 @@ export class Store {
     }
     const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
     for (const row of rows) {
-      const point = raw.get(bucketOf(Number(row.slot)));
+      const at = bucketOf(Number(row.slot));
+      const point = raw.get(at);
       if (!point) continue;
       for (const k of Object.keys(sum) as (keyof typeof sum)[]) {
         const v = Number(row[k] ?? 0);
@@ -1129,6 +1333,27 @@ export class Store {
       }
       // Rows come in slot order, so the last slot with a reading wins.
       if (row.value_last_ts !== null && row.value_last !== null) point.last = Number(row.value_last);
+    }
+
+    const pointBins = new Map<number, BinCounts>();
+    const summaryBins: BinCounts = {};
+    if (timingName !== null) {
+      const binSrc = this.binRollupRows(spans, timingName);
+      for (const row of this.sql
+        .exec<{ slot: number; bin: number; count: number }>(
+          `SELECT slot, bin, SUM(count) AS count FROM ${binSrc.sql} GROUP BY slot, bin`,
+          ...binSrc.bindings,
+        )
+        .toArray()) {
+        const at = bucketOf(Number(row.slot));
+        if (!raw.has(at)) continue;
+        const bin = String(row.bin);
+        const count = Number(row.count);
+        summaryBins[bin] = (summaryBins[bin] ?? 0) + count;
+        const bins = pointBins.get(at) ?? {};
+        bins[bin] = (bins[bin] ?? 0) + count;
+        pointBins.set(at, bins);
+      }
     }
 
     // A gauge keeps its reading until the next one, starting from the one before the range.
@@ -1143,14 +1368,25 @@ export class Store {
     const utcDays = interval === "1d" && q.offsetMinutes % 1440 === 0;
     const uniqueOn = (at: number) => (!u || !utcDays || u.known === null || at < u.known ? null : (u.days.get(at) ?? 0));
 
+    const timingMeta = { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null };
+    const timing = timingName !== null;
     return {
-      type: gauge ? "gauge" : "counter",
+      type,
       interval,
       resolution,
       from: iso(q.from),
       to: iso(q.to),
-      points: [...raw.entries()].map(([at, c]) => ({ start: iso(at), ...counts(c, c.last), uniques: uniqueOn(at) })),
-      summary: { ...counts(sum, carried), uniques: u ? u.total : null },
+      points: [...raw.entries()].map(([at, c]) => ({
+        start: iso(at),
+        ...counts(c, c.last),
+        uniques: uniqueOn(at),
+        timing: timing ? timingStats(c.value_count, c.value_sum, pointBins.get(at) ?? {}, timingMeta) : null,
+      })),
+      summary: {
+        ...counts(sum, carried),
+        uniques: u ? u.total : null,
+        timing: timing ? timingStats(sum.value_count, sum.value_sum, summaryBins, timingMeta) : null,
+      },
     };
   }
 
@@ -1427,6 +1663,7 @@ export class Store {
         if (cutoff > this.purgedBefore(tier)) this.setMeta(`purged_${tier}`, String(cutoff));
         deleteSome(t.rollups, "name, slot", "slot", cutoff);
         deleteSome(t.reasons, "name, slot, reason", "slot", cutoff);
+        deleteSome(t.bins, "name, slot, bin", "slot", cutoff);
         if (tier === "1d") deleteSome("uniques_1d", "name, slot", "slot", cutoff);
         const first = oldest(t.rollups, "slot");
         if (first !== null) soonest(first + t.size + days * DAY);
