@@ -181,6 +181,32 @@ describe("bucket alarm with alerts", () => {
     }
   });
 
+  it("does not count a filtered alert window as zero when raw retention is zero", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("0");
+      await bucket.createAlert("al_no_raw", {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 5,
+        window: "5m",
+        where: { plan: "pro" },
+      });
+      vi.setSystemTime(T0 + MIN);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({
+        state: "healthy",
+        lastError: "incomplete_data",
+      });
+      expect(await bucket.listAlertTransitions({ ruleId: "al_no_raw", limit: 10 })).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a retention deadline when it is earlier than the next alert check", async () => {
     vi.useFakeTimers();
     try {
