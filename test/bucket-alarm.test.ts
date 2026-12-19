@@ -1072,6 +1072,43 @@ describe("raw coverage at the retention edge", () => {
     }
   });
 
+  it("does not limit a filtered chart whose range equals raw retention when the clocks are read apart", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const first = (await bucketHarness("30")).bucket;
+      const second = (await bucketHarness("30")).bucket;
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      for (const bucket of [first, second]) {
+        await bucket.ingest("hash", [ev("signup", at, { props: { plan: "pro" } })], [null], "test-bucket");
+      }
+      const workerNow = T0 + 60 * MIN;
+      const from = workerNow - 30 * DAY;
+      const series = { name: "signup", metric: "total" as const, where: { plan: "pro" }, status: "all" as const, label: null, color: null, axis: "left" as const, groupBy: null, topN: 5 };
+      const limitedFrom = async (bucket: typeof first, start: number) => {
+        const out = await bucket.chartData(
+          { ids: [], charts: [{ title: "Signups", kind: "line", series: [series] }] },
+          { from: start, to: workerNow, interval: "1d", offsetMinutes: 0 },
+        );
+        return out?.charts[0]?.data.series[0]?.limitedFrom;
+      };
+
+      // A project chart asks each bucket with the same range, and each reads its own clock.
+      vi.setSystemTime(workerNow + 4);
+      expect(await limitedFrom(first, from)).toBeNull();
+      vi.setSystemTime(workerNow + 80);
+      expect(await limitedFrom(second, from)).toBeNull();
+
+      // A range that starts a day before retention is still limited, in both buckets.
+      const cutoff = new Date(workerNow + 80 - 30 * DAY).toISOString();
+      expect(await limitedFrom(first, from - DAY)).toBe(cutoff);
+      expect(await limitedFrom(second, from - DAY)).toBe(cutoff);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("marks a filtered metric comparison complete within the same request clock edge", async () => {
     vi.useFakeTimers();
     try {
