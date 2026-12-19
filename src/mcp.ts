@@ -352,6 +352,11 @@ function edgePartial(start: string, from: number, to: number, size: number): boo
   return Number.isFinite(at) && (at < from || at + size > to);
 }
 
+/** The whole stored slots a half-open wall-clock range touches. */
+function alignedLattice(from: number, to: number, size: number): { from: number; to: number } {
+  return { from: Math.floor(from / size) * size, to: (Math.floor((to - 1) / size) + 1) * size };
+}
+
 function seriesPoints(body: any): SeriesPoint[] {
   return Array.isArray(body?.points) ? (body.points as SeriesPoint[]) : [];
 }
@@ -514,6 +519,8 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       maxHistory: "30d",
       maxPoints: MAX_SERIES_POINTS,
       minHistory: { min: 2, max: 30 },
+      zThreshold: { min: 1, max: 20 },
+      minAbsoluteChange: { min: 0 },
       ordering: "points ascending by start",
     },
     summary: {
@@ -612,11 +619,18 @@ async function filteredCorrelationSeries(specs: CorrelationSpec[], ctx: Ctx, fro
   if (!Array.isArray(rows) || rows.length < specs.length) throw new ToolError("The aligned series endpoint did not return every selected series");
   return specs.map((spec, index) => {
     const row = rows[index]!;
+    const countsCoverage = countsFromMs(body?.charts?.[0]?.data);
+    const rawBacked = row.source === "raw";
+    const rawLimitedFrom = typeof row.limitedFrom === "string" ? Date.parse(row.limitedFrom) : NaN;
     return {
       points: (Array.isArray(row.points) ? row.points : []).map((p: any) => ({
         start: String(p.start),
         value: typeof p.value === "number" ? p.value : null,
-        complete: coverageComplete(String(p.start), countsFromMs(body?.charts?.[0]?.data)),
+        // Raw-backed filtered series are constrained by raw retention, not the rollup horizon.
+        // Rollup coverage only constrains series actually read from rollups.
+        complete: rawBacked
+          ? !Number.isFinite(rawLimitedFrom) || coverageComplete(String(p.start), rawLimitedFrom)
+          : coverageComplete(String(p.start), countsCoverage),
       })),
       type: row.type ?? "counter",
       unit: metricUnit(spec.metric, row.type === "timing" ? { summary: { timing: { unit: "ms" } } } : undefined),
@@ -687,6 +701,7 @@ async function metricCorrelations(args: Record<string, unknown>, ctx: Ctx) {
     maxRange: "30d",
     maxPoints: MAX_SERIES_POINTS,
     maxGapRanges: MAX_GAP_RANGES,
+    minPairs: { min: 3, max: 500 },
     ordering: "series in input order; pairs in nested input-position order; gaps ascending by start",
   };
   if (!shared) {
@@ -697,6 +712,8 @@ async function metricCorrelations(args: Record<string, unknown>, ctx: Ctx) {
       series: seriesInfo,
       window: { from: iso(from), to: iso(to), range: range.raw, requestedInterval: interval },
       correlations: [],
+      causation: "not-established",
+      caveats: ["Correlation is not causation; use coefficients as evidence to investigate, not proof of cause."],
       limits,
     };
   }
@@ -741,6 +758,7 @@ async function metricCorrelations(args: Record<string, unknown>, ctx: Ctx) {
     }
   }
   const anyOk = correlations.some((c) => c.status === "ok");
+  const lattice = alignedLattice(from, to, size);
   return {
     status: anyOk ? "ok" : "unavailable",
     unavailableReason: anyOk ? null : "no_pair_has_sufficient_varying_samples",
@@ -749,6 +767,7 @@ async function metricCorrelations(args: Record<string, unknown>, ctx: Ctx) {
     window: {
       from: iso(from),
       to: iso(to),
+      aligned: { from: iso(lattice.from), to: iso(lattice.to) },
       range: range.raw,
       interval: sharedInterval,
       requestedInterval: interval,
@@ -756,6 +775,8 @@ async function metricCorrelations(args: Record<string, unknown>, ctx: Ctx) {
     },
     units: { coefficient: "unitless", coverage: "ratio" },
     correlations,
+    causation: "not-established",
+    caveats: ["Correlation is not causation; use coefficients as evidence to investigate, not proof of cause."],
     limits,
   };
 }
@@ -869,7 +890,7 @@ async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
   const caveats: string[] = [];
   if (!wallClockComplete) {
     caveats.push(
-      `Only ${comparedSlots} of ${windowSlots} requested after-window slots had completed; the comparison uses the newest equal completed portions of the before and after windows.`,
+      `Only ${comparedSlots} of ${windowSlots} requested after-window slots had completed; the comparison uses the completed slots after the mark and an equal-length portion immediately before it.`,
     );
   }
   if ((beforeAggregate?.slots.missing ?? 0) || (afterAggregate?.slots.missing ?? 0)) {
@@ -936,6 +957,7 @@ async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
       maxWarmup: "7d",
       markSearchRange: search.raw,
       markLimit: 1000,
+      maxMarkSearchRange: "400d",
       maxPoints: MAX_SERIES_POINTS,
       ordering: "overlapping deployments ascending by time, then id",
     },
@@ -1381,14 +1403,14 @@ const TOOLS: Tool[] = [
     },
     text: (r) => {
       const okCount = r.correlations.filter((c: any) => c.status === "ok").length;
-      return `${okCount} of ${r.correlations.length} series pairs have a Pearson coefficient; ${r.correlations.length - okCount} unavailable.`;
+      return `${okCount} of ${r.correlations.length} series pairs have a Pearson coefficient; ${r.correlations.length - okCount} unavailable. Correlation is not causation.`;
     },
     run: metricCorrelations,
   },
   {
     name: "compare_before_after_deploy",
     description:
-      "Resolves a deployment or change mark visible to this key, then compares equal aligned metric windows before and after it. window is the requested length (default 24h); warmup optionally excludes time after the mark. Because stored slots cannot be split, the slot containing a non-boundary mark is excluded and the actual aligned windows are returned beside the requested ones. If the after window is still partial, only the newest equal completed portions before and after are compared and coverage says so. Missing slots and slots before countsFrom suppress the baseline instead of becoming zero. Other overlapping marks are listed as possible confounders. The result never infers causation from timing or correlation.",
+      "Resolves a deployment or change mark visible to this key, then compares equal aligned metric windows before and after it. window is the requested length (default 24h); warmup optionally excludes time after the mark. Because stored slots cannot be split, the slot containing a non-boundary mark is excluded and the actual aligned windows are returned beside the requested ones. If the after window is still partial, only the completed slots after the mark and an equal-length portion immediately before it are compared, and coverage says so. Missing slots and slots before countsFrom suppress the baseline instead of becoming zero. Other overlapping marks are listed as possible confounders. The result never infers causation from timing or correlation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1407,7 +1429,12 @@ const TOOLS: Tool[] = [
     text: (r) => {
       if (r.status !== "ok") return `Deployment comparison unavailable: ${r.unavailableReason}.`;
       const c = r.comparison;
-      const change = c?.difference === null || c?.difference === undefined ? "no sound comparison" : `difference ${c.difference} ${r.unit}`;
+      const change =
+        c?.difference === null || c?.difference === undefined
+          ? "no sound comparison"
+          : c.unit === "percentage-points"
+            ? `difference ${Math.round(c.difference * 1e6) / 1e4} percentage points`
+            : `difference ${c.difference} ${r.unit}`;
       return `${r.name} around "${r.mark.title}": ${change}; coverage ${r.coverage.comparedSlots}/${r.coverage.requestedSlots} slots. Timing does not establish causation.`;
     },
     run: beforeAfterDeploy,

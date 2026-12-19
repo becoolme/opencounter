@@ -1022,8 +1022,8 @@ that used `counter.track(name, { value: amount })` for command volume should pas
 }
 ```
 
-**Evidence and uncertainty.** Three read-only tools combine the same authorized series, comparisons and marks instead of
-reading raw events or bypassing the key's scope. Their answers are structured JSON: actual UTC windows, metric units, resolutions,
+**Evidence and uncertainty.** Three read-only tools use only the series, chart, comparison and mark reads the key may already call;
+filtered chart series can read raw events inside that authorization, and no tool bypasses the key's scope. Their answers are structured JSON: actual UTC windows, metric units, resolutions,
 sample counts, coverage and explicit limits are part of the evidence, and output lists have documented deterministic order.
 
 `detect_anomalies` inspects only completed slots of one event metric. A slot is compared with slots at the same UTC time of day in
@@ -1069,7 +1069,7 @@ distinct, so `403` below is intentionally the number sent with the event:
 and the newest 1000 marks), then compares equal aligned slots before and after it. `window` (default `24h`, at most `30d`) is the requested
 length on each side and `warmup` (default `0m`, at most `7d`) excludes time immediately after deployment. Rollup slots cannot be split at
 the exact mark timestamp, so a slot containing a non-boundary mark is excluded; requested, aligned and actually compared windows are all
-returned. If the after side has not finished, the newest equal completed portions are compared and `coverage.wallClock` is `partial`.
+returned. If the after side has not finished, the completed slots after the mark are compared with an equal-length portion immediately before it and `coverage.wallClock` is `partial`.
 Missing slots and slots before `countsFrom` suppress the comparison baseline rather than becoming zero. Other marks overlapping the before, warm-up or after evidence
 are listed in time order as possible confounders. The result always carries `causation: "not-established"`: timing near a deployment is
 evidence to investigate, never proof that the deployment caused the movement. A fuller walkthrough is in

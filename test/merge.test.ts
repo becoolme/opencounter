@@ -40,6 +40,8 @@ describe("series window aggregation", () => {
     expect(aggregate).toMatchObject({ value: 20, samples: null, submissionCount: null, complete: true });
     const known = aggregateSeriesPoints([point(T0, 1), point(T0 + HOUR, 2)], "total", T0, T0 + 2 * HOUR, HOUR);
     expect(known).toMatchObject({ value: 20, samples: 3, submissionCount: 3 });
+    const missing = aggregateSeriesPoints([point(T0, 1)], "total", T0, T0 + 2 * HOUR, HOUR);
+    expect(missing).toMatchObject({ value: null, complete: false, slots: { expected: 2, present: 1, missing: 1 } });
   });
 });
 

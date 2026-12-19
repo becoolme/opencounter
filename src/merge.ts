@@ -373,7 +373,8 @@ export function aggregateSeriesPoints(points: SeriesPoint[], metric: StatMetric,
           ? parts.valueCount
           : submissionCount;
   return {
-    value: statMetricValue(metric, "all", parts),
+    // A partial sum is not the window's value: missing or pre-coverage slots are unknown, not zero.
+    value: missing === 0 ? statMetricValue(metric, "all", parts) : null,
     samples,
     submissionCount,
     slots: { expected, present, missing },

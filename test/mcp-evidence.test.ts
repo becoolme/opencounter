@@ -57,6 +57,7 @@ function harness(options: {
   marks?: any[];
   denyPrefix?: string;
   chartValues?: ((at: number) => number | null)[];
+  chartLimitedFrom?: string | null;
   countsFrom?: string | null;
   actualInterval?: string;
 }) {
@@ -88,7 +89,7 @@ function harness(options: {
               ? "raw"
               : "rollup",
           truncated: false,
-          limitedFrom: null,
+          limitedFrom: options.chartLimitedFrom ?? null,
           points: base.points.map((p) => ({ start: p.start, value: p.total, total: p.total })),
           summary: { value: null, total: null },
         };
@@ -178,6 +179,28 @@ describe("evidence MCP tools", () => {
     expect(out.points.filter((p: any) => p.status === "normal")).toHaveLength(3);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: "GET", path: "buckets/app/series" });
+
+    const suppressed = await invoke("detect_anomalies", { name: "signups", range: "4h", history: "7d", interval: "1h", minHistory: 3, minAbsoluteChange: 100 });
+    expect(suppressed.structuredContent.summary).toMatchObject({ evaluated: 4, anomalies: 0 });
+  });
+
+  it("scores a planted drop against a varying median/MAD baseline", async () => {
+    const currentFrom = NOW - 4 * HOUR;
+    const planted = at(18, 11);
+    const baseline = [90, 100, 110, 100, 95, 105, 100];
+    const { invoke } = harness({
+      values: {
+        signups: (t) => {
+          if (t >= currentFrom) return t === planted ? 60 : 100;
+          const dayAgo = Math.round((planted - t) / 86_400_000);
+          return t % 86_400_000 === planted % 86_400_000 && dayAgo >= 1 && dayAgo <= 7 ? baseline[dayAgo - 1]! : 100;
+        },
+      },
+    });
+    const result = await invoke("detect_anomalies", { name: "signups", range: "4h", history: "7d", interval: "1h", minHistory: 3 });
+    const anomaly = result.structuredContent.points.find((p: any) => p.start === new Date(planted).toISOString());
+    expect(anomaly).toMatchObject({ status: "anomaly", value: 60, direction: "decrease", delta: -40, baseline: { median: 100, mad: 5, zeroVariance: false } });
+    expect(anomaly.score).toBeCloseTo(-5.392);
   });
 
   it("does not flag constant data and explains the zero-width robust baseline", async () => {
@@ -259,6 +282,8 @@ describe("evidence MCP tools", () => {
     expect(result.isError).toBeFalsy();
     const out = result.structuredContent;
     expect(out.status).toBe("ok");
+    expect(out.causation).toBe("not-established");
+    expect(out.caveats.join(" ")).toMatch(/not causation/);
     expect(out.series).toMatchObject([
       { name: "ready_ips", metric: "lastValue", source: "rollup" },
       { name: "fetch", metric: "fail", where: { provider: "webshare", status: 403 }, source: "raw" },
@@ -405,7 +430,7 @@ describe("evidence MCP tools", () => {
     const result = await invoke("compare_before_after_deploy", { id: "mk_cov", name: "deploys", metric: "total", window: "2h", interval: "1h" });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent.status).toBe("ok");
-    expect(result.structuredContent.before).toMatchObject({ coverage: 0.5, complete: false, slots: { expected: 2, present: 1, missing: 1 } });
+    expect(result.structuredContent.before).toMatchObject({ value: null, coverage: 0.5, complete: false, slots: { expected: 2, present: 1, missing: 1 } });
     expect(result.structuredContent.comparison).toMatchObject({ baseline: null, difference: null, incomplete: true });
     expect(result.structuredContent.coverage).toMatchObject({ complete: false, countsFrom: new Date(NOW - 3 * HOUR).toISOString() });
   });
@@ -422,9 +447,49 @@ describe("evidence MCP tools", () => {
     });
     const pair = result.structuredContent.correlations[0];
     expect(pair).toMatchObject({ status: "ok", coefficient: 1, pairedSampleCount: 3, slotCount: 5, partialSlotCount: 2, coverage: 0.6 });
+    expect(result.structuredContent.window.aligned).toEqual({ from: new Date(at(18, 8)).toISOString(), to: new Date(at(18, 13)).toISOString() });
     expect(pair.excludedGaps).toHaveLength(2);
     expect(pair.excludedGaps[0].reasons).toEqual(["partial-left-slot", "partial-right-slot"]);
     expect(pair.excludedGaps[1].reasons).toEqual(["partial-left-slot", "partial-right-slot"]);
+  });
+
+  it("does not apply rollup coverage horizons to raw-backed filtered correlation series", async () => {
+    const first = NOW - 4 * HOUR;
+    const linear = (t: number) => Math.floor((t - first) / HOUR) + 1;
+    const { invoke } = harness({
+      countsFrom: new Date(NOW - 2 * HOUR).toISOString(),
+      chartValues: [linear, (t) => 2 * linear(t)],
+    });
+    const result = await invoke("get_metric_correlations", {
+      range: "4h",
+      interval: "1h",
+      series: [
+        { name: "one", where: { provider: "webshare" } },
+        { name: "two", where: { provider: "webshare" } },
+      ],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent.correlations[0]).toMatchObject({ status: "ok", coefficient: 1, pairedSampleCount: 4, incompleteCoverageSlotCount: 0 });
+  });
+
+
+  it("marks raw-truncated correlation slots as incomplete coverage", async () => {
+    const first = NOW - 4 * HOUR;
+    const linear = (t: number) => Math.floor((t - first) / HOUR) + 1;
+    const limited = new Date(NOW - 2 * HOUR).toISOString();
+    const { invoke } = harness({ chartValues: [linear, (t) => 2 * linear(t)], chartLimitedFrom: limited });
+    const result = await invoke("get_metric_correlations", {
+      range: "4h",
+      interval: "1h",
+      series: [
+        { name: "one", where: { provider: "webshare" } },
+        { name: "two", where: { provider: "webshare" } },
+      ],
+    });
+    const pair = result.structuredContent.correlations[0];
+    expect(pair).toMatchObject({ status: "unavailable", unavailableReason: "too_few_pairs", pairedSampleCount: 2, incompleteCoverageSlotCount: 2 });
+    expect(pair.excludedGaps[0].reasons).toEqual(["incomplete-left-coverage", "incomplete-right-coverage"]);
+    expect(result.structuredContent.series[0].limitedFrom).toBe(limited);
   });
 
   it("keeps filtered correlations to one authorized bucket while plain series can use a project", async () => {
