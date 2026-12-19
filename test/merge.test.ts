@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { mergeNames, mergeSeries } from "../src/merge";
-import { DAY, Store, type SeriesResult } from "../src/store";
+import { DAY, HOUR, Store, type SeriesResult } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction, memoryStore } from "./memory-store";
 
@@ -93,5 +93,81 @@ describe("merge timing distributions", () => {
       10,
     );
     expect(names[0]!.timing).toMatchObject({ count: 5, p50: null, incompatible: true, approximate: false });
+  });
+});
+
+describe("merge optional series metrics", () => {
+  it("merges submission counts and extrema across buckets and averages from sums", () => {
+    const a = readyStore();
+    const b = readyStore();
+    const ev = (name: string, ts: number, value: number | null): NormalizedEvent => ({
+      name,
+      ts,
+      ok: null,
+      reason: null,
+      value,
+      distinctId: null,
+      props: null,
+    });
+    // a: two values; b: one value and one omitted. Sample counts differ, so the average is not an
+    // average of bucket averages.
+    a.insert([ev("whois", T0 + 1, 738), ev("whois", T0 + 2, 0)], T0, false);
+    b.insert([ev("whois", T0 + 3, 616), ev("whois", T0 + 4, null)], T0, false);
+    const q = { name: "whois", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0, include: ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const };
+    const include = [...q.include];
+    const merged = mergeSeries([a.series({ ...q, include }), b.series({ ...q, include })], FALLBACK, include);
+    expect(merged.summary).toMatchObject({
+      total: 4,
+      submissionCount: 4,
+      valueCount: 3,
+      valueSum: 1354,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(merged.summary.valueAvg).toBeCloseTo(1354 / 3);
+    expect(merged.summary).not.toHaveProperty("coverage");
+    expect(merged.points[0]).toMatchObject({ total: 4, submissionCount: 4, valueMin: 0, valueMax: 738 });
+  });
+
+  it("combines partial and unavailable coverage across buckets", () => {
+    const a = readyStore();
+    const b = readyStore();
+    const mk = (name: string, ts: number, value: number | null): NormalizedEvent => ({
+      name,
+      ts,
+      ok: null,
+      reason: null,
+      value,
+      distinctId: null,
+      props: null,
+    });
+    a.insert([mk("m", T0 + 1, 10)], T0, false);
+    b.insert([mk("m", T0 + 2, 20)], T0, false);
+    // Emulate historical coverage on b through its returned snapshots.
+    const q = { name: "m", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const include = ["submissionCount", "valueMin", "valueMax"] as const;
+    const sa = a.series({ ...q, include: [...include] });
+    const sb = b.series({ ...q, include: [...include] });
+    const unavailable: SeriesResult = {
+      ...sb,
+      points: sb.points.map((p) => ({ ...p, submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" as const })),
+      summary: { ...sb.summary, submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" as const },
+    };
+    const merged = mergeSeries([sa, unavailable], FALLBACK, [...include]);
+    expect(merged.summary).toMatchObject({
+      submissionCount: 1,
+      valueMin: 10,
+      valueMax: 10,
+      coverage: "partial",
+    });
+    expect(merged.points[0]).toMatchObject({ submissionCount: 1, valueMin: 10, valueMax: 10, coverage: "partial" });
+
+    const bothUnavailable = mergeSeries([unavailable, unavailable], FALLBACK, [...include]);
+    expect(bothUnavailable.summary).toMatchObject({ submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" });
+
+    // An empty merged result still carries the selected fields, with zero submissions and null statistics.
+    const none = mergeSeries([], FALLBACK, [...include]);
+    expect(none.summary).toMatchObject({ submissionCount: 0, valueMin: null, valueMax: null });
+    expect(none.summary).not.toHaveProperty("coverage");
   });
 });

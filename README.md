@@ -354,11 +354,22 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
   reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
   `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
   return null percentiles and mean, and non-timing series return `timing: null`.
   A series for one event also carries its freshness fields.
+- `include=submissionCount,valueMin,valueMax,valueAvg` adds the selected optional metrics to every point and the
+  `summary` (one token or several; an unknown token is a `400 invalid_query`). `submissionCount` counts accepted event
+  entries after validation, filtering and deduplication, including zero and missing values (two entries in one batch
+  count twice), apart from the weighted `total` and from billing usage. `valueMin`, `valueMax` and `valueAvg` cover
+  explicitly supplied numeric values only, including zero; `valueAvg` is always `valueSum / valueCount`, never divided
+  by `total` or averaged across slots. An empty range has `submissionCount: 0` and null statistics; submissions with
+  no numeric values keep their count and return null statistics. Gauges keep `lastValue`. Extrema and submission
+  counts are recorded in every rollup tier on ingestion (including imports and late events) and merge across buckets.
+  Historical rollups written before these columns existed are marked with `coverage: "unavailable"`, and a range
+  mixing them with newer rows with `coverage: "partial"`; `coverage` is omitted when complete and extrema are never
+  inferred from sums. Without `include` the default response is unchanged.
 - Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
@@ -370,6 +381,12 @@ counts back from `to`.
 ```bash
 curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%2B08:00" \
   -H "authorization: Bearer $ADMIN_TOKEN"
+curl "https://<worker>/v1/buckets/myapp/series?name=whois_inserted&interval=1h&include=submissionCount,valueMin,valueMax,valueAvg" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+# {"interval":"1h","from":"…","to":"…","points":[{"start":"…","total":1354,"ok":0,"fail":0,"successRate":null,
+#   "valueSum":1354,"valueCount":2,"valueAvg":677,"submissionCount":2,"valueMin":616,"valueMax":738}, …],
+#  "summary":{"total":1354,"ok":0,"fail":0,"successRate":null,"valueSum":1354,"valueCount":2,"valueAvg":677,
+#   "submissionCount":2,"valueMin":616,"valueMax":738}}
 ```
 
 ## Unique visitors
@@ -569,7 +586,8 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 
 `/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
-buckets. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
+buckets. Optional series metrics merge across buckets: submission counts add up, `valueMin`/`valueMax` take the
+smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
 (made if missing; without `project` the bucket gets a project of its own name). Every bucket must exist when the project
 is saved, a bucket listed in a project moves out of its old one, and a project that still has buckets cannot be
 deleted. The dashboard picks a project, shows all its buckets or the ones you pick, and creates projects and buckets. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that

@@ -297,6 +297,136 @@ describe("worker", () => {
     expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
   });
 
+  it("exposes optional submission counts and extrema on bucket and project series", async () => {
+    const a = (await (await admin("/v1/buckets/inc-a", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/inc-b", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await send(a.ingestKey, [
+      { name: "whois_inc", type: "counter", value: 738, ts: now - 120_000 },
+      { name: "whois_inc", type: "counter", value: 616, ts: now - 60_000 },
+    ])).status).toBe(202);
+    expect((await send(b.ingestKey, [
+      { name: "whois_inc", type: "counter", value: 0, ts: now - 120_000 },
+      { name: "whois_inc", type: "counter", ts: now - 60_000 },
+    ])).status).toBe(202);
+
+    type Summary = {
+      total: number;
+      valueSum: number;
+      valueCount: number;
+      valueAvg: number | null;
+      submissionCount?: number | null;
+      valueMin?: number | null;
+      valueMax?: number | null;
+      coverage?: string;
+    };
+    type Series = { summary: Summary; points: Summary[]; byBucket?: { bucket: string; summary: Summary }[] };
+    const include = "include=submissionCount,valueMin,valueMax,valueAvg";
+    const one = (await (await admin(`/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&${include}`)).json()) as Series;
+    expect(one.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(one.summary).not.toHaveProperty("coverage");
+    expect(one.points.at(-1)).toMatchObject({ total: 1354, submissionCount: 2, valueMin: 616, valueMax: 738 });
+
+    // Default responses stay unchanged; selecting one metric adds only that field.
+    const plain = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h")).json()) as Series;
+    expect(plain.summary).toMatchObject({ total: 1354, valueSum: 1354, valueCount: 2, valueAvg: 677 });
+    for (const key of ["submissionCount", "valueMin", "valueMax", "coverage"] as const) {
+      expect(plain.summary).not.toHaveProperty(key);
+      expect(plain.points.at(-1)).not.toHaveProperty(key);
+    }
+    const minOnly = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&include=valueMin")).json()) as Series;
+    expect(minOnly.summary.valueMin).toBe(616);
+    expect(minOnly.summary).not.toHaveProperty("submissionCount");
+    expect(minOnly.summary).not.toHaveProperty("valueMax");
+
+    for (const bad of ["nope", "submissionCount,nope", ""]) {
+      const res = await admin(`/v1/buckets/inc-a/series?name=whois_inc&include=${encodeURIComponent(bad)}`);
+      expect(res.status, bad).toBe(400);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("invalid_query");
+    }
+    expect((await admin("/v1/projects/inc-proj/series?name=whois_inc&include=nope")).status).toBe(400);
+
+    // Projects merge submission counts and extrema across buckets, and by=bucket keeps each bucket's.
+    const project = (await (await admin(`/v1/projects/inc-proj/series?name=whois_inc&interval=1h&range=24h&by=bucket&${include}`)).json()) as Series;
+    expect(project.summary).toMatchObject({
+      total: 1355,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(project.summary.valueAvg).toBeCloseTo(1354 / 3);
+    expect(project.points.at(-1)).toMatchObject({ total: 1355, submissionCount: 4, valueMin: 0, valueMax: 738 });
+    expect(project.byBucket?.find((x) => x.bucket === "inc-a")?.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+    });
+    expect(project.byBucket?.find((x) => x.bucket === "inc-b")?.summary).toMatchObject({
+      total: 1,
+      submissionCount: 2,
+      valueCount: 1,
+      valueMin: 0,
+      valueMax: 0,
+      valueAvg: 0,
+    });
+    const filtered = (await (await admin(`/v1/projects/inc-proj/series?name=whois_inc&interval=1h&range=24h&buckets=inc-a&${include}`)).json()) as Series;
+    expect(filtered.summary).toMatchObject({ total: 1354, submissionCount: 2, valueMin: 616, valueMax: 738 });
+    expect(filtered.byBucket).toBeUndefined();
+
+    // Existing read permissions cover the optional fields too.
+    const readKey = ((await (await admin("/v1/buckets/inc-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const readable = await fetch(`${base}/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&${include}`, {
+      headers: { authorization: `Bearer ${readKey}` },
+    });
+    expect(readable.status).toBe(200);
+    expect(((await readable.json()) as Series).summary).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738 });
+  });
+
+  it("records optional series metrics for imports and late events", async () => {
+    await admin("/v1/buckets/inc-import", { method: "PUT" });
+    const now = Date.now();
+    const old = now - 30 * 86_400_000;
+    const importEvents = (events: unknown[]) =>
+      admin("/v1/buckets/inc-import/import", { method: "POST", body: JSON.stringify(events) });
+    expect((await importEvents([{ name: "imported", type: "counter", value: 738, ts: old }])).status).toBe(200);
+    expect((await importEvents([{ name: "imported", type: "counter", value: 616, ts: old + 1000 }])).status).toBe(200);
+    const from = new Date(old - 3_600_000).toISOString();
+    const to = new Date(old + 2 * 3_600_000).toISOString();
+    const imported = (await (await admin(
+      `/v1/buckets/inc-import/series?name=imported&interval=1h&from=${from}&to=${to}&include=submissionCount,valueMin,valueMax,valueAvg`,
+    )).json()) as { summary: Record<string, unknown> };
+    expect(imported.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+
+    // A late live event merges into the existing counts.
+    const created = (await (await admin("/v1/buckets/inc-import/rotate-key", { method: "POST" })).json()) as { ingestKey: string };
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+    expect((await send([{ name: "live_late", value: 738, ts: now - 120_000 }])).status).toBe(202);
+    expect((await send([{ name: "live_late", value: 616, ts: now - 60_000 }])).status).toBe(202);
+    const live = (await (await admin("/v1/buckets/inc-import/series?name=live_late&interval=1h&range=24h&include=submissionCount,valueMin,valueMax")).json()) as {
+      summary: Record<string, unknown>;
+    };
+    expect(live.summary).toMatchObject({ total: 2, submissionCount: 2, valueCount: 2, valueMin: 616, valueMax: 738 });
+  });
+
   it("serves the favicon as ICO and SVG", async () => {
     const ico = await fetch(`${base}/favicon.ico`);
     expect(ico.status).toBe(200);

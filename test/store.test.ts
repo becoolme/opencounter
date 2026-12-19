@@ -177,6 +177,360 @@ describe("Store", () => {
     expect(store.usage(usageMonth(T0))).toBe(6);
   });
 
+  it("exposes optional submission counts and mergeable extrema across batches, slots and tiers", () => {
+    const store = readyStore();
+    // Two explicit counters in separate batches: total 1354, two submissions and two samples.
+    store.insert([ev("whois", T0 + 1, { type: "counter", value: 738 })], T0, false);
+    store.insert([ev("whois", T0 + HOUR + 1, { type: "counter", value: 616 })], T0, false);
+    const include = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+    const exact = store.series({ name: "whois", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(exact.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(exact.summary).not.toHaveProperty("coverage");
+    expect(exact.points.map((p) => [p.submissionCount, p.valueMin, p.valueMax, p.valueAvg])).toEqual([
+      [1, 738, 738, 738],
+      [1, 616, 616, 616],
+    ]);
+
+    // Two accepted entries in one batch count twice, as do zero and omitted values.
+    store.insert(
+      [
+        ev("mixed", T0 + 1, { type: "counter", value: 738 }),
+        ev("mixed", T0 + 2, { type: "counter", value: 616 }),
+        ev("mixed", T0 + 3, { type: "counter", value: 0 }),
+        ev("mixed", T0 + 4, { type: "counter" }),
+      ],
+      T0,
+      false,
+    );
+    const mixed = store.series({ name: "mixed", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(mixed.summary).toMatchObject({
+      total: 1355,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(mixed.summary.valueAvg).toBeCloseTo(1354 / 3);
+
+    // Different 5-minute slots and every interval agree on the summary.
+    store.insert(
+      [
+        ev("spread", T0 + 1, { value: 738 }),
+        ev("spread", T0 + 7 * 60_000, { value: 616 }),
+      ],
+      T0,
+      false,
+    );
+    const q = { name: "spread", from: T0, to: T0 + DAY, offsetMinutes: 0, include: [...include] };
+    for (const interval of ["5m", "15m", "30m", "1h", "1d"] as const) {
+      expect(store.series({ ...q, interval }).summary, interval).toMatchObject({
+        total: 2,
+        submissionCount: 2,
+        valueCount: 2,
+        valueMin: 616,
+        valueMax: 738,
+        valueAvg: 677,
+      });
+    }
+    const five = store.series({ ...q, interval: "5m" });
+    expect(five.points[0]).toMatchObject({ submissionCount: 1, valueMin: 738, valueMax: 738 });
+    expect(five.points[1]).toMatchObject({ submissionCount: 1, valueMin: 616, valueMax: 616 });
+    expect(five.points[2]).toMatchObject({ submissionCount: 0, valueMin: null, valueMax: null, valueAvg: null });
+
+    // Dropping the finer tiers keeps the same extrema and submission count in hourly and daily rows.
+    store.purge({ raw: 0, "5m": 2, "1h": 30, "1d": null }, T0 + 10 * DAY, 100);
+    const hourly = store.series({ ...q, from: T0, to: T0 + 2 * HOUR, interval: "1h" });
+    expect(hourly.resolution).toBe("1h");
+    expect(hourly.summary).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+    expect(hourly.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+    store.purge({ raw: 0, "5m": 2, "1h": 2, "1d": null }, T0 + 10 * DAY, 100);
+    const daily = store.series({ ...q, from: T0, to: T0 + DAY, interval: "1d" });
+    expect(daily.resolution).toBe("1d");
+    expect(daily.summary).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+    expect(daily.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+  });
+
+  it("averages unequal sample counts per slot from the summed values and counts", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("unequal", T0 + 1, { value: 738 }),
+        ev("unequal", T0 + 2, { value: 616 }),
+        ev("unequal", T0 + HOUR + 1, { value: 0 }),
+        ev("unequal", T0 + HOUR + 2),
+      ],
+      T0,
+      false,
+    );
+    const s = store.series({
+      name: "unequal",
+      from: T0,
+      to: T0 + 2 * HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.points[0]).toMatchObject({
+      total: 2,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(s.points[1]).toMatchObject({
+      total: 2,
+      submissionCount: 2,
+      valueCount: 1,
+      valueMin: 0,
+      valueMax: 0,
+      valueAvg: 0,
+    });
+    expect(s.summary).toMatchObject({
+      total: 4,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(s.summary.valueAvg).toBeCloseTo(1354 / 3);
+  });
+
+  it("handles empty ranges and submissions without numeric values", () => {
+    const store = readyStore();
+    const include = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+    const empty = store.series({ name: "none", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(empty.summary).toMatchObject({
+      total: 0,
+      submissionCount: 0,
+      valueCount: 0,
+      valueSum: 0,
+      valueMin: null,
+      valueMax: null,
+      valueAvg: null,
+    });
+    expect(empty.summary).not.toHaveProperty("coverage");
+    expect(empty.points[0]).toMatchObject({ total: 0, submissionCount: 0, valueMin: null, valueMax: null, valueAvg: null });
+
+    store.insert([ev("missing", T0 + 1), ev("missing", T0 + 2, { type: "counter" })], T0, false);
+    const missing = store.series({ name: "missing", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(missing.summary).toMatchObject({
+      total: 2,
+      submissionCount: 2,
+      valueCount: 0,
+      valueSum: 0,
+      valueMin: null,
+      valueMax: null,
+      valueAvg: null,
+    });
+    expect(missing.summary).not.toHaveProperty("coverage");
+  });
+
+  it("keeps the default series response and supports selecting one optional metric", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("plain", T0 + 1, { value: 738 }),
+        ev("plain", T0 + 2, { value: 616 }),
+        ev("plain", T0 + 3),
+      ],
+      T0,
+      false,
+    );
+    const base = { name: "plain", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const plain = store.series(base);
+    expect(plain.summary).toMatchObject({ total: 3, valueSum: 1354, valueCount: 2, valueAvg: 677 });
+    for (const key of ["submissionCount", "valueMin", "valueMax", "coverage"] as const) {
+      expect(plain.summary).not.toHaveProperty(key);
+      expect(plain.points[0]).not.toHaveProperty(key);
+    }
+    const minOnly = store.series({ ...base, include: ["valueMin"] });
+    expect(minOnly.summary.valueMin).toBe(616);
+    expect(minOnly.summary).not.toHaveProperty("submissionCount");
+    expect(minOnly.summary).not.toHaveProperty("valueMax");
+    expect(minOnly.summary).not.toHaveProperty("coverage");
+    const avgOnly = store.series({ ...base, include: ["valueAvg"] });
+    expect(avgOnly.summary.valueAvg).toBe(677);
+    expect(avgOnly.summary).not.toHaveProperty("submissionCount");
+    expect(avgOnly.summary).not.toHaveProperty("coverage");
+    const countOnly = store.series({ ...base, include: ["submissionCount"] });
+    expect(countOnly.summary.submissionCount).toBe(3);
+    expect(countOnly.summary).not.toHaveProperty("valueMin");
+    expect(countOnly.summary).not.toHaveProperty("coverage");
+  });
+
+  it("does not scan raw events or read optional columns unless include asks for them", () => {
+    const db = new DatabaseSync(":memory:");
+    const inner = memorySql(db);
+    const queries: string[] = [];
+    const store = new Store({ exec: (q, ...b) => (queries.push(q), inner.exec(q, ...b)) }, (fn) => fn());
+    store.initialize("hash", T0);
+    store.insert([ev("a", T0 + 1, { value: 4 }), ev("a", T0 + 2)], T0, false);
+    const q = { name: "a", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    queries.length = 0;
+    store.series(q);
+    expect(queries.some((sql) => /\bFROM events\b/i.test(sql))).toBe(false);
+    expect(queries.every((sql) => !/submissions|value_min|value_max|stats_complete/.test(sql))).toBe(true);
+
+    queries.length = 0;
+    store.series({ ...q, include: ["valueMin"] });
+    expect(queries.some((sql) => /\bFROM events\b/i.test(sql))).toBe(false);
+    expect(queries.some((sql) => sql.includes("value_min"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("submissions"))).toBe(false);
+  });
+
+  it("keeps latest-value gauge semantics while exposing optional metrics", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("users", T0 + 1, { type: "gauge", value: 10 }),
+        ev("users", T0 + 2, { type: "gauge", value: 30 }),
+        ev("users", T0 + HOUR + 1, { type: "gauge", value: 20 }),
+      ],
+      T0,
+      false,
+    );
+    const s = store.series({
+      name: "users",
+      from: T0,
+      to: T0 + 2 * HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.type).toBe("gauge");
+    expect(s.points.map((p) => p.lastValue)).toEqual([30, 20]);
+    expect(s.summary.lastValue).toBe(20);
+    expect(s.summary).toMatchObject({
+      total: 3,
+      submissionCount: 3,
+      valueCount: 3,
+      valueMin: 10,
+      valueMax: 30,
+      valueAvg: 20,
+    });
+  });
+
+  it("marks historical rollup coverage unavailable or partial without inventing extrema", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const before = new Store(sql, tx);
+    expect(before.initialize("hash", T0)).toBe(true);
+    // Simulate an older bucket: drop the new rollup columns, then reopen it through migration.
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.exec(`ALTER TABLE ${table} DROP COLUMN submissions`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_min`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_max`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN stats_complete`);
+    }
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.prepare(`INSERT INTO ${table} (name, slot, total, ok, fail, value_sum, value_count) VALUES ('legacy', ?, 2, 0, 0, 30, 2)`).run(T0);
+    }
+    const store = new Store(sql, tx);
+    expect(store.isReady()).toBe(true);
+    const include = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+    const old = store.series({ name: "legacy", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0, include: [...include] });
+    expect(old.summary).toMatchObject({
+      total: 2,
+      valueSum: 30,
+      valueCount: 2,
+      valueAvg: 15,
+      submissionCount: null,
+      valueMin: null,
+      valueMax: null,
+      coverage: "unavailable",
+    });
+    expect(old.points[0]).toMatchObject({ total: 2, submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" });
+
+    // A late event added to the old slot keeps the known part and marks the slot partial.
+    store.insert([ev("legacy", T0 + 1, { value: 10 })], T0, false);
+    const partialRow = store.series({ name: "legacy", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0, include: [...include] });
+    expect(partialRow.summary).toMatchObject({
+      total: 3,
+      valueSum: 40,
+      valueCount: 3,
+      submissionCount: 1,
+      valueMin: 10,
+      valueMax: 10,
+      coverage: "partial",
+    });
+    expect(partialRow.summary.valueAvg).toBeCloseTo(40 / 3);
+
+    // Mixing an old slot and a fresh slot makes the range summary partial, with each point explicit.
+    store.insert([ev("legacy", T0 + HOUR + 1, { value: 50 })], T0, false);
+    const mixed = store.series({ name: "legacy", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(mixed.points[0]).toMatchObject({ total: 3, submissionCount: 1, valueMin: 10, valueMax: 10, coverage: "partial" });
+    expect(mixed.points[1]).toMatchObject({ total: 1, submissionCount: 1, valueMin: 50, valueMax: 50 });
+    expect(mixed.points[1]).not.toHaveProperty("coverage");
+    expect(mixed.summary).toMatchObject({
+      total: 4,
+      valueSum: 90,
+      valueCount: 4,
+      submissionCount: 2,
+      valueMin: 10,
+      valueMax: 50,
+      coverage: "partial",
+    });
+    expect(mixed.summary.valueAvg).toBe(90 / 4);
+  });
+
+  it("counts accepted entries after deduplication and keeps extrema across a restart", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const first = new Store(sql, tx);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    expect(
+      first.insertIdempotent(
+        [
+          ev("keyed", T0 + 1, { type: "counter", value: 738, idempotencyKey: "a" }),
+          ev("keyed", T0 + 2, { type: "counter", value: 616 }),
+        ],
+        T0,
+        false,
+        [],
+        {},
+        { generation: GEN_A },
+      ),
+    ).toMatchObject({ ok: true, accepted: 2 });
+    expect(
+      first.insertIdempotent(
+        [ev("keyed", T0 + 1, { type: "counter", value: 738, idempotencyKey: "a" })],
+        T0 + 5,
+        false,
+        [],
+        {},
+        { generation: GEN_A },
+      ),
+    ).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    const restarted = new Store(sql, tx);
+    expect(restarted.isReady()).toBe(true);
+    const s = restarted.series({
+      name: "keyed",
+      from: T0,
+      to: T0 + HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+  });
+
   it("keeps fractional counter increments", () => {
     const store = readyStore();
     store.insert([ev("usage_units", T0, { type: "counter", value: 1.5 })], T0, false);

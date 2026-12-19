@@ -66,7 +66,7 @@ import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, de
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
-import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
+import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
 import { durationField } from "./monitor";
@@ -1706,7 +1706,11 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   if (one && !found.length) return error(404, "bucket_not_found", `Bucket "${scope.bucket}" does not exist`);
 
   const seriesOf = (list: (SeriesResult | null)[], s: SeriesAsk) =>
-    mergeSeries(list.filter((r): r is SeriesResult => r !== null), { interval: s.interval, from: iso(s.from), to: iso(s.to) });
+    mergeSeries(
+      list.filter((r): r is SeriesResult => r !== null),
+      { interval: s.interval, from: iso(s.from), to: iso(s.to) },
+      s.include ?? [],
+    );
   let series = seriesOf(found.map((p) => p.series), params);
   const names = mergeNames(found.map((p) => p.names ?? []), OVERVIEW_NAMES);
   let perEvent = found[0]?.each ?? [];
@@ -1788,6 +1792,7 @@ async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seri
   const series = mergeSeries(
     results.filter((r): r is SeriesResult => r !== null),
     { interval: coarsest, from: iso(params.from), to: iso(params.to) },
+    params.include,
   );
   return { results, series };
 }
@@ -2070,7 +2075,26 @@ function seriesParams(q: URLSearchParams, now: number, chart: boolean) {
   if ((to - from) / INTERVALS[interval] > MAX_POINTS) {
     throw bad(`At most ${MAX_POINTS} points; narrow the range or use a larger interval`);
   }
-  return { name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q) };
+  return { name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q), include: includeParam(q) };
+}
+
+/** `include=submissionCount,valueMin,valueMax,valueAvg`: optional series metrics to add to points and summary. */
+function includeParam(q: URLSearchParams): SeriesInclude[] {
+  const raw = q.get("include");
+  if (raw === null) return [];
+  const out: SeriesInclude[] = [];
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (!(SERIES_INCLUDES as readonly string[]).includes(token)) {
+      throw bad(
+        token
+          ? `Unknown include "${token}"; use ${SERIES_INCLUDES.join(", ")}`
+          : `include must be a comma-separated list of ${SERIES_INCLUDES.join(", ")}`,
+      );
+    }
+    if (!out.includes(token as SeriesInclude)) out.push(token as SeriesInclude);
+  }
+  return out;
 }
 
 async function markBody(req: Request, now: number) {

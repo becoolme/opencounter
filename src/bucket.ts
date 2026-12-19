@@ -5,7 +5,7 @@ import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
@@ -389,7 +389,7 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.clearMonitoring(name) : null;
   }
 
-  async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }) {
+  async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] }) {
     return this.store.isReady() ? this.store.series(q) : null;
   }
 
