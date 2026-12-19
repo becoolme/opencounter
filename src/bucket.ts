@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
+import { ALERT_DELIVERY_BACKSTOP_MS, ALERT_DELIVERY_BATCH, ALERT_TESTS_PER_WINDOW, ALERT_TEST_WINDOW_MS, AlertDeliveryStore } from "./alert-deliveries";
 import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
@@ -42,6 +43,7 @@ export class Bucket extends DurableObject<Env> {
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
   private readonly alerts: AlertStore;
+  private readonly deliveries: AlertDeliveryStore;
   private readonly charts: ChartStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
@@ -76,7 +78,17 @@ export class Bucket extends DurableObject<Env> {
     this.store = new Store(sql, transaction);
     this.marks = new MarkStore(sql);
     this.stats = new StatStore(sql);
-    this.alerts = new AlertStore(ctx.storage.sql as unknown as SqlLike, transaction, this.store, (ruleId) => this.alertDashboardLink(ruleId));
+    const secretKeys = () => [this.env.ALERTS_SECRET_KEY, this.env.ADMIN_TOKEN].filter((x): x is string => typeof x === "string" && x.length > 0);
+    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys);
+    this.alerts = new AlertStore(
+      sql,
+      transaction,
+      this.store,
+      (ruleId) => this.alertDashboardLink(ruleId),
+      // Queue the notification in the same transaction as the incident transition. A restart can
+      // therefore never hold a committed transition whose delivery exists only in memory.
+      (event) => this.deliveries.enqueue([event], Date.now(), true),
+    );
     this.charts = new ChartStore(sql);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -545,16 +557,131 @@ export class Bucket extends DurableObject<Env> {
     return `/dashboard#b/${encodeURIComponent(name)}/alerts?rule=${encodeURIComponent(ruleId)}`;
   }
 
-  /** Moves the bucket alarm earlier when a new or changed alert needs evaluating sooner. */
+  /** Remembers the deployment origin seen on an alert management call for absolute notification links. */
+  private noteAlertOrigin(origin: string | null | undefined): void {
+    if (!origin || this.env.PUBLIC_BASE_URL) return;
+    try {
+      const url = new URL(origin);
+      if ((url.protocol !== "https:" && url.protocol !== "http:") || this.store.getMeta("public_origin") === url.origin) return;
+      this.store.setMeta("public_origin", url.origin);
+    } catch {
+      // A relative or malformed caller URL simply leaves notifications with relative links.
+    }
+  }
+
+  private absoluteDashboardLink(path: string): string {
+    const configured = this.env.PUBLIC_BASE_URL ?? this.store.getMeta("public_origin");
+    if (!configured) return path;
+    try {
+      return new URL(path, configured).toString();
+    } catch {
+      return path;
+    }
+  }
+
+  /** Project and link context added to every outbound notification. */
+  private async alertDeliveryContext() {
+    const id = this.ctx.id as unknown as { name?: string };
+    const bucket = this.store.getMeta("name") ?? id.name ?? this.ctx.id.toString();
+    let project: string | null = null;
+    try {
+      const registry = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("registry"));
+      project = await registry.projectOf(bucket);
+    } catch (err) {
+      console.error("alert project lookup failed");
+    }
+    return { bucket, project, dashboardLink: (path: string) => this.absoluteDashboardLink(path) };
+  }
+
+  /**
+   * Starts network delivery after the synchronous alarm work. `waitUntil` lets the notification
+   * finish without making rule evaluation wait for a webhook or Telegram; the queue and its stable
+   * delivery ids are already durable, so a crash only delays the attempt.
+   */
+  private startAlertDeliveries(): void {
+    if (!this.store.isReady()) return;
+    const due = this.deliveries.nextDeliveryAt();
+    if (due === null || due > Date.now()) return;
+    const reschedule = async () => {
+      try {
+        await this.scheduleAlertAlarm();
+      } catch (err) {
+        console.error("alert delivery scheduling failed");
+      }
+    };
+    const task = (async () => {
+      try {
+        await this.deliveries.processDue(Date.now(), ALERT_DELIVERY_BATCH, () => this.alertDeliveryContext(), reschedule);
+      } catch (err) {
+        console.error("alert delivery failed");
+        await reschedule();
+      }
+    })();
+    this.ctx.waitUntil(task);
+  }
+
+  /**
+   * When alerts next need the alarm: an evaluation, a delivery that can start, or, while attempts
+   * are in flight, a later look in case they were lost with the object. Attempts that finish
+   * schedule what follows them, so the alarm does not wait on them.
+   */
+  private nextAlertWake(now: number): number | null {
+    const times = [this.alerts.nextCheckAt(), this.deliveries.nextDeliveryAt(), this.deliveries.sending ? now + ALERT_DELIVERY_BACKSTOP_MS : null];
+    const known = times.filter((at): at is number => at !== null);
+    if (!known.length) return null;
+    const next = Math.min(...known);
+    return next <= now ? now + 1_000 : next;
+  }
+
+  /** Moves the bucket alarm earlier when an alert evaluation or delivery retry needs it sooner. */
   private async scheduleAlertAlarm(now: number = Date.now()): Promise<void> {
-    const next = this.alerts.nextCheckAt();
-    if (next === null) return;
-    const at = next <= now ? now + 1_000 : next;
+    const at = this.nextAlertWake(now);
+    if (at === null) return;
     const scheduled = await this.ctx.storage.getAlarm();
     if (scheduled === null || at < scheduled) {
       await this.ctx.storage.setAlarm(at);
       if (at <= now + HOUR) this.alarmSet = true;
     }
+  }
+
+  async listAlertDestinations() {
+    return this.store.isReady() ? this.deliveries.listDestinations() : null;
+  }
+
+  async createAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.createDestination(id, body, Date.now());
+  }
+
+  async updateAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.updateDestination(id, body, Date.now());
+  }
+
+  async deleteAlertDestination(id: string): Promise<boolean> {
+    return this.store.isReady() && this.deliveries.deleteDestination(id, Date.now());
+  }
+
+  async testAlertDestination(id: string, origin?: string) {
+    if (!this.store.isReady() || !this.deliveries.getDestination(id)) return null;
+    const retryAfterMs = this.countAlertTest(Date.now());
+    if (retryAfterMs !== null) return { rateLimited: true as const, retryAfterMs };
+    this.noteAlertOrigin(origin);
+    return this.deliveries.testDestination(id, await this.alertDeliveryContext(), Date.now());
+  }
+
+  /**
+   * Counts a test send, or returns how long to wait when the window is full. Kept in storage: an
+   * idle object leaves memory within seconds, which would make an in-memory limit easy to reset.
+   */
+  private countAlertTest(now: number): number | null {
+    const [start = 0, sent = 0] = (this.store.getMeta("alert_tests") ?? "").split(":").map(Number);
+    const open = now >= start && now - start < ALERT_TEST_WINDOW_MS;
+    if (open && sent >= ALERT_TESTS_PER_WINDOW) return start + ALERT_TEST_WINDOW_MS - now;
+    this.store.setMeta("alert_tests", open ? `${start}:${sent + 1}` : `${now}:1`);
+    return null;
   }
 
   async listAlerts() {
@@ -586,7 +713,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async deleteAlert(id: string): Promise<boolean> {
-    return this.store.isReady() && this.alerts.remove(id);
+    return this.store.isReady() && this.alerts.remove(id, () => this.deliveries.cancelRule(id, Date.now()));
   }
 
   async previewAlert(body: Record<string, unknown>) {
@@ -1014,14 +1141,15 @@ export class Bucket extends DurableObject<Env> {
     // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
     const retentionNext = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     // Wake for the earliest alert check too, even on an idle bucket.
-    let alertNext: number | null = null;
+    // Deliveries start first, so the ones now in flight do not count as due.
+    let alertWake: number | null = null;
     try {
-      alertNext = this.alerts.nextCheckAt();
+      this.startAlertDeliveries();
+      alertWake = this.nextAlertWake(now);
     } catch (err) {
       console.error("alert schedule read failed", err);
-      alertNext = now + 60_000;
+      alertWake = now + 60_000;
     }
-    const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
     const next =
       retentionNext === null ? alertWake : alertWake === null ? retentionNext : Math.min(retentionNext, alertWake);
     if (next !== null) {

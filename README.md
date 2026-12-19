@@ -829,9 +829,10 @@ the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per
 
 Alerts watch one event of a bucket and evaluate on that bucket's alarm, including when no new requests reach it. A
 rule stores a `label`, event `name`, `condition`, optional `metric`, `threshold`, `window`, `minSamples`,
-`consecutiveViolations`, `cooldown`, property filter `where` and outcome filter `status`. A bucket keeps up to 50
-rules; readers inspect sanitized rule state and transition/incident history, while CRUD, pause/resume and preview
-need a manage key.
+`consecutiveViolations`, `cooldown`, property filter `where`, outcome filter `status` and up to 10 selected alert
+destinations in `destinationIds`. A bucket keeps up to 50 rules and 20 destinations; readers inspect sanitized rule
+state and transition/incident history, while CRUD, pause/resume and preview need a manage key. Destination setup,
+tests and even redacted destination status are manager-only.
 
 | `condition` | Violates when | `metric` / threshold |
 | --- | --- | --- |
@@ -863,9 +864,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer 
 
 Rules persist `healthy`, `pending`, `firing` and `recovered` states with a stable incident ID. Each transition has a
 stable event ID, timestamp, sanitized rule snapshot, observed value, threshold, sample count and a relative dashboard
-link (for example `/dashboard#b/myapp/alerts?rule=al_…`). One incident emits one firing transition and at most one
-recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. Delivery is separate:
-that transition shape is the internal delivery contract. History keeps the newest 5000 transitions and 2000 recovered
+link (for example `/dashboard#b/myapp/alerts?rule=al_…`), plus the UTC evaluation window. One incident emits one firing transition and at most one
+recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. History keeps the newest 5000 transitions and 2000 recovered
 incidents per bucket.
 
 ```bash
@@ -883,13 +883,69 @@ curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization:
 curl -X DELETE https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY"
 ```
 
-The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert deadline, so idle
-buckets detect silence and stale gauges. Alert evaluations are bounded per alarm; excess due rules continue on the
-next wake. The dashboard **Alerts** tab has the rule editor (label, event, metric, filter, window, condition,
-threshold, minimum sample count, consecutive violations and cooldown), preview, pause/resume, history and delete.
-Storage is additive: opening an existing bucket creates `alerts`, `alert_transitions` and `alert_incidents`
-automatically, and existing clients, counts, marks, stats, monitors and scoped access are unchanged. A runnable curl
-walkthrough lives in [examples/alerts](examples/alerts/README.md).
+### Alert destinations and delivery
+
+A destination is a public HTTPS webhook or a Telegram chat. Webhook endpoints must use HTTPS without credentials in
+the URL; loopback, private, link-local, local and single-label internal hostnames are rejected, and redirects are
+never followed. Create, test and inspect redacted status with a manage key:
+
+```bash
+# Generic signed webhook; the secret is write-only and never appears in responses
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"webhook","label":"Operations","url":"https://hooks.example.com/opencounter","secret":"use-a-long-random-secret"}'
+# Telegram; chatId can be a numeric chat id or @channel username
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"telegram","label":"Operations Telegram","botToken":"123456:…","chatId":"-1001234567890"}'
+
+DESTINATION_ID=ad_0123456789abcdef
+curl -X POST "https://<worker>/v1/buckets/myapp/alerts/destinations/$DESTINATION_ID/test" -H "authorization: Bearer $MANAGE_KEY"
+curl https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY"
+
+# Select the destination on a rule (create or patch)
+curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY" \
+  -d "{\"destinationIds\":[\"$DESTINATION_ID\"]}"
+```
+
+Destination responses show only a redacted target (the webhook origin, or the end of the Telegram chat id), status,
+last success, a sanitized failure code and last delivery ID. Secrets are sealed with `ALERTS_SECRET_KEY` when set,
+otherwise `ADMIN_TOKEN`. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
+minute, then answers `429 rate_limited` with `retry-after`.
+
+After introducing `ALERTS_SECRET_KEY`, secrets sealed with the admin token stay readable for as long as `ADMIN_TOKEN`
+is unchanged. A bucket reseals all of its destinations with the new key when it delivers with an old secret or sends a
+test. **Before rotating `ADMIN_TOKEN`, send one test in every bucket that has destinations**; it reseals even if the
+test notification itself fails. Without `ALERTS_SECRET_KEY`, rotating `ADMIN_TOKEN` makes the secrets unreadable until
+they are entered again, and so does changing `ALERTS_SECRET_KEY` itself.
+
+Keep Workers Traces disabled for alert delivery, as this repository's default configuration does: automatic fetch
+spans can record outbound URLs, including webhook query strings and Telegram's required bot-token path.
+
+Webhook payloads contain `project`, `bucket`, the sanitized `rule` snapshot, `observedValue`, `threshold`,
+`sampleCount`, UTC `window`, `incidentId`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
+Webhook requests carry `x-opencounter-timestamp` and `x-opencounter-signature` as
+`t=<unix seconds>,v1=<hex HMAC-SHA256>`; the signed string is `<timestamp>.<raw request body>`. Receivers should use
+the timestamp for replay tolerance and deduplicate retried attempts by `deliveryId`. Telegram messages carry the same
+details in escaped HTML.
+
+Firing and recovery notifications are queued atomically with their incident transitions, keyed by transition and
+destination, so restarts and duplicate alarms do not create another logical notification. A bucket sends to up to 5
+destinations at once, and to each destination one notification at a time, oldest due first; one waiting for a retry
+does not hold back later ones. Attempts time out after 10 seconds, retry 408/429/5xx/network failures with exponential
+backoff, or after `Retry-After` when that is longer (at most 24 hours), keep the same delivery ID, and stop after 8
+attempts; the queue is bounded to 500 rows per bucket. Redirects and invalid credentials are terminal.
+When recovery is queued, pending firing retries for that incident are cancelled so obsolete firing notifications do
+not arrive after it. Recovery goes to the destinations selected on the rule when it recovers: one removed during an
+incident gets no recovery, and one added gets a recovery without the firing. Rule cooldown still controls whether
+another incident can open. Set `PUBLIC_BASE_URL` to the deployment's public origin for reproducible absolute dashboard
+links; without it the origin seen on alert management requests is used, with a relative link as fallback.
+
+The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert or delivery deadline,
+so idle buckets detect silence and stale gauges. Alert evaluations and delivery batches are bounded per alarm; excess
+work continues on later wakes. The dashboard **Alerts** tab has destination setup and tests, per-rule destination
+selection, the rule editor, preview, pause/resume, history and delete. Storage is additive: opening an existing bucket
+creates or upgrades `alerts`, `alert_transitions`, `alert_incidents`, `alert_destinations` and `alert_deliveries`
+automatically; existing rules start with no destinations, and existing clients, counts, marks, stats, monitors and
+scoped access are unchanged. A runnable curl walkthrough lives in [examples/alerts](examples/alerts/README.md).
 
 ## Charts
 
@@ -1197,7 +1253,7 @@ A focused event offers **delete data**, and right-clicking an event offers **Del
 shows the project, bucket and exact event name (with a bucket choice when several are on screen) before removing that
 event's data. The **Alerts** tab edits rules per bucket (metric, property/outcome filter, window, condition, threshold,
 minimum sample count, consecutive violations and cooldown), previews drafts, pauses/resumes and shows transition and
-incident history; alert dashboard links open the selected rule's history. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
+incident history; alert dashboard links open the selected rule's history. The same tab manages webhook and Telegram destinations, tests them and selects them per rule. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed. Its manager-only
@@ -1208,7 +1264,7 @@ sanitized payload, alongside bounded rejection diagnostics.
 ### Alerts examples
 
 See [examples/alerts](examples/alerts/README.md) for a short curl walkthrough covering silence, a low gauge, low
-success rate, preview, history, pause/resume and cleanup.
+success rate, destinations, delivery verification, preview, history, pause/resume and cleanup.
 
 ### Live updates
 
@@ -1241,6 +1297,8 @@ open.
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
+| `ALERTS_SECRET_KEY` | secret | — | Optional separate key sealing alert destination secrets; `ADMIN_TOKEN` is the fallback. [Reseal](#alert-destinations-and-delivery) before rotating `ADMIN_TOKEN` |
+| `PUBLIC_BASE_URL` | var | — | Optional public origin used for absolute dashboard links in alert notifications |
 | `RAW_RETENTION_DAYS` | var | `90` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 | `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
 
