@@ -1773,7 +1773,10 @@ describe("worker", () => {
 
   it("estimates queue completion over MCP from fresh backlog and counter rates", async () => {
     const now = Date.now();
-    const ts = now - 10 * 60_000;
+    // Mid-window, so the sample stays inside the 10 minute lookback however the clock falls on 5 minute slots.
+    const ts = now - 5 * 60_000;
+    // Earlier activity makes the quiet slots before `ts` real zeros, so the whole lookback is covered.
+    const earlier = now - 2 * 24 * 60 * 60_000;
     const makeBucket = async (name: string) => {
       const created = (await (await admin(`/v1/buckets/${name}`, { method: "PUT" })).json()) as { ingestKey: string };
       const key = ((await (await admin(`/v1/buckets/${name}/keys`, { method: "POST", body: "{}" })).json()) as { key: string }).key;
@@ -1804,6 +1807,9 @@ describe("worker", () => {
         { name: "whois_completed", type: "counter", value: 1200, ts },
         { name: "whois_arrived", type: "counter", value: 300, ts },
         { name: "legacy_completed", value: 1200, ts },
+        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
+        { name: "whois_arrived", type: "counter", value: 1, ts: earlier },
+        { name: "legacy_completed", value: 1, ts: earlier },
       ])).status,
     ).toBe(202);
     const forecast = await rpc(main.key, "estimate_queue_completion", {
@@ -1890,6 +1896,8 @@ describe("worker", () => {
         { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
         { name: "whois_completed", type: "counter", value: 600, ts },
         { name: "whois_arrived", type: "counter", value: 1200, ts },
+        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
+        { name: "whois_arrived", type: "counter", value: 1, ts: earlier },
       ])).status,
     ).toBe(202);
     const risingForecast = await rpc(rising.key, "estimate_queue_completion", {
@@ -1957,6 +1965,7 @@ describe("worker", () => {
       (await solo.send([
         { name: "whois_pending", type: "gauge", value: 50, expectedInterval: "5m", ts: now },
         { name: "whois_completed", type: "counter", value: 600, ts },
+        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
       ])).status,
     ).toBe(202);
     await makeBucket("queue-never-reporting");
