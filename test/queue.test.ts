@@ -225,6 +225,85 @@ describe("forecastQueue", () => {
     expect(missingArrival).toMatchObject({ status: "unavailable", reasonCode: "insufficient_history" });
   });
 
+  it.each([
+    { monitored: "none", freshMonitor: false, staleMonitor: false, mergedState: "unmonitored" },
+    { monitored: "only the fresh bucket", freshMonitor: true, staleMonitor: false, mergedState: "fresh" },
+    { monitored: "only the stale bucket", freshMonitor: false, staleMonitor: true, mergedState: "stale" },
+    { monitored: "both buckets", freshMonitor: true, staleMonitor: true, mergedState: "stale" },
+  ])("rejects a project backlog with a stale contributor when $monitored are monitored", ({ freshMonitor, staleMonitor, mergedState }) => {
+    const freshAt = new Date(T0 - 1_000).toISOString();
+    const staleAt = new Date(T0 - 5 * 24 * 60 * MIN).toISOString();
+    const freshness = (monitored: boolean, seen: string, stale: boolean) =>
+      monitored
+        ? {
+            state: stale ? "stale" : "fresh",
+            lastSeenAt: seen,
+            staleAt: new Date(Date.parse(seen) + 5 * MIN).toISOString(),
+            expectedIntervalMs: 5 * MIN,
+            graceMs: 0,
+          }
+        : { state: "unmonitored", lastSeenAt: seen, staleAt: null, expectedIntervalMs: null, graceMs: null };
+    const result = forecastQueue(
+      base({
+        backlog: backlog(6060, {
+          state: mergedState,
+          lastSeenAt: freshAt,
+          lastValueContributors: [
+            { bucket: "sa", lastValue: 60, ...freshness(freshMonitor, freshAt, false) },
+            { bucket: "sb", lastValue: 6000, ...freshness(staleMonitor, staleAt, true) },
+          ],
+        }),
+      }),
+    );
+    expect(result).toMatchObject({ status: "unavailable", available: false, backlog: null, reasonCode: "stale_backlog" });
+    expect(result.reason).toContain('bucket "sb"');
+  });
+
+  it("adds fresh project backlog contributors and ignores buckets that never recorded the gauge", () => {
+    const freshAt = new Date(T0 - 1_000).toISOString();
+    const contributor = (bucket: string, lastValue: number) => ({
+      bucket,
+      lastValue,
+      state: "unmonitored",
+      lastSeenAt: freshAt,
+      staleAt: null,
+      expectedIntervalMs: null,
+      graceMs: null,
+    });
+    const result = forecastQueue(
+      base({
+        backlog: backlog(6060, {
+          state: "unmonitored",
+          lastSeenAt: freshAt,
+          lastValueContributors: [contributor("sa", 60), contributor("sb", 6000)],
+        }),
+      }),
+    );
+    expect(result).toMatchObject({ status: "ok", available: true, backlog: 6060, estimatedRemainingSeconds: 4040 });
+
+    const neverRecordedElsewhere = forecastQueue(
+      base({
+        backlog: backlog(60, {
+          state: "stale",
+          lastSeenAt: null,
+          lastValueContributors: [contributor("sa", 60)],
+        }),
+      }),
+    );
+    expect(neverRecordedElsewhere).toMatchObject({ status: "ok", available: true, backlog: 60 });
+
+    const neverRecorded = forecastQueue(
+      base({
+        backlog: backlog(null, {
+          state: "never_seen",
+          lastSeenAt: null,
+          lastValueContributors: [],
+        }),
+      }),
+    );
+    expect(neverRecorded).toMatchObject({ status: "unavailable", reasonCode: "backlog_missing" });
+  });
+
   it("selects explicit increment totals or legacy sample value sums for each counter", () => {
     // A legacy sample-style producer: one event carrying a numeric value of 1200 is total 1, valueSum 1200.
     const legacy = counter({

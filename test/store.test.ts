@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
-import { parseBatch, type NormalizedEvent } from "../src/validate";
+import { compareStatMetric, comparisonWindows } from "../src/merge";
+import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
@@ -198,6 +199,88 @@ describe("Store", () => {
     expect(store.usage(usageMonth(T0))).toBe(6);
   });
 
+  it("marks a name mixed when explicit counters and untyped values are both accepted", () => {
+    const q = { from: T0, to: T0 + DAY, limit: 10 };
+
+    // The reported example: explicit increment first, then an untyped measurement in another batch.
+    const store = readyStore();
+    store.insert([ev("rows", T0 + 1, { type: "counter", value: 618 })], T0, false);
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 618, valueSum: 618, mixed: false });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({ mixed: false });
+    expect(store.typeConflicts([ev("rows", T0 + 2, { value: 250 })])).toEqual([]);
+    expect(() => store.insert([ev("rows", T0 + 2, { value: 250 })], T0, false)).not.toThrow();
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+
+    // The order does not matter, either across batches or inside one accepted batch.
+    const reverse = readyStore();
+    reverse.insert([ev("rows", T0 + 1, { value: 250 })], T0, false);
+    expect(reverse.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    reverse.insert([ev("rows", T0 + 2, { type: "counter", value: 618 })], T0, false);
+    expect(reverse.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
+
+    const sameBatch = readyStore();
+    expect(() =>
+      sameBatch.insert(
+        [ev("rows", T0 + 1, { value: 250 }), ev("rows", T0 + 2, { type: "counter", value: 618 })],
+        T0,
+        false,
+      ),
+    ).not.toThrow();
+    expect(sameBatch.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
+
+    // Untyped events without a value next to explicit counters are harmless and stay unmixed.
+    const plain = readyStore();
+    plain.insert([ev("rows", T0 + 1, { type: "counter", value: 5 }), ev("rows", T0 + 2)], T0, false);
+    expect(plain.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 6, mixed: false });
+    expect(plain.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).mixed).toBe(false);
+
+    // Gauge and timing conflict checks are unchanged and never look mixed.
+    const typed = readyStore();
+    typed.insert([ev("users", T0 + 1, { type: "gauge", value: 1 })], T0, false);
+    expect(typed.typeConflicts([ev("users", T0 + 2)])).toMatchObject([{ index: 0, message: expect.stringContaining("already a gauge") }]);
+    expect(() => typed.insert([ev("users", T0 + 3, { value: 2 })], T0, false)).toThrow(TypeConflictError);
+    expect(typed.names(q).find((n) => n.name === "users")!.mixed).toBe(false);
+
+    // Deleting the event clears its recorded kinds; a fresh start with one kind is not mixed.
+    store.deleteEvent("rows", T0 + 10);
+    expect(store.names(q).find((n) => n.name === "rows")).toBeUndefined();
+    store.insert([ev("rows", T0 + 20, { type: "counter", value: 2 })], T0, false);
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 2, mixed: false, kinds: ["explicit_counter"] });
+  });
+
+  it("keeps pre-upgrade event names unknown until new events show both kinds", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = memoryTransaction(db);
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    first.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { value: 5 })], T0, true);
+    // Simulate a bucket written before kinds were recorded: the table did not exist yet.
+    db.exec(`DROP TABLE IF EXISTS event_kinds`);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    const q = { from: T0, to: T0 + DAY, limit: 10 };
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({ mixed: false, kinds: [] });
+    // Only one new kind: the old unknown history does not warn.
+    upgraded.insert([ev("rows", T0 + 3, { type: "counter", value: 2 })], T0, false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    upgraded.insert([ev("rows", T0 + 4, { value: 3 })], T0, false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+  });
+
   it("exposes optional submission counts and mergeable extrema across batches, slots and tiers", () => {
     const store = readyStore();
     // Two explicit counters in separate batches: total 1354, two submissions and two samples.
@@ -276,6 +359,30 @@ describe("Store", () => {
     expect(daily.resolution).toBe("1d");
     expect(daily.summary).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
     expect(daily.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+  });
+
+  it("keeps bucket-wide event counts unweighted beside mixed explicit counters", () => {
+    const store = readyStore();
+    const parsed = parseBatch(
+      [
+        { name: "bytes_exported", type: "counter", value: 5_000_000, ts: T0 + 1 },
+        { name: "signup", ts: T0 + 2 },
+        { name: "signup", ts: T0 + 3 },
+      ],
+      T0 + 10,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    store.insert(parsed.events, T0 + 10, false);
+
+    const s = store.series({ name: null, from: T0, to: T0 + 5 * 60_000, interval: "5m", offsetMinutes: 0, include: ["submissionCount"] });
+    expect(s.summary).toMatchObject({ total: 5_000_002, submissionCount: 3 });
+    expect(s.summary).not.toHaveProperty("coverage");
+    expect(s.points[0]).toMatchObject({ total: 5_000_002, submissionCount: 3 });
+
+    const plain = store.series({ name: null, from: T0, to: T0 + 5 * 60_000, interval: "5m", offsetMinutes: 0 });
+    expect(plain.summary.total).toBe(5_000_002);
+    expect(plain.summary).not.toHaveProperty("submissionCount");
   });
 
   it("averages unequal sample counts per slot from the summed values and counts", () => {
@@ -503,6 +610,64 @@ describe("Store", () => {
     expect(mixed.summary.valueAvg).toBe(90 / 4);
   });
 
+  it("uses total as the sample estimate for legacy and partially covered rollup rows", () => {
+    const FIVE_MIN = 5 * 60_000;
+    const MIN = 60_000;
+    const now = T0 + 20 * MIN;
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const old = new Store(sql, tx);
+    expect(old.initialize("hash", T0, GEN_A)).toBe(true);
+    // Simulate the schema before submission counts existed.
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.exec(`ALTER TABLE ${table} DROP COLUMN submissions`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_min`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_max`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN stats_complete`);
+    }
+    for (const [table, slot, total] of [
+      ["rollups", T0, 60],
+      ["rollups", T0 + FIVE_MIN, 30],
+      ["rollups_1h", T0, 90],
+      ["rollups_1d", T0, 90],
+    ] as const) {
+      db.prepare(`INSERT INTO ${table} (name, slot, total, ok, fail, value_sum, value_count) VALUES ('jobs', ?, ?, 0, 0, 0, 0)`).run(slot, total);
+    }
+
+    const store = new Store(sql, tx);
+    expect(store.isReady()).toBe(true);
+    store.insert(
+      [
+        // A late event turns the second legacy row into a partial row (stats_complete 2).
+        ev("jobs", T0 + FIVE_MIN + 1000),
+        ...Array.from({ length: 30 }, (_, i) => ev("jobs", T0 + 10 * MIN + i)),
+        ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * MIN + i)),
+        ev("typed", T0 + 16 * MIN, { type: "counter", value: 100 }),
+      ],
+      now,
+      true,
+    );
+
+    const query = (name: string) => [{ name, where: [], status: "all" as const, metric: "total" as const }];
+    const stat = (name: string, from: number, to: number) => store.countStats(query(name), from, to)[0]!;
+    const exact = (name: string, from: number, to: number) => store.countStatsExact(query(name), from, to)[0]!;
+    // Legacy (60) + partial (30 old + 1 new) + fresh (80): total and estimated samples agree.
+    for (const read of [stat, exact]) {
+      expect(read("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+      expect(read("jobs", T0, T0 + 10 * MIN)).toMatchObject({ value: 91, samples: 91 });
+      // Data written entirely after the upgrade keeps its recorded submission count.
+      expect(read("jobs", T0 + 10 * MIN, now)).toMatchObject({ value: 80, samples: 80 });
+      expect(read("typed", T0, now)).toMatchObject({ value: 100, samples: 1 });
+    }
+    // The hourly and daily rows carry the same legacy estimate after finer tiers are purged.
+    store.setMeta("purged_5m", String(T0 + 1));
+    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+    expect(exact("jobs", T0, T0 + HOUR)).toMatchObject({ value: 171, samples: 171 });
+    store.setMeta("purged_1h", String(T0 + 1));
+    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+  });
+
   it("keeps optional metrics in the rollup tiers that cover imported events", () => {
     const store = readyStore();
     const now = T0 + 10 * DAY;
@@ -598,11 +763,101 @@ describe("Store", () => {
     });
   });
 
+  it("stores and sums the largest allowed value with both signs as a finite number", () => {
+    const store = readyStore();
+    const max = LIMITS.maxValue;
+    const positive = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "amount", value: max })), T0);
+    const negative = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "amount", value: -max })), T0 + 1);
+    expect(positive.ok && negative.ok).toBe(true);
+    if (!positive.ok || !negative.ok) return;
+    store.insert(positive.events, T0, false);
+    store.insert(negative.events, T0, false);
+
+    const q = { name: "amount", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const series = store.series(q);
+    expect(series.summary).toMatchObject({ valueSum: 0, valueCount: 2 * LIMITS.maxBatch, valueAvg: 0 });
+    expect(JSON.parse(JSON.stringify(series.summary))).toMatchObject({ valueSum: 0 });
+    const named = store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "amount")!;
+    expect(named.valueSum).toBe(0);
+    expect(store.countStats([{ name: "amount", where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value).toBe(0);
+
+    const positiveCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: max })), T0);
+    // Live ingest rejects negative counters; imports keep them so historical data can be restored.
+    const rejectedCounter = parseBatch({ name: "weighted", type: "counter", value: -max }, T0);
+    expect(rejectedCounter).toMatchObject({ ok: false, errors: [{ index: 0, message: expect.stringContaining("gauge") }] });
+    const negativeCounters = parseBatch(
+      Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max, ts: T0 + 1 })),
+      T0 + 1,
+      "import",
+    );
+    expect(positiveCounters.ok && negativeCounters.ok).toBe(true);
+    if (!positiveCounters.ok || !negativeCounters.ok) return;
+    store.insert(positiveCounters.events, T0, false);
+    store.insert(negativeCounters.events, T0 + 1, false);
+    const weighted = store.series({ ...q, name: "weighted" });
+    expect(weighted.summary).toMatchObject({ total: 0, valueSum: 0 });
+    expect(JSON.parse(JSON.stringify(weighted.summary))).toMatchObject({ total: 0, valueSum: 0 });
+  });
+
+  it("keeps stored sums finite when a slot overflows and accepts new events in it", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const store = new Store(sql, memoryTransaction(db));
+    expect(store.initialize("hash", T0)).toBe(true);
+    expect(store.useIngestKey("hash", T0)).toBe(true);
+
+    // Slots left with non-finite sums by an older release.
+    for (const [name, spill, expected] of [
+      ["spilled_pos", Infinity, Number.MAX_VALUE],
+      ["spilled_neg", -Infinity, -Number.MAX_VALUE],
+    ] as const) {
+      store.insert([ev(name, T0 + 1, { value: 5 })], T0, false);
+      for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+        db.prepare(`UPDATE ${table} SET value_sum = ? WHERE name = ?`).run(spill, name);
+      }
+      expect(() => store.insert([ev(name, T0 + 2, { value: -3 }), ev(name, T0 + 3, { value: 1 })], T0, false)).not.toThrow();
+      const series = store.series({ name, from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+      expect(series.summary.valueSum).toBe(expected);
+      expect(JSON.stringify(series.summary)).toContain(String(expected));
+      expect(series.points[0]!.valueSum).toBe(expected);
+      expect(store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === name)!.valueSum).toBe(expected);
+      const stat = store.countStats([{ name, where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value;
+      expect(stat).toBe(expected);
+    }
+  });
+
+  it("keeps direct insert sums finite when events exceed the JSON range", () => {
+    const store = readyStore();
+    store.insert([ev("huge", T0 + 1, { value: 1e308 }), ev("huge", T0 + 2, { value: 1e308 })], T0, false);
+    expect(() => store.insert([ev("huge", T0 + 3, { value: -1e308 }), ev("huge", T0 + 4, { value: -1e308 })], T0, false)).not.toThrow();
+    const summary = store.series({ name: "huge", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary;
+    expect(Number.isFinite(summary.valueSum)).toBe(true);
+    expect(Number.isFinite(summary.valueAvg!)).toBe(true);
+    const chart = store.chartData(
+      [{ name: "huge", metric: "valueSum", where: {}, status: "none", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+      { from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 },
+      T0,
+    );
+    expect(Number.isFinite(chart.series[0]!.summary.value!)).toBe(true);
+  });
+
   it("keeps fractional counter increments", () => {
     const store = readyStore();
     store.insert([ev("usage_units", T0, { type: "counter", value: 1.5 })], T0, false);
     store.insert([ev("usage_units", T0 + 1, { type: "counter", value: 0.25 })], T0, false);
     expect(store.series({ name: "usage_units", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.total).toBe(1.75);
+  });
+
+  it("keeps existing negative increments readable and archivable without changing totals", () => {
+    const store = readyStore();
+    // Rows stored before this rule bypass parseBatch, as older data does.
+    store.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { type: "counter", value: -30 })], T0, true);
+    const q = { name: "rows", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    expect(store.series(q).summary).toMatchObject({ total: -20, valueSum: -20, valueCount: 2 });
+    expect(store.recentReceived({ name: "rows", limit: 10 }).map((e) => e.increment)).toEqual([-30, 10]);
+    expect(store.recent({ name: "rows", before: null, limit: 10 }).map((e) => e.value)).toEqual([-30, 10]);
+    const archived = store.archivable(T0 + DAY, 10);
+    expect(archived.map((e) => [e.increment, e.value])).toEqual([[10, 10], [-30, -30]]);
   });
 
   it("answers 5, 15 and 30 minute intervals from the same counts", () => {
@@ -1081,6 +1336,79 @@ describe("Store", () => {
     expect(store.names({ from, to, limit: 10 })).toMatchObject([{ name: "a", total: expected(from, to) }]);
     const [stat] = store.countStats([{ name: "a", where: [], status: "all", metric: "total" }], from, to);
     expect(stat!.value).toBe(expected(from, to));
+  });
+
+  it("counts comparison windows exactly across slot offsets and without overlap", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const slotStart = T0 + 12 * HOUR;
+    const events: NormalizedEvent[] = [];
+    for (let t = slotStart - 8 * DAY + 15_000; t <= slotStart + 5 * MIN; t += MIN) events.push(ev("hit", t));
+    store.insert(events, slotStart, true);
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    for (const offset of [0, 75_000, 150_000, 225_000, 290_000]) {
+      const to = slotStart + offset;
+      const from = to - HOUR;
+      const current = store.countStatsExact([query], from, to, 0)[0]!;
+      expect(current).toMatchObject({ complete: true, value: 60, samples: 60 });
+      for (const mode of ["previous", "yesterday", "lastWeek", "weekAverage"] as const) {
+        const windows = comparisonWindows(mode, from, to, "UTC").map((w) => {
+          const counted = store.countStatsExact([query], w.from, w.to, 0)[0]!;
+          return { ...w, value: counted.value, complete: counted.complete };
+        });
+        for (const w of windows) expect(w).toMatchObject({ complete: true, value: 60 });
+        expect(
+          compareStatMetric({ mode, metric: "total", direction: "higher", current: current.value, windows }),
+        ).toMatchObject({ baseline: 60, difference: 0, relative: 0, incomplete: false, favorable: null });
+      }
+    }
+    // Adjacent previous windows meeting at the boundary share no events.
+    const boundary = slotStart + 2 * MIN + 17_123;
+    const before = store.countStatsExact([query], boundary - 2 * HOUR, boundary - HOUR, 0)[0]!;
+    const after = store.countStatsExact([query], boundary - HOUR, boundary, 0)[0]!;
+    const together = store.countStatsExact([query], boundary - 2 * HOUR, boundary, 0)[0]!;
+    expect(before.value).toBe(60);
+    expect(after.value).toBe(60);
+    expect(before.value! + after.value!).toBe(together.value);
+  });
+
+  it("marks exact windows incomplete when only a coarser tier covers their edges", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const oldHour = T0 + 3 * DAY;
+    const events: NormalizedEvent[] = [];
+    for (let t = oldHour - 2 * HOUR + 15_000; t <= oldHour + 20 * MIN; t += MIN) events.push(ev("hit", t));
+    store.insert(events, T0, false);
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    const now = T0 + 10 * DAY;
+
+    // Five-minute counts are gone: an hour-long window aligned to the hour reads the hourly tier,
+    // while one offset inside the hour cannot be represented by whole hourly slots.
+    store.purge({ raw: 2, "5m": 2, "1h": 400, "1d": null }, now, 1_000_000);
+    const anchor = oldHour + 2 * MIN + 30_000;
+    expect(store.countStatsExact([query], anchor - HOUR, anchor)[0]).toMatchObject({ complete: false });
+    expect(store.countStatsExact([query], oldHour - HOUR, oldHour)[0]).toMatchObject({ complete: true, value: 60 });
+
+    // Hourly counts are gone too: only a day-aligned day-long window can be represented exactly.
+    store.purge({ raw: 2, "5m": 2, "1h": 2, "1d": null }, now, 1_000_000);
+    expect(store.countStatsExact([query], anchor - DAY, anchor)[0]).toMatchObject({ complete: false });
+    expect(store.countStatsExact([query], oldHour - DAY, oldHour)[0]).toMatchObject({ complete: true, value: 120 });
+  });
+
+  it("marks exact windows incomplete when raw or rollup coverage is missing", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const ts = T0 + 3 * DAY;
+    store.insert([ev("hit", ts + 15_000, { props: { plan: "pro" } }), ev("hit", ts + MIN + 15_000, { props: { plan: "pro" } })], T0, true);
+    const whereQuery = { name: "hit", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([whereQuery], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: true, value: 2 });
+    expect(store.countStatsExact([whereQuery], ts, ts + HOUR, ts + HOUR)[0]).toMatchObject({ complete: false });
+
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([query], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: true, value: 2 });
+    const late = T0 + 500 * DAY;
+    store.purge({ raw: 0, "5m": 400, "1h": 400, "1d": 400 }, late, 1_000_000);
+    expect(store.countStatsExact([query], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: false });
   });
 
   it("aggregates each stat metric with combined ratios and null for missing data", () => {
@@ -1982,6 +2310,157 @@ describe("Store idempotency", () => {
     expect(await submitView("203.0.113.8")).toMatchObject({ok:false});
   });
 
+  it("stores current and rollback fingerprints for a browser acceptance", async () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0, GEN_A)).toBe(true);
+    const parsed = parseBatch(
+      { name: "$pv", idempotencyKey: "browser-accept", web: { url: "https://shop.example/pricing" } },
+      T0,
+      "live",
+      {
+        browser: true,
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        country: "DE",
+        region: "BE",
+      },
+    );
+    if (!parsed.ok) throw new Error("page view rejected");
+    const fingerprints = await eventFingerprints(parsed.events);
+    expect(fingerprints[0]).toEqual({
+      current: "47ab13f05e953fe4b326d96ccd2590d76cc07a6cc5d986d1b73ae1b686746676",
+      legacy: "7ddf7120577e256f44875fc75de2a8a0acc4171a80ebe369d46afc49273bf73b",
+    });
+    expect(
+      await store.insertIdempotent(parsed.events, T0, true, [], {}, { generation: GEN_A, fingerprints }),
+    ).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+    expect(db.prepare(`SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "browser-accept")).toEqual({
+      fingerprint: fingerprints[0]!.legacy,
+      fingerprint_v2: fingerprints[0]!.current,
+      fingerprint_v2_legacy: fingerprints[0]!.legacy,
+    });
+  });
+
+  it("upgrades a pre-change browser fingerprint when a retry proves the old content", async () => {
+    const db = new DatabaseSync(":memory:");
+    const initial = new Store(memorySql(db), memoryTransaction(db));
+    expect(initial.initialize("hash", T0, GEN_A)).toBe(true);
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const parse = (country: string, region: string, userAgent: string, now: number, key = "upgrade") => {
+      const parsed = parseBatch(
+        { name: "$pv", idempotencyKey: key, web: { url: "https://shop.example/pricing" } },
+        now,
+        "live",
+        { browser: true, userAgent, country, region },
+      );
+      if (!parsed.ok) throw new Error("page view rejected");
+      return parsed.events;
+    };
+    const insert = async (events: NormalizedEvent[], receivedAt: number) =>
+      store.insertIdempotent(events, receivedAt, true, [], {}, { generation: GEN_A, fingerprints: await eventFingerprints(events) });
+
+    // A row written before the upgrade holds only the old digest, including the first network's context.
+    const first = parse("DE", "BE", iphone, T0);
+    const firstPrints = await eventFingerprints(first);
+    const preChangeFingerprint = "7ddf7120577e256f44875fc75de2a8a0acc4171a80ebe369d46afc49273bf73b";
+    expect(firstPrints[0]?.legacy).toBe(preChangeFingerprint);
+    db.exec(`ALTER TABLE idempotency_keys DROP COLUMN fingerprint_v2`);
+    db.exec(`ALTER TABLE idempotency_keys DROP COLUMN fingerprint_v2_legacy`);
+    const insertPreChangeRow = db.prepare(`INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)`);
+    insertPreChangeRow.run(GEN_A, "upgrade", preChangeFingerprint, T0 + IDEMPOTENCY_WINDOW_MS, "$pv");
+    insertPreChangeRow.run(GEN_A, "upgrade-roaming", preChangeFingerprint, T0 + IDEMPOTENCY_WINDOW_MS, "$pv");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.isReady()).toBe(true);
+
+    // The first retry in the old network matches that digest and rewrites the row to the new form.
+    const sameNetwork = parse("DE", "BE", iphone, T0 + 1);
+    const samePrints = await eventFingerprints(sameNetwork);
+    expect(await insert(sameNetwork, T0 + 1)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(
+      (db.prepare(`SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "upgrade") as {
+        fingerprint: string;
+        fingerprint_v2: string | null;
+        fingerprint_v2_legacy: string | null;
+        expires_at: number;
+      }),
+    ).toEqual({
+      fingerprint: preChangeFingerprint,
+      fingerprint_v2: samePrints[0]!.current,
+      fingerprint_v2_legacy: preChangeFingerprint,
+      expires_at: T0 + IDEMPOTENCY_WINDOW_MS,
+    });
+
+    // Once upgraded, the same body is a duplicate even when the request-derived context changes.
+    const roaming = parse("FR", "IDF", chrome, T0 + 2);
+    expect(await insert(roaming, T0 + 2)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+
+    // Before that proof, a retry already arriving with other request-derived context cannot be
+    // told from different sender content and still conflicts without upgrading the row.
+    const unproven = parse("FR", "IDF", chrome, T0 + 3, "upgrade-roaming");
+    expect(await insert(unproven, T0 + 3)).toMatchObject({
+      ok: false,
+      errors: [{ index: 0, message: expect.stringContaining("idempotencyKey") }],
+    });
+    expect(
+      db.prepare(`SELECT fingerprint_v2, fingerprint_v2_legacy FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "upgrade-roaming"),
+    ).toEqual({ fingerprint_v2: null, fingerprint_v2_legacy: null });
+  });
+
+  it("ignores the current fingerprint when a rollback rewrote only the legacy one", async () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0, GEN_A)).toBe(true);
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const parse = (path: string, country: string, region: string, userAgent: string) => {
+      const parsed = parseBatch(
+        { name: "$pv", idempotencyKey: "rollback-rewrite", web: { url: `https://shop.example${path}` } },
+        T0,
+        "live",
+        { browser: true, userAgent, country, region },
+      );
+      if (!parsed.ok) throw new Error("page view rejected");
+      return parsed.events;
+    };
+    const insert = async (events: NormalizedEvent[], receivedAt: number) =>
+      store.insertIdempotent(events, receivedAt, true, [], {}, { generation: GEN_A, fingerprints: await eventFingerprints(events) });
+
+    const first = parse("/pricing", "DE", "BE", iphone);
+    expect(await insert(first, T0)).toMatchObject({ ok: true, accepted: 1 });
+
+    // A rolled-back release knows only `fingerprint`: after the window it accepts other content
+    // and rewrites that column, leaving the v2 columns it does not know behind.
+    const rewritten = parse("/about", "DE", "BE", iphone);
+    const rewrittenPrints = await eventFingerprints(rewritten);
+    db.prepare(`UPDATE idempotency_keys SET fingerprint = ?, expires_at = ?, name = ? WHERE generation = ? AND key = ?`).run(
+      rewrittenPrints[0]!.legacy!,
+      T0 + 2 * IDEMPOTENCY_WINDOW_MS,
+      "$pv",
+      GEN_A,
+      "rollback-rewrite",
+    );
+
+    // Rolling forward must not trust the stale v2 digest. The rewritten legacy digest proves the
+    // current acceptance instead, and is upgraded again without extending that acceptance.
+    const sameNetwork = parse("/about", "DE", "BE", iphone);
+    const samePrints = await eventFingerprints(sameNetwork);
+    expect(await insert(sameNetwork, T0 + 1)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(db.prepare(`SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "rollback-rewrite")).toEqual({
+      fingerprint: rewrittenPrints[0]!.legacy,
+      fingerprint_v2: samePrints[0]!.current,
+      fingerprint_v2_legacy: rewrittenPrints[0]!.legacy,
+      expires_at: T0 + 2 * IDEMPOTENCY_WINDOW_MS,
+    });
+    const roaming = parse("/about", "FR", "IDF", chrome);
+    expect(await insert(roaming, T0 + 2)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+  });
+
   it("rejects a key reused with different content with indexed errors and writes nothing", () => {
     const store = readyStore();
     store.insertIdempotent([charge()], T0, true, [], {}, { generation: GEN_A });
@@ -2124,15 +2603,32 @@ it("keeps manual freshness settings and last seen time on a retry", () => {
   expect(store.monitoring("lat")).toBeNull();
 });
 
+it("stores engagement updates without rollup, unique-visitor or active-window state", () => {
+  const store = readyStore();
+  store.insertEngagementUpdates([{ token: `pv_${"c".repeat(32)}`, path: "/quiet", seq: 1, ts: T0 + 1_000, visibleMs: 1_000, maxDepth: 25, final: true }], T0 + 1_000, true);
+  expect(store.hasActiveState()).toBe(false);
+  expect(store.names({ from: T0 - 1, to: T0 + DAY, limit: 10 })).toEqual([]);
+  expect(store.active({ name: "$pv", windowMs: 300_000, identifiedOnly: false, asOf: T0 + 2_000 })).toMatchObject({ activeVisitors: 0, pageviews: 0 });
+  expect(store.webReportEvents({ from: T0 - 1, to: T0 + DAY, limit: 10, maxBytes: 10_000, fields: { web: [], props: ["token"], visitors: false }, name: "$engagement" }).events).toHaveLength(1);
+  expect(store.rangeUniques(T0 - 1, T0 + DAY)).toEqual({ total: 0, names: [] });
+});
+
 it("counts a keyed web visit once, uses the normalized route and forgets deleted pages", () => {
   const store = readyStore();
   const parsed = parseBatch({name:"$pv", ip:"203.0.113.3", web:{url:"https://site.example/post?private=yes"}, idempotencyKey:"x"}, T0);
   if (!parsed.ok) throw new Error("page rejected");
   const q = {name:"$pv", windowMs:300000, identifiedOnly:false, asOf:T0 + 200};
-  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:["same"]});
+  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:[{current:"same"}]});
   expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
+  const usageBefore = store.usage(usageMonth(T0));
+  store.insertEngagementUpdates([{ token: `pv_${"a".repeat(32)}`, path: "/post", seq: 1, ts: T0 + 50, visibleMs: 50, maxDepth: 50, final: true }], T0 + 50, true);
+  expect(store.usage(usageMonth(T0))).toBe(usageBefore + 1);
+  expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
+  expect(store.webReportEvents({ from: T0 - 1, to: T0 + DAY, limit: 10, maxBytes: 10_000, fields: { web: [], props: ["token"], visitors: false }, name: "$engagement" }).events).toHaveLength(1);
   store.deleteEvent("$pv", T0+100);
   expect(store.active(q).pageviews).toBe(0);
+  expect(store.webReportEvents({ from: T0 - 1, to: T0 + DAY, limit: 10, maxBytes: 10_000, fields: { web: [], props: ["token"], visitors: false }, name: "$engagement" }).events).toHaveLength(0);
+  expect(store.eventDeletions().$engagement).toBeGreaterThan(0);
   store.purge({raw:null,"5m":null,"1h":null,"1d":null}, T0+DAY, 100);
   expect(store.hasActiveState()).toBe(false);
 });

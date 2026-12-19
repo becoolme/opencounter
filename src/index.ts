@@ -88,7 +88,7 @@ import { parseRetention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
+import { BUCKET_RE, ENGAGEMENT_EVENT, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
 import {
   REPORT_DIMENSIONS,
@@ -107,8 +107,20 @@ import {
   type WebReportEventRow,
   type WebReportPart,
   type WebReportQuery,
+  type WebReportFields,
 } from "./report";
 import { createCheckedCore, createCore, type CoreError, type CoreEventBatchInput } from "./core";
+import {
+  aggregateEngagementEvents,
+  decodeEngagementCursor,
+  encodeEngagementCursor,
+  engagementMetrics,
+  ENGAGEMENT_REPORT_LOOKAHEAD_MS,
+  mergeEngagementParts,
+  parseEngagementReportQuery,
+  sortEngagementRows,
+  type EngagementReportQuery,
+} from "./engagement";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -322,6 +334,12 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: INGEST_CORS });
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST", {}, INGEST_CORS);
     return ingest(req, env, url);
+  }
+
+  if (path === "/v1/engagement") {
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: INGEST_CORS });
+    if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST", {}, INGEST_CORS);
+    return ingestEngagement(req, env, url);
   }
 
   if (path === "/v1/live/tickets") {
@@ -860,9 +878,11 @@ async function retentionBody(req: Request) {
 type BucketStub = DurableObjectStub<Bucket>;
 type RegistryStub = DurableObjectStub<Registry>;
 
-interface WebReportBucketScan {
+interface WebReportRowsScan {
   bucket: string;
-  part: WebReportPart;
+  events: WebReportEventRow[];
+  scanned: number;
+  bytes: number;
   rawFrom: number;
   archiveUsed: boolean;
   archiveObjects: number;
@@ -871,10 +891,14 @@ interface WebReportBucketScan {
   complete: boolean;
 }
 
+interface WebReportBucketScan extends Omit<WebReportRowsScan, "events" | "scanned" | "bytes"> {
+  part: WebReportPart;
+}
+
 function reportCostError(): ReportError {
   return new ReportError(
     "report_cost_exceeded",
-    `The report scans more than ${REPORT_LIMITS.maxScanEvents} page views (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields in one bucket), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
+    `The report scans more than ${REPORT_LIMITS.maxScanEvents} rows (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields in one bucket), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
   );
 }
 
@@ -886,29 +910,32 @@ interface WebReportBudget {
 }
 
 /**
- * Reads one bucket's raw and, when asked and available, archived `$pv` rows within the report cost
- * budget, and aggregates them, so a project report never holds the rows of more than one bucket.
+ * Reads one raw-table event name and, when asked and available, its archived rows within the
+ * report cost budget. Raw and archive rows share the same id sequence, so overlap after an
+ * archive write and before its purge is deduplicated exactly.
  */
-async function scanWebReportBucket(
+async function scanWebReportRows(
   r2: R2Bucket | undefined,
   registry: RegistryStub,
   target: { bucket: string; stub: BucketStub },
-  query: WebReportQuery,
+  query: Pick<WebReportQuery, "from" | "to" | "source">,
+  fields: WebReportFields,
   budget: WebReportBudget,
-): Promise<WebReportBucketScan | null> {
+  scanCap: { events: number; bytes: number },
+  name: string = PAGE_VIEW,
+): Promise<WebReportRowsScan | null> {
   const scanRaw = query.source !== "archive";
-  const fields = webReportFields(query);
-  const rawLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket, budget.events);
-  const maxBytes = REPORT_LIMITS.maxScanBytesPerBucket;
-  const raw = await target.stub.webReportEvents({ from: query.from, to: query.to, limit: Math.max(1, rawLimit), maxBytes, fields, scan: scanRaw });
+  const rawLimit = Math.min(scanCap.events, budget.events);
+  const raw = await target.stub.webReportEvents({ from: query.from, to: query.to, limit: Math.max(1, rawLimit), maxBytes: scanCap.bytes, fields, scan: scanRaw, name });
   if (!raw) return null;
-  if (raw.truncated || raw.events.length > budget.events) throw reportCostError();
+  if (raw.truncated || raw.events.length > scanCap.events || raw.events.length > budget.events || raw.bytes > scanCap.bytes) throw reportCostError();
   budget.events -= raw.events.length;
 
   let archiveUsed = false;
   let archiveCount = 0;
   let archiveStart: number | null = null;
   let archived: WebReportEventRow[] = [];
+  let archivedBytes = 0;
   if (query.source === "archive" && !r2) needArchive(undefined);
   const archiveTo = query.source === "archive" ? query.to : Math.min(query.to, raw.rawFrom);
   const useArchive = archiveTo > query.from && (query.source === "archive" || (query.source === "auto" && r2 !== undefined));
@@ -917,16 +944,22 @@ async function scanWebReportBucket(
     if (objects !== null) archiveUsed = true;
     if (objects !== null && objects.length) {
       archiveStart = archiveCoverageStart(objects, query.from);
-      const archiveLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket - raw.events.length, budget.events);
+      const archiveLimit = Math.min(scanCap.events - raw.events.length, budget.events);
       const rows = await archivedReportEvents(
         r2,
         objects,
-        { name: PAGE_VIEW, where: [], from: query.from, to: archiveTo, deletedThrough: (await target.stub.eventDeletions()) ?? {} },
+        { name, where: [], from: query.from, to: archiveTo, deletedThrough: (await target.stub.eventDeletions()) ?? {} },
         fields,
-        { limit: Math.max(1, archiveLimit), maxBytes: maxBytes - raw.bytes, objectEvents: budget.archiveEvents, objectBytes: budget.archiveBytes },
+        {
+          limit: Math.max(1, archiveLimit),
+          maxBytes: scanCap.bytes - raw.bytes,
+          objectEvents: budget.archiveEvents,
+          objectBytes: budget.archiveBytes,
+        },
       );
-      if (rows.truncated || rows.events.length > archiveLimit) throw reportCostError();
+      if (rows.truncated || rows.events.length > archiveLimit || rows.bytes > scanCap.bytes - raw.bytes) throw reportCostError();
       archived = rows.events;
+      archivedBytes = rows.bytes;
       archiveCount = objects.length;
       budget.events -= rows.events.length;
       const cost = archiveReadCost(objects);
@@ -935,8 +968,6 @@ async function scanWebReportBucket(
     }
   }
 
-  // Archive and raw can overlap briefly after an archive write and before its purge. Raw-event ids
-  // are generation-scoped and strictly increasing, so the duplicate is exact and safe to drop.
   const seen = new Set<number>();
   const events: WebReportEventRow[] = [];
   for (const event of [...raw.events, ...archived]) {
@@ -955,7 +986,9 @@ async function scanWebReportBucket(
   const coverageStart = complete ? query.from : Math.min(evidence, query.to);
   return {
     bucket: target.bucket,
-    part: aggregateWebReportEvents(events, query),
+    events,
+    scanned: raw.events.length + archived.length,
+    bytes: raw.bytes + archivedBytes,
     rawFrom: raw.rawFrom,
     archiveUsed,
     archiveObjects: archiveCount,
@@ -963,6 +996,31 @@ async function scanWebReportBucket(
     coverageStart,
     complete,
   };
+}
+
+/**
+ * Reads one bucket's `$pv` rows within the report cost budget and aggregates them, so a project
+ * report never holds the rows of more than one bucket.
+ */
+async function scanWebReportBucket(
+  r2: R2Bucket | undefined,
+  registry: RegistryStub,
+  target: { bucket: string; stub: BucketStub },
+  query: WebReportQuery,
+  budget: WebReportBudget,
+): Promise<WebReportBucketScan | null> {
+  const scan = await scanWebReportRows(
+    r2,
+    registry,
+    target,
+    query,
+    webReportFields(query),
+    budget,
+    { events: REPORT_LIMITS.maxScanEventsPerBucket, bytes: REPORT_LIMITS.maxScanBytesPerBucket },
+  );
+  if (!scan) return null;
+  const { events, scanned: _scanned, bytes: _bytes, ...rest } = scan;
+  return { ...rest, part: aggregateWebReportEvents(events, query) };
 }
 
 function webReportVisitorModel() {
@@ -1064,6 +1122,150 @@ async function webReportRead(
     },
     truncated: { rows: nextCursor !== null },
     visitorModel: webReportVisitorModel(),
+    ...(includeBuckets ? { buckets: targets.map((target) => target.bucket) } : {}),
+  });
+}
+
+/** The reusable opt-in engagement report behind bucket, project and MCP surfaces. */
+async function engagementReportRead(
+  archive: R2Bucket | undefined,
+  registry: RegistryStub,
+  targets: { bucket: string; stub: BucketStub }[],
+  inputQuery: EngagementReportQuery,
+  includeBuckets: boolean,
+  allowArchive: boolean,
+): Promise<Response> {
+  if (!allowArchive) {
+    if (inputQuery.source === "archive") return error(403, "forbidden", "Archived engagement reports require manage access");
+    inputQuery = { ...inputQuery, source: "raw" };
+    archive = undefined;
+  }
+  const scope = JSON.stringify(targets.map((target) => target.bucket));
+  const cursor = decodeEngagementCursor(inputQuery.cursor, inputQuery, scope);
+  if (typeof cursor === "string") throw bad(cursor);
+  const query = { ...inputQuery, from: cursor.from, to: cursor.to };
+  if (query.timeZoneName) query.offsetMinutes = namedTimeZoneOffsetMinutes(query.timeZoneName, query.from);
+  if (reportPointStarts(query).length > REPORT_LIMITS.maxPoints) throw bad(`At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`);
+
+  const pageFields: WebReportFields = { web: ["engagementToken", "route", "path"], props: ["page"], visitors: false };
+  const updateFields: WebReportFields = {
+    web: [],
+    props: ["token", "path", "seq", "visibleMs", "maxDepth", "final"],
+    visitors: false,
+  };
+  const budget = { events: REPORT_LIMITS.maxScanEvents, archiveEvents: REPORT_LIMITS.maxArchiveEvents, archiveBytes: REPORT_LIMITS.maxArchiveBytes };
+  const scans: {
+    bucket: string;
+    rawFrom: number;
+    coverageStart: number;
+    complete: boolean;
+    archiveUsed: boolean;
+    archiveObjects: number;
+    archiveStart: number | null;
+  }[] = [];
+  let merged = null as ReturnType<typeof aggregateEngagementEvents> | null;
+
+  for (const target of targets) {
+    const cap = { events: REPORT_LIMITS.maxScanEventsPerBucket, bytes: REPORT_LIMITS.maxScanBytesPerBucket };
+    const pages = await scanWebReportRows(archive, registry, target, query, pageFields, budget, cap, PAGE_VIEW);
+    if (!pages) continue;
+    cap.events -= pages.scanned;
+    cap.bytes -= pages.bytes;
+    // A view near the report end can finish after it. Scan only the bounded token lookahead;
+    // page-view attribution itself still uses the unextended window.
+    const updates = await scanWebReportRows(
+      archive,
+      registry,
+      target,
+      { ...query, to: query.to + ENGAGEMENT_REPORT_LOOKAHEAD_MS },
+      updateFields,
+      budget,
+      cap,
+      ENGAGEMENT_EVENT,
+    );
+    if (!updates) continue;
+    // The lookahead can reach past the report end, but coverage describes the requested window.
+    updates.rawFrom = Math.min(updates.rawFrom, query.to);
+    updates.coverageStart = Math.min(updates.coverageStart, query.to);
+    const part = aggregateEngagementEvents(pages.events, updates.events, query);
+    merged = merged ? mergeEngagementParts([merged, part]) : part;
+    scans.push({
+      bucket: target.bucket,
+      rawFrom: Math.max(pages.rawFrom, updates.rawFrom),
+      coverageStart: Math.max(pages.coverageStart, updates.coverageStart),
+      complete: pages.complete && updates.complete,
+      archiveUsed: pages.archiveUsed || updates.archiveUsed,
+      archiveObjects: Math.max(pages.archiveObjects, updates.archiveObjects),
+      archiveStart:
+        pages.archiveStart === null
+          ? updates.archiveStart
+          : updates.archiveStart === null
+            ? pages.archiveStart
+            : Math.min(pages.archiveStart, updates.archiveStart),
+    });
+  }
+
+  merged ??= aggregateEngagementEvents([], [], query);
+  const sorted = sortEngagementRows(merged.rows);
+  const offset = cursor.offset;
+  const pageRows = sorted.slice(offset, offset + query.limit);
+  const nextOffset = offset + query.limit;
+  const nextCursor = nextOffset < sorted.length ? encodeEngagementCursor(nextOffset, query, scope) : null;
+  const starts = reportPointStarts(query);
+
+  const rawFrom = scans.length ? Math.max(...scans.map((scan) => scan.rawFrom)) : query.from;
+  const coverageStart = scans.length ? Math.max(...scans.map((scan) => scan.coverageStart)) : query.from;
+  const complete = scans.every((scan) => scan.complete);
+  const archiveStarts = scans.map((scan) => scan.archiveStart).filter((t): t is number => t !== null);
+  const archiveObjects = scans.reduce((n, scan) => n + scan.archiveObjects, 0);
+  const archiveUsed = scans.some((scan) => scan.archiveUsed);
+  const rawGap = rawFrom > query.from ? { from: iso(query.from), to: iso(Math.min(rawFrom, query.to)), reason: "raw_retention" } : null;
+  const perBucket = scans.map((scan) => ({
+    bucket: scan.bucket,
+    start: iso(scan.coverageStart),
+    rawFrom: iso(scan.rawFrom),
+    complete: scan.complete,
+    archiveObjects: scan.archiveObjects,
+  }));
+
+  return json(200, {
+    from: iso(query.from),
+    to: iso(query.to),
+    timezone: query.timezone,
+    offsetMinutes: query.offsetMinutes,
+    interval: query.interval,
+    resolution: "raw",
+    dimension: "path",
+    source: query.source,
+    summary: engagementMetrics(merged.summary),
+    series: merged.points.map((point, i) => ({ start: iso(starts[i]!), ...engagementMetrics(point) })),
+    rows: pageRows.map((row) => ({ path: row.path, ...engagementMetrics(row) })),
+    paging: {
+      limit: query.limit,
+      returned: pageRows.length,
+      totalRows: sorted.length,
+      nextCursor,
+    },
+    coverage: {
+      start: iso(coverageStart),
+      complete,
+      rawFrom: iso(rawFrom),
+      rawGap,
+      sources: [...(query.source === "archive" ? [] : ["raw"]), ...(archiveUsed ? ["archive"] : [])],
+      archive: {
+        used: archiveUsed,
+        objects: archiveObjects,
+        start: archiveStarts.length ? iso(Math.min(...archiveStarts)) : null,
+      },
+      ...(includeBuckets ? { perBucket } : {}),
+    },
+    truncated: { rows: nextCursor !== null },
+    measurement: {
+      token: "ephemeral per measured page view",
+      simultaneousTabs: "simultaneous visible tabs are independent measured page views; neither pauses the other",
+      missingViews: "instrumented page views whose updates did not arrive are missing measurement data, not measured zeros",
+      partialViews: "measured page views without a final update contribute their best cumulative values",
+    },
     ...(includeBuckets ? { buckets: targets.map((target) => target.bucket) } : {}),
   });
 }
@@ -1350,6 +1552,12 @@ async function bucketAction(
       if (typeof parsed === "string") throw bad(parsed);
       if (!(await stub.info())) return missing();
       return webReportRead(archive, registry, [{ bucket, stub }], parsed, false, who !== null && (who.kind === "admin" || who.access === "manage"));
+    }
+    case "GET /web/engagement": {
+      const parsed = parseEngagementReportQuery(q, now);
+      if (typeof parsed === "string") throw bad(parsed);
+      if (!(await stub.info())) return missing();
+      return engagementReportRead(archive, registry, [{ bucket, stub }], parsed, false, who !== null && (who.kind === "admin" || who.access === "manage"));
     }
     case "GET /web/dimensions": {
       return (await stub.info()) ? webReportDimensionsResponse() : missing();
@@ -1875,6 +2083,7 @@ async function projectAction(
     case "GET /series":
     case "GET /breakdown":
     case "GET /web/report":
+    case "GET /web/engagement":
     case "GET /web/dimensions":
     case "GET /props":
     case "GET /marks":
@@ -1992,7 +2201,7 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
       const by = q.get("by");
       if (by !== null && by !== "bucket") throw bad('by must be "bucket" or left out');
       const params = seriesParams(q, now, false);
-      const { results, series } = await projectSeries(stubs, params);
+      const { results, series } = await projectSeries(stubs, params, buckets);
       if (by !== "bucket") return json(200, { ...series, buckets });
       const perBucket = buckets.flatMap((bucket, i) => {
         const r = results[i];
@@ -2005,6 +2214,19 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
       if (typeof parsed === "string") throw bad(parsed);
       const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
       return webReportRead(
+        env.ARCHIVE,
+        registry,
+        buckets.map((bucket, i) => ({ bucket, stub: stubs[i]! })),
+        parsed,
+        true,
+        allowReportArchive,
+      );
+    }
+    case "GET /web/engagement": {
+      const parsed = parseEngagementReportQuery(q, now);
+      if (typeof parsed === "string") throw bad(parsed);
+      const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+      return engagementReportRead(
         env.ARCHIVE,
         registry,
         buckets.map((bucket, i) => ({ bucket, stub: stubs[i]! })),
@@ -2233,18 +2455,36 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
  * One series over several buckets. A bucket whose finer counts are gone answers at a coarser
  * interval; then every bucket is asked again at that interval so the points line up.
  */
-async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seriesParams>) {
+async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seriesParams>, buckets: string[]) {
   let results = await Promise.all(stubs.map((s) => s.series(params)));
   const coarsest = results.reduce<Interval>(
     (acc, r) => (r && INTERVALS[r.interval] > INTERVALS[acc] ? r.interval : acc),
     params.interval,
   );
   if (coarsest !== params.interval) results = await Promise.all(stubs.map((s) => s.series({ ...params, interval: coarsest })));
-  const series = mergeSeries(
+  const merged = mergeSeries(
     results.filter((r): r is SeriesResult => r !== null),
     { interval: coarsest, from: iso(params.from), to: iso(params.to) },
     params.include,
   );
+  const series: SeriesResult =
+    merged.type === "gauge"
+      ? {
+          ...merged,
+          lastValueContributors: results.flatMap((r, i) => {
+            const lastValue = r?.type === "gauge" ? r.summary.lastValue : null;
+            if (r === null || lastValue === null) return [];
+            return [
+              {
+                bucket: buckets[i]!,
+                lastValue,
+                state: r.state,
+                lastSeenAt: r.lastSeenAt,
+              },
+            ];
+          }),
+        }
+      : merged;
   return { results, series };
 }
 
@@ -2337,6 +2577,46 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
     return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.errors }, INGEST_CORS);
   }
   return json(202, { accepted: result.accepted, duplicates: result.duplicates }, INGEST_CORS);
+}
+
+async function ingestEngagement(req: Request, env: Env, url: URL): Promise<Response> {
+  const auth = req.headers.get("authorization");
+  // `?key=` exists for navigator.sendBeacon, which cannot set headers.
+  const key = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : url.searchParams.get("key");
+  const parsed = key ? parseIngestKey(key) : null;
+  if (!key || !parsed) return error(401, "unauthorized", "Missing or malformed ingest key", {}, INGEST_CORS);
+
+  const keyHash = await sha256Hex(key);
+  const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
+  const unauthorized = () => error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  const diagnosed = async (entries: { index: number; code: string }[], response: Response) =>
+    (await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"))) ? response : unauthorized();
+
+  const declared = Number(req.headers.get("content-length") ?? "0");
+  if (declared > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
+  const text = await req.text();
+  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
+
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return diagnosed([{ index: -1, code: "invalid_json" }], error(400, "invalid_json", "The body is not valid JSON", {}, INGEST_CORS));
+  }
+  const result = await createCore(env).ingest.recordEngagement(key, body, {
+    origin: req.headers.get("origin"),
+    clientIp: req.headers.get("cf-connecting-ip"),
+  });
+  if (result.kind === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
+  if (result.kind === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if (result.kind === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
+  if (result.kind === "rate_limited") {
+    return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
+  }
+  if (result.kind === "invalid") {
+    return error(400, "invalid_engagement", "Some engagement updates are invalid; nothing was stored", { details: result.errors }, INGEST_CORS);
+  }
+  return json(202, { accepted: result.accepted }, INGEST_CORS);
 }
 
 function tooLarge(): Response {
@@ -2742,7 +3022,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
       const p = await registry.getProject(target.project);
       if (!p) return fail(404, "This project does not exist.");
       if (!p.buckets.every(reaches)) return fail(403, "This key does not reach every bucket of this project.");
-      load = async (params) => (await projectSeries(p.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;
+      load = async (params) => (await projectSeries(p.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params, p.buckets)).series;
     }
   } else if ("bucket" in target) {
     const parsed = parseApiKey(key);
@@ -2762,7 +3042,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also manage the project.");
     origins = use.key.origins;
     load = async (params) =>
-      (await projectSeries(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;
+      (await projectSeries(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params, use.buckets)).series;
   }
 
   let opts: Omit<EmbedOptions, "series">;
@@ -2771,6 +3051,9 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     params = seriesParams(q, Date.now(), true);
     const metric = q.get("metric") as Metric | null;
     if (metric !== null && !METRICS.includes(metric)) throw bad(`metric must be one of ${METRICS.join(", ")}`);
+    if ((metric === "submissionCount" || (metric === null && params.name === null)) && !params.include.includes("submissionCount")) {
+      params.include.push("submissionCount");
+    }
     const type = q.get("type") ?? "line";
     if (type !== "line" && type !== "bar") throw bad("type must be line or bar");
     if (!(EMBED_THEMES as readonly string[]).includes(themeRaw)) throw bad("theme must be auto, light or dark");

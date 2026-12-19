@@ -22,6 +22,8 @@ export interface PageviewWeb {
   language?: string;
   viewportWidth?: number;
   route?: string;
+  /** Ephemeral random token correlating this view with opt-in engagement updates. */
+  engagementToken?: string;
 }
 
 export interface PageviewInput {
@@ -50,6 +52,13 @@ export type BeforeSendResult = string | { route?: string; props?: PageviewProps 
 
 export type BeforeSend = (page: PageviewInfo) => BeforeSendResult;
 
+export interface EngagementOptions {
+  /** Fraction of page views to measure, from 0 to 1. Default 1. */
+  sampleRate?: number;
+  /** Milliseconds between cumulative updates while visible, from 5,000 to 120,000. Default 30,000. */
+  intervalMs?: number;
+}
+
 export interface TrackerOptions {
   /** A bucket's revocable, write-only ingest key (`oc_<bucket>_<secret>`). Never an admin or read key. */
   key: string;
@@ -71,8 +80,13 @@ export interface TrackerOptions {
   beforeSend?: BeforeSend;
   /** Log diagnostics to the console. */
   debug?: boolean;
-  /** Maximum page views sent in any rolling minute. Default 60. */
+  /** Maximum tracker requests sent in any rolling minute. Default 60. */
   maxEventsPerMinute?: number;
+  /**
+   * Opt in to visible-time and scroll-depth measurement. Updates contain only an ephemeral
+   * page-view token, cumulative visible milliseconds, maximum depth percent and a sequence number.
+   */
+  engagement?: boolean | EngagementOptions;
 }
 
 /** Narrow browser surface used by the tracker; tests can supply a fake one. */
@@ -100,6 +114,20 @@ export interface TrackerHistory {
 
 export interface TrackerDocument {
   referrer?: string;
+  documentElement?: {
+    clientHeight?: number;
+    scrollHeight?: number;
+    scrollTop?: number;
+    offsetHeight?: number;
+    textContent?: unknown;
+  } | null;
+  body?: {
+    clientHeight?: number;
+    scrollHeight?: number;
+    scrollTop?: number;
+    offsetHeight?: number;
+    textContent?: unknown;
+  } | null;
   visibilityState?: string;
   prerendering?: boolean;
   currentScript?: TrackerScript | null;
@@ -124,6 +152,11 @@ export interface TrackerWindow {
   document?: TrackerDocument;
   navigator?: TrackerNavigator;
   innerWidth?: number;
+  innerHeight?: number;
+  scrollX?: number;
+  scrollY?: number;
+  pageYOffset?: number;
+  performance?: { now(): number };
   fetch?: typeof fetch;
   console?: Pick<Console, "debug" | "warn" | "log">;
   addEventListener?(type: string, listener: (event: any) => void): void;
@@ -162,6 +195,13 @@ const MAX_EXCLUDE = 100;
 const MAX_ORIGINS = 20;
 const MAX_EVENTS_PER_MINUTE = 60;
 const RATE_WINDOW_MS = 60_000;
+const ENGAGEMENT_INTERVAL_MS = 30_000;
+const MIN_ENGAGEMENT_INTERVAL_MS = 5_000;
+const MAX_ENGAGEMENT_INTERVAL_MS = 120_000;
+/** Periodic updates stop after this many per view; the final update still flushes on exit. */
+const MAX_ENGAGEMENT_PERIODIC_UPDATES = 20;
+/** A measurement token never outlives one bounded page-view measurement window. */
+const ENGAGEMENT_TOKEN_TTL_MS = 10 * 60 * 1000;
 const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"] as const;
 const PROP_KEY_RE = /^[A-Za-z0-9_-]{1,50}$/;
 const LANGUAGE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/;
@@ -200,10 +240,31 @@ interface NormalizedConfig {
   beforeSend: BeforeSend | null;
   debug: boolean;
   maxEventsPerMinute: number;
+  engagement: { enabled: boolean; sampleRate: number; intervalMs: number };
 }
 
 function cleanText(raw: string): string {
   return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/** Drops unpaired surrogates and keeps a cut from splitting a surrogate pair. */
+function truncateText(raw: string, max: number): string {
+  let clean = "";
+  for (let i = 0; i < raw.length && clean.length < max; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = raw.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (clean.length + 2 > max) break;
+        clean += raw[i]! + raw[i + 1]!;
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    clean += raw[i]!;
+  }
+  return clean;
 }
 
 function normalizeEndpoint(raw: unknown): string | null {
@@ -260,7 +321,7 @@ function sanitizeProps(raw: unknown, base?: PageviewProps): PageviewProps {
     for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
       if (Object.keys(out).length >= MAX_PROPS) break;
       if (!PROP_KEY_RE.test(key)) continue;
-      if (typeof value === "string") out[key] = value.slice(0, MAX_PROP_STRING);
+      if (typeof value === "string") out[key] = truncateText(value, MAX_PROP_STRING);
       else if (typeof value === "number") {
         if (Number.isFinite(value)) out[key] = value;
       } else if (typeof value === "boolean" || value === null) out[key] = value;
@@ -365,7 +426,7 @@ function allowedUtmPairs(search: string, hashQuery: string): [string, string][] 
     for (const key of UTM_PARAMS) {
       const values = params.getAll(key);
       for (const value of values) {
-        const cleaned = cleanText(value).slice(0, 100);
+        const cleaned = truncateText(cleanText(value), 100);
         if (cleaned) found.set(key, cleaned);
       }
     }
@@ -482,6 +543,21 @@ function scriptAttr(script: TrackerScript | null | undefined, name: string): str
   return null;
 }
 
+function normalizeEngagement(raw: TrackerOptions["engagement"]): NormalizedConfig["engagement"] {
+  if (raw === undefined || raw === null || raw === false) return { enabled: false, sampleRate: 1, intervalMs: ENGAGEMENT_INTERVAL_MS };
+  const options = raw === true ? {} : raw;
+  const sampleRate = typeof options.sampleRate === "number" && Number.isFinite(options.sampleRate) ? Math.min(1, Math.max(0, options.sampleRate)) : 1;
+  const interval = Number(options.intervalMs);
+  return {
+    enabled: true,
+    sampleRate,
+    intervalMs:
+      Number.isInteger(interval) && interval >= MIN_ENGAGEMENT_INTERVAL_MS && interval <= MAX_ENGAGEMENT_INTERVAL_MS
+        ? interval
+        : ENGAGEMENT_INTERVAL_MS,
+  };
+}
+
 function normalizeOptions(input: TrackerConfigInput): NormalizedConfig {
   const key = typeof input.key === "string" ? input.key.trim() : "";
   const endpoint = input.endpoint === undefined ? DEFAULT_ENDPOINT : (normalizeEndpoint(input.endpoint) ?? "");
@@ -498,6 +574,7 @@ function normalizeOptions(input: TrackerConfigInput): NormalizedConfig {
     beforeSend: typeof input.beforeSend === "function" ? input.beforeSend : null,
     debug: input.debug === true,
     maxEventsPerMinute: Number.isInteger(max) && max > 0 && max <= 10_000 ? max : MAX_EVENTS_PER_MINUTE,
+    engagement: normalizeEngagement(input.engagement),
   };
 }
 
@@ -557,6 +634,19 @@ function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPO
   }
   const max = scriptAttr(script, "data-max-events-per-minute");
   if (max !== null && /^\d+$/.test(max.trim())) out.maxEventsPerMinute = Number(max.trim());
+  const engagement = scriptAttr(script, "data-engagement");
+  if (engagement !== null || (script && hasAttr(script, "data-engagement"))) {
+    const parsed = parseBoolean(engagement, true);
+    if (parsed !== undefined) out.engagement = parsed;
+  }
+  const sampleRate = scriptAttr(script, "data-engagement-sample-rate");
+  const interval = scriptAttr(script, "data-engagement-interval");
+  if ((sampleRate !== null || interval !== null) && out.engagement !== false) {
+    const options: EngagementOptions = {};
+    if (sampleRate !== null && Number.isFinite(Number(sampleRate))) options.sampleRate = Number(sampleRate);
+    if (interval !== null && /^\d+$/.test(interval.trim())) options.intervalMs = Number(interval.trim());
+    out.engagement = { ...(typeof out.engagement === "object" ? out.engagement : {}), ...options };
+  }
   return out;
 }
 
@@ -581,6 +671,9 @@ function normalizedOptionsFromQueueEntry(raw: unknown): TrackerConfigInput | nul
   if (typeof o.beforeSend === "function") out.beforeSend = o.beforeSend as BeforeSend;
   if (typeof o.debug === "boolean") out.debug = o.debug;
   if (typeof o.maxEventsPerMinute === "number") out.maxEventsPerMinute = o.maxEventsPerMinute;
+  if (typeof o.engagement === "boolean" || (o.engagement && typeof o.engagement === "object")) {
+    out.engagement = o.engagement as boolean | EngagementOptions;
+  }
   return out;
 }
 
@@ -605,7 +698,11 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   let attached = false;
   let beforeSend = config.beforeSend;
   let props = { ...config.props };
+  // `lastPath` deduplicates sends across automatic and manual page views, including virtual
+  // paths. `lastLocationPath` tracks the address-bar path observed by automatic triggers, so a
+  // manual virtual view does not make the unchanged location look like a new page.
   let lastPath: string | null = null;
+  let lastLocationPath: string | null = null;
   let sentAny = false;
   const sentAt: number[] = [];
 
@@ -638,24 +735,31 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     return doc?.visibilityState !== "hidden";
   };
 
-  const send = (payload: Record<string, unknown>): void => {
-    if (!enabled) return;
+  const send = (payload: Record<string, unknown>, endpointPath = "/v1/events", beacon = false): boolean => {
+    if (!enabled) return false;
     const body = JSON.stringify(payload);
     // Keep every request bounded; the server caps batches at 256 KB, props keep this far smaller.
     if (body.length > 32 * 1024) {
       log("dropping oversized payload");
-      return;
+      return false;
     }
     const now = Date.now();
     while (sentAt.length && now - sentAt[0]! >= RATE_WINDOW_MS) sentAt.shift();
     if (sentAt.length >= config.maxEventsPerMinute) {
-      log("rate limit reached; dropping page view");
-      return;
+      log("rate limit reached; dropping payload");
+      return false;
     }
     sentAt.push(now);
-    sentAny = true;
-    const url = `${config.endpoint}/v1/events`;
+    const url = `${config.endpoint}${endpointPath}`;
     log("send", payload);
+    try {
+      if (beacon && typeof nav?.sendBeacon === "function") {
+        const beaconUrl = `${url}?key=${encodeURIComponent(config.key)}`;
+        if (nav.sendBeacon(beaconUrl, body)) return true;
+      }
+    } catch {
+      // Fall back to keepalive fetch below.
+    }
     const fetchFn = env.fetch ?? win?.fetch ?? (globalThis as unknown as { fetch?: typeof fetch }).fetch;
     try {
       if (typeof fetchFn === "function") {
@@ -675,11 +779,182 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
         if (pending && typeof (pending as Promise<unknown>).catch === "function") {
           (pending as Promise<unknown>).catch((err) => warn("send failed", err));
         }
-        return;
+        return true;
       }
     } catch (err) {
       warn("send failed", err);
     }
+    return false;
+  };
+
+  interface ActiveEngagement {
+    token: string;
+    /** Canonical report path, after route templates. */
+    path: string;
+    /** Untemplated page path used for navigation/deduplication. */
+    sourcePath: string;
+    visibleMs: number;
+    visibleSince: number | null;
+    maxDepth: number;
+    seq: number;
+    periodicSent: number;
+    expiresAt: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    expiryTimer: ReturnType<typeof setTimeout> | null;
+  }
+
+  let engagement: ActiveEngagement | null = null;
+  const monotonicNow = () => {
+    const performanceNow = env.window?.performance ?? win?.performance ?? (globalThis as unknown as { performance?: { now(): number } }).performance;
+    try {
+      const value = performanceNow?.now();
+      return typeof value === "number" && Number.isFinite(value) ? value : Date.now();
+    } catch {
+      return Date.now();
+    }
+  };
+
+  const scrollDepth = (): number => {
+    const el = doc?.documentElement ?? null;
+    const body = doc?.body ?? null;
+    const viewport = win?.innerHeight ?? el?.clientHeight ?? body?.clientHeight ?? 0;
+    const height = Math.max(
+      el?.scrollHeight ?? 0,
+      body?.scrollHeight ?? 0,
+      el?.offsetHeight ?? 0,
+      body?.offsetHeight ?? 0,
+      el?.clientHeight ?? 0,
+      body?.clientHeight ?? 0,
+    );
+    if (!Number.isFinite(height) || height <= 0 || height <= viewport) return 100;
+    const top = win?.scrollY ?? win?.pageYOffset ?? el?.scrollTop ?? body?.scrollTop ?? 0;
+    const depth = ((top + viewport) / height) * 100;
+    return Math.max(0, Math.min(100, Math.round(depth * 10) / 10));
+  };
+
+  const clearEngagementTimer = (state: ActiveEngagement) => {
+    if (state.timer !== null) clearTimeout(state.timer);
+    state.timer = null;
+  };
+
+  const clearEngagementExpiry = (state: ActiveEngagement) => {
+    if (state.expiryTimer !== null) clearTimeout(state.expiryTimer);
+    state.expiryTimer = null;
+  };
+
+  const syncEngagementVisible = (state: ActiveEngagement) => {
+    if (state.visibleSince === null) return;
+    const now = monotonicNow();
+    state.visibleMs += Math.max(0, now - state.visibleSince);
+    state.visibleSince = now;
+  };
+
+  const sendEngagement = (state: ActiveEngagement, final: boolean): void => {
+    syncEngagementVisible(state);
+    state.maxDepth = Math.max(state.maxDepth, scrollDepth());
+    state.seq += 1;
+    send(
+      {
+        token: state.token,
+        path: state.path,
+        seq: state.seq,
+        visibleMs: Math.min(ENGAGEMENT_TOKEN_TTL_MS, Math.round(state.visibleMs)),
+        maxDepth: state.maxDepth,
+        final,
+      },
+      "/v1/engagement",
+      final,
+    );
+  };
+
+  const scheduleEngagement = (state: ActiveEngagement) => {
+    clearEngagementTimer(state);
+    if (engagement !== state || !isVisible() || state.periodicSent >= MAX_ENGAGEMENT_PERIODIC_UPDATES) return;
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      if (engagement !== state || !isVisible()) return;
+      state.periodicSent += 1;
+      sendEngagement(state, false);
+      scheduleEngagement(state);
+    }, config.engagement.intervalMs);
+  };
+
+  const pauseEngagement = () => {
+    if (!engagement) return;
+    syncEngagementVisible(engagement);
+    engagement.visibleSince = null;
+    clearEngagementTimer(engagement);
+  };
+
+  const resumeEngagement = () => {
+    if (!engagement || engagement.visibleSince !== null) return;
+    engagement.visibleSince = monotonicNow();
+    scheduleEngagement(engagement);
+  };
+
+  const finishEngagement = () => {
+    const state = engagement;
+    if (!state) return;
+    engagement = null;
+    clearEngagementTimer(state);
+    clearEngagementExpiry(state);
+    // A final cumulative update is the measurement end. It is best-effort: offline or fatal
+    // navigation loss leaves earlier periodic updates, explicitly partial on the server.
+    sendEngagement(state, true);
+    detachMeasurement();
+    if (!attached) detachVisibility();
+  };
+
+  const cancelEngagement = () => {
+    if (!engagement) return;
+    clearEngagementTimer(engagement);
+    clearEngagementExpiry(engagement);
+    engagement = null;
+    detachMeasurement();
+    if (!attached) detachVisibility();
+  };
+
+  const randomToken = (): string => {
+    const cryptoImpl =
+      (win as unknown as { crypto?: { getRandomValues?: (values: Uint8Array) => Uint8Array } } | undefined)?.crypto ??
+      (globalThis as unknown as { crypto?: { getRandomValues?: (values: Uint8Array) => Uint8Array } }).crypto;
+    try {
+      if (typeof cryptoImpl?.getRandomValues === "function") {
+        const bytes = new Uint8Array(16);
+        cryptoImpl.getRandomValues(bytes);
+        return `pv_${[...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+      }
+    } catch {
+      // Randomness below is ephemeral correlation only, not a security credential.
+    }
+    return `pv_${Array.from({ length: 4 }, () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0")).join("")}`;
+  };
+
+  const beginEngagement = (page: PageviewInfo, sourcePath: string, token: string) => {
+    finishEngagement();
+    const state: ActiveEngagement = {
+      token,
+      path: page.route,
+      sourcePath,
+      visibleMs: 0,
+      visibleSince: isVisible() ? monotonicNow() : null,
+      maxDepth: scrollDepth(),
+      seq: 0,
+      periodicSent: 0,
+      expiresAt: Date.now() + ENGAGEMENT_TOKEN_TTL_MS,
+      timer: null,
+      expiryTimer: null,
+    };
+    engagement = state;
+    state.expiryTimer = setTimeout(() => {
+      if (engagement !== state) return;
+      state.expiryTimer = null;
+      // The token reaches its short lifetime even when the route itself is still open.
+      finishEngagement();
+    }, Math.max(0, state.expiresAt - Date.now()));
+    attachVisibility();
+    attachMeasurement();
+    if (state.visibleSince !== null) scheduleEngagement(state);
   };
 
   const contextFromLocation = ():
@@ -764,13 +1039,20 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       log("origin is not configured for this tracker");
       return false;
     }
+    const pathFromLocation = ctx?.path === path;
+    // Leaving a measured route ends its measurement even when the destination is excluded or
+    // dropped by beforeSend. Manual forced views are new page-view tokens for the same path.
+    if ((lastPath !== null && path !== lastPath) || options.force === true) finishEngagement();
     const pathname = locationSnapshot(loc)?.pathname;
     if (config.exclude.some((pattern) => globMatch(pattern, path) || (pathname && globMatch(pattern, pathname)))) {
       lastPath = path;
+      if (pathFromLocation) lastLocationPath = path;
       log("excluded path", path);
       return false;
     }
-    if (!options.force && path === lastPath) {
+    const dedupePath = fromLocation ? lastLocationPath : lastPath;
+    if (pathFromLocation) lastLocationPath = path;
+    if (!options.force && path === dedupePath) {
       log("unchanged route", path);
       return false;
     }
@@ -821,34 +1103,47 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
         return false;
       }
     }
-    // A path template must also replace identifiers in the transmitted URL.
+    // A path template must also replace identifiers in the transmitted URL. If that makes
+    // the encoded path (or URL) too long, keep the route and omit the URL instead of falling
+    // back to the original path, which the template may have been hiding identifiers in.
     if (page.url && page.route !== path) {
       const safe = new URL(page.url);
       safe.pathname = page.route;
-      page.url = safe.href;
+      const rewritten = safe.href;
+      page.url = safe.pathname.length <= MAX_PATH && rewritten.length <= MAX_URL ? rewritten : null;
     }
     if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
       // A path too long for the web contract stays a page-view identity but is not sent as route.
       page.route = "";
       page.url = null;
     }
+    const engagementToken = config.engagement.enabled && doc !== undefined && page.route !== "" && Math.random() < config.engagement.sampleRate ? randomToken() : null;
     const web: PageviewWeb = {};
     if (page.url) web.url = page.url;
     if (page.route) web.route = page.route;
     if (page.referrer) web.referrer = page.referrer;
     if (page.language) web.language = page.language;
     if (page.viewportWidth !== null) web.viewportWidth = page.viewportWidth;
+    if (engagementToken !== null) web.engagementToken = engagementToken;
     const payload: Record<string, unknown> = { name: "$pv", web };
     const cleanProps = sanitizeProps(page.props);
     if (Object.keys(cleanProps).length) payload.props = cleanProps;
-    send(payload);
+    if (!send(payload)) return false;
+    sentAny = true;
+    if (engagementToken !== null) beginEngagement(page, path, engagementToken);
     return true;
   };
 
   const maybeTrackCurrent = (fromLocation = true) => {
     if (!enabled) return;
     try {
-      if (fromLocation && !isVisible()) return;
+      if (fromLocation) {
+        // A hidden SPA navigation still ends the old measurement immediately; the destination's
+        // own page view is delayed until it becomes visible, as before.
+        const currentPath = contextFromLocation()?.path;
+        if (currentPath && engagement && currentPath !== engagement.sourcePath) finishEngagement();
+        if (!isVisible()) return;
+      }
       makePageview({}, fromLocation);
     } catch (err) {
       warn("page view failed", err);
@@ -856,10 +1151,13 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   };
 
   // History wrappers and listeners, installed only while collection is enabled.
-  let origPush: TrackerHistory["pushState"] | null = null;
-  let origReplace: TrackerHistory["replaceState"] | null = null;
-  let wrappedPush: TrackerHistory["pushState"] | null = null;
-  let wrappedReplace: TrackerHistory["replaceState"] | null = null;
+  interface HistoryWrapper {
+    original: TrackerHistory["pushState"];
+    wrapper: TrackerHistory["pushState"];
+    active: boolean;
+  }
+  let pushWrapper: HistoryWrapper | null = null;
+  let replaceWrapper: HistoryWrapper | null = null;
   const onNavigate = () => {
     if (!enabled) return;
     try {
@@ -871,7 +1169,12 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   const onVisibility = () => {
     if (!enabled) return;
     try {
-      if (isVisible()) maybeTrackCurrent(true);
+      if (isVisible()) {
+        resumeEngagement();
+        if (!config.manual) maybeTrackCurrent(true);
+      } else {
+        pauseEngagement();
+      }
     } catch {
       // ignore
     }
@@ -885,6 +1188,94 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     }
   };
   const onHashChange = () => onNavigate();
+  const onPageHide = () => {
+    if (!enabled) return;
+    try {
+      finishEngagement();
+    } catch {
+      // best-effort measurement must never interrupt unloading
+    }
+  };
+  const onScrollOrResize = () => {
+    if (!engagement) return;
+    try {
+      engagement.maxDepth = Math.max(engagement.maxDepth, scrollDepth());
+    } catch {
+      // ignore
+    }
+  };
+
+  let visibilityAttached = false;
+  const attachVisibility = () => {
+    if (visibilityAttached) return;
+    visibilityAttached = true;
+    try {
+      doc?.addEventListener?.("visibilitychange", onVisibility);
+      doc?.addEventListener?.("prerenderingchange", onVisibility);
+    } catch {
+      // ignore
+    }
+  };
+
+  const detachVisibility = () => {
+    if (!visibilityAttached) return;
+    visibilityAttached = false;
+    try {
+      doc?.removeEventListener?.("visibilitychange", onVisibility);
+      doc?.removeEventListener?.("prerenderingchange", onVisibility);
+    } catch {
+      // ignore
+    }
+  };
+
+  let measurementAttached = false;
+  const attachMeasurement = () => {
+    if (measurementAttached) return;
+    measurementAttached = true;
+    try {
+      win?.addEventListener?.("pagehide", onPageHide);
+      win?.addEventListener?.("scroll", onScrollOrResize);
+      win?.addEventListener?.("resize", onScrollOrResize);
+    } catch {
+      // ignore
+    }
+  };
+
+  const detachMeasurement = () => {
+    if (!measurementAttached) return;
+    measurementAttached = false;
+    try {
+      win?.removeEventListener?.("pagehide", onPageHide);
+      win?.removeEventListener?.("scroll", onScrollOrResize);
+      win?.removeEventListener?.("resize", onScrollOrResize);
+    } catch {
+      // ignore
+    }
+  };
+
+  const wrapHistory = (
+    method: "pushState" | "replaceState",
+    current: TrackerHistory["pushState"],
+    existing: HistoryWrapper | null,
+  ): HistoryWrapper => {
+    if (existing && current === existing.wrapper) {
+      existing.active = true;
+      return existing;
+    }
+    if (existing) existing.active = false;
+    const record: HistoryWrapper = { original: current, wrapper: current, active: false };
+    // Keep the original in this closure: another script may wrap our wrapper and leave it
+    // in the chain, so it must never depend on shared state that is later cleared.
+    const wrapper = function (this: unknown, ...args: any[]) {
+      const result = current.apply(history, args);
+      if (record.active) onNavigate();
+      return result;
+    };
+    record.wrapper = wrapper;
+    history![method] = wrapper;
+    record.active = true;
+    return record;
+  };
 
   const attach = () => {
     if (attached) return;
@@ -892,22 +1283,14 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     if (history) {
       try {
         if (typeof history.pushState === "function") {
-          origPush = history.pushState;
-          wrappedPush = function (this: unknown, ...args: any[]) {
-            const result = origPush!.apply(history, args);
-            onNavigate();
-            return result;
-          };
-          history.pushState = wrappedPush;
+          pushWrapper = wrapHistory("pushState", history.pushState, pushWrapper);
         }
+      } catch {
+        // Frozen history is rare; tracking still works for initial views.
+      }
+      try {
         if (typeof history.replaceState === "function") {
-          origReplace = history.replaceState;
-          wrappedReplace = function (this: unknown, ...args: any[]) {
-            const result = origReplace!.apply(history, args);
-            onNavigate();
-            return result;
-          };
-          history.replaceState = wrappedReplace;
+          replaceWrapper = wrapHistory("replaceState", history.replaceState, replaceWrapper);
         }
       } catch {
         // Frozen history is rare; tracking still works for initial views.
@@ -920,21 +1303,29 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     } catch {
       // ignore
     }
-    try {
-      doc?.addEventListener?.("visibilitychange", onVisibility);
-      doc?.addEventListener?.("prerenderingchange", onVisibility);
-    } catch {
-      // ignore
-    }
+    attachVisibility();
   };
 
   const detach = () => {
-    if (!attached) return;
+    if (!attached) {
+      detachMeasurement();
+      detachVisibility();
+      return;
+    }
     attached = false;
+    const push = pushWrapper;
+    const replace = replaceWrapper;
+    // A wrapper that is no longer outermost cannot be removed, so it stays as a pass-through.
+    if (push) push.active = false;
+    if (replace) replace.active = false;
     if (history) {
       try {
-        if (wrappedPush && history.pushState === wrappedPush && origPush) history.pushState = origPush;
-        if (wrappedReplace && history.replaceState === wrappedReplace && origReplace) history.replaceState = origReplace;
+        if (push && history.pushState === push.wrapper) history.pushState = push.original;
+      } catch {
+        // ignore
+      }
+      try {
+        if (replace && history.replaceState === replace.wrapper) history.replaceState = replace.original;
       } catch {
         // ignore
       }
@@ -946,16 +1337,8 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     } catch {
       // ignore
     }
-    try {
-      doc?.removeEventListener?.("visibilitychange", onVisibility);
-      doc?.removeEventListener?.("prerenderingchange", onVisibility);
-    } catch {
-      // ignore
-    }
-    wrappedPush = null;
-    wrappedReplace = null;
-    origPush = null;
-    origReplace = null;
+    detachMeasurement();
+    detachVisibility();
   };
 
   const startAuto = () => {
@@ -998,6 +1381,8 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     },
     disable() {
       enabled = false;
+      // Withdrawing consent discards the unsent tail instead of sending one more update.
+      cancelEngagement();
       detach();
     },
     setProps(next: PageviewProps) {
@@ -1008,6 +1393,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     },
     destroy() {
       enabled = false;
+      cancelEngagement();
       detach();
     },
   };

@@ -149,6 +149,19 @@ describe("archive", () => {
     expect(text.trim().split("\n").map((line) => JSON.parse(line).id).sort((a, b) => a - b)).toEqual([1, high]);
   });
 
+  it("reads and exports archived events with negative increments unchanged", async () => {
+    const { r2 } = fakeR2();
+    const at = (id: number, increment: number): ArchivedEvent => ({ ...ev(id, `2026-11-01T1${id}:00:00.000Z`, { variant: "A" }), name: "rows", value: increment, increment });
+    await put(r2, "site", GEN_A, "2026-11-01", [at(1, 10), at(2, -30)]);
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const rows = await archiveBreakdown(r2, objects, { name: "rows", key: "variant", where: [], from, to, limit: 10 });
+    expect(rows).toMatchObject([{ key: "A", total: -20 }]);
+    const text = await new Response(archivedNdjson(r2, objects, { name: "rows", where: [], from, to })).text();
+    expect(text.trim().split("\n").map((line) => JSON.parse(line).increment)).toEqual([10, -30]);
+  });
+
   it("hides archived rows a deletion covers while keeping unrelated and later rows", async () => {
     const { r2 } = fakeR2();
     const other = { ...ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }), name: "other" };
@@ -224,6 +237,28 @@ describe("archive", () => {
     expect(text).not.toMatch(/secret|token|rawUrl|userAgent/);
   });
 
+  it("keeps internal engagement rows out of public archive exports but available to engagement scans", async () => {
+    const { r2 } = fakeR2();
+    const day = "2026-11-01";
+    const page = { ...ev(1, `${day}T10:00:00.000Z`, null), name: "$pv" };
+    const internal = {
+      ...ev(2, `${day}T10:01:00.000Z`, { token: `pv_${"a".repeat(32)}`, path: "/pricing", seq: 1, visibleMs: 1_000, maxDepth: 50, final: true }),
+      name: "$engagement",
+    };
+    await put(r2, "site", GEN_A, day, [page, internal]);
+    const from = Date.parse(`${day}T00:00:00Z`);
+    const to = from + 86_400_000;
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const text = await new Response(archivedNdjson(r2, objects, { name: null, where: [], from, to })).text();
+    expect(text).toContain('"$pv"');
+    expect(text).not.toContain('"$engagement"');
+    expect(text).not.toContain("pv_aaaa");
+
+    const scan = await archivedReportEvents(r2, objects, { name: "$engagement", where: [], from, to }, { web: [], props: ["token", "path", "seq", "visibleMs", "maxDepth", "final"], visitors: false }, BUDGET);
+    expect(scan.events).toHaveLength(1);
+    expect(scan.events[0]!.props).toMatchObject({ token: `pv_${"a".repeat(32)}`, visibleMs: 1_000, final: true });
+  });
+
   it("reads bounded archived $pv rows for reports and never calls a truncated scan complete", async () => {
     const { r2 } = fakeR2();
     const page = (id: number, ts: string, visitor: string) => ({ ...ev(id, ts, null, { visitor }), name: "$pv" });
@@ -275,7 +310,7 @@ describe("archive", () => {
     expect((await read({ objectEvents: 2 })).truncated).toBe(true);
     expect((await read({ objectBytes: objects[0]!.size - 1 })).truncated).toBe(true);
     expect(fetched).toBe(0);
-    expect(await read({ objectEvents: 3, objectBytes: objects[0]!.size })).toEqual({ events: [], truncated: false });
+    expect(await read({ objectEvents: 3, objectBytes: objects[0]!.size })).toEqual({ events: [], bytes: 0, truncated: false });
     expect(fetched).toBe(1);
   });
 

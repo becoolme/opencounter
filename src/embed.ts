@@ -1,8 +1,10 @@
 import { DAY, INTERVALS, type Interval, type SeriesResult } from "./store";
 
-/** What an embedded chart plots for each point. */
-/** `lastValue` is a gauge's latest reading, the default for a gauge. */
-export const METRICS = ["total", "ok", "fail", "successRate", "valueAvg", "valueSum", "lastValue"] as const;
+/**
+ * What an embedded chart plots for each point. `total` is the sum of increments and `submissionCount`
+ * the unweighted accepted-entry count; `lastValue` is the default for a gauge and `submissionCount` for all events.
+ */
+export const METRICS = ["total", "submissionCount", "ok", "fail", "successRate", "valueAvg", "valueSum", "lastValue"] as const;
 export type Metric = (typeof METRICS)[number];
 
 export interface EmbedOptions {
@@ -24,7 +26,8 @@ export interface EmbedOptions {
 }
 
 const METRIC_LABEL: Record<Metric, string> = {
-  total: "events",
+  total: "total",
+  submissionCount: "events",
   ok: "succeeded",
   fail: "failed",
   successRate: "success rate",
@@ -38,6 +41,7 @@ const INTERVAL_LABEL: Record<Interval, string> = { "5m": "5 min", "15m": "15 min
 /** The value a point shows for a metric; null leaves a gap (no events with `ok` or `value`). */
 function pick(c: SeriesResult["summary"], metric: Metric): number | null {
   if (metric === "successRate") return c.successRate === null ? null : c.successRate * 100;
+  if (metric === "submissionCount") return typeof c.submissionCount === "number" && Number.isFinite(c.submissionCount) ? c.submissionCount : null;
   return c[metric];
 }
 
@@ -84,11 +88,11 @@ function offsetLabel(minutes: number): string {
 
 export function renderEmbed(o: EmbedOptions): string {
   const { series } = o;
-  const metric: Metric = o.metric ?? (series.type === "gauge" ? "lastValue" : "total");
+  const metric: Metric = o.metric ?? (series.type === "gauge" ? "lastValue" : o.name === null ? "submissionCount" : "total");
   const points = series.points;
   const n = points.length;
   const values = points.map((p) => pick(p, metric));
-  const integer = metric === "total" || metric === "ok" || metric === "fail";
+  const integer = metric === "total" || metric === "submissionCount" || metric === "ok" || metric === "fail";
   const top = metric === "successRate" ? 100 : niceMax(Math.max(0, ...values.map((v) => v ?? 0)), integer);
   const W = 1000;
   const H = 1000;
@@ -126,10 +130,12 @@ export function renderEmbed(o: EmbedOptions): string {
   // Invisible full-height columns carry the hover text for each point.
   const columns = points
     .map((p, i) => {
-      const detail =
-        metric === "total" || metric === "successRate"
-          ? ` · ${p.total} events${p.ok + p.fail ? `, ${p.ok} ok, ${p.fail} failed` : ""}`
-          : "";
+      const notes: string[] = [];
+      if (metric === "total" || metric === "successRate") notes.push(`total ${p.total}`);
+      if (p.ok + p.fail) notes.push(`${p.ok} ok, ${p.fail} failed`);
+      if (metric === "submissionCount" && p.coverage === "partial") notes.push("count is a lower bound: some historical rows do not record it");
+      if (metric === "submissionCount" && p.coverage === "unavailable") notes.push("count unavailable: historical rows do not record it");
+      const detail = notes.length ? ` · ${notes.join(", ")}` : "";
       const text = `${local(p.start, o.offsetMinutes).full}\n${format(values[i] ?? null, metric)} ${METRIC_LABEL[metric]}${detail}`;
       return `<rect class="col" x="${(i * step).toFixed(2)}" y="0" width="${step.toFixed(2)}" height="${H}"><title>${escapeHtml(text)}</title></rect>`;
     })
@@ -153,9 +159,17 @@ export function renderEmbed(o: EmbedOptions): string {
     xLabels.push(`<span class="xlab ${align}" style="left:${(((i + 0.5) / n) * 100).toFixed(2)}%">${text}</span>`);
   }
 
-  const headline = format(pick(series.summary, metric === "valueSum" ? "valueSum" : metric), metric);
+  const headlineValue = format(pick(series.summary, metric === "valueSum" ? "valueSum" : metric), metric);
+  const partialCount = metric === "submissionCount" && series.summary.coverage === "partial";
+  const headline = (partialCount ? "≥ " : "") + headlineValue;
   const title = o.title ?? o.name ?? "All events";
-  const sub = `${METRIC_LABEL[metric]} · ${o.rangeLabel} · ${INTERVAL_LABEL[series.interval]} · ${offsetLabel(o.offsetMinutes)}`;
+  const coverageNote =
+    metric === "submissionCount" && series.summary.coverage === "partial"
+      ? " · partial history"
+      : metric === "submissionCount" && series.summary.coverage === "unavailable"
+        ? " · count unavailable"
+        : "";
+  const sub = `${METRIC_LABEL[metric]} · ${o.rangeLabel} · ${INTERVAL_LABEL[series.interval]} · ${offsetLabel(o.offsetMinutes)}${coverageNote}`;
   const accent = o.color ? `#${o.color}` : null;
 
   return page(

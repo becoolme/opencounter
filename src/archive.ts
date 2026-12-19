@@ -1,4 +1,5 @@
 import { randomHex } from "./keys";
+import { ENGAGEMENT_EVENT } from "./validate";
 import { webReportRowBytes, type ArchivedEvent, type BreakdownRow, type PropFilter } from "./store";
 import type { WebReportEventRow, WebReportFields } from "./report";
 import type { PropValue } from "./validate";
@@ -226,6 +227,9 @@ export interface ArchiveFilter {
 }
 
 function matches(e: ArchivedEvent, f: ArchiveFilter): boolean {
+  // Internal engagement rows are archived for measurement reports, but they are not user events
+  // and never appear in an unfiltered public archive export.
+  if (f.name === null && e.name === ENGAGEMENT_EVENT) return false;
   if (f.name !== null && e.name !== f.name) return false;
   const deletedThrough = f.deletedThrough?.[e.name];
   if (deletedThrough !== undefined && e.id <= deletedThrough) return false;
@@ -329,9 +333,9 @@ export async function archivedReportEvents(
   filter: ArchiveFilter,
   fields: WebReportFields,
   budget: ArchiveReportBudget,
-): Promise<{ events: WebReportEventRow[]; truncated: boolean }> {
+): Promise<{ events: WebReportEventRow[]; bytes: number; truncated: boolean }> {
   const cost = archiveReadCost(objects);
-  if (cost.events > budget.objectEvents || cost.bytes > budget.objectBytes) return { events: [], truncated: true };
+  if (cost.events > budget.objectEvents || cost.bytes > budget.objectBytes) return { events: [], bytes: 0, truncated: true };
   const events: WebReportEventRow[] = [];
   let bytes = 0;
   let truncated = false;
@@ -352,7 +356,7 @@ export async function archivedReportEvents(
     events.push(event);
     return true;
   });
-  return { events, truncated };
+  return { events, bytes, truncated };
 }
 
 /** The archived events that pass `filter`, as NDJSON, streamed object by object. */

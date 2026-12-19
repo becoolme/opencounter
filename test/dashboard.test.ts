@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { STATS_COMPARE_SCRIPT, STATS_FORMULA_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
 
 type FakeChild = FakeElement | string | null | undefined | false;
@@ -69,6 +69,27 @@ interface InspectorHarness {
   refresh: () => Promise<void>;
 }
 
+interface SeriesAggregateHarness {
+  refreshSubmissionSummary: (series: Record<string, any>) => void;
+  mix: (target: Record<string, any>, item: Record<string, any>, sign: number) => void;
+  emptyPoint: (time: number, timing: unknown) => Record<string, any>;
+  slideTo: (series: Record<string, any>, time: number, step: number) => number;
+  addToSeries: (series: Record<string, any>, item: Record<string, any>, step: number) => number;
+}
+
+function seriesAggregateSource(): string {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("/** Combines the submission-count coverage");
+  const end = script.indexOf("\n\n/** The last minute", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return script.slice(start, end);
+}
+
+function makeSeriesAggregates(): SeriesAggregateHarness {
+  return new Function(`${seriesAggregateSource()}; return { refreshSubmissionSummary, mix, emptyPoint, slideTo, addToSeries };`)() as SeriesAggregateHarness;
+}
+
 function inspectorSource(): string {
   const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
   const start = script.indexOf("const INSPECTOR_ROWS");
@@ -108,6 +129,273 @@ function inspectorParts(panel: FakeElement) {
 
 async function flushPromises(): Promise<void> {
   for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+function clickButton(root: FakeElement, text: string): void {
+  const button = descendants(root).find((n) => n.tagName === "button" && n.text() === text);
+  expect(button, `button ${text}`).toBeTruthy();
+  button!.click();
+}
+
+interface StatsUi {
+  panel: FakeElement;
+  saw: (it: Record<string, any>, bucket: string) => void;
+  draw: () => void;
+  refresh: (force?: boolean) => Promise<void>;
+  rebind: (next: {
+    root: string;
+    data: { stats: Record<string, any>[] };
+    eventNames: () => string[];
+    current: () => boolean;
+    multi: string[] | null;
+    readOnly: boolean;
+    gauges: () => unknown[];
+    chart: (name: string) => void;
+    pageViews: () => unknown;
+    active: unknown;
+  }) => void;
+  formOpen: () => boolean;
+}
+
+interface StatsHarness {
+  ui: StatsUi;
+  grid: FakeElement;
+  form: FakeElement;
+  requests: string[];
+  sparks: { value: number | null }[][];
+  holds: () => number;
+  setHidden: (value: boolean) => void;
+}
+
+function statsSectionSource(): string {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("function statsSection(");
+  const end = script.indexOf("\nfunction marksSection(", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return script.slice(start, end);
+}
+
+function makeStatsSection(options: {
+  stats: Record<string, any>[];
+  api?: (path: string, method?: string, data?: unknown) => Promise<unknown>;
+  hidden?: () => boolean;
+}): StatsHarness {
+  const requests: string[] = [];
+  const sparks: { value: number | null }[][] = [];
+  let holds = 0;
+  let hidden = false;
+  const documentHidden = options.hidden ?? (() => hidden);
+  const api = options.api ?? (async (path: string) => {
+    if (path.includes("/props?")) return { keys: [] };
+    if (path.includes("/breakdown?")) return { rows: [] };
+    return { from: "2026-01-01T00:00:00.000Z", to: "2026-01-01T01:00:00.000Z", stats: options.stats };
+  });
+  const wrap = (node: FakeElement) => Object.assign(node, {
+    focus: () => {},
+    select: () => {},
+    setSelectionRange: () => {},
+    scrollIntoView: () => {},
+    querySelector: () => null,
+    removeAttribute: (name: string) => { delete node.attrs[name]; },
+    append: (...children: FakeChild[]) => {
+      for (const child of children.flat(Infinity)) {
+        if (typeof child === "string" || child instanceof FakeElement) node.children.push(child);
+      }
+    },
+    replaceWith: () => {},
+    style: {},
+  });
+  const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
+    const node = wrap(fakeEl(tag, attrs, ...children));
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value as () => void);
+    }
+    return node;
+  };
+  const dropdown = (opts: { label?: string; value?: string; cls?: string; onChange?: (value: string) => void }) => Object.assign(
+    el("div", { class: opts.cls ?? "dd" }, el("button", { type: "button", text: opts.label ?? "" })),
+    { choose: (value: string) => opts.onChange?.(value) },
+  );
+  const store = new Map<string, string | null>();
+  const factory = new Function(
+    "el", "api", "soft", "fail", "current", "holdWhileHidden", "read", "write", "dropdown", "gauges", "chart", "pageViews", "active",
+    "num", "monitorNum", "monitorStateOf", "monitorAge", "spark", "flushNums", "propText", "fmt", "stamp",
+    `const PUB = false;
+     const view = { name: "app" };
+     const prefs = { range: "1h" };
+     const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
+     const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
+     const STATS_MS = 30000;
+     const requestAnimationFrame = (fn) => { fn(); return 1; };
+     ${STATS_ORDER_SCRIPT}
+     ${STATS_COMPARE_SCRIPT}
+     ${STATS_FORMULA_SCRIPT}
+     ${statsSectionSource()}
+     return statsSection;`,
+  ) as (...args: unknown[]) => (
+    root: string,
+    data: unknown,
+    eventNames: () => string[],
+    current: () => boolean,
+    multi: string[] | null,
+    readOnly: boolean,
+    gauges: () => unknown[],
+    chart: (name: string) => void,
+    pageViews: () => unknown,
+    active: unknown,
+  ) => StatsUi;
+  const callsApi = async (path: string, method?: string, data?: unknown) => {
+    requests.push(path);
+    return api(path, method, data);
+  };
+  const statsSection = factory(
+    el,
+    callsApi,
+    () => null,
+    () => false,
+    () => true,
+    () => {
+      if (!documentHidden()) return false;
+      holds++;
+      return true;
+    },
+    (key: string) => store.get(key) ?? null,
+    (key: string, value: string | null) => { store.set(key, value); },
+    dropdown,
+    () => [],
+    () => {},
+    () => null,
+    null,
+    (_id: string, value: unknown) => el("span", { text: value === null || value === undefined ? "—" : String(value) }),
+    () => el("span", { text: "0" }),
+    () => "unmonitored",
+    () => "",
+    (points: { value: number | null }[]) => { sparks.push(points); return el("span"); },
+    () => {},
+    (value: unknown) => String(value === null || value === undefined ? "(not set)" : value),
+    (value: unknown) => String(value ?? ""),
+    () => "",
+  );
+  const ui = statsSection("/v1/buckets/app", { stats: options.stats }, () => ["job"], () => true, null, false, () => [], () => {}, () => null, null);
+  const all = descendants(ui.panel);
+  return {
+    ui,
+    grid: all.find((n) => n.className === "stats")!,
+    form: all.find((n) => n.className === "mform")!,
+    requests,
+    sparks,
+    holds: () => holds,
+    setHidden: (value: boolean) => { hidden = value; },
+  };
+}
+
+function statCardValue(grid: FakeElement, label: string): string {
+  const button = descendants(grid).find((n) => n.tagName === "button" && n.className === "st"
+    && n.children.some((c) => c instanceof FakeElement && c.className === "l" && c.textContent === label));
+  expect(button).toBeTruthy();
+  const value = button!.children.find((c) => c instanceof FakeElement && c.className.startsWith("v"));
+  expect(value).toBeTruthy();
+  return (value as FakeElement).text();
+}
+
+interface ChartsUi {
+  panel: FakeElement;
+  saw: (items: Record<string, unknown>[]) => void;
+  refresh: (full?: boolean) => Promise<void>;
+  rebind: (next: {
+    root: string;
+    eventNames: () => string[];
+    current: () => boolean;
+    initiallyReadOnly: boolean;
+    marks: unknown[];
+  }) => void;
+  formOpen: () => boolean;
+}
+
+interface ChartsHarness {
+  ui: ChartsUi;
+  form: FakeElement;
+  requests: string[];
+}
+
+function chartsSectionSource(): string {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("function chartsSection(");
+  const end = script.indexOf("\nfunction statsSection(", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return script.slice(start, end);
+}
+
+function makeChartsSection(options: {
+  configs: Record<string, any>[];
+  data?: Record<string, any>[];
+}): ChartsHarness {
+  const requests: string[] = [];
+  const wrap = (node: FakeElement) => Object.assign(node, {
+    focus: () => {},
+    append: (...children: FakeChild[]) => {
+      for (const child of children.flat(Infinity)) {
+        if (typeof child === "string" || child instanceof FakeElement) node.children.push(child);
+      }
+    },
+    removeAttribute: (name: string) => { delete node.attrs[name]; },
+    style: {},
+    clientWidth: 720,
+    isConnected: true,
+  });
+  const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
+    const node = wrap(fakeEl(tag, attrs, ...children));
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value as () => void);
+    }
+    return node;
+  };
+  const factory = new Function(
+    "el", "api", "soft", "fail", "ask", "dialog", "stamp", "fmt", "propText", "chartColor", "drawSavedChart", "chartSeriesQuery", "holdWhileHidden", "ResizeObserver",
+    `const PUB = false;
+     const prefs = { range: "1h" };
+     const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
+     const CHART_METRICS = [["total", "Events"], ["ok", "Succeeded"], ["fail", "Failed"], ["successRate", "Success rate"], ["valueAvg", "Average value"], ["valueSum", "Value sum"], ["lastValue", "Latest value"]];
+     const CHART_NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv)$/;
+     const CHART_PROP_RE = /^[A-Za-z0-9_-]{1,50}$/;
+     const CHART_REFRESH_MS = 5000;
+     const chartUnit = (metric) => metric === "total" || metric === "ok" || metric === "fail" ? "events" : metric === "successRate" ? "rate" : metric;
+     const tz = () => "+00:00";
+     ${chartsSectionSource()}
+     return chartsSection;`,
+  ) as (...args: unknown[]) => (
+    root: string,
+    eventNames: () => string[],
+    current: () => boolean,
+    initiallyReadOnly: boolean,
+    marks: unknown[],
+  ) => ChartsUi;
+  const api = async (path: string) => {
+    requests.push(path);
+    if (path.endsWith("/charts")) return { charts: options.configs, access: "manage" };
+    return { charts: options.data ?? options.configs.map((chart) => ({ ...chart, data: { from: "2026-01-01T00:00:00.000Z", to: "2026-01-01T01:00:00.000Z", series: [] } })) };
+  };
+  const chartsSection = factory(
+    el,
+    api,
+    () => null,
+    () => false,
+    async () => false,
+    () => null,
+    () => "",
+    (value: unknown) => String(value ?? ""),
+    (value: unknown) => String(value ?? ""),
+    () => "#123456",
+    () => {},
+    () => "",
+    () => false,
+    class { observe() {} disconnect() {} },
+  );
+  const ui = chartsSection("/v1/buckets/app", () => ["job"], () => true, false, []);
+  const form = descendants(ui.panel).find((n) => n.className === "mform chform")!;
+  return { ui, form, requests };
 }
 
 const INSPECT_AT = Date.UTC(2026, 11, 9, 12, 0, 0);
@@ -190,6 +478,68 @@ function makeAlertsPage(api: (path: string, method?: string, body?: unknown) => 
   new Function(...Object.keys(env), "main", `${script.slice(start, end)}; alertsPage({}, main);`)(...Object.values(env), main);
   return main;
 }
+
+describe("Saved chart editor", () => {
+  const chartConfig = {
+    id: "ch_saved",
+    title: "Operations",
+    kind: "line",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    series: [{ name: "job", metric: "total", where: {}, status: "all", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+  };
+  const rebindCharts = (harness: ChartsHarness) => {
+    harness.ui.rebind({
+      root: "/v1/buckets/app",
+      eventNames: () => ["job", "signup"],
+      current: () => true,
+      initiallyReadOnly: false,
+      marks: [],
+    });
+  };
+  const inputsIn = (form: FakeElement) => descendants(form).filter((n) => n.tagName === "input");
+
+  it("keeps a new chart draft when the section is rebound and refreshed", async () => {
+    const harness = makeChartsSection({ configs: [chartConfig] });
+    await flushPromises();
+    clickButton(harness.ui.panel, "Add chart");
+    expect(harness.form.hidden).toBe(false);
+    const [title, event] = inputsIn(harness.form) as [FakeElement, FakeElement];
+    title.value = "Draft chart";
+    event.value = "signup";
+
+    rebindCharts(harness);
+    await harness.ui.refresh(true);
+    await flushPromises();
+
+    expect(harness.ui.formOpen()).toBe(true);
+    expect(descendants(harness.ui.panel).find((n) => n.className === "mform chform")).toBe(harness.form);
+    expect(inputsIn(harness.form)[0]).toBe(title);
+    expect(inputsIn(harness.form)[1]).toBe(event);
+    expect(title.value).toBe("Draft chart");
+    expect(event.value).toBe("signup");
+  });
+
+  it("keeps chart edits when the section is rebound and refreshed", async () => {
+    const harness = makeChartsSection({ configs: [chartConfig] });
+    await flushPromises();
+    clickButton(harness.ui.panel, "Edit");
+    expect(harness.form.hidden).toBe(false);
+    const [title, event] = inputsIn(harness.form) as [FakeElement, FakeElement];
+    expect(title.value).toBe("Operations");
+    expect(event.value).toBe("job");
+    title.value = "Operations draft";
+    event.value = "signup";
+
+    rebindCharts(harness);
+    await harness.ui.refresh(true);
+    await flushPromises();
+
+    expect(harness.ui.formOpen()).toBe(true);
+    expect(descendants(harness.ui.panel).find((n) => n.className === "mform chform")).toBe(harness.form);
+    expect(title.value).toBe("Operations draft");
+    expect(event.value).toBe("signup");
+  });
+});
 
 describe("dashboard", () => {
   it("drops deleted destinations from an edited rule but keeps them while the list cannot load", async () => {
@@ -288,6 +638,71 @@ describe("dashboard", () => {
     expect(scripts[0]).toContain("Overdue (stale) since ");
     expect(scripts[0]).toContain('class: "seen"');
     expect(html).toContain(".ev .seen.stale{color:var(--fail-ink);font-weight:500}");
+  });
+
+  it("warns on an event row whose name mixes explicit counters and untyped values", () => {
+    const html = renderDashboard("n");
+    const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain("n.mixed");
+    expect(script).toContain("Mixed kinds:");
+    expect(script).toContain('text: "mixed"');
+    expect(html).toContain(".ev .name .mixed{");
+    expect(script).toContain('class: "nm"');
+  });
+
+  it("keeps all-events counts unweighted as live updates merge and windows slide", () => {
+    const aggregates = makeSeriesAggregates();
+    const at = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const point = (start: number, total: number, submissionCount: number | null, extra: Record<string, unknown> = {}) => ({
+      start: new Date(start).toISOString(),
+      total,
+      submissionCount,
+      ok: 0,
+      fail: 0,
+      successRate: null,
+      valueSum: 0,
+      valueCount: 0,
+      valueAvg: null,
+      ...extra,
+    });
+    const item = (slot: number, total: number, submissionCount: number) => ({ slot, total, submissionCount, ok: 0, fail: 0, valueSum: 0, valueCount: 0 });
+
+    const series = {
+      type: "counter",
+      points: [point(at, 5_000_000, 2)],
+      summary: point(at, 5_000_000, 2),
+    };
+    aggregates.addToSeries(series, item(at, 5_000, 1), 300_000);
+    expect(series.summary.total).toBe(5_005_000);
+    expect(series.summary.submissionCount).toBe(3);
+    expect(series.summary).not.toHaveProperty("coverage");
+
+    const legacy = {
+      type: "counter",
+      points: [point(at, 10, null, { coverage: "unavailable" }), point(at + 300_000, 0, 0)],
+      summary: point(at, 10, null, { coverage: "unavailable" }),
+    };
+    aggregates.addToSeries(legacy, item(at, 5_000, 1), 300_000);
+    expect(legacy.points[0]).toMatchObject({ total: 5010, submissionCount: 1, coverage: "partial" });
+    expect(legacy.summary).toMatchObject({ submissionCount: 1, coverage: "partial" });
+
+    // Once the partly unknown point leaves the window, the count is exact again rather than
+    // keeping a stale lower-bound marker.
+    aggregates.slideTo(legacy, at + 600_000, 300_000);
+    expect(legacy.summary).toMatchObject({ submissionCount: 0 });
+    expect(legacy.summary).not.toHaveProperty("coverage");
+  });
+
+  it("requests submission counts for the overview and labels weighted totals neutrally", () => {
+    const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain('include: "submissionCount"');
+    expect(script).toContain('k(allEvents ? "Events" : "Total"');
+    expect(script).toContain('const countKey = allEvents ? "submissionCount" : "total"');
+    expect(script).toContain('countNode("bk:" + b.bucket, b.summary)');
+    expect(script).toContain('pulse[PULSE_BINS - 1] += typeof it.submissionCount === "number" ? it.submissionCount : 0');
+    expect(script).toContain('["total", "Total"]');
+    expect(script).not.toContain('["total", "Events"]');
+    expect(script).not.toContain('text: "Event count"');
   });
 
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {
@@ -701,5 +1116,236 @@ describe("Stat card drawing", () => {
     expect(ys(-10, -5, 0)).toEqual([22, 12, 2]);
     expect(ys(-5, 0, 5)).toEqual([22, 12, 2]);
     expect(ys(-5, -5)).toEqual([22, 22]);
+  });
+});
+
+describe("Live stat cards", () => {
+  const NOW = Date.UTC(2026, 0, 1, 1, 0, 0);
+  const iso = (t: number) => new Date(t).toISOString();
+  const eventsStat = (over: Record<string, any> = {}) => ({
+    id: "st_events", label: "Events", name: "job", where: {}, status: "all", metric: "total", formula: null, inputs: [], unit: null,
+    direction: "neutral", createdAt: iso(NOW - 3600000), value: 360, trend: [10, 10], trendStep: 300000, comparison: null,
+    unavailable: null, pointUnavailable: [null, null], since: null, ...over,
+  });
+  const doubleStat = (over: Record<string, any> = {}) => ({
+    id: "st_double", label: "Double", name: null, where: {}, status: "all", metric: "formula", formula: "st_events * 2", inputs: ["st_events"], unit: null,
+    direction: "neutral", createdAt: iso(NOW - 3600000), value: 720, trend: [20, 20], trendStep: 300000, comparison: null,
+    unavailable: null, pointUnavailable: [null, null], since: null, ...over,
+  });
+
+  it("refreshes values, trends, comparisons and formulas when the window slides", async () => {
+    const updated = eventsStat({
+      value: 60, trend: [3, 4],
+      comparison: { mode: "previous", baseline: 30, difference: 30, relative: 1, favorable: null, incomplete: false, windows: [] },
+    });
+    const rate = doubleStat({ value: 120, trend: [6, 8] });
+    const harness = makeStatsSection({
+      stats: [eventsStat({ comparison: { mode: "previous", baseline: 60, difference: 300, relative: 5, favorable: null, incomplete: false, windows: [] } }), doubleStat()],
+      api: async () => ({ from: iso(NOW - 3600000), to: iso(NOW), stats: [updated, rate] }),
+    });
+    expect(statCardValue(harness.grid, "Events")).toBe("360");
+    expect(statCardValue(harness.grid, "Double")).toBe("720");
+    expect(harness.grid.text()).toContain("vs 60");
+
+    await harness.ui.refresh();
+
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.requests[0]).toContain("/stats?range=1h");
+    expect(statCardValue(harness.grid, "Events")).toBe("60");
+    expect(statCardValue(harness.grid, "Double")).toBe("120");
+    expect(harness.grid.text()).toContain("vs 30");
+    expect(harness.grid.text()).not.toContain("vs 60");
+    expect(harness.sparks.some((points) => points.map((p) => p.value).join(",") === "3,4")).toBe(true);
+    expect(harness.sparks.some((points) => points.map((p) => p.value).join(",") === "6,8")).toBe(true);
+  });
+
+  it("shows pushed counts at once and neither loses nor doubles an event during a refresh", async () => {
+    let answer: (value: unknown) => void = () => {};
+    const harness = makeStatsSection({
+      stats: [eventsStat({ value: 10, trend: [10, 10] }), doubleStat({ value: 20, trend: [20, 20] })],
+      api: () => new Promise((resolve) => { answer = resolve; }),
+    });
+    const pending = harness.ui.refresh();
+    const cutoff = NOW + 1000;
+    harness.ui.saw({ name: "job", slot: NOW, total: 1, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: cutoff + 500 }, "app");
+    expect(statCardValue(harness.grid, "Events")).toBe("11");
+    expect(statCardValue(harness.grid, "Double")).toBe("22");
+    answer({ to: iso(cutoff), stats: [eventsStat({ value: 10, trend: [10, 10] }), doubleStat({ value: 20, trend: [20, 20] })] });
+    await pending;
+    expect(statCardValue(harness.grid, "Events")).toBe("11");
+    expect(statCardValue(harness.grid, "Double")).toBe("22");
+
+    let answerIncluded: (value: unknown) => void = () => {};
+    const included = makeStatsSection({
+      stats: [eventsStat({ value: 10, trend: [10, 10] }), doubleStat({ value: 20, trend: [20, 20] })],
+      api: () => new Promise((resolve) => { answerIncluded = resolve; }),
+    });
+    const pendingIncluded = included.ui.refresh();
+    included.ui.saw({ name: "job", slot: NOW, total: 1, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: cutoff - 100 }, "app");
+    expect(statCardValue(included.grid, "Events")).toBe("11");
+    expect(statCardValue(included.grid, "Double")).toBe("22");
+    answerIncluded({ to: iso(cutoff), stats: [eventsStat({ value: 11, trend: [10, 11] }), doubleStat({ value: 22, trend: [20, 22] })] });
+    await pendingIncluded;
+    expect(statCardValue(included.grid, "Events")).toBe("11");
+    expect(statCardValue(included.grid, "Double")).toBe("22");
+  });
+
+  it("does not poll stats in a hidden tab and fetches again once shown", async () => {
+    vi.useFakeTimers();
+    try {
+      let answered = 0;
+      const harness = makeStatsSection({
+        stats: [eventsStat({ where: { plan: "pro" }, value: 5 })],
+        api: async () => {
+          answered++;
+          return { from: iso(NOW - 3600000), to: iso(NOW), stats: [eventsStat({ where: { plan: "pro" }, value: 4 })] };
+        },
+      });
+      harness.setHidden(true);
+      await harness.ui.refresh();
+      expect(answered).toBe(0);
+      expect(harness.holds()).toBeGreaterThan(0);
+      harness.ui.saw({ name: "job", slot: NOW, total: 1, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: NOW }, "app");
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(answered).toBe(0);
+      expect(harness.holds()).toBeGreaterThan(1);
+
+      harness.setHidden(false);
+      await harness.ui.refresh();
+      expect(answered).toBe(1);
+      expect(statCardValue(harness.grid, "Events")).toBe("4");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an open formula form when the stats refresh", async () => {
+    const harness = makeStatsSection({
+      stats: [eventsStat(), doubleStat()],
+      api: async () => ({ from: iso(NOW - 3600000), to: iso(NOW), stats: [eventsStat({ value: 12 }), doubleStat({ value: 24 })] }),
+    });
+    const rateCard = descendants(harness.grid).find((n) => n.tagName === "button" && n.className === "st"
+      && n.children.some((c) => c instanceof FakeElement && c.className === "l" && c.textContent === "Double"))!;
+    rateCard.dispatch("click");
+    expect(harness.form.hidden).toBe(false);
+    const formula = descendants(harness.form).find((n) => n.tagName === "textarea") as FakeElement;
+    expect(formula.value).toBe("st_events * 2");
+
+    await harness.ui.refresh();
+
+    expect(harness.form.hidden).toBe(false);
+    expect(formula.value).toBe("st_events * 2");
+    expect(statCardValue(harness.grid, "Events")).toBe("12");
+    expect(statCardValue(harness.grid, "Double")).toBe("24");
+  });
+
+  const rebindStats = (harness: StatsHarness, stats: Record<string, any>[]) => {
+    harness.ui.rebind({
+      root: "/v1/buckets/app",
+      data: { stats },
+      eventNames: () => ["job"],
+      current: () => true,
+      multi: null,
+      readOnly: false,
+      gauges: () => [],
+      chart: () => {},
+      pageViews: () => null,
+      active: null,
+    });
+  };
+
+  it("keeps a new metric stat draft when the section is rebound", () => {
+    const harness = makeStatsSection({ stats: [eventsStat()] });
+    clickButton(harness.ui.panel, "Add stat");
+    expect(harness.form.hidden).toBe(false);
+    const label = descendants(harness.form).find((n) => n.tagName === "input")!;
+    label.value = "Draft metric";
+
+    rebindStats(harness, [eventsStat({ value: 12 })]);
+
+    expect(harness.ui.formOpen()).toBe(true);
+    expect(descendants(harness.ui.panel).find((n) => n.className === "mform")).toBe(harness.form);
+    expect(descendants(harness.form).find((n) => n.tagName === "input")).toBe(label);
+    expect(label.value).toBe("Draft metric");
+    expect(statCardValue(harness.grid, "Events")).toBe("12");
+  });
+
+  it("keeps a new formula draft when the section is rebound", () => {
+    const harness = makeStatsSection({ stats: [eventsStat()] });
+    clickButton(harness.ui.panel, "Add stat");
+    const kind = descendants(harness.form).find((n) => n.className === "sel"
+      && n.children[0] instanceof FakeElement && n.children[0].text() === "Kind") as FakeElement & { choose: (value: string) => void };
+    expect(kind).toBeTruthy();
+    kind.choose("formula");
+    const formula = descendants(harness.form).find((n) => n.tagName === "textarea")!;
+    formula.value = "st_events * 4";
+
+    rebindStats(harness, [eventsStat({ value: 12 })]);
+
+    expect(harness.ui.formOpen()).toBe(true);
+    expect(descendants(harness.ui.panel).find((n) => n.className === "mform")).toBe(harness.form);
+    expect(descendants(harness.form).find((n) => n.tagName === "textarea")).toBe(formula);
+    expect(formula.value).toBe("st_events * 4");
+    expect(statCardValue(harness.grid, "Events")).toBe("12");
+  });
+
+  it("keeps metric and formula edits when the section is rebound", () => {
+    const metricHarness = makeStatsSection({ stats: [eventsStat()] });
+    const metricCard = descendants(metricHarness.grid).find((n) => n.tagName === "button" && n.className === "st"
+      && n.children.some((c) => c instanceof FakeElement && c.className === "l" && c.textContent === "Events"))!;
+    metricCard.click();
+    const label = descendants(metricHarness.form).find((n) => n.tagName === "input")!;
+    expect(label.value).toBe("Events");
+    label.value = "Renamed draft";
+
+    rebindStats(metricHarness, [eventsStat({ value: 12 })]);
+
+    expect(metricHarness.ui.formOpen()).toBe(true);
+    expect(descendants(metricHarness.ui.panel).find((n) => n.className === "mform")).toBe(metricHarness.form);
+    expect(label.value).toBe("Renamed draft");
+    expect(statCardValue(metricHarness.grid, "Events")).toBe("12");
+
+    const formulaHarness = makeStatsSection({ stats: [eventsStat(), doubleStat()] });
+    const formulaCard = descendants(formulaHarness.grid).find((n) => n.tagName === "button" && n.className === "st"
+      && n.children.some((c) => c instanceof FakeElement && c.className === "l" && c.textContent === "Double"))!;
+    formulaCard.click();
+    const formula = descendants(formulaHarness.form).find((n) => n.tagName === "textarea")!;
+    expect(formula.value).toBe("st_events * 2");
+    formula.value = "st_events * 3";
+
+    rebindStats(formulaHarness, [eventsStat({ value: 12 }), doubleStat({ value: 24 })]);
+
+    expect(formulaHarness.ui.formOpen()).toBe(true);
+    expect(descendants(formulaHarness.ui.panel).find((n) => n.className === "mform")).toBe(formulaHarness.form);
+    expect(formula.value).toBe("st_events * 3");
+    expect(statCardValue(formulaHarness.grid, "Events")).toBe("12");
+    expect(statCardValue(formulaHarness.grid, "Double")).toBe("24");
+  });
+
+  it("does not fetch stats on a slide when no stat cards are shown", async () => {
+    const harness = makeStatsSection({ stats: [] });
+    await harness.ui.refresh();
+    expect(harness.requests).toHaveLength(0);
+  });
+
+  it("asks for a stats refresh when the clock or a pushed point slides the window", () => {
+    const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain("The stats window moves with the chart: fetch their values, trends and baselines again.");
+    expect(script).toContain("if (statsUi) statsUi.refresh();");
+    expect(script).toContain("if (slid && statsUi) statsUi.refresh();");
+  });
+
+  it("wires automatic overview reloads to preserve editable sections and restore focus", () => {
+    const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain("load(mainEl, true, true, true);");
+    expect(script).toContain("load(main, true, true, true);");
+    expect(script).toContain("load(main, true, false, true);");
+    expect(script).toContain("previousSections");
+    expect(script).toContain("statsUi.rebind(statsArgs);");
+    expect(script).toContain("chartsUi.rebind(chartArgs);");
+    expect(script).toContain("focusBefore.focus({ preventScroll: true });");
+    expect(script).toContain("focusBefore.setSelectionRange(selection[0], selection[1]);");
+    expect(script).toContain("const focus = (name) => { v.event = name === v.event ? \"\" : name; load(main, true, true); };");
+    expect(script).toContain("if (mainEl) load(mainEl);");
   });
 });
