@@ -31,7 +31,7 @@ import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEve
 import type { WebReportFields } from "./report";
 import type { EngagementUpdate } from "./engagement";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
-import { validationErrorCode, type NormalizedEvent, type ValidationError } from "./validate";
+import { validationErrorCode, type EventFingerprintSet, type NormalizedEvent, type ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 import { originAllowed } from "./origins";
 
@@ -330,7 +330,7 @@ export class Bucket extends DurableObject<Env> {
     events: NormalizedEvent[],
     anons: (string | null)[] = [],
     name: string | null = null,
-    fingerprints?: (string | null)[],
+    fingerprints?: (EventFingerprintSet | null)[],
     origin: string | null = null,
     clientIp: string | null = null,
   ): Promise<
@@ -448,7 +448,7 @@ export class Bucket extends DurableObject<Env> {
   async importEvents(
     events: NormalizedEvent[],
     anons: (string | null)[] = [],
-    fingerprints?: (string | null)[],
+    fingerprints?: (EventFingerprintSet | null)[],
   ): Promise<
     | { accepted: number; raw: number; duplicates: number }
     | { tooOld: ValidationError[] }

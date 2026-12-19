@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
-import { LIMITS, parseBatch, type NormalizedEvent } from "../src/validate";
+import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
@@ -2288,6 +2288,157 @@ describe("Store idempotency", () => {
     expect(await submitView("203.0.113.8")).toMatchObject({ok:false});
   });
 
+  it("stores current and rollback fingerprints for a browser acceptance", async () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0, GEN_A)).toBe(true);
+    const parsed = parseBatch(
+      { name: "$pv", idempotencyKey: "browser-accept", web: { url: "https://shop.example/pricing" } },
+      T0,
+      "live",
+      {
+        browser: true,
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        country: "DE",
+        region: "BE",
+      },
+    );
+    if (!parsed.ok) throw new Error("page view rejected");
+    const fingerprints = await eventFingerprints(parsed.events);
+    expect(fingerprints[0]).toEqual({
+      current: "47ab13f05e953fe4b326d96ccd2590d76cc07a6cc5d986d1b73ae1b686746676",
+      legacy: "7ddf7120577e256f44875fc75de2a8a0acc4171a80ebe369d46afc49273bf73b",
+    });
+    expect(
+      await store.insertIdempotent(parsed.events, T0, true, [], {}, { generation: GEN_A, fingerprints }),
+    ).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+    expect(db.prepare(`SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "browser-accept")).toEqual({
+      fingerprint: fingerprints[0]!.legacy,
+      fingerprint_v2: fingerprints[0]!.current,
+      fingerprint_v2_legacy: fingerprints[0]!.legacy,
+    });
+  });
+
+  it("upgrades a pre-change browser fingerprint when a retry proves the old content", async () => {
+    const db = new DatabaseSync(":memory:");
+    const initial = new Store(memorySql(db), memoryTransaction(db));
+    expect(initial.initialize("hash", T0, GEN_A)).toBe(true);
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const parse = (country: string, region: string, userAgent: string, now: number, key = "upgrade") => {
+      const parsed = parseBatch(
+        { name: "$pv", idempotencyKey: key, web: { url: "https://shop.example/pricing" } },
+        now,
+        "live",
+        { browser: true, userAgent, country, region },
+      );
+      if (!parsed.ok) throw new Error("page view rejected");
+      return parsed.events;
+    };
+    const insert = async (events: NormalizedEvent[], receivedAt: number) =>
+      store.insertIdempotent(events, receivedAt, true, [], {}, { generation: GEN_A, fingerprints: await eventFingerprints(events) });
+
+    // A row written before the upgrade holds only the old digest, including the first network's context.
+    const first = parse("DE", "BE", iphone, T0);
+    const firstPrints = await eventFingerprints(first);
+    const preChangeFingerprint = "7ddf7120577e256f44875fc75de2a8a0acc4171a80ebe369d46afc49273bf73b";
+    expect(firstPrints[0]?.legacy).toBe(preChangeFingerprint);
+    db.exec(`ALTER TABLE idempotency_keys DROP COLUMN fingerprint_v2`);
+    db.exec(`ALTER TABLE idempotency_keys DROP COLUMN fingerprint_v2_legacy`);
+    const insertPreChangeRow = db.prepare(`INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)`);
+    insertPreChangeRow.run(GEN_A, "upgrade", preChangeFingerprint, T0 + IDEMPOTENCY_WINDOW_MS, "$pv");
+    insertPreChangeRow.run(GEN_A, "upgrade-roaming", preChangeFingerprint, T0 + IDEMPOTENCY_WINDOW_MS, "$pv");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.isReady()).toBe(true);
+
+    // The first retry in the old network matches that digest and rewrites the row to the new form.
+    const sameNetwork = parse("DE", "BE", iphone, T0 + 1);
+    const samePrints = await eventFingerprints(sameNetwork);
+    expect(await insert(sameNetwork, T0 + 1)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(
+      (db.prepare(`SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "upgrade") as {
+        fingerprint: string;
+        fingerprint_v2: string | null;
+        fingerprint_v2_legacy: string | null;
+        expires_at: number;
+      }),
+    ).toEqual({
+      fingerprint: preChangeFingerprint,
+      fingerprint_v2: samePrints[0]!.current,
+      fingerprint_v2_legacy: preChangeFingerprint,
+      expires_at: T0 + IDEMPOTENCY_WINDOW_MS,
+    });
+
+    // Once upgraded, the same body is a duplicate even when the request-derived context changes.
+    const roaming = parse("FR", "IDF", chrome, T0 + 2);
+    expect(await insert(roaming, T0 + 2)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+
+    // Before that proof, a retry already arriving with other request-derived context cannot be
+    // told from different sender content and still conflicts without upgrading the row.
+    const unproven = parse("FR", "IDF", chrome, T0 + 3, "upgrade-roaming");
+    expect(await insert(unproven, T0 + 3)).toMatchObject({
+      ok: false,
+      errors: [{ index: 0, message: expect.stringContaining("idempotencyKey") }],
+    });
+    expect(
+      db.prepare(`SELECT fingerprint_v2, fingerprint_v2_legacy FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "upgrade-roaming"),
+    ).toEqual({ fingerprint_v2: null, fingerprint_v2_legacy: null });
+  });
+
+  it("ignores the current fingerprint when a rollback rewrote only the legacy one", async () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0, GEN_A)).toBe(true);
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const parse = (path: string, country: string, region: string, userAgent: string) => {
+      const parsed = parseBatch(
+        { name: "$pv", idempotencyKey: "rollback-rewrite", web: { url: `https://shop.example${path}` } },
+        T0,
+        "live",
+        { browser: true, userAgent, country, region },
+      );
+      if (!parsed.ok) throw new Error("page view rejected");
+      return parsed.events;
+    };
+    const insert = async (events: NormalizedEvent[], receivedAt: number) =>
+      store.insertIdempotent(events, receivedAt, true, [], {}, { generation: GEN_A, fingerprints: await eventFingerprints(events) });
+
+    const first = parse("/pricing", "DE", "BE", iphone);
+    expect(await insert(first, T0)).toMatchObject({ ok: true, accepted: 1 });
+
+    // A rolled-back release knows only `fingerprint`: after the window it accepts other content
+    // and rewrites that column, leaving the v2 columns it does not know behind.
+    const rewritten = parse("/about", "DE", "BE", iphone);
+    const rewrittenPrints = await eventFingerprints(rewritten);
+    db.prepare(`UPDATE idempotency_keys SET fingerprint = ?, expires_at = ?, name = ? WHERE generation = ? AND key = ?`).run(
+      rewrittenPrints[0]!.legacy!,
+      T0 + 2 * IDEMPOTENCY_WINDOW_MS,
+      "$pv",
+      GEN_A,
+      "rollback-rewrite",
+    );
+
+    // Rolling forward must not trust the stale v2 digest. The rewritten legacy digest proves the
+    // current acceptance instead, and is upgraded again without extending that acceptance.
+    const sameNetwork = parse("/about", "DE", "BE", iphone);
+    const samePrints = await eventFingerprints(sameNetwork);
+    expect(await insert(sameNetwork, T0 + 1)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(db.prepare(`SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "rollback-rewrite")).toEqual({
+      fingerprint: rewrittenPrints[0]!.legacy,
+      fingerprint_v2: samePrints[0]!.current,
+      fingerprint_v2_legacy: rewrittenPrints[0]!.legacy,
+      expires_at: T0 + 2 * IDEMPOTENCY_WINDOW_MS,
+    });
+    const roaming = parse("/about", "FR", "IDF", chrome);
+    expect(await insert(roaming, T0 + 2)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+  });
+
   it("rejects a key reused with different content with indexed errors and writes nothing", () => {
     const store = readyStore();
     store.insertIdempotent([charge()], T0, true, [], {}, { generation: GEN_A });
@@ -2445,7 +2596,7 @@ it("counts a keyed web visit once, uses the normalized route and forgets deleted
   const parsed = parseBatch({name:"$pv", ip:"203.0.113.3", web:{url:"https://site.example/post?private=yes"}, idempotencyKey:"x"}, T0);
   if (!parsed.ok) throw new Error("page rejected");
   const q = {name:"$pv", windowMs:300000, identifiedOnly:false, asOf:T0 + 200};
-  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:["same"]});
+  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:[{current:"same"}]});
   expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
   const usageBefore = store.usage(usageMonth(T0));
   store.insertEngagementUpdates([{ token: `pv_${"a".repeat(32)}`, path: "/post", seq: 1, ts: T0 + 50, visibleMs: 50, maxDepth: 50, final: true }], T0 + 50, true);
