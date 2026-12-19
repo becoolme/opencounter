@@ -814,6 +814,111 @@ describe("worker", () => {
     expect(importedSeries.summary.timing).toMatchObject({ count: 1, p50: 300, approximate: true });
   });
 
+  it("saves multi-metric charts and enforces read and manage access", async () => {
+    const created = await admin("/v1/buckets/chartapp", { method: "PUT" });
+    expect(created.status).toBe(201);
+    const { ingestKey } = (await created.json()) as { ingestKey: string };
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "ready_ips", type: "gauge", value: 12, props: { provider: "webshare" } },
+        { name: "fetch", ok: true, props: { provider: "webshare", status: 200 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 403 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 403 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 500 } },
+      ]),
+    });
+    expect(sent.status).toBe(202);
+
+    const chart = {
+      title: "Webshare",
+      kind: "bar",
+      series: [
+        { name: "ready_ips", metric: "lastValue", axis: "left", label: "Ready IPs" },
+        { name: "fetch", metric: "total", status: "ok", axis: "right", label: "Successful fetches", color: "12a36e" },
+        { name: "fetch", metric: "total", status: "fail", axis: "right", label: "Failed fetches", color: "e5533d" },
+        { name: "fetch", metric: "total", status: "fail", where: { provider: "webshare" }, groupBy: "status", topN: 1, axis: "right", label: "HTTP" },
+      ],
+    };
+    const incompatible = await admin("/v1/buckets/chartapp/charts", {
+      method: "POST",
+      body: JSON.stringify({ ...chart, series: chart.series.map((s) => ({ ...s, axis: "left" })) }),
+    });
+    expect(incompatible.status).toBe(400);
+    expect(((await incompatible.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
+    const made = await admin("/v1/buckets/chartapp/charts", { method: "POST", body: JSON.stringify(chart) });
+    expect(made.status).toBe(201);
+    const saved = (await made.json()) as { id: string; title: string; series: unknown[] };
+    expect(saved.title).toBe("Webshare");
+    expect(saved.series).toHaveLength(4);
+
+    const readKey = ((await (await admin("/v1/buckets/chartapp/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/chartapp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const as = (key: string) => (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const reader = as(readKey);
+    const manager = as(manageKey);
+
+    const list = await reader("/v1/buckets/chartapp/charts");
+    expect(list.status).toBe(200);
+    const listed = (await list.json()) as { access: string; charts: { id: string }[] };
+    expect(listed.access).toBe("read");
+    expect(listed.charts.map((c) => c.id)).toEqual([saved.id]);
+    expect((await reader("/v1/buckets/chartapp/charts", { method: "POST", body: JSON.stringify(chart) })).status).toBe(403);
+    expect((await reader(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify(chart) })).status).toBe(403);
+
+    const dataRes = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ ids: [saved.id, "ch_missing"] }),
+    });
+    expect(dataRes.status).toBe(200);
+    const data = (await dataRes.json()) as {
+      missing: string[];
+      charts: {
+        id?: string;
+        data: {
+          resolution: string;
+          series: { key: string; axis: string; type: string; unit: string; group?: number; truncated: boolean; points: { start: string; value: number | null }[] }[];
+        };
+      }[];
+    };
+    expect(data.missing).toEqual(["ch_missing"]);
+    expect(data.charts).toHaveLength(1);
+    const series = data.charts[0]!.data.series;
+    expect(series.length).toBeGreaterThanOrEqual(4);
+    expect(series[0]).toMatchObject({ axis: "left", type: "gauge", unit: "lastValue" });
+    const lengths = new Set(series.map((s) => s.points.length));
+    expect(lengths.size).toBe(1);
+    expect(series.some((s) => s.group === 403 && s.truncated)).toBe(true);
+    expect(series.some((s) => s.type === "counter" && s.axis === "right")).toBe(true);
+
+    // An unsaved chart in the same shape previews in the same request, and a bad one is rejected.
+    const adhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Preview", series: [{ name: "fetch", metric: "total" }] }] }),
+    });
+    expect(adhoc.status).toBe(200);
+    const preview = (await adhoc.json()) as { charts: { id?: string; title: string; data: { series: unknown[] } }[] };
+    expect(preview.charts[0]).toMatchObject({ title: "Preview" });
+    expect(preview.charts[0]!.id).toBeUndefined();
+    expect(preview.charts[0]!.data.series).toHaveLength(1);
+    const badAdhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Bad", series: [{ name: "fetch", metric: "total", axis: "up" }] }] }),
+    });
+    expect(badAdhoc.status).toBe(400);
+    expect(((await badAdhoc.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
+    const replaced = await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify({ ...chart, title: "Webshare operations" }) });
+    expect(replaced.status).toBe(200);
+    expect(((await replaced.json()) as { title: string }).title).toBe("Webshare operations");
+    expect((await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await reader(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "DELETE" })).status).toBe(403);
+
+  });
+
   it("refuses bad keys and invalid events", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/second", { method: "PUT" })).json()) as { ingestKey: string };
     const post = (key: string, body: unknown) =>
@@ -1782,6 +1887,11 @@ describe("worker", () => {
     expect(ov.stats.stats.map((st) => [st.bucket, st.label, st.value])).toEqual([["sh-web", "Signups", 1]]);
     const stats = (await (await read("stats?range=1h")).json()) as { stats: { bucket: string; label: string }[] };
     expect(stats.stats.map((st) => [st.bucket, st.label])).toEqual([["sh-web", "Signups"]]);
+    // Comparisons read before the shared range, so a share link's stats never carry one.
+    const compared = (await (await read("stats?range=1h&compare=yesterday")).json()) as { stats: { label: string; comparison?: unknown }[] };
+    expect(compared.stats.every((st) => st.comparison === undefined)).toBe(true);
+    const comparedOv = (await (await read("overview?range=1h&compare=lastWeek")).json()) as { stats: { stats: { comparison?: unknown }[] } };
+    expect(comparedOv.stats.stats.every((st) => st.comparison === undefined)).toBe(true);
     expect((await read("stats?range=24h")).status).toBe(403);
     expect((await fetch(`${base}/v1/projects/sh/stats`, { method: "POST", headers: bearer, body: "{}" })).status).toBe(403);
     expect(((await (await read("names?range=7d&buckets=sh-web,sh-api")).json()) as { buckets: string[] }).buckets).toEqual(["sh-web"]);
@@ -2226,6 +2336,118 @@ describe("worker", () => {
     expect(afterMcp.stats.find((st: { label: string }) => st.label === "MCP average")).toMatchObject({ metric: "valueSum", value: 1354 });
   });
 
+  it("compares stats with earlier windows and shows whether the change is favorable", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/statscmp", { method: "PUT" })).json()) as { ingestKey: string };
+    // A one-hour current window ending now, and the matching hours yesterday and the day before.
+    const now = Math.floor(Date.now() / 60_000) * 60_000;
+    const H = 3_600_000;
+    const minsAgo = (n: number) => now - n * 60_000;
+    const events = [
+      // The current hour: 5 signups, 1 failure of 4 outcomes, a 75% success rate.
+      ...Array.from({ length: 5 }, (_, i) => ({ name: "signup", ts: minsAgo(5 + i) })),
+      { name: "outcome", ts: minsAgo(5), ok: true },
+      { name: "outcome", ts: minsAgo(6), ok: true },
+      { name: "outcome", ts: minsAgo(7), ok: true },
+      { name: "outcome", ts: minsAgo(8), ok: false },
+      // Yesterday's matching hour: 4 signups, 4 failures of 8 outcomes, a 50% success rate.
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "signup", ts: minsAgo(24 * 60 + 5 + i) })),
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "outcome", ts: minsAgo(24 * 60 + 5 + i), ok: true })),
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "outcome", ts: minsAgo(24 * 60 + 9 + i), ok: false })),
+    ];
+    const ingest = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    expect(ingest.status).toBe(202);
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/statscmp${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: Record<string, unknown>) => {
+      const res = await send("POST", "/stats", body);
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string; direction: string };
+    };
+    const signups = await add({ label: "Signups", name: "signup", direction: "higher" });
+    expect(signups.direction).toBe("higher");
+    const fails = await add({ label: "Failures", name: "outcome", metric: "fail" });
+    // Failure counts infer lower-is-better; a success rate infers higher.
+    expect(fails.direction).toBe("lower");
+    expect((await add({ label: "Rate", name: "outcome", metric: "successRate" })).direction).toBe("higher");
+    await add({ label: "Silent rate", name: "signup", metric: "successRate" });
+    expect((await send("POST", "/stats", { label: "x", name: "signup", direction: "sideways" })).status).toBe(400);
+
+    type Cmp = {
+      mode: string; baseline: number | null; difference: number | null; relative: number | null;
+      unit: string; favorable: boolean | null; incomplete: boolean; windows: { from: string; to: string; value: number | null; complete: boolean }[];
+    };
+    type Listed = { stats: { label: string; value: number | null; direction: string; comparison?: Cmp }[] };
+    const read = async (qs: string) => {
+      const res = await admin(`/v1/buckets/statscmp/stats?${qs}`);
+      expect(res.status, qs).toBe(200);
+      return (await res.json()) as Listed;
+    };
+    const from = new Date(now - H).toISOString();
+    const to = new Date(now).toISOString();
+    const span = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    const byLabel = (l: Listed) => new Map(l.stats.map((st) => [st.label, st]));
+
+    // Without compare the answer is exactly what it was before comparisons existed.
+    const plain = await read(span);
+    expect(plain.stats.every((st) => st.comparison === undefined)).toBe(true);
+
+    const compared = byLabel(await read(`${span}&compare=yesterday&timeZone=UTC`));
+    const signupsCmp = compared.get("Signups")!;
+    expect(signupsCmp.value).toBe(5);
+    expect(signupsCmp.comparison).toMatchObject({ mode: "yesterday", baseline: 4, difference: 1, unit: "percent", favorable: true, incomplete: false });
+    expect(signupsCmp.comparison!.relative).toBeCloseTo(0.25);
+    // The baseline window is the same elapsed hour one day before.
+    expect(Date.parse(signupsCmp.comparison!.windows[0]!.to) - Date.parse(signupsCmp.comparison!.windows[0]!.from)).toBe(H);
+    expect(Date.parse(signupsCmp.comparison!.windows[0]!.to)).toBeLessThanOrEqual(now - 23 * H);
+
+    // Failures fell from 4 to 1: favorable when lower is better.
+    const failsCmp = compared.get("Failures")!;
+    expect(failsCmp.comparison).toMatchObject({ baseline: 4, difference: -3, favorable: true });
+    // The rate rose from 50% to 75%: 25 percentage points, never a relative percentage.
+    const rateCmp = compared.get("Rate")!;
+    expect(rateCmp.value).toBeCloseTo(0.75);
+    expect(rateCmp.comparison!.baseline).toBeCloseTo(0.5);
+    expect(rateCmp.comparison!.difference).toBeCloseTo(0.25);
+    expect(rateCmp.comparison).toMatchObject({ unit: "percentage-points", relative: null, favorable: true });
+    // Signups carried no ok or fail in either window, so the rate has no baseline.
+    expect(compared.get("Silent rate")!.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null });
+
+    // The previous equal period of this hour is the hour before it, which has nothing counted.
+    const prev = byLabel(await read(`${span}&compare=previous`));
+    expect(prev.get("Signups")!.comparison).toMatchObject({ baseline: 0, difference: 5, relative: null, favorable: true });
+    expect(Date.parse(prev.get("Signups")!.comparison!.windows[0]!.to)).toBe(now - H);
+
+    // A week average reads seven matching windows; six empty ones and yesterday's pull it down.
+    const week = byLabel(await read(`${span}&compare=weekAverage`));
+    const weekCmp = week.get("Signups")!.comparison!;
+    expect(weekCmp.windows).toHaveLength(7);
+    expect(weekCmp.baseline).toBeCloseTo(4 / 7);
+
+    // Bad parameters answer 400; the same parameters reach through the project read.
+    expect((await admin(`/v1/buckets/statscmp/stats?${span}&compare=sideways`)).status).toBe(400);
+    expect((await admin(`/v1/buckets/statscmp/stats?${span}&compare=yesterday&timeZone=Nowhere/Such`)).status).toBe(400);
+    expect((await admin("/v1/projects/statscmpproj", { method: "PUT", body: JSON.stringify({ buckets: ["statscmp"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin(`/v1/projects/statscmpproj/stats?${span}&compare=yesterday&timeZone=UTC`)).json()) as { stats: { bucket: string; label: string; comparison?: Cmp }[] };
+    expect(projected.stats.find((st) => st.label === "Signups")).toMatchObject({ bucket: "statscmp" });
+    expect(projected.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ baseline: 4, difference: 1 });
+
+    // The overview carries the same comparison through the bucket's RPC answer.
+    const ov = (await (await admin(`/v1/projects/statscmpproj/overview?range=1h&compare=yesterday&timeZone=UTC`)).json()) as {
+      stats: { stats: { label: string; comparison?: Cmp }[] };
+    };
+    expect(ov.stats.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ mode: "yesterday", baseline: 4, difference: 1 });
+
+    // MCP list_stats passes compare and timeZone through.
+    const { key } = (await (await admin("/v1/buckets/statscmp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
+    const mcp = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_stats", arguments: { range: "1h", compare: "yesterday", timeZone: "UTC" } } }),
+    });
+    const tool = ((await mcp.json()) as any).result.structuredContent;
+    expect(tool.stats.find((st: { label: string }) => st.label === "Signups").comparison).toMatchObject({ mode: "yesterday" });
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
@@ -2361,6 +2583,13 @@ describe("worker", () => {
     const issued = await ticketFor(["livebucket"]);
     expect(issued.status).toBe(201);
     const { ticket } = (await issued.json()) as { ticket: string };
+
+    // A read key opens live view for its own bucket, but not for another one.
+    const readKey = ((await (await admin("/v1/buckets/livebucket/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const keyTicket = (buckets: unknown) =>
+      fetch(`${base}/v1/live/tickets`, { method: "POST", headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
+    expect((await keyTicket(["livebucket"])).status).toBe(201);
+    expect((await keyTicket(["elsewhere"])).status).toBe(403);
 
     // Not an upgrade, a bad ticket, or a ticket for another bucket.
     expect((await fetch(`${base}/v1/buckets/livebucket/live?ticket=${ticket}`)).status).toBe(426);

@@ -572,3 +572,20 @@ describe("AlertStore evaluation", () => {
     expect(alerts.create("al_up", { label: "Up", name: "old", condition: "noData", window: "5m" }, T0)).toMatchObject({ id: "al_up" });
   });
 });
+
+it("uses accepted entries for minimum samples, including zero increments", () => {
+  const { store, alerts } = setup();
+  const event = (amount: number) => ev("jobs", T0 + 1, { type: "counter", value: amount, props: { provider: "a" } });
+  store.insert([event(738)], T0 + 10, true);
+  const preview = (where: Record<string, string>) => alerts.preview({
+    label: "Jobs", name: "jobs", condition: "above", metric: "total",
+    window: "5m", threshold: 700, minSamples: 2, where,
+  }, T0 + MIN);
+  for (const filter of [{}, {provider: "a"}] as Record<string,string>[]) {
+    expect(preview(filter)).toMatchObject({ evaluation: { outcome: "unavailable", reason: "insufficient_samples", sampleCount: 1 } });
+  }
+  store.insert([event(0)], T0 + 20, true);
+  for (const filter of [{}, {provider: "a"}] as Record<string,string>[]) {
+    expect(preview(filter)).toMatchObject({ evaluation: { outcome: "violation", observedValue: 738, sampleCount: 2 } });
+  }
+});

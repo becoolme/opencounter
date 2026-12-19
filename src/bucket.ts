@@ -2,7 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
-import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
+import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
+import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
+import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
@@ -38,6 +40,7 @@ export class Bucket extends DurableObject<Env> {
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
   private readonly alerts: AlertStore;
+  private readonly charts: ChartStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -71,6 +74,7 @@ export class Bucket extends DurableObject<Env> {
     this.marks = new MarkStore(sql);
     this.stats = new StatStore(sql);
     this.alerts = new AlertStore(ctx.storage.sql as unknown as SqlLike, transaction, this.store, (ruleId) => this.alertDashboardLink(ruleId));
+    this.charts = new ChartStore(sql);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -591,23 +595,66 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * The bucket's stats with their counts over [from, to). `rawFrom` is from when raw events are
-   * kept, which is where counts of stats with property filters start.
+   * The bucket's stats with their counts over [from, to), optionally compared with a baseline.
+   * `rawFrom` is from when raw events are kept, which is where counts of stats with property filters start.
    */
-  async listStats(q: { from: number; to: number }) {
+  async listStats(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
-  private statCounts(q: { from: number; to: number }) {
+  private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
-    const counts = this.store.countStats(stats.map(statQuery), q.from, q.to);
+    const queries = stats.map(statQuery);
+    const counts = this.store.countStats(queries, q.from, q.to);
     const rawFrom = this.rawFrom(q.from, q.to);
+    const mode = q.comparison?.mode ?? "off";
+    // Every stat in a baseline window is read in one countStats call; the week average reuses the
+    // same batch for each of its seven windows rather than querying one stat at a time.
+    const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
+    // A clock change can collapse or reverse a shifted wall-clock interval.
+    // Do not turn an invalid baseline into a measured zero.
+    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
+    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
         const { value, trend, step } = counts[i]!;
         // A stat with property filters has no count for steps that end before raw events start.
         const raw = Object.keys(s.where).length > 0;
-        return { ...s, value, trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)), trendStep: step };
+        let comparison: StatComparison | null = null;
+        if (mode !== "off") {
+          const values = windows.map((w, j) => ({
+            ...w,
+            value: baseline[j]?.[i]?.value ?? null,
+            complete: w.to > w.from && (raw ? rawStarts[j]! : rollupStart) <= w.from,
+          }));
+          const compared = compareStatMetric({
+            mode,
+            metric: s.metric,
+            direction: s.direction,
+            current: value,
+            windows: values,
+            currentComplete: (raw ? rawFrom : rollupStart) <= q.from,
+          });
+          comparison = {
+            mode,
+            ...compared,
+            windows: values.map((w) => ({
+              from: new Date(w.from).toISOString(),
+              to: new Date(w.to).toISOString(),
+              value: w.value,
+              complete: w.complete,
+            })),
+          };
+        }
+        // Without a comparison the answer is exactly what it was before comparisons existed.
+        return {
+          ...s,
+          value,
+          trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)),
+          trendStep: step,
+          ...(comparison ? { comparison } : {}),
+        };
       }),
       rawFrom,
     };
@@ -641,6 +688,53 @@ export class Bucket extends DurableObject<Env> {
       stats: a.stats ? this.statCounts(a.stats) : null,
       each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
       reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons) } : null,
+    };
+  }
+
+  async listCharts() {
+    return this.store.isReady() ? this.charts.list() : null;
+  }
+
+  async addChart(id: string, c: ChartConfig) {
+    if (!this.store.isReady()) return null;
+    return this.charts.add(id, c, Date.now()) ?? "full";
+  }
+
+  async replaceChart(id: string, c: ChartConfig) {
+    return this.store.isReady() ? this.charts.replace(id, c, Date.now()) : null;
+  }
+
+  async deleteChart(id: string): Promise<boolean> {
+    return this.store.isReady() && this.charts.delete(id);
+  }
+
+  async chartData(
+    ask: { ids: string[]; charts: ChartConfig[] },
+    q: { from: number; to: number; interval: Interval; offsetMinutes: number },
+  ): Promise<{ charts: ExecutedChart[]; missing: string[] } | null> {
+    if (!this.store.isReady()) return null;
+    const saved = this.charts.list();
+    const chosen: (ChartConfig & { id?: string })[] = [];
+    const missing: string[] = [];
+    for (const id of ask.ids) {
+      const found = saved.find((c) => c.id === id);
+      if (found) chosen.push(found);
+      else missing.push(id);
+    }
+    chosen.push(...ask.charts);
+    const rawFrom = this.rawFrom(q.from, q.to);
+    return {
+      missing,
+      charts: chosen.map((c) => {
+        const data: ChartData = this.store.chartData(c.series, q, rawFrom);
+        const out: ExecutedChart = { title: c.title, kind: c.kind, series: c.series, data };
+        if ("id" in c) {
+          out.id = c.id;
+          out.createdAt = (c as SavedChart).createdAt;
+          out.updatedAt = (c as SavedChart).updatedAt;
+        }
+        return out;
+      }),
     };
   }
 
@@ -792,6 +886,7 @@ export class Bucket extends DurableObject<Env> {
       alertNext = this.alerts.nextCheckAt();
     } catch (err) {
       console.error("alert schedule read failed", err);
+      alertNext = now + 60_000;
     }
     const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
     const next =

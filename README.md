@@ -369,6 +369,8 @@ counts back from `to`.
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
+| `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
+| `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -749,6 +751,12 @@ project's view shows the stats of the buckets on screen, each marked with its bu
 sorts its cards by name or displayed value, ascending or descending, or returns them to their custom order; the browser remembers the
 choice for each project. In custom order, open a stat and use its keyboard-accessible Move left and Move right buttons. Cards without a
 reading sort after numbered cards in either direction. Each stat draws a small trend line of its metric across the range under the number.
+The panel's compare menu measures each stat against a baseline: the previous equal period, the same elapsed window yesterday or last
+week, or the average of the seven matching daily windows, in the browser's own time zone so partial days line up at the same wall-clock
+time. The card then shows the signed difference, with the relative change behind it for counts and sums; rates move in percentage
+points and never show a relative percentage, because one ratio divided by another reads as something it is not. The arrow and color say
+whether the movement is the one the stat calls better (its `direction`); a stat whose history does not reach back over both windows
+shows partial history rather than a comparison partial data would fake, and one with nothing counted in the baseline shows no baseline.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -760,13 +768,26 @@ curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $
 `label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
 `metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
-`total`. `GET /v1/buckets/:b/stats` (`range` or
+`total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
+metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
+it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. `GET /v1/buckets/:b/stats` (`range` or
 `from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
-steps of `trendStep` ms from `from` on), with the admin token or an API key. Ratios combine numerators and denominators,
+steps of `trendStep` ms from `from` on), with the admin token or an API key.
+`compare` (`previous`, `yesterday`, `lastWeek` or `weekAverage`, default `off`) adds a `comparison` to each stat: the same metric,
+filters and status counted over the baseline window or windows, batched across all stats. `yesterday` and `lastWeek` are the same
+elapsed window one or seven calendar days before in `timeZone` (an IANA zone such as `Europe/Berlin`, default `UTC`), so a partial
+today compares with the same part of the earlier day and daylight-saving shifts move with the wall clock; `previous` is the equal
+period just before `from`; `weekAverage` averages the seven matching daily windows. The comparison carries the `baseline`, the signed
+`difference`, the `relative` change as a ratio for counts and sums (`unit` `percent`) or the percentage-point difference for
+successRate (`unit` `percentage-points`, relative always `null` there), `favorable` (`null` for neutral or unmoved stats),
+`incomplete` when retention does not cover the current or every baseline window, and the `windows` it read. A window partial history
+truncates, or one with nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
+and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. A share link's stats never carry a
+comparison, because the baseline would read before the shared range. Ratios combine numerators and denominators,
 so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample
 counts; missing values are `null`, distinct from zero, and a `where` stat's steps before raw events start are also
-`null`. `GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads
-them. A stat without
+`null`. The project endpoint lists the stats of each of the project's buckets, marked with their bucket, and the MCP tool
+`list_stats` reads them. A stat without
 `where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
 raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
@@ -837,6 +858,31 @@ threshold, minimum sample count, consecutive violations and cooldown), preview, 
 Storage is additive: opening an existing bucket creates `alerts`, `alert_transitions` and `alert_incidents`
 automatically, and existing clients, counts, marks, stats, monitors and scoped access are unchanged. A runnable curl
 walkthrough lives in [examples/alerts](examples/alerts/README.md).
+
+## Charts
+
+A saved chart draws several series on one aligned timeline in the dashboard: counters or gauges next to each other on
+a left and right axis of their own units, filtered by properties and outcome, optionally broken down by a property,
+as lines or stacked bars. **Add chart** opens the editor on a bucket's view; each series is an event, a metric
+(`total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` or `lastValue` for gauges), optional property filters
+and outcome, a label, color and axis, and an optional `groupBy` property that breaks the series into its top values,
+leaving smaller ones out and marked as truncated. Bars stack per axis, so the series on one axis must share a unit. All
+series share the range, timezone and resolution on screen, gaps in a reading stay gaps, and the charts refresh as live
+counts arrive. Readers can inspect a chart, toggle its series and change the range; saving, editing and deleting need
+a manage key. Up to 8 charts of up to 8 series per bucket.
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"title": "Webshare operations", "kind": "bar", "series": [
+    {"name": "ready_ips", "metric": "lastValue", "label": "Ready IPs", "axis": "left"},
+    {"name": "fetch", "metric": "fail", "where": {"provider": "webshare"}, "label": "Failed fetches", "axis": "right"}]}'
+```
+
+`PUT /v1/buckets/:b/charts/:id` replaces a chart whole and `DELETE` removes it. `GET /v1/buckets/:b/charts` lists them
+with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
+`ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
+series with property filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so
+in `limitedFrom`; one without reads the stored counts and covers any range.
 
 ## Key access
 
@@ -1105,8 +1151,8 @@ success rate, preview, history, pause/resume and cleanup.
 
 ### Live updates
 
-Any client can do the same. Trade the admin token for a ticket, which opens the buckets it names for 60 seconds, then
-open a WebSocket with it:
+Any client can do the same. Trade the admin token or a key for a ticket, which opens the buckets it covers for 60
+seconds, then open a WebSocket with it:
 
 ```bash
 curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'

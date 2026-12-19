@@ -46,7 +46,8 @@ import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVER
 import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
 import { ALERT_INCIDENT_STATUSES, ALERT_TRANSITIONS, MAX_ALERTS, type AlertIncidentStatus, type AlertTransitionKind } from "./alerts";
-import { MAX_STATS, parseStat, type StatInput } from "./stats";
+import { MAX_STATS, STAT_COMPARISONS, parseStat, type StatComparisonMode, type StatInput } from "./stats";
+import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
 import {
   authorizationServerMetadata,
   exchangeToken,
@@ -94,7 +95,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
+const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -289,9 +290,8 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST");
     const shareToken = !as ? bearer(req) : null;
     if (shareToken?.startsWith(SHARE_PREFIX)) return shareTicket(req, env, shareToken);
-    const who: Principal | Response = as ?? (await checkAdmin(bearer(req), env)) ?? systemAdmin();
+    const who: Principal | Response = as ?? (await principal(bearer(req), env));
     if (who instanceof Response) return who;
-    if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can open live views");
     const body = await readJson(req);
     const raw = body.buckets;
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PROJECT_BUCKETS) {
@@ -300,6 +300,9 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     for (const b of raw) {
       if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
     }
+    // Live pushes the same counts a read key may query, so any key may open the buckets it covers.
+    const outside = (raw as string[]).find((b) => !coversBucket(who, b));
+    if (outside) return error(403, "forbidden", `This key does not cover bucket "${outside}"`);
     const owner = ownerConstraint(who);
     if (owner !== null) {
       const mine = new Set((await env.REGISTRY.get(env.REGISTRY.idFromName("registry")).list(owner)).map((b) => b.name));
@@ -391,7 +394,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   const res =
     action === "GET /overview"
       ? await overviewRead(env, [bucket], url, { bucket }, overviewMode(who))
-      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE, owner);
+      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE, owner, who);
   if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
   return res;
 }
@@ -402,7 +405,7 @@ const readOnly = () => error(403, "forbidden", "This key is read-only; it can re
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
   if (action === "PUT /") return { operation: "create", retentionMode: "write" };
   if (action.endsWith(" /retention")) return { operation: "retention", retentionMode: action.startsWith("GET ") ? "read" : "write" };
-  if (action.startsWith("GET ")) return { operation: "read", retentionMode: "read" };
+  if (action.startsWith("GET ") || action === "POST /charts/data") return { operation: "read", retentionMode: "read" };
   if (action === "DELETE /") return { operation: "delete", retentionMode: "write" };
   // Deleting a child object, such as a stat or key, updates its bucket or project.
   return { operation: "update", retentionMode: "write" };
@@ -894,6 +897,7 @@ async function bucketAction(
   archive: R2Bucket | undefined,
   /** The caller's owner when it is confined to one; see `tenant`. */
   owner: string | null = null,
+  who: Principal | null = null,
 ): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
@@ -936,6 +940,16 @@ async function bucketAction(
     const id = alertControl[1]!;
     const updated = await stub.setAlertPaused(id, alertControl[2] === "pause");
     return updated ? json(200, { bucket, ...updated }) : error(404, "alert_not_found", "No such alert");
+  }
+
+  const chartMatch = /^(PUT|DELETE) \/charts\/([a-z0-9_]+)$/.exec(action);
+  if (chartMatch) {
+    const id = chartMatch[2]!;
+    if (chartMatch[1] === "DELETE") {
+      return (await stub.deleteChart(id)) ? json(200, { deleted: id }) : error(404, "chart_not_found", "No such chart");
+    }
+    const replaced = await stub.replaceChart(id, await chartBody(req));
+    return replaced ? json(200, { bucket, ...replaced }) : error(404, "chart_not_found", "No such chart");
   }
 
   switch (action) {
@@ -1058,6 +1072,38 @@ async function bucketAction(
     case "GET /series": {
       const series = await stub.series(seriesParams(q, now, false));
       return series ? json(200, series) : missing();
+    }
+    case "GET /charts": {
+      const charts = await stub.listCharts();
+      const access = who && who.kind !== "admin" && who.access === "read" ? "read" : "manage";
+      return charts ? json(200, { bucket, access, charts }) : missing();
+    }
+    case "POST /charts": {
+      const added = await stub.addChart(`ch_${randomHex(8)}`, await chartBody(req));
+      if (added === null) return missing();
+      if (added === "full") return error(409, "too_many_charts", `A bucket can have at most ${MAX_CHARTS} charts`);
+      return json(201, { bucket, ...added });
+    }
+    case "POST /charts/data": {
+      const body = await readJson(req);
+      const rawIds = body.ids ?? [];
+      if (!Array.isArray(rawIds) || rawIds.some((x) => typeof x !== "string") || rawIds.length > MAX_CHART_BATCH) {
+        throw bad(`ids must be a list of at most ${MAX_CHART_BATCH} chart ids`);
+      }
+      const parsed = body.charts === undefined ? [] : parseChartList(body.charts);
+      if (typeof parsed === "string") throw new HttpError(400, "invalid_chart", parsed);
+      const ids = [...new Set(rawIds as string[])];
+      if (!ids.length && !parsed.length) throw bad("ids or charts must name at least one chart");
+      if (ids.length + parsed.length > MAX_CHART_BATCH) throw bad(`At most ${MAX_CHART_BATCH} charts per data request`);
+      const params = seriesParams(q, now, true);
+      const r = await stub.chartData({ ids, charts: parsed as ChartConfig[] }, params);
+      if (!r) return missing();
+      const first = r.charts[0]?.data;
+      return json(200, {
+        ...(first ? { interval: first.interval, resolution: first.resolution, from: first.from, to: first.to, rawFrom: first.rawFrom } : {}),
+        missing: r.missing,
+        charts: r.charts,
+      });
     }
     case "GET /active": {
       const windowMs = parseActiveWindow(q.get("window"));
@@ -1217,7 +1263,7 @@ async function bucketAction(
     }
     case "GET /stats": {
       const { from, to } = range(q, now, 1 * DAY);
-      const r = await stub.listStats({ from, to });
+      const r = await stub.listStats({ from, to, comparison: comparisonParam(q) });
       if (!r) return missing();
       return json(200, {
         from: iso(from),
@@ -1362,10 +1408,14 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     }
     const refused = limitPublicRange(url.searchParams, use.ranges);
     if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
+    // A comparison's baseline windows reach before the shared range, so share links do not compare.
+    const shared = new URL(url);
+    shared.searchParams.delete("compare");
+    shared.searchParams.delete("timeZone");
     const res =
       action === "GET /overview"
-        ? await overviewRead(env, use.buckets, url, { project }, "share")
-        : await projectRead(env, use.buckets, action, url, project);
+        ? await overviewRead(env, use.buckets, shared, { project }, "share")
+        : await projectRead(env, use.buckets, action, shared, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
@@ -1702,7 +1752,8 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
     case "GET /stats": {
       // Each bucket's stats, in bucket order; a project has none of its own.
       const { from, to } = range(q, now, 1 * DAY);
-      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to })));
+      const comparison = comparisonParam(q);
+      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to, comparison })));
       const stats = lists.flatMap((r, i) => (r ? statRows(r, from).map((st) => ({ bucket: buckets[i]!, ...st })) : []));
       return json(200, { from: iso(from), to: iso(to), buckets, stats });
     }
@@ -1779,7 +1830,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     ...(span <= DAY ? { uvRange: { from, to } } : {}),
     marks: mq,
     ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
-    ...(mode !== "public" ? { stats: { from, to } } : {}),
+    // Public pages have no stats, and a share link's stats do not compare: baselines read outside its ranges.
+    ...(mode !== "public" ? { stats: { from, to, comparison: mode === "share" ? undefined : comparisonParam(q) } } : {}),
     ...(one ? { top: { count: OVERVIEW_EVENT_CHARTS, reasons: OVERVIEW_REASONS } } : {}),
   };
   // Marks pinned to a project are about each of its buckets, so a bucket shows its projects' too.
@@ -2147,6 +2199,21 @@ function boolParam(q: URLSearchParams, keys: string[]): boolean {
   return false;
 }
 
+/** `compare` and the IANA time zone daily comparison windows use; undefined preserves the pre-comparison response. */
+function comparisonParam(q: URLSearchParams): { mode: StatComparisonMode; timeZone: string } | undefined {
+  const raw = q.get("compare") ?? "off";
+  if (!(STAT_COMPARISONS as readonly string[]).includes(raw)) throw bad(`compare must be one of ${STAT_COMPARISONS.join(", ")}`);
+  const mode = raw as StatComparisonMode;
+  if (mode === "off") return undefined;
+  const requested = q.get("timeZone") ?? "UTC";
+  if (requested.length > 100) throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
+  try {
+    return { mode, timeZone: new Intl.DateTimeFormat("en-US", { timeZone: requested }).resolvedOptions().timeZone };
+  } catch {
+    throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
+  }
+}
+
 /** `tz=+08:00`, `tz=-05:00`, `tz=+05:30` or `tz=Z`. A multiple of 5 minutes, because counts are stored per 5 minutes. */
 function tzParam(q: URLSearchParams): number {
   const raw = q.get("tz");
@@ -2206,6 +2273,12 @@ async function markBody(req: Request, now: number) {
 async function statBody(req: Request, partial: boolean) {
   const parsed = parseStat(await readJson(req), partial);
   if (typeof parsed === "string") throw new HttpError(400, "invalid_stat", parsed);
+  return parsed;
+}
+
+async function chartBody(req: Request) {
+  const parsed = parseChart(await readJson(req));
+  if (typeof parsed === "string") throw new HttpError(400, "invalid_chart", parsed);
   return parsed;
 }
 

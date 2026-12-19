@@ -74,6 +74,72 @@ function orderStatCards(cards, mode) {
 }
 `;
 
+/**
+ * Stat comparisons, as plain functions the tests can run without a DOM. `statDelta` mirrors the
+ * server's comparison math so a tile can redraw from a live-updated value without fetching again.
+ */
+export const STATS_COMPARE_SCRIPT = `
+function normalizeStatsCompare(mode) {
+  return mode === "previous" || mode === "yesterday" || mode === "lastWeek" || mode === "weekAverage" ? mode : "off";
+}
+function statsCompareStorageKey(project) {
+  return "opencounter.statsCompare." + project;
+}
+/** The server's starting direction for a stat whose owner did not pick one; keep in sync with it. */
+function inferStatDirection(metric, status) {
+  return metric === "fail" || (metric === "total" && status === "fail") ? "lower"
+    : metric === "successRate" || metric === "ok" || (metric === "total" && status === "ok") ? "higher" : "neutral";
+}
+var STAT_COMPARE_VS = {
+  previous: "the previous period",
+  yesterday: "the same time yesterday",
+  lastWeek: "the same time last week",
+  weekAverage: "the average of the previous seven days",
+};
+/**
+ * What a stat tile shows under its value: the signed difference with the baseline, and for counts
+ * and sums the relative change behind it. Rates move in percentage points and never show a
+ * relative percentage, because one ratio divided by another reads as something it is not.
+ */
+function statDelta(value, comparison, metric, direction) {
+  if (!comparison) return null;
+  var vs = STAT_COMPARE_VS[comparison.mode] || "the baseline";
+  if (value === null || value === undefined) {
+    return { cls: "none", text: "— no data", title: "Nothing is counted in the current range, so there is nothing to compare with " + vs + "." };
+  }
+  if (comparison.baseline === null || comparison.baseline === undefined) {
+    if (comparison.incomplete) {
+      return { cls: "none", text: "— partial history", title: "Part of the comparison with " + vs + " is older than the kept history, so no baseline is shown rather than a misleading one." };
+    }
+    return { cls: "none", text: "— no baseline", title: "Nothing was counted in " + vs + " to compare with yet." };
+  }
+  var rate = metric === "successRate";
+  var compact = function (v) {
+    // Formatters are costly enough to be worth keeping rather than rebuilding for every tile.
+    compact.full = compact.full || new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
+    compact.short = compact.short || new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+    return (Math.abs(v) >= 1e4 ? compact.short : compact.full).format(v);
+  };
+  var plain = function (v) {
+    return rate ? (v * 100).toFixed(1) + "%" : compact(v);
+  };
+  var signedFixed = function (v, digits) {
+    return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits);
+  };
+  var diff = value - comparison.baseline;
+  var diffText = rate ? signedFixed(diff * 100, 1) + " pp" : (diff > 0 ? "+" : diff < 0 ? "−" : "±") + compact(Math.abs(diff));
+  var relText = "";
+  if (!rate && comparison.baseline !== 0) relText = " (" + signedFixed((diff / Math.abs(comparison.baseline)) * 100, 1) + "%)";
+  var favorable = null;
+  if (diff !== 0 && direction !== "neutral") favorable = diff > 0 === (direction === "higher");
+  var cls = diff === 0 || direction === "neutral" ? "flat" : favorable ? "good" : "worse";
+  var arrow = diff > 0 ? "▲" : diff < 0 ? "▼" : "•";
+  var judge = favorable === null ? "" : favorable ? " That is the direction this stat calls better." : " That is against the direction this stat calls better.";
+  var title = "Now " + plain(value) + " against " + plain(comparison.baseline) + " in " + vs + "." + judge;
+  return { cls, text: arrow + " " + diffText + relText + " vs " + plain(comparison.baseline), title };
+}
+`;
+
 export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
   const title = pub && "project" in pub ? `${pub.project} · OpenCounter` : "OpenCounter dashboard";
   // Project and bucket names are lowercase letters, digits and dashes; escape "<" all the same.
@@ -371,10 +437,42 @@ button.ev:hover{background:var(--sel)}
 .st .pvuv{display:flex;flex-wrap:wrap;align-items:baseline}.st .pvuv>span{white-space:nowrap}.st .pvuv .sep{color:var(--faint);margin:0 .25em}
 .st .q .key{display:inline-block;width:8px;height:2px;border-radius:1px;margin-right:5px;vertical-align:middle}.st .q .key.pv{background:var(--green)}.st .q .key.uv{background:var(--uv)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
+.st .cmp{font-family:"IBM Plex Mono",monospace;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st .cmp.good{color:var(--green-ink)}
+.st .cmp.worse{color:var(--fail-ink)}
+.st .cmp.flat,.st .cmp.none{color:var(--faint)}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
 .statp .phead .acts2 .ssort{min-width:150px}
 .statp .phead .acts2 .ssort .dd-btn{height:26px;font-size:12.5px}
+
+.chartone{border-top:1px solid var(--line)}
+.chartone:first-of-type{border-top:0}
+.chhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:10px 18px 0}
+.chhead .t{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chhead .acts2{display:flex;gap:10px;align-items:center}
+.chwrap{padding:4px 8px 0}
+.chsvg{display:block;width:100%;height:260px}
+.chaxis{font:10px "IBM Plex Mono",monospace;fill:var(--faint)}
+.chgrid{stroke:var(--line2);stroke-width:1}
+.chzero{stroke:var(--line);stroke-width:1}
+.chmark{stroke:var(--mark);stroke-width:1.5;stroke-dasharray:3 4}
+.chhit{fill:transparent;cursor:crosshair}
+.chlegend{display:flex;flex-wrap:wrap;gap:6px 14px;padding:6px 18px 12px;font-size:12.5px}
+.chlegend button{display:inline-flex;align-items:center;gap:7px;border:0;background:none;padding:2px 0;color:var(--ink2)}
+.chlegend button[aria-pressed=false]{color:var(--faint);text-decoration:line-through}
+.chlegend .sw{width:10px;height:10px;flex:none}
+.chlegend .tr{color:var(--mark);font-size:11px;text-decoration:none}
+.chmeta{padding:0 18px 12px;color:var(--muted);font-size:12px}
+.chmeta span+span::before{content:" · "}
+.chform .cser{display:grid;grid-template-columns:minmax(120px,1.25fr) 112px 88px minmax(100px,1fr) 78px 74px 96px 60px minmax(150px,1.4fr) auto;gap:8px;align-items:end;padding:10px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}
+.chform .cser+.cser{margin-top:8px}
+.chform input[type=text],.chform input[type=number],.chform select{height:32px;padding:4px 7px}
+.chform .x{align-self:center;height:28px}
+.chform .hint{grid-column:1/-1;margin-top:-4px;color:var(--faint);font-size:11.5px}
+@media (max-width:1100px){.chform .cser{grid-template-columns:repeat(5,minmax(0,1fr))}.chform .x{grid-column:5}}
+@media (max-width:760px){.chform .cser{grid-template-columns:1fr 1fr}.chform .x{grid-column:2}.chsvg{height:220px}.chlegend{gap:5px 10px;font-size:12px}}
+
 .active-pages{border-top:1px solid var(--line);padding:12px 18px 14px;background:var(--sel)}
 .active-pages[hidden]{display:none}
 .active-pages .ah{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:12px;padding-bottom:6px;font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted)}
@@ -535,6 +633,7 @@ let pollTimer = 0;
 const HIDDEN_CLOSE_MS = 60000;
 const PREFS = "opencounter.dashboard";
 ${STATS_ORDER_SCRIPT}
+${STATS_COMPARE_SCRIPT}
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
@@ -2200,6 +2299,13 @@ async function load(main, quiet, keepLive) {
   // The whole page in one request: see GET …/overview.
   const q = new URLSearchParams({ range: prefs.range, interval, tz: tz() });
   if (v.event) q.set("name", v.event);
+  // Stats compare in the dashboard's own time zone, so "yesterday" means the viewer's yesterday.
+  // Public and share pages read nothing outside their range, and their baselines would.
+  const cmp = PUB ? "off" : normalizeStatsCompare(read(statsCompareStorageKey(v.name)));
+  if (cmp !== "off") {
+    q.set("compare", cmp);
+    q.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  }
   let o;
   try {
     o = await api(root + "/overview?" + q);
@@ -2279,6 +2385,7 @@ async function load(main, quiet, keepLive) {
   statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
     ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard, activeControl) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
+  const chartsUi = single && !PUB ? chartsSection(root, () => d.names.map((n) => n.name), () => seq === loadSeq, readOnly, d.marks) : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -2566,7 +2673,7 @@ async function load(main, quiet, keepLive) {
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
     }
     if (statsUi) statsUi.draw();
-    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
+    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
     drawPulse();
     if (box.isConnected) flushNums();
   };
@@ -2639,6 +2746,7 @@ async function load(main, quiet, keepLive) {
       mix(row, it, 1);
       bumpSeen(row, it.last);
     }
+    if (chartsUi) chartsUi.saw(items);
     d.names.sort((a, b) => b.total - a.total);
     d.updated = Date.now();
     setUpdated();
@@ -3185,6 +3293,530 @@ function propText(x) { return typeof x === "string" ? x : JSON.stringify(x); }
 /** "event · key=value · …", naming what a stat would count. */
 function whereText(name, where) { return [name].concat(where.map((w) => w.key + "=" + (w.value === null ? "(not set)" : propText(w.value)))).join(" · "); }
 
+
+const CHART_COLORS = ["#12A36E", "#E5533D", "#5B7BE0", "#7C5CE0", "#C98E1C", "#168C8C", "#D66AA5", "#6E7873"];
+const CHART_METRICS = [
+  ["total", "Events"],
+  ["ok", "Succeeded"],
+  ["fail", "Failed"],
+  ["successRate", "Success rate"],
+  ["valueAvg", "Average value"],
+  ["valueSum", "Value sum"],
+  ["lastValue", "Latest value"],
+];
+const CHART_NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv)$/;
+const CHART_PROP_RE = /^[A-Za-z0-9_-]{1,50}$/;
+const CHART_REFRESH_MS = 5000;
+
+function chartUnit(metric) {
+  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "successRate") return "rate";
+  return metric;
+}
+function chartBaseColor(s, index) {
+  return s.color ? "#" + s.color : CHART_COLORS[index % CHART_COLORS.length];
+}
+function shadeColor(hex, index) {
+  if (!index) return hex;
+  const n = parseInt(hex.slice(1), 16);
+  const amount = [0, 34, 62, -28, -48][index % 5];
+  const target = amount > 0 ? 255 : 0;
+  const mix = Math.abs(amount) / 100;
+  const part = (shift) => {
+    const v = (n >> shift) & 255;
+    return Math.round(v + (target - v) * mix).toString(16).padStart(2, "0");
+  };
+  return "#" + part(16) + part(8) + part(0);
+}
+function chartColor(s, index) {
+  const g = /g(\d+)$/.exec(s.key || "");
+  return shadeColor(chartBaseColor(s, index), g ? Number(g[1]) : 0);
+}
+function chartPointStep(data) {
+  const pts = data.series[0] && data.series[0].points;
+  if (pts && pts.length > 1) return Date.parse(pts[1].start) - Date.parse(pts[0].start);
+  return { "5m": 300000, "15m": 900000, "30m": 1800000, "1h": 3600000, "1d": 86400000 }[data.interval] || 300000;
+}
+function chartTick(v, unit) {
+  if (unit === "rate") return Math.round(v * 100) + "%";
+  return fmt(v, "total");
+}
+function chartTime(t, span) {
+  const d = new Date(t);
+  return span <= 864e5 ? two(d.getHours()) + ":" + two(d.getMinutes()) : two(d.getMonth() + 1) + "-" + two(d.getDate());
+}
+function chartSeriesQuery(spec) {
+  const parts = [spec.name, spec.metric];
+  for (const [k, v] of Object.entries(spec.where || {})) parts.push(k + "=" + propText(v));
+  if (spec.status !== "all") parts.push(spec.status);
+  if (spec.groupBy) parts.push("by " + spec.groupBy + " top " + spec.topN);
+  parts.push(spec.axis + " axis");
+  return parts.join(" · ");
+}
+
+function drawSavedChart(host, ch, hidden, marks) {
+  const data = ch.data;
+  const all = data.series || [];
+  const visible = all.filter((s) => !hidden.has(s.key));
+  host.replaceChildren();
+  if (!all.length) {
+    host.append(el("p", { class: "empty", text: "No data in this range." }));
+    return;
+  }
+  if (!visible.length) {
+    host.append(el("p", { class: "empty", text: "All series are hidden." }));
+    return;
+  }
+  const pts = all[0].points || [];
+  const n = pts.length;
+  if (!n) {
+    host.append(el("p", { class: "empty", text: "No data in this range." }));
+    return;
+  }
+  const width = Math.max(320, Math.floor(host.clientWidth || 720));
+  const height = width < 520 ? 220 : 260;
+  const hasLeft = visible.some((s) => s.axis === "left");
+  const hasRight = visible.some((s) => s.axis === "right");
+  const both = hasLeft && hasRight;
+  const axisW = width < 460 ? 42 : 52;
+  const ml = hasLeft ? axisW : 14;
+  const mr = hasRight ? axisW : 14;
+  const mt = 10;
+  const mb = 30;
+  const iw = Math.max(10, width - ml - mr);
+  const ih = height - mt - mb;
+  const times = pts.map((p) => Date.parse(p.start));
+  const step = chartPointStep(data);
+  const x = (i) => ml + ((i + 0.5) / n) * iw;
+  const atTime = (t) => ml + ((t - times[0]) / (times[n - 1] + step - times[0])) * iw;
+
+  const stacked = ch.kind === "bar";
+  const axisValues = { left: [], right: [] };
+  for (const s of visible) {
+    for (const p of s.points) if (p.value !== null && p.value !== undefined) axisValues[s.axis].push(p.value);
+  }
+  if (stacked) {
+    for (const axis of ["left", "right"]) {
+      const rows = visible.filter((s) => s.axis === axis);
+      for (let i = 0; i < n; i++) {
+        let pos = 0, neg = 0;
+        for (const s of rows) {
+          const v = s.points[i] && s.points[i].value;
+          if (v > 0) pos += v;
+          else if (v < 0) neg += v;
+        }
+        if (pos) axisValues[axis].push(pos);
+        if (neg) axisValues[axis].push(neg);
+      }
+    }
+  }
+  const domains = {};
+  const units = {};
+  for (const axis of ["left", "right"]) {
+    const rows = visible.filter((s) => s.axis === axis);
+    units[axis] = [...new Set(rows.map((s) => s.unit))];
+    let lo = Math.min(0, ...axisValues[axis]);
+    let hi = Math.max(0, ...axisValues[axis]);
+    if (units[axis].length === 1 && units[axis][0] === "rate") { lo = 0; hi = 1; }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = 0; hi = 1; }
+    if (lo === hi) { lo -= 1; hi += 1; }
+    const pad = (hi - lo) * 0.06;
+    hi += pad;
+    if (lo < 0) lo -= pad;
+    domains[axis] = [lo, hi];
+  }
+  const y = (v, axis) => {
+    const [lo, hi] = domains[axis];
+    return mt + ((hi - v) / (hi - lo)) * ih;
+  };
+  const s = svg("svg", { class: "chsvg", width, height, viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": ch.title });
+  s.style.height = height + "px";
+
+  const gridAxis = hasLeft ? "left" : "right";
+  for (let k = 0; k <= 3; k++) {
+    const [lo, hi] = domains[gridAxis];
+    const v = lo + ((hi - lo) * k) / 3;
+    const yy = y(v, gridAxis);
+    s.append(svg("line", { class: k === 0 && lo === 0 ? "chzero" : "chgrid", x1: ml, x2: width - mr, y1: yy, y2: yy }));
+    if (hasLeft) s.append(svg("text", { class: "chaxis", x: ml - 7, y: yy + 3, "text-anchor": "end" }, chartTick(v, units.left[0])));
+    if (hasRight) {
+      const [rlo, rhi] = domains.right;
+      const rv = rlo + ((rhi - rlo) * k) / 3;
+      s.append(svg("text", { class: "chaxis", x: width - mr + 7, y: y(rv, "right") + 3, "text-anchor": "start" }, chartTick(rv, units.right[0])));
+    }
+  }
+  const span = Date.parse(data.to) - Date.parse(data.from);
+  const labelAt = [0, Math.floor((n - 1) / 2), n - 1];
+  labelAt.forEach((i, j) => {
+    const anchor = j === 0 ? "start" : j === 1 ? "middle" : "end";
+    const xx = j === 0 ? ml : j === 1 ? x(i) : width - mr;
+    s.append(svg("text", { class: "chaxis", x: xx, y: height - 9, "text-anchor": anchor }, chartTime(times[i], span)));
+  });
+  if (hasLeft && units.left.length) s.append(svg("text", { class: "chaxis", x: ml, y: 8 }, units.left.join("/")));
+  if (hasRight && units.right.length) s.append(svg("text", { class: "chaxis", x: width - mr, y: 8, "text-anchor": "end" }, units.right.join("/")));
+
+  const drawn = visible;
+  if (stacked) {
+    const slotW = iw / n;
+    const totalW = Math.min(22, slotW * 0.68);
+    for (const axis of ["left", "right"]) {
+      const rows = drawn.filter((sr) => sr.axis === axis);
+      if (!rows.length) continue;
+      const pos = Array(n).fill(0);
+      const neg = Array(n).fill(0);
+      const bw = both ? totalW * 0.45 : totalW;
+      const shift = both ? (axis === "left" ? -totalW * 0.25 : totalW * 0.25) : 0;
+      rows.forEach((sr, si) => {
+        const color = chartColor(sr, all.indexOf(sr));
+        for (let i = 0; i < n; i++) {
+          const v = sr.points[i] && sr.points[i].value;
+          if (v === null || v === undefined || v === 0) continue;
+          const base = v > 0 ? pos[i] : neg[i];
+          const next = base + v;
+          if (v > 0) pos[i] = next; else neg[i] = next;
+          const y0 = y(base, axis);
+          const y1 = y(next, axis);
+          s.append(svg("rect", { x: x(i) + shift - bw / 2, y: Math.min(y0, y1), width: bw, height: Math.max(1, Math.abs(y0 - y1)), fill: color, opacity: 0.84 }));
+        }
+      });
+    }
+  } else {
+    drawn.forEach((sr) => {
+      const color = chartColor(sr, all.indexOf(sr));
+      let d = "";
+      let open = false;
+      sr.points.forEach((p, i) => {
+        if (p.value === null || p.value === undefined) { open = false; return; }
+        d += (open ? " L" : "M") + x(i).toFixed(2) + " " + y(p.value, sr.axis).toFixed(2);
+        open = true;
+      });
+      if (d) s.append(svg("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    });
+  }
+
+  for (const m of marks || []) {
+    const t = Date.parse(m.at);
+    if (t < times[0] || t >= times[n - 1] + step) continue;
+    s.append(svg("line", { class: "chmark", x1: atTime(t), x2: atTime(t), y1: mt, y2: mt + ih }));
+  }
+
+  for (let i = 0; i < n; i++) {
+    const hit = svg("rect", { class: "chhit", x: ml + (i / n) * iw, y: mt, width: iw / n, height: ih });
+    const rows = drawn.map((sr) => {
+      const p = sr.points[i] || {};
+      return [chartColor(sr, all.indexOf(sr)), sr.label, p.value === null || p.value === undefined ? "gap" : fmt(p.value, sr.metric)];
+    });
+    const end = times[i] + step;
+    const here = (marks || []).filter((m) => {
+      const t = Date.parse(m.at);
+      return t >= times[i] && t < end;
+    });
+    const notes = [];
+    for (const m of here) notes.push("Mark: " + m.title);
+    if (drawn.some((sr) => sr.limitedFrom && Date.parse(sr.limitedFrom) > times[i])) notes.push("Before raw-event retention for a filtered series");
+    tip(hit, { head: stamp(times[i]), rows, notes });
+    s.append(hit);
+  }
+  host.append(s);
+}
+
+function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
+  const panel = el("section", { class: "panel chartp", "aria-label": "Charts" });
+  const sub = el("span", { class: "s" });
+  const list = el("div", {});
+  let configs = [];
+  let charts = [];
+  // Unknown until the configurations answer; a read key never sees an edit button first.
+  let access = "read";
+  let loadError = "";
+  let editing = null;
+  let formOpen = false;
+  const redraws = new Set();
+  const hiddenByChart = new Map();
+
+  const readOnly = () => initiallyReadOnly || access === "read";
+  const addBtn = el("button", { class: "btn small", type: "button", text: "Add chart", onclick: () => openForm(null) });
+  const head = el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Charts" }), sub), addBtn);
+
+  const metricPick = (value, oninput) => {
+    const pick = el("select", {}, CHART_METRICS.map(([v, text]) => el("option", { value: v, text })));
+    pick.value = value;
+    pick.addEventListener("input", () => oninput(pick.value));
+    return pick;
+  };
+  const smallPick = (options, value, oninput) => {
+    const pick = el("select", {}, options.map(([v, text]) => el("option", { value: v, text })));
+    pick.value = value;
+    pick.addEventListener("input", () => oninput(pick.value));
+    return pick;
+  };
+
+  let rows = [];
+  const rowsBox = el("div", {});
+  const msg = el("span", { class: "msg" });
+  const titleInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Webshare overview" });
+  const kindInput = smallPick([["line", "Lines"], ["bar", "Stacked bars"]], "line", () => {});
+  const saveBtn = el("button", { class: "btn primary small", type: "submit", text: "Save chart" });
+  const delBtn = el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
+    if (!editing || !(await ask("Delete the chart “" + editing.title + "”?", "Delete"))) return;
+    saveBtn.disabled = true;
+    try {
+      await api(root + "/charts/" + editing.id, "DELETE");
+      closeForm();
+      await refresh(true);
+    } catch (x) {
+      if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; }
+    }
+    saveBtn.disabled = false;
+  } });
+
+  const renderRows = () => {
+    rowsBox.replaceChildren(...rows.map((r, i) => {
+      const dlId = "ch-event-names";
+      const name = el("input", { type: "text", list: dlId, value: r.name, placeholder: "event name", required: true });
+      name.addEventListener("input", () => { r.name = name.value.trim(); });
+      const label = el("input", { type: "text", value: r.label, maxlength: "80", placeholder: "label (optional)" });
+      label.addEventListener("input", () => { r.label = label.value; });
+      const color = el("input", { type: "text", value: r.color, maxlength: "7", placeholder: "color" });
+      color.addEventListener("input", () => { r.color = color.value.trim(); });
+      const group = el("input", { type: "text", value: r.groupBy, maxlength: "50", placeholder: "group prop" });
+      group.addEventListener("input", () => { r.groupBy = group.value.trim(); });
+      const topN = el("input", { type: "number", min: "1", max: "5", step: "1", value: String(r.topN) });
+      topN.addEventListener("input", () => { r.topN = Number(topN.value); });
+      const where = el("input", { type: "text", value: r.where, placeholder: '{"provider":"webshare"}' });
+      where.addEventListener("input", () => { r.where = where.value.trim(); });
+      const drop = el("button", { type: "button", class: "btn small x", text: "Remove", disabled: rows.length === 1, onclick: () => { rows.splice(i, 1); renderRows(); } });
+      return el("div", { class: "cser" },
+        el("label", {}, "Event", name),
+        el("label", {}, "Metric", metricPick(r.metric, (v) => { r.metric = v; })),
+        el("label", {}, "Outcome", smallPick([["all", "all"], ["ok", "ok"], ["fail", "fail"], ["none", "no status"]], r.status, (v) => { r.status = v; })),
+        el("label", {}, "Label", label),
+        el("label", {}, "Color", color),
+        el("label", {}, "Axis", smallPick([["left", "left"], ["right", "right"]], r.axis, (v) => { r.axis = v; })),
+        el("label", {}, "Group by", group),
+        el("label", {}, "Top N", topN),
+        el("label", {}, "Filters JSON", where),
+        drop,
+        el("span", { class: "hint", text: "Color is optional hex such as 12a36e. Filters are a JSON object of exact property values. Group by splits a series into its top property values." }));
+    }));
+  };
+
+  const blankRow = () => ({ name: "", metric: "total", status: "all", label: "", color: "", axis: "left", groupBy: "", topN: 3, where: "" });
+  const fillForm = (ch) => {
+    titleInput.value = ch ? ch.title : "";
+    kindInput.value = ch ? ch.kind : "line";
+    rows = ch ? ch.series.map((sr) => ({
+      name: sr.name,
+      metric: sr.metric,
+      status: sr.status,
+      label: sr.label || "",
+      color: sr.color || "",
+      axis: sr.axis,
+      groupBy: sr.groupBy || "",
+      topN: sr.topN,
+      where: Object.keys(sr.where || {}).length ? JSON.stringify(sr.where) : "",
+    })) : [blankRow()];
+    renderRows();
+    msg.className = "msg";
+    msg.textContent = "";
+    delBtn.hidden = !ch;
+  };
+  const form = el("form", { class: "mform chform", hidden: true, onsubmit: (e) => {
+    e.preventDefault();
+    const out = [];
+    for (const [i, r] of rows.entries()) {
+      if (!CHART_NAME_RE.test(r.name)) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " needs a valid event name."; return; }
+      let filters = {};
+      if (r.where) {
+        try { filters = JSON.parse(r.where); } catch { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " filters must be valid JSON."; return; }
+        if (!filters || typeof filters !== "object" || Array.isArray(filters) || Object.keys(filters).length > 3) {
+          msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " filters must be an object of at most 3 properties."; return;
+        }
+        for (const [k, v] of Object.entries(filters)) {
+          const okType = v === null || typeof v === "boolean" || typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
+          if (!CHART_PROP_RE.test(k) || !okType) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " has an invalid property filter."; return; }
+        }
+      }
+      const color = r.color.replace(/^#/, "").toLowerCase();
+      if (color && !/^[0-9a-f]{6}$/.test(color)) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " color must be 6 hex digits."; return; }
+      if (r.groupBy && !CHART_PROP_RE.test(r.groupBy)) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " group property is invalid."; return; }
+      if (!Number.isInteger(r.topN) || r.topN < 1 || r.topN > 5) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " top N must be 1 to 5."; return; }
+      out.push({
+        name: r.name,
+        metric: r.metric,
+        where: filters,
+        status: r.status,
+        label: r.label.trim() || null,
+        color: color || null,
+        axis: r.axis,
+        groupBy: r.groupBy || null,
+        topN: r.topN,
+      });
+    }
+    if (!out.length || out.length > 8) { msg.className = "msg bad"; msg.textContent = "A chart needs 1 to 8 series."; return; }
+    if (kindInput.value === "bar") {
+      for (const axis of ["left", "right"]) {
+        if (new Set(out.filter((r) => r.axis === axis).map((r) => chartUnit(r.metric))).size > 1) {
+          msg.className = "msg bad"; msg.textContent = "Stacked bars on the " + axis + " axis must use compatible units. Move one series to the other axis."; return;
+        }
+      }
+    }
+    const body = { title: titleInput.value.trim(), kind: kindInput.value, series: out };
+    if (!body.title) { msg.className = "msg bad"; msg.textContent = "Name the chart."; return; }
+    saveBtn.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Saving…";
+    api(editing ? root + "/charts/" + editing.id : root + "/charts", editing ? "PUT" : "POST", body).then(async () => {
+      closeForm();
+      await refresh(true);
+    }).catch((x) => {
+      if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; }
+    }).finally(() => { saveBtn.disabled = false; });
+  } },
+    el("div", { class: "two" }, el("label", {}, "Chart name", titleInput), el("label", {}, "Draw as", kindInput)),
+    rowsBox,
+    el("div", {}, el("button", { type: "button", class: "linkbtn", text: "+ Add a series", disabled: false, onclick: () => { if (rows.length < 8) { rows.push(blankRow()); renderRows(); } } })),
+    el("div", { class: "row" }, saveBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), delBtn, msg),
+    el("span", { class: "msg", text: "All series share the range, timezone and resolution shown above. Filters and property groups use raw events, so older slots stay empty where raw events are no longer kept." }));
+  const datalist = el("datalist", { id: "ch-event-names" });
+
+  function openForm(ch) {
+    editing = ch;
+    formOpen = true;
+    fillForm(ch);
+    datalist.replaceChildren(...eventNames().map((name) => el("option", { value: name })));
+    form.hidden = false;
+    addBtn.hidden = true;
+    drawList();
+    titleInput.focus();
+  }
+  function closeForm() {
+    editing = null;
+    formOpen = false;
+    form.hidden = true;
+    addBtn.hidden = readOnly();
+    drawList();
+  }
+
+  const inspect = (ch) => {
+    const items = ch.series.map((sr, i) => el("div", { class: "link" },
+      el("div", { class: "w" }, el("span", { class: "t", text: (sr.label || sr.name) }), el("span", { class: "d", text: chartSeriesQuery(sr) }))));
+    dialog({ title: ch.title, message: (ch.kind === "bar" ? "Stacked bars" : "Lines") + " · saved " + stamp(Date.parse(ch.updatedAt)), body: [el("div", { class: "links" }, items)], ok: "Close", cancel: null, wide: true });
+  };
+
+  const drawList = () => {
+    redraws.clear();
+    if (!current()) return;
+    addBtn.hidden = readOnly() || formOpen;
+    sub.textContent = configs.length ? configs.length + " saved" : "";
+    panel.hidden = readOnly() && !configs.length && !loadError;
+    const parts = [];
+    if (loadError) parts.push(el("p", { class: "empty", text: loadError }));
+    else if (!configs.length && !formOpen) parts.push(el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly() ? "No saved charts here." : "Save a chart here: several metrics, filters and property breakdowns on one aligned timeline." }));
+    for (const ch of charts) {
+      const chartKey = ch.id || "title:" + ch.title;
+      if (!hiddenByChart.has(chartKey)) hiddenByChart.set(chartKey, new Set());
+      const hidden = hiddenByChart.get(chartKey);
+      const plot = el("div", { class: "chwrap" });
+      const legend = el("div", { class: "chlegend" });
+      const meta = el("div", { class: "chmeta" });
+      const entries = (ch.data.series || []).map((sr, i) => {
+        const b = el("button", { type: "button", "aria-pressed": "true", title: "Show or hide " + sr.label, onclick: () => {
+          if (hidden.has(sr.key)) hidden.delete(sr.key); else hidden.add(sr.key);
+          b.setAttribute("aria-pressed", String(!hidden.has(sr.key)));
+          draw();
+        } }, el("i", { class: "sw", style: "background:" + chartColor(sr, i) }), el("span", { text: sr.label }), sr.truncated ? el("span", { class: "tr", text: "top N" }) : null);
+        return b;
+      });
+      legend.replaceChildren(...entries);
+      const notes = [];
+      const limited = [...new Set((ch.data.series || []).map((sr) => sr.limitedFrom).filter(Boolean))];
+      if (limited.length) notes.push("filtered series use raw events since " + stamp(Math.max(...limited.map(Date.parse))));
+      if ((ch.data.series || []).some((sr) => sr.truncated)) notes.push("smaller property values are omitted");
+      if (ch.data.capped) notes.push("only the first series are drawn");
+      meta.replaceChildren(...notes.filter(Boolean).map((x) => el("span", { text: x })));
+      const draw = () => {
+        drawSavedChart(plot, ch, hidden, marks);
+        entries.forEach((b, i) => {
+          const sr = ch.data.series[i];
+          b.setAttribute("aria-pressed", String(sr && !hidden.has(sr.key)));
+        });
+      };
+      redraws.add(draw);
+      const edit = readOnly() ? null : el("button", { class: "linkbtn", type: "button", text: "Edit", onclick: () => openForm(ch) });
+      const view = el("button", { class: "linkbtn", type: "button", text: "Inspect", onclick: () => inspect(ch) });
+      parts.push(el("div", { class: "chartone" },
+        el("div", { class: "chhead" }, el("span", { class: "t", text: ch.title }), el("span", { class: "acts2" }, view, edit)),
+        plot, legend, meta));
+      draw();
+    }
+    list.replaceChildren(...parts);
+  };
+
+  let busy = false;
+  let again = false;
+  let againFull = false;
+  const refresh = async (full) => {
+    if (busy) { again = true; againFull = againFull || full; return; }
+    busy = true;
+    loadError = "";
+    try {
+      if (full) {
+        const r = await api(root + "/charts");
+        if (!current()) return;
+        configs = r.charts || [];
+        access = r.access || access;
+        const keep = new Set(configs.map((c) => c.id));
+        for (const key of hiddenByChart.keys()) if (!keep.has(key)) hiddenByChart.delete(key);
+      }
+      if (!configs.length) {
+        charts = [];
+        drawList();
+        return;
+      }
+      const q = new URLSearchParams({ range: prefs.range, interval: RANGES[prefs.range], tz: tz() });
+      const r = await api(root + "/charts/data?" + q, "POST", { ids: configs.map((c) => c.id) });
+      if (!current()) return;
+      charts = r.charts || [];
+      drawList();
+    } catch (x) {
+      soft(x);
+      if (current()) {
+        loadError = x.message;
+        drawList();
+      }
+    } finally {
+      busy = false;
+      if (again) {
+        const fullAgain = againFull;
+        again = false;
+        againFull = false;
+        refresh(fullAgain);
+      }
+    }
+  };
+
+  let timer = 0;
+  const saw = (items) => {
+    if (timer || !configs.length) return;
+    if (!items.some((it) => configs.some((c) => c.series.some((sr) => sr.name === it.name)))) return;
+    timer = setTimeout(() => {
+      timer = 0;
+      if (current() && !holdWhileHidden()) refresh(false);
+    }, CHART_REFRESH_MS);
+  };
+
+  panel.replaceChildren(head, list, form, datalist);
+  drawList();
+  refresh(true);
+  const resize = new ResizeObserver(() => {
+    if (!panel.isConnected) { resize.disconnect(); return; }
+    for (const draw of redraws) draw();
+  });
+  resize.observe(panel);
+  return { panel, saw, refresh };
+}
+
 /**
  * Stats: counts pinned above the chart, each one event of one bucket, optionally filtered by
  * properties and by ok or fail, under a label the owner picks. Click a tile to edit, move or
@@ -3213,6 +3845,12 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   let editing = null;
   const orderKey = statsSortStorageKey(view.name);
   let sortMode = normalizeStatsSortMode(read(orderKey));
+  const cmpKey = statsCompareStorageKey(view.name);
+  // Share and public pages never compare; the server would strip the parameter anyway.
+  let cmpMode = PUB ? "off" : normalizeStatsCompare(read(cmpKey));
+  /** The browser's own zone, so a baseline window lands on the viewer's yesterday, not the server's. */
+  const zoneName = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const cmpParams = () => cmpMode === "off" ? {} : { compare: cmpMode, timeZone: zoneName() };
 
   const query = (st) => {
     const metric = st.metric || "total";
@@ -3269,11 +3907,13 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       const metric = st.metric || "total";
       const bad = metric === "fail" || (metric === "total" && st.status === "fail");
       const color = bad ? "var(--fail)" : metric === "lastValue" ? "var(--gauge)" : "var(--green)";
+      const delta = statDelta(st.value, st.comparison, metric, st.direction || "neutral");
       tiles.push({label:st.label,value:st.value,node:el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
-        title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
+        title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (delta ? " · " + delta.title : "") + (readOnly ? "" : " · click to edit"),
         onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
         el("span", { class: "l", text: st.label }),
         el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric)),
+        delta ? el("span", { class: "cmp " + delta.cls, title: delta.title, text: delta.text }) : null,
         st.trend ? spark(st.trend.map((v) => ({ value: v })), "value", color, metric === "successRate") : null,
         el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : ""))) });
     }
@@ -3298,9 +3938,11 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const refresh = async () => {
     if (busy) { again = true; return; }
     busy = true;
+    // A mode switch while a fetch is in flight redraws with the new one, not the stale answer.
+    const mode = cmpMode;
     try {
-      const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range }));
-      if (current()) { list = r.stats; syncMove(); draw(); }
+      const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range, ...cmpParams() }));
+      if (current() && mode === cmpMode) { list = r.stats; syncMove(); draw(); }
     } catch (x) { soft(x); }
     busy = false;
     if (again) { again = false; refresh(); }
@@ -3309,7 +3951,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   // The form, for a new stat or the one being edited. The event, each property and each value are
   // picked from what the bucket has seen in the range on screen.
   const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); if (editing) syncMove(); } });
-  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", propSeq = 0, bucket = multi ? multi[0] : "";
+  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", direction = "neutral", propSeq = 0, bucket = multi ? multi[0] : "";
   const keyCache = new Map(), valCache = new Map();
   const fields = el("div", { class: "sfields" });
   const MAX_FILTERS = 3;
@@ -3336,24 +3978,32 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       onChange: (val) => {
         ev = val;
         filters = [];
+        // Direction follows the metric and outcome only when one of them actually changes here;
+        // picking another event keeps a direction the owner chose by hand.
+        const before = metric + " " + status;
         if (metric === "lastValue" && !isGauge(val)) metric = "total";
         if (metric !== "total") status = "all";
+        if (metric + " " + status !== before) direction = inferStatDirection(metric, status);
         syncLabel();
         renderFields();
       } });
     const metricPick = pickOne({ label: "Metric", value: metric,
       groups: [{ items: METRIC_OPTIONS.filter((o) => o.value !== "lastValue" || isGauge(ev) || metric === "lastValue") }],
-      onChange: (val) => { metric = val; if (metric !== "total") status = "all"; syncLabel(); renderFields(); } });
+      onChange: (val) => { metric = val; if (metric !== "total") status = "all"; direction = inferStatDirection(metric, status); syncLabel(); renderFields(); } });
     const statusPick = pickOne({ label: "Outcome", value: status, groups: [{ items: [{ value: "all", text: "All events" }, { value: "ok", text: "Succeeded only" }, { value: "fail", text: "Failed only" }] }],
-      onChange: (val) => { status = val; syncLabel(); renderFields(); } });
+      onChange: (val) => { status = val; direction = inferStatDirection(metric, status); syncLabel(); renderFields(); } });
     const top = el("div", { class: "two" }, el("div", { class: "fl" }, el("span", { text: "Event" }), evPick), el("div", { class: "fl" }, el("span", { text: "Metric" }), metricPick));
     const outcome = el("div", { class: "fl" }, el("span", { text: "Outcome" }), statusPick);
+    const dirPick = pickOne({ label: "Better when", value: direction, title: "Which movement a comparison calls good news",
+      groups: [{ items: [{ value: "higher", text: "Higher is better" }, { value: "lower", text: "Lower is better" }, { value: "neutral", text: "Neither, just watch it" }] }],
+      onChange: (val) => { direction = val; } });
+    const better = el("div", { class: "fl" }, el("span", { text: "Better when" }), dirPick);
     // With several buckets on screen, the stat goes to one of them; an existing stat stays where it is.
     const bucketRow = project ? el("div", { class: "fl" }, el("span", { text: "Bucket" }),
       pickOne({ label: "Bucket", value: bucket, disabled: !!editing, title: editing ? "A stat stays in its bucket" : null, groups: [{ items: multi.map((b) => ({ value: b, text: b })) }],
         onChange: (val) => { bucket = val; keyCache.clear(); valCache.clear(); filters = []; syncLabel(); renderFields(); } })) : null;
     const where = el("div", { class: "fl" }, el("span", { text: "Only where (optional)" }));
-    fields.replaceChildren(...[bucketRow, top, metric === "total" ? outcome : null, ev ? where : null].filter(Boolean));
+    fields.replaceChildren(...[bucketRow, top, metric === "total" ? outcome : null, ev ? better : null, ev ? where : null].filter(Boolean));
     if (!ev) return;
     const known = await propKeys(ev);
     if (my !== propSeq) return;
@@ -3400,6 +4050,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     filters = (st.where || []).map((w) => ({ key: w.key, value: w.value, has: true }));
     metric = st.metric || "total";
     status = metric === "total" ? st.status || "all" : "all";
+    direction = st.direction || inferStatDirection(metric, status);
     label.value = st.label || "";
     autoLabel = !st.id && (!label.value || label.value === autoText());
     syncLabel();
@@ -3476,7 +4127,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     if (filters.some((f) => f.key && !f.has)) { msg.className = "msg bad"; msg.textContent = "Pick a value for each property, or remove the filter."; return; }
     const where = {};
     for (const f of filters) if (f.key) where[f.key] = f.value;
-    const body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric };
+    const body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric, direction };
     send(() => editing ? api(home(editing.bucket) + "/stats/" + editing.id, "PATCH", body) : api(home(bucket) + "/stats", "POST", body));
   } },
     fields,
@@ -3505,9 +4156,29 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       draw();
     } });
   sortPick = makeSortPick();
+  let cmpPick = null;
+  const makeCmpPick = () => dropdown({ cls: "ssort", label: "Compare stats", value: cmpMode, align: "end", title: "Compare each stat with an earlier baseline, in your time zone.",
+    groups: [{ items: [
+      { value: "off", text: "No comparison" },
+      { value: "previous", text: "Previous period" },
+      { value: "yesterday", text: "Same time yesterday" },
+      { value: "lastWeek", text: "Same time last week" },
+      { value: "weekAverage", text: "Average of last 7 days" },
+    ] }],
+    onChange: (val) => {
+      cmpMode = normalizeStatsCompare(val);
+      write(cmpKey, cmpMode === "off" ? null : cmpMode);
+      const next = makeCmpPick();
+      cmpPick.replaceWith(next);
+      cmpPick = next;
+      const btn = cmpPick.querySelector("button");
+      if (btn) btn.focus();
+      refresh();
+    } });
+  cmpPick = PUB ? null : makeCmpPick();
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, sortPick, addBtn)),
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, cmpPick, sortPick, addBtn)),
     hint, grid, activeDetails, form);
   draw();
 
