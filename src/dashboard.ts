@@ -3275,7 +3275,7 @@ async function load(main, quiet, keepLive) {
       if (pe && addToSeries(pe.series, it, step)) slid = true;
       let row = d.names.find((n) => n.name === it.name);
       if (!row) {
-        row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", lastSeen: new Date(it.last).toISOString(), lastSeenAt: new Date(it.last).toISOString(), staleAt: null, state: "unmonitored", expectedIntervalMs: null, graceMs: null }, emptyPoint(0));
+        row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", mixed: false, kinds: [], lastSeen: new Date(it.last).toISOString(), lastSeenAt: new Date(it.last).toISOString(), staleAt: null, state: "unmonitored", expectedIntervalMs: null, graceMs: null }, emptyPoint(0));
         if (it.type === "timing" && it.timing) row.timing = emptyTiming(it.timing);
         delete row.start;
         d.names.push(row);

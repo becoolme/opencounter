@@ -140,10 +140,10 @@ export function mergeSeries(
   const countsFrom = list
     .map((s) => (s.countsFrom ? Date.parse(s.countsFrom) : 0))
     .reduce((acc, at) => Math.max(acc, at), 0);
-  const kinds = normalizeKinds(list.flatMap((s) => s.kinds));
+  const kinds = normalizeKinds(list.flatMap((s) => s.kinds ?? []));
   return {
     type,
-    mixed: mixedKinds(kinds),
+    mixed: list.some((s) => s.mixed) || mixedKinds(kinds),
     kinds,
     interval: first.interval,
     // The coarsest any bucket had to use.
@@ -183,11 +183,11 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
     .map(([name, rows]) => {
       const type = rows.some((r) => r.type === "timing") ? ("timing" as const) : rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const);
       const timing = type === "timing" ? mergeTiming(rows.map((r) => (r.type === "timing" ? r.timing : null))) : null;
-      const kinds = normalizeKinds(rows.flatMap((r) => r.kinds));
+      const kinds = normalizeKinds(rows.flatMap((r) => r.kinds ?? []));
       return {
         name,
         type,
-        mixed: mixedKinds(kinds),
+        mixed: rows.some((r) => r.mixed) || mixedKinds(kinds),
         kinds,
         ...sumCounts(rows),
       lastSeen: rows.map((r) => r.lastSeen).filter((v): v is string => v !== null).sort().at(-1) ?? null,
