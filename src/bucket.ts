@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
+import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart } from "./charts";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
@@ -30,6 +31,7 @@ export class Bucket extends DurableObject<Env> {
   private readonly store: Store;
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
+  private readonly charts: ChartStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -39,6 +41,7 @@ export class Bucket extends DurableObject<Env> {
     this.store = new Store(ctx.storage.sql as unknown as SqlLike, (fn) => ctx.storage.transactionSync(fn));
     this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
     this.stats = new StatStore(ctx.storage.sql as unknown as SqlLike);
+    this.charts = new ChartStore(ctx.storage.sql as unknown as SqlLike);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -464,6 +467,49 @@ export class Bucket extends DurableObject<Env> {
       stats: a.stats ? this.statCounts(a.stats) : null,
       each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
       reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons) } : null,
+    };
+  }
+
+  async listCharts() {
+    return this.store.isReady() ? this.charts.list() : null;
+  }
+
+  async addChart(id: string, c: ChartConfig) {
+    if (!this.store.isReady()) return null;
+    return this.charts.add(id, c, Date.now()) ?? "full";
+  }
+
+  async replaceChart(id: string, c: ChartConfig) {
+    return this.store.isReady() ? this.charts.replace(id, c, Date.now()) : null;
+  }
+
+  async deleteChart(id: string): Promise<boolean> {
+    return this.store.isReady() && this.charts.delete(id);
+  }
+
+  async chartData(
+    ask: { ids: string[]; charts: ChartConfig[] },
+    q: { from: number; to: number; interval: Interval; offsetMinutes: number },
+  ): Promise<{ charts: ExecutedChart[]; missing: string[] } | null> {
+    if (!this.store.isReady()) return null;
+    const saved = this.charts.list();
+    const chosen: (ChartConfig & { id?: string })[] = [];
+    const missing: string[] = [];
+    for (const id of ask.ids) {
+      const found = saved.find((c) => c.id === id);
+      if (found) chosen.push(found);
+      else missing.push(id);
+    }
+    chosen.push(...ask.charts);
+    const rawFrom = this.rawFrom(q.from, q.to);
+    return {
+      missing,
+      charts: chosen.map((c) => {
+        const data: ChartData = this.store.chartData(c.series, q, rawFrom);
+        const out: ExecutedChart = { title: c.title, kind: c.kind, series: c.series, data };
+        if ("id" in c) out.id = c.id;
+        return out;
+      }),
     };
   }
 

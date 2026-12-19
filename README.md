@@ -300,6 +300,8 @@ counts back from `to`.
 | `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
+| `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -565,6 +567,31 @@ raw events are kept, and its `since` says from when when that is later than `fro
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
 the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per bucket.
 
+## Charts
+
+A saved chart draws several series on one aligned timeline in the dashboard: counters or gauges next to each other on
+a left and right axis of their own units, filtered by properties and outcome, optionally broken down by a property,
+as lines or stacked bars. **Add chart** opens the editor on a bucket's view; each series is an event, a metric
+(`total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` or `lastValue` for gauges), optional property filters
+and outcome, a label, color and axis, and an optional `groupBy` property that breaks the series into its top values
+with the rest combined and marked as truncated. Bars stack per axis, so the series on one axis must share a unit. All
+series share the range, timezone and resolution on screen, gaps in a reading stay gaps, and the charts refresh as live
+counts arrive. Readers can inspect a chart, toggle its series and change the range; saving, editing and deleting need
+a manage key. Up to 8 charts of up to 8 series per bucket.
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"title": "Webshare operations", "kind": "bar", "series": [
+    {"name": "ready_ips", "metric": "lastValue", "label": "Ready IPs", "axis": "left"},
+    {"name": "fetch", "metric": "fail", "where": {"provider": "webshare"}, "label": "Failed fetches", "axis": "right"}]}'
+```
+
+`PUT /v1/buckets/:b/charts/:id` replaces a chart whole and `DELETE` removes it. `GET /v1/buckets/:b/charts` lists them
+with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
+`ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
+series with filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so in
+`limitedFrom`; one without reads the stored counts and covers any range.
+
 ## Key access
 
 API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
@@ -825,8 +852,8 @@ one WebSocket per bucket on screen and reconnects on its own, reloading the coun
 
 ### Live updates
 
-Any client can do the same. Trade the admin token for a ticket, which opens the buckets it names for 60 seconds, then
-open a WebSocket with it:
+Any client can do the same. Trade the admin token or a key for a ticket, which opens the buckets it covers for 60
+seconds, then open a WebSocket with it:
 
 ```bash
 curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'

@@ -65,7 +65,7 @@ describe("Store", () => {
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 18));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 19));
     db.exec(`DROP TABLE ingest_keys`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
@@ -92,7 +92,7 @@ describe("Store", () => {
     const schema = Number(first.getMeta("schema"));
     db.exec(`DROP TABLE event_deletions`);
     db.exec(`DELETE FROM meta WHERE k = 'events_next_id'`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 1));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 2));
     db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'old')`).run(T0, T0);
 
     const upgraded = new Store(sql, transaction);
@@ -1040,7 +1040,7 @@ describe("Store", () => {
     db.exec(`DROP TABLE timing_rollups_1d`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 11}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 12}' WHERE k = 'schema'`);
     db.exec(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('old', ${T0}, 2, 1, 1, 30, 2)`);
     db.exec(`INSERT INTO event_types (name, type) VALUES ('users', 'gauge')`);
     const upgraded = new Store(memorySql(db), transaction);
@@ -1173,14 +1173,14 @@ describe("Store usage", () => {
     const store = new Store(memorySql(db), (fn) => fn());
     expect(store.initialize("hash", T0)).toBe(true);
     // Make it look like a bucket from before daily usage: no table, no start time, and behind by
-    // that migration, the three ingest-key ones and the web-column one after it.
+    // that migration, the three ingest-key ones and the migrations after them, charts included.
     const schema = Number(store.getMeta("schema"));
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 19}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 20}' WHERE k = 'schema'`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
@@ -1279,7 +1279,7 @@ describe("Store web dimensions", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
 
     const upgraded = new Store(memorySql(db), transaction);
     expect(upgraded.isReady()).toBe(true);

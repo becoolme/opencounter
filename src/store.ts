@@ -11,6 +11,7 @@ import {
   type TimingStats,
 } from "./histogram";
 import type { WebContext } from "./web";
+import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -468,6 +469,7 @@ const MIGRATIONS = [
     deleted_at INTEGER NOT NULL,
     through_id INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  ...CHARTS_SCHEMA,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -1650,6 +1652,280 @@ export class Store {
         uniques: u ? u.total : null,
         timing: timing ? timingStats(sum.value_count, sum.value_sum, summaryBins, timingMeta) : null,
       },
+    };
+  }
+
+  chartData(
+    specs: ChartSeriesConfig[],
+    q: { from: number; to: number; interval: Interval; offsetMinutes: number },
+    rawFrom: number,
+  ): ChartData {
+    const resolution = this.tierFor(q.from);
+    const t = TIER_TABLES[resolution];
+    const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
+    const size = INTERVALS[interval];
+    const offset = q.offsetMinutes * 60_000;
+    const bucketOf = (at: number) => floorTo(at + offset, size) - offset;
+    const starts: number[] = [];
+    for (let at = bucketOf(q.from); at < q.to; at += size) starts.push(at);
+
+    const metricOf = (
+      c: { total: number; ok: number; fail: number; value_sum: number; value_count: number },
+      lastValue: number | null,
+      metric: ChartSeriesConfig["metric"],
+      type: EventType,
+    ): number | null => {
+      if (metric === "total") return c.total;
+      if (metric === "ok") return c.ok;
+      if (metric === "fail") return c.fail;
+      if (metric === "successRate") return rate(c.ok, c.fail);
+      if (metric === "valueSum") return c.value_sum;
+      if (metric === "valueAvg") return c.value_count ? c.value_sum / c.value_count : null;
+      return type === "gauge" ? lastValue : null;
+    };
+    const labelOf = (spec: ChartSeriesConfig, group: string | number | boolean | null | undefined) => {
+      const base = spec.label ?? `${spec.name} · ${spec.metric}`;
+      return group === undefined ? base : `${base} · ${group === null ? "(not set)" : String(group)}`;
+    };
+    const pointOf = (at: number, value: number | null, total: number | null): ChartPoint => ({ start: iso(at), value, total });
+
+    // Counting only one outcome: the outcome's own events, unweighted, the way stats count them.
+    // Events without an outcome are read from raw rows, where `rows` counts them; rollups keep
+    // weighted totals only, so a series of them never comes this way.
+    const outcome = <C extends { total: number; ok: number; fail: number; rows?: number }>(spec: ChartSeriesConfig, c: C): C => {
+      if (spec.status === "ok") return { ...c, total: c.ok, fail: 0 };
+      if (spec.status === "fail") return { ...c, total: c.fail, ok: 0 };
+      if (spec.status === "none") return { ...c, total: Math.max(0, (c.rows ?? c.total) - c.ok - c.fail), ok: 0, fail: 0 };
+      return c;
+    };
+
+    const rawSeries = (spec: ChartSeriesConfig, specIndex: number): ChartSeriesData[] => {
+      const type = this.typeOf(spec.name);
+      const filters = chartFilters(spec);
+      const f = propWhere(filters);
+      const status = spec.status === "ok" ? " AND ok = 1" : spec.status === "fail" ? " AND ok = 0" : spec.status === "none" ? " AND ok IS NULL" : "";
+      const from = Math.max(q.from, rawFrom);
+      const limitedFrom = rawFrom > q.from ? iso(Math.min(rawFrom, q.to)) : null;
+      const whereSql = ` FROM events WHERE name = ? AND ts >= ? AND ts < ?${f.sql}${status}`;
+      const whereBindings = [spec.name, from, q.to, ...f.bindings];
+      const noRows = from >= q.to;
+      const groupPath = spec.groupBy ? `$."${spec.groupBy}"` : null;
+      const groupValueSql = groupPath ? `json_extract(props, '${groupPath}')` : "NULL";
+      const groupTypeSql = groupPath ? `json_type(props, '${groupPath}')` : "NULL";
+      const convert = (v: string | number | null, vt: string | null): string | number | boolean | null => {
+        if (vt === "true") return Number(v) !== 0;
+        if (vt === "false") return false;
+        if (vt === "integer" || vt === "real") return Number(v);
+        if (vt === "text") return String(v);
+        return null;
+      };
+
+      let groups: { value: string | number | boolean | null; total: number }[] = [{ value: null as string | number | boolean | null, total: 0 }];
+      let distinct = 1;
+      if (spec.groupBy && !noRows) {
+        groups = this.sql
+          .exec<{ v: string | number | null; vt: string | null; total: number }>(
+            `SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt, SUM(increment) AS total${whereSql} GROUP BY v ORDER BY total DESC LIMIT ?`,
+            ...whereBindings,
+            spec.topN,
+          )
+          .toArray()
+          .map((r) => ({ value: convert(r.v, r.vt), total: Number(r.total) }));
+        distinct = Number(
+          this.sql
+            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT ${groupValueSql} AS v${whereSql} GROUP BY v)`, ...whereBindings)
+            .toArray()[0]?.n ?? 0,
+        );
+      }
+
+      const byGroup = new Map<string, { value: string | number | boolean | null; slots: Map<number, { total: number; rows: number; ok: number; fail: number; value_sum: number; value_count: number; last: number | null }> }>();
+      for (const g of groups) byGroup.set(JSON.stringify(g.value), { value: g.value, slots: new Map() });
+      // The last reading of a slot and group: an arbitrary row's would not do, so gauge readings
+      // are picked exactly, newest first within each.
+      const wantLast = type === "gauge" && spec.metric === "lastValue" && !noRows && groups.length > 0;
+      const lastRows = !wantLast
+        ? []
+        : this.sql
+            .exec<{ b: number; v: string | number | null; vt: string | null; value: number }>(
+              `SELECT b, v, vt, value FROM (
+                 SELECT CAST((ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt, value,
+                   ROW_NUMBER() OVER (PARTITION BY CAST((ts + ?) / ? AS INTEGER), ${groupValueSql} ORDER BY ts DESC, id DESC) AS rn
+                 ${whereSql} AND value IS NOT NULL
+               ) WHERE rn = 1`,
+              offset,
+              size,
+              offset,
+              size,
+              ...whereBindings,
+            )
+            .toArray();
+      if (!noRows && groups.length) {
+        let groupCondition = "";
+        const groupBindings: unknown[] = [];
+        if (spec.groupBy) {
+          const parts = groups.map((g) => {
+            if (g.value === null) return `${groupValueSql} IS NULL`;
+            groupBindings.push(typeof g.value === "boolean" ? (g.value ? 1 : 0) : g.value);
+            return `${groupValueSql} = ?`;
+          });
+          groupCondition = ` AND (${parts.join(" OR ")})`;
+        }
+        const rows = noRows
+          ? []
+          : this.sql
+              .exec<{
+                b: number;
+                v: string | number | null;
+                vt: string | null;
+                total: number;
+                rows: number;
+                ok: number | null;
+                fail: number | null;
+                value_sum: number | null;
+                value_count: number | null;
+              }>(
+                `SELECT CAST((ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt,
+                   SUM(increment) AS total, COUNT(*) AS rows, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+                   SUM(CASE WHEN value IS NULL THEN 0 ELSE value END) AS value_sum, SUM(value IS NOT NULL) AS value_count
+                 ${whereSql}${groupCondition} GROUP BY b, v`,
+                offset,
+                size,
+                ...whereBindings,
+                ...groupBindings,
+              )
+              .toArray();
+        for (const r of rows) {
+          const value = spec.groupBy ? convert(r.v, r.vt) : null;
+          const group = byGroup.get(JSON.stringify(value));
+          if (!group) continue;
+          const at = Number(r.b) * size - offset;
+          group.slots.set(at, {
+            total: Number(r.total),
+            rows: Number(r.rows ?? 0),
+            ok: Number(r.ok ?? 0),
+            fail: Number(r.fail ?? 0),
+            value_sum: Number(r.value_sum ?? 0),
+            value_count: Number(r.value_count ?? 0),
+            last: null,
+          });
+        }
+      }
+      for (const r of lastRows) {
+        const value = spec.groupBy ? convert(r.v, r.vt) : null;
+        const group = byGroup.get(JSON.stringify(value));
+        if (!group) continue;
+        const at = Number(r.b) * size - offset;
+        const slot = group.slots.get(at);
+        if (slot) slot.last = Number(r.value);
+      }
+
+      return groups.map((group, groupIndex) => {
+        const slots = byGroup.get(JSON.stringify(group.value))?.slots ?? new Map();
+        const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+        let carried: number | null = null;
+        if (type === "gauge" && q.from > rawFrom) {
+          const inGroup = spec.groupBy
+            ? group.value === null
+              ? { sql: ` AND ${groupValueSql} IS NULL`, bindings: [] as unknown[] }
+              : { sql: ` AND ${groupValueSql} = ?`, bindings: [typeof group.value === "boolean" ? (group.value ? 1 : 0) : group.value] }
+            : { sql: "", bindings: [] as unknown[] };
+          const before = this.sql
+            .exec<{ value: number | null }>(
+              `SELECT value FROM events WHERE name = ? AND ts >= ? AND ts < ?${f.sql}${status}${inGroup.sql} AND value IS NOT NULL ORDER BY ts DESC LIMIT 1`,
+              spec.name,
+              rawFrom,
+              q.from,
+              ...f.bindings,
+              ...inGroup.bindings,
+            )
+            .toArray()[0];
+          carried = before?.value === null || before?.value === undefined ? null : Number(before.value);
+        }
+        const points = starts.map((at) => {
+          const beforeRaw = at + size <= rawFrom;
+          const raw = slots.get(at) ?? { total: 0, rows: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null };
+          const c = { ...outcome(spec, raw), last: raw.last };
+          for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += c[k];
+          if (c.last !== null) carried = c.last;
+          const value = beforeRaw ? null : metricOf(c, carried, spec.metric, type);
+          return pointOf(at, value, beforeRaw ? null : c.total);
+        });
+        const summaryValue = spec.metric === "lastValue" ? metricOf(sum, carried, spec.metric, type) : metricOf(sum, null, spec.metric, type);
+        return {
+          key: `s${specIndex}${spec.groupBy ? `g${groupIndex}` : ""}`,
+          event: spec.name,
+          label: labelOf(spec, spec.groupBy ? group.value : undefined),
+          color: spec.color,
+          axis: spec.axis,
+          metric: spec.metric,
+          unit: metricUnit(spec.metric),
+          type,
+          source: "raw" as const,
+          ...(spec.groupBy ? { group: group.value } : {}),
+          truncated: distinct > groups.length,
+          limitedFrom,
+          points,
+          summary: { value: summaryValue, total: sum.total },
+        };
+      });
+    };
+
+    const expanded: ChartSeriesData[][] = specs.map((spec, specIndex) => {
+      const type = this.typeOf(spec.name);
+      // Outcome counts are already in the rollups, so only value metrics need raw events
+      // when the outcome is filtered; property filters and groups always do.
+      const valueMetric = spec.metric === "valueAvg" || spec.metric === "valueSum" || spec.metric === "lastValue";
+      const needsRaw = Object.keys(spec.where).length > 0 || spec.groupBy !== null || spec.status === "none" || (spec.status !== "all" && valueMetric);
+      if (needsRaw) return rawSeries(spec, specIndex);
+      const result = this.series({ name: spec.name, from: q.from, to: q.to, interval, offsetMinutes: q.offsetMinutes });
+      const points = result.points.map((p) => {
+        const c = { ...outcome(spec, { total: p.total, ok: p.ok, fail: p.fail }), value_sum: p.valueSum, value_count: p.valueCount };
+        return pointOf(Date.parse(p.start), metricOf(c, p.lastValue, spec.metric, result.type), c.total);
+      });
+      const summaryValue = metricOf(
+        { ...outcome(spec, { total: result.summary.total, ok: result.summary.ok, fail: result.summary.fail }), value_sum: result.summary.valueSum, value_count: result.summary.valueCount },
+        result.summary.lastValue,
+        spec.metric,
+        result.type,
+      );
+      return [
+        {
+          key: `s${specIndex}`,
+          event: spec.name,
+          label: labelOf(spec, undefined),
+          color: spec.color,
+          axis: spec.axis,
+          metric: spec.metric,
+          unit: metricUnit(spec.metric),
+          type,
+          source: "rollup" as const,
+          truncated: false,
+          limitedFrom: null,
+          points,
+          summary: { value: summaryValue, total: result.summary.total },
+        },
+      ];
+    });
+
+    const out: ChartSeriesData[] = [];
+    let capped = false;
+    outer: for (const list of expanded) {
+      for (const entry of list) {
+        if (out.length >= MAX_DRAWN_SERIES) {
+          capped = true;
+          break outer;
+        }
+        out.push(entry);
+      }
+    }
+    return {
+      interval,
+      resolution,
+      from: iso(q.from),
+      to: iso(q.to),
+      rawFrom: iso(rawFrom),
+      series: out,
+      capped,
     };
   }
 
