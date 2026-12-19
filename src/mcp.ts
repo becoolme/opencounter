@@ -279,8 +279,6 @@ const TOOLS: Tool[] = [
         params({
           name: str(args, "name"),
           range: str(args, "range", "24h"),
-          from: str(args, "from"),
-          to: str(args, "to"),
           interval: str(args, "interval"),
           tz: str(args, "tz"),
         }),
@@ -379,6 +377,8 @@ const TOOLS: Tool[] = [
         "web/report",
         params({
           range: str(args, "range", "24h"),
+          from: str(args, "from"),
+          to: str(args, "to"),
           interval: str(args, "interval"),
           tz: str(args, "tz"),
           timezone: str(args, "timezone"),

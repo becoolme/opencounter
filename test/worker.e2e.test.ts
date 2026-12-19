@@ -3335,6 +3335,23 @@ describe("worker", () => {
       ["direct", 1],
     ]);
 
+    const absoluteRpc = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "web_report",
+          arguments: { from: new Date(now - 50 * 60_000 - 1000).toISOString(), to: new Date(now - 50 * 60_000 + 1000).toISOString(), interval: "1h", by: ["source"] },
+        },
+      }),
+    });
+    const absoluteTool = ((await absoluteRpc.json()) as any).result;
+    expect(absoluteTool.isError).not.toBe(true);
+    expect(absoluteTool.structuredContent.summary).toEqual({ pageviews: 1, visitors: 1 });
+
     expect((await admin("/v1/buckets/webreport-b", { method: "PUT" })).status).toBe(201);
     const manageB = ((await (await admin("/v1/buckets/webreport-b/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
     const importedB = await fetch(`${base}/v1/buckets/webreport-b/import`, {

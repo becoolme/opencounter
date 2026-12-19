@@ -111,6 +111,19 @@ describe("web report aggregation", () => {
     expect(landing.rows[0]!.dimensions["prop:landing"]).toBe("true");
   });
 
+  it("keeps delimiter-like property values in separate dimension combinations", () => {
+    const params = { from: new Date(T0).toISOString(), to: new Date(T0 + HOUR).toISOString(), interval: "1h", metrics: "pageviews,visitors", by: "prop:first,prop:second" };
+    const part = aggregateWebReportEvents(
+      [
+        pv(1, T0 + 1, "visitor-a", {}, { first: "x\u0001y", second: "z" }),
+        pv(2, T0 + 2, "visitor-b", {}, { first: "x", second: "y\u0001z" }),
+      ],
+      query(params),
+    );
+    expect(part.rows).toHaveLength(2);
+    expect(part.rows.every((row) => row.pageviews === 1)).toBe(true);
+  });
+
   it("groups missing built-in and property dimensions as Unknown and can filter them", () => {
     const missing: WebReportEventRow = { id: 9, ts: T0 + 1, distinctId: null, visitor: "v", props: null, web: null };
     const q = query({
