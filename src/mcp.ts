@@ -9,7 +9,17 @@
 
 import type { KeyPrincipal } from "./authz";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
+import {
+  QUEUE_COUNTER_METRICS,
+  QUEUE_LOOKBACK_DEFAULT,
+  forecastQueue,
+  parseQueueLookback,
+  queueInterval,
+  type QueueCounterMetric,
+  type QueueSeries,
+} from "./queue";
 import { STAT_COMPARISONS, STAT_DIRECTIONS, STAT_METRICS } from "./stats";
+import { NAME_RE as EVENT_NAME_RE } from "./validate";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -120,6 +130,23 @@ function id(args: Record<string, unknown>, key = "id"): string {
   const v = str(args, key);
   if (!v || !ID_RE.test(v)) throw new ToolError(`${key} is required, such as st_1a2b3c4d`);
   return v;
+}
+
+/** A required or optional event name from tool arguments. */
+function eventName(args: Record<string, unknown>, key: string, required: boolean): string | undefined {
+  const v = str(args, key);
+  if (!v) {
+    if (required) throw new ToolError(`${key} is required`);
+    return undefined;
+  }
+  if (!EVENT_NAME_RE.test(v)) throw new ToolError(`${key} must be a valid event name`);
+  return v;
+}
+
+function counterMetric(args: Record<string, unknown>, key: string): QueueCounterMetric {
+  const v = str(args, key, "total")!;
+  if (!(QUEUE_COUNTER_METRICS as readonly string[]).includes(v)) throw new ToolError(`${key} must be "total" or "valueSum"`);
+  return v as QueueCounterMetric;
 }
 
 /** The path a tool acts on, from its `bucket` / `project` arguments and what the key reaches. */
@@ -383,6 +410,80 @@ const TOOLS: Tool[] = [
           lastValue: delta(a.lastValue, b.lastValue),
         },
       };
+    },
+  },
+  {
+    name: "estimate_queue_completion",
+    description:
+      "Estimates when a gauge backlog will reach zero from a completion counter and an optional arrival counter. Reads the latest fresh backlog reading (fresh zero is valid, stale or missing is unavailable), derives average rates in units/second over the covered lookback window, and returns the net drain, remaining seconds and UTC completion timestamp. Without an arrival series the forecast assumes no new work arrives; when arrivals meet or exceed completions it reports non-draining. completionMetric and arrivalMetric select the numeric sum for each counter: \"total\" (default) sums explicit increments (type \"counter\", e.g. counter.increment; ordinary events count 1 each), while \"valueSum\" sums numeric value samples from legacy sample-style events.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        backlog: { type: "string", description: "Event name of the gauge holding pending backlog." },
+        completion: { type: "string", description: "Event name of the counter whose increments are completions." },
+        arrival: { type: "string", description: "Optional event name of the counter whose increments are new arrivals." },
+        completionMetric: {
+          type: "string",
+          enum: [...QUEUE_COUNTER_METRICS],
+          default: "total",
+          description: 'Counter sum for completion: "total" for explicit increments, or "valueSum" for legacy numeric value samples.',
+        },
+        arrivalMetric: {
+          type: "string",
+          enum: [...QUEUE_COUNTER_METRICS],
+          default: "total",
+          description: 'Counter sum for arrival: "total" for explicit increments, or "valueSum" for legacy numeric value samples.',
+        },
+        lookback: {
+          type: "string",
+          description: "How far back to measure rates: a number and m, h or d, such as 15m, 1h or 7d (default 1h, at most 30d).",
+          pattern: "^\\d{1,4}[mhd]$",
+          default: QUEUE_LOOKBACK_DEFAULT,
+        },
+        range: { type: "string", description: "Alias for lookback.", pattern: "^\\d{1,4}[mhd]$" },
+      },
+      required: ["backlog", "completion"],
+      additionalProperties: false,
+    },
+    async run(args, ctx) {
+      const backlogName = eventName(args, "backlog", true)!;
+      const completionName = eventName(args, "completion", true)!;
+      const arrivalName = eventName(args, "arrival", false);
+      const completionMetric = counterMetric(args, "completionMetric");
+      const arrivalMetric = counterMetric(args, "arrivalMetric");
+      const lookbackArg = str(args, "lookback");
+      const rangeArg = str(args, "range");
+      if (lookbackArg && rangeArg && lookbackArg !== rangeArg) throw new ToolError("lookback and range disagree");
+      const lookback = lookbackArg ?? rangeArg ?? QUEUE_LOOKBACK_DEFAULT;
+      const lookbackMs = parseQueueLookback(lookback);
+      if (lookbackMs === null) throw new ToolError("lookback must look like 30m, 1h or 7d (at most 30d)");
+
+      const now = Date.now();
+      const from = now - lookbackMs;
+      const to = now;
+      const interval = queueInterval(lookbackMs);
+      // Fetch each distinct event series at most once, with the same window and interval so the inputs align.
+      const names = [...new Set([backlogName, completionName, ...(arrivalName ? [arrivalName] : [])])];
+      const results = await Promise.all(
+        names.map(async (name) => [name, await ok(ctx, "series", params({ name, from: new Date(from).toISOString(), to: new Date(to).toISOString(), interval }))] as const),
+      );
+      const seriesByName = new Map(results);
+      const series = (name: string): QueueSeries => seriesByName.get(name) as QueueSeries;
+      return forecastQueue({
+        backlogName,
+        completionName,
+        arrivalName,
+        completionMetric,
+        arrivalMetric,
+        lookback,
+        lookbackMs,
+        from,
+        to,
+        interval,
+        backlog: series(backlogName),
+        completion: series(completionName),
+        arrival: arrivalName ? series(arrivalName) : null,
+      });
     },
   },
   {
@@ -660,7 +761,7 @@ function instructions(scope: McpScope): string {
     scope.access === "manage"
       ? " To change what is watched, use create_stat, update_stat and reorder_stats; add_mark records a release or change; get_retention and set_retention control how long data is kept."
       : "";
-  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, and compare_ranges to check whether a change helped.${manage}`;
+  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, compare_ranges to check whether a change helped, and estimate_queue_completion to forecast when a gauge backlog will clear.${manage}`;
 }
 
 async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<object | null> {

@@ -1162,7 +1162,17 @@ describe("worker", () => {
     expect(note.status).toBe(202);
 
     const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
-    expect(tools).toEqual(["list_events", "query_series", "success_rate", "breakdown", "list_properties", "list_marks", "list_stats", "compare_ranges"]);
+    expect(tools).toEqual([
+      "list_events",
+      "query_series",
+      "success_rate",
+      "breakdown",
+      "list_properties",
+      "list_marks",
+      "list_stats",
+      "compare_ranges",
+      "estimate_queue_completion",
+    ]);
 
     const events = await call("list_events", { range: "1h" });
     expect(events.structuredContent.names.map((n: { name: string }) => n.name).sort()).toEqual(["editor_opened", "import_csv"]);
@@ -1275,6 +1285,150 @@ describe("worker", () => {
     expect((await call(bucketKey, "get_retention", { global: true })).isError).toBe(true);
     // Nothing over MCP deletes buckets or touches keys.
     expect((await tools(all)).map((t) => t.name).filter((n) => /delete_(bucket|project)|key/.test(n))).toEqual([]);
+  });
+
+  it("estimates queue completion over MCP from fresh backlog and counter rates", async () => {
+    const now = Date.now();
+    const ts = now - 5 * 60_000;
+    const makeBucket = async (name: string) => {
+      const created = (await (await admin(`/v1/buckets/${name}`, { method: "PUT" })).json()) as { ingestKey: string };
+      const key = ((await (await admin(`/v1/buckets/${name}/keys`, { method: "POST", body: "{}" })).json()) as { key: string }).key;
+      const send = (events: unknown[]) =>
+        fetch(`${base}/v1/events`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${created.ingestKey}` },
+          body: JSON.stringify(events),
+        });
+      return { send, key };
+    };
+    let id = 0;
+    const rpc = async (token: string, name: string, args: Record<string, unknown>, bucket?: string) => {
+      const arguments_ = bucket ? { ...args, bucket } : args;
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: arguments_ } }),
+      });
+      return ((await res.json()) as any).result;
+    };
+
+    // 900 pending, 120 completions/min and 30 arrivals/min: net drain 1.5 per second leaves 600 seconds.
+    const main = await makeBucket("queue-main");
+    expect(
+      (await main.send([
+        { name: "whois_pending", type: "gauge", value: 900, expectedInterval: "5m", ts: now },
+        { name: "whois_completed", type: "counter", value: 1200, ts },
+        { name: "whois_arrived", type: "counter", value: 300, ts },
+        { name: "legacy_completed", value: 1200, ts },
+      ])).status,
+    ).toBe(202);
+    const forecast = await rpc(main.key, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "whois_completed",
+      arrival: "whois_arrived",
+      lookback: "10m",
+    });
+    expect(forecast.isError).toBeFalsy();
+    expect(forecast.structuredContent).toMatchObject({
+      status: "ok",
+      available: true,
+      draining: true,
+      backlog: 900,
+      completionRate: 2,
+      arrivalRate: 0.5,
+      netDrainRate: 1.5,
+      estimatedRemainingSeconds: 600,
+    });
+    expect(Date.parse(forecast.structuredContent.completionAt) - now).toBeGreaterThan(590_000);
+    expect(Date.parse(forecast.structuredContent.completionAt) - now).toBeLessThan(620_000);
+    expect(forecast.structuredContent.coverage).toMatchObject({ seconds: 600, requestedSeconds: 600, complete: true, partial: false });
+    expect(forecast.structuredContent.units.rate).toBe("units/second");
+
+    // No arrival series: assume no new work arrives and drain at the completion rate.
+    const noArrival = await rpc(main.key, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "whois_completed",
+      lookback: "10m",
+    });
+    expect(noArrival.structuredContent).toMatchObject({ status: "ok", arrivalRate: null, completionRate: 2, netDrainRate: 2, estimatedRemainingSeconds: 450 });
+    expect(noArrival.structuredContent.assumptions.join(" ")).toMatch(/no new work/i);
+
+    // Legacy sample-style events carry their amount in valueSum; explicit increments use total.
+    const legacy = await rpc(main.key, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "legacy_completed",
+      completionMetric: "valueSum",
+      lookback: "10m",
+    });
+    expect(legacy.structuredContent).toMatchObject({ status: "ok", completionRate: 2, estimatedRemainingSeconds: 450 });
+    const legacyTotal = await rpc(main.key, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "legacy_completed",
+      completionMetric: "total",
+      lookback: "10m",
+    });
+    expect(legacyTotal.structuredContent.completionRate).toBeCloseTo(1 / 600);
+
+    // A fresh zero backlog is complete, not missing data.
+    const zero = await makeBucket("queue-zero");
+    expect((await zero.send([{ name: "whois_pending", type: "gauge", value: 0, expectedInterval: "5m", ts: now }])).status).toBe(202);
+    const zeroForecast = await rpc(zero.key, "estimate_queue_completion", { backlog: "whois_pending", completion: "whois_completed", lookback: "10m" });
+    expect(zeroForecast.isError).toBeFalsy();
+    expect(zeroForecast.structuredContent).toMatchObject({ status: "ok", available: true, backlog: 0, estimatedRemainingSeconds: 0 });
+    expect(Date.parse(zeroForecast.structuredContent.completionAt)).toBeGreaterThanOrEqual(now);
+    const missing = await rpc(zero.key, "estimate_queue_completion", { backlog: "missing_pending", completion: "whois_completed", lookback: "10m" });
+    expect(missing.structuredContent).toMatchObject({ status: "unavailable", available: false, backlog: null });
+
+    // Stalled consumers: a completion counter with zero throughput does not drain the backlog.
+    const stalled = await makeBucket("queue-stalled");
+    expect(
+      (await stalled.send([
+        { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
+        { name: "whois_completed", type: "counter", value: 0, ts: now },
+      ])).status,
+    ).toBe(202);
+    const stalledForecast = await rpc(stalled.key, "estimate_queue_completion", { backlog: "whois_pending", completion: "whois_completed", lookback: "10m" });
+    expect(stalledForecast.structuredContent).toMatchObject({
+      status: "non_draining",
+      available: true,
+      draining: false,
+      completionRate: 0,
+      arrivalRate: null,
+      netDrainRate: 0,
+      estimatedRemainingSeconds: null,
+      completionAt: null,
+    });
+
+    // Rising backlog: arrivals exceed completions, so the forecast is non-draining and has no completion time.
+    const rising = await makeBucket("queue-rising");
+    expect(
+      (await rising.send([
+        { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
+        { name: "whois_completed", type: "counter", value: 600, ts },
+        { name: "whois_arrived", type: "counter", value: 1200, ts },
+      ])).status,
+    ).toBe(202);
+    const risingForecast = await rpc(rising.key, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "whois_completed",
+      arrival: "whois_arrived",
+      lookback: "10m",
+    });
+    expect(risingForecast.structuredContent).toMatchObject({ status: "non_draining", draining: false, completionRate: 1, arrivalRate: 2, netDrainRate: -1 });
+
+    // A stale backlog reading is unavailable.
+    const stale = await makeBucket("queue-stale");
+    expect(
+      (await stale.send([{ name: "whois_pending", type: "gauge", value: 50, expectedInterval: "1ms", ts: now - 1_000 }])).status,
+    ).toBe(202);
+    const staleForecast = await rpc(stale.key, "estimate_queue_completion", { backlog: "whois_pending", completion: "whois_completed", lookback: "10m" });
+    expect(staleForecast.isError).toBeFalsy();
+    expect(staleForecast.structuredContent).toMatchObject({ status: "unavailable", available: false, backlog: null, reasonCode: "stale_backlog" });
+
+    // Cross-bucket denial uses the key's own scope, and a missing bucket is still an MCP error.
+    const denied = await rpc(main.key, "estimate_queue_completion", { backlog: "whois_pending", completion: "whois_completed", lookback: "10m" }, "queue-zero");
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toMatch(/only/i);
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {

@@ -17,6 +17,25 @@ histogram); and success rates cover only events that carried `ok`. Keep one stab
 per service or worker role, not one per process ID, so all beats stay in one series. Repeating the
 same heartbeat configuration is cheap because the monitor changes only when its settings change.
 
+## Estimating queue completion
+
+`queue_depth` is a gauge reading. Pair it with explicit completion and arrival counters so an MCP
+client can forecast when the queue will clear:
+
+```ts
+counter.increment("queue_completed", processed); // explicit increment -> read from total
+counter.increment("queue_arrived", enqueued);
+```
+
+Ask the MCP server `estimate_queue_completion` with
+`{"backlog": "queue_depth", "completion": "queue_completed", "arrival": "queue_arrived", "lookback": "1h"}`.
+It uses the latest fresh backlog reading and returns rates per second, net drain, remaining seconds,
+a UTC completion timestamp, assumptions, units and coverage. Omit `arrival` to assume no new work
+arrives; a stale backlog or missing history answers `unavailable`. If a legacy producer records
+amounts as numeric `value` samples on ordinary events instead of explicit increments, pass
+`"completionMetric": "valueSum"` (and `"arrivalMetric": "valueSum"`) so the numeric sample sum is
+used instead of `total`.
+
 ## Run locally
 
 ```bash

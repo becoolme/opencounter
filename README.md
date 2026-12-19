@@ -177,7 +177,10 @@ count.
 Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
 counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
-`value` as a measurement should omit `type`; one that wants the amount accumulated can keep sending it.
+`value` as a measurement should omit `type`; one that wants the amount accumulated can keep sending it. When reading
+series across that upgrade or from legacy sample-style producers, select the numeric sum explicitly: `total` is the
+explicit increment total (or one per ordinary event), while `valueSum` is the numeric sum of supplied `value` samples;
+the MCP `estimate_queue_completion` tool exposes this as `completionMetric`/`arrivalMetric` (`"total"` or `"valueSum"`).
 A timing event uses the same wire format with `"type": "timing"`, a nonnegative finite `"value"` in milliseconds, and
 optional `"unit": "ms"` and `"histogram": "v1"` (both default to that when left out):
 
@@ -856,11 +859,35 @@ project, or an all-scope key (`ocg_…`) for everything.
 ```
 
 Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
-`list_properties`, `list_stats`, `list_marks` and `compare_ranges`, plus `list_buckets` and `list_projects` for an
+`list_properties`, `list_stats`, `list_marks`, `compare_ranges` and `estimate_queue_completion`, plus `list_buckets` and `list_projects` for an
 all-scope key. A manage key also gets `create_stat`, `update_stat`, `delete_stat`, `reorder_stats`, `add_mark`,
 `delete_mark`, `get_retention`, `set_retention` and `set_public`, and with an all-scope key `create_bucket`,
 `create_project` and `update_project`. Deleting buckets or projects, rotating ingest keys and managing keys are not MCP
 tools. Each tool goes through the key's own endpoints, so it can do no more than the key.
+
+**Queue forecasts.** `estimate_queue_completion` answers questions such as "When will the WHOIS backlog clear?" from a
+`backlog` gauge, a `completion` counter and an optional `arrival` counter, with an optional `lookback` (default `1h`, at
+most `30d`, alias `range`). It reads only those event series over one aligned window (at most three series reads, no
+raw events and no writes) and returns `backlog`, `completionRate`, `arrivalRate`, `netDrainRate` (units per second),
+`estimatedRemainingSeconds`, a UTC `completionAt`, `assumptions`, `units` and `coverage`. It uses the latest fresh
+backlog reading: a fresh zero is complete rather than missing, while a stale backlog or insufficient history answers
+`status: "unavailable"`. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`);
+when arrivals meet or exceed completions it answers `status: "non_draining"` with no completion time. `coverage`
+names the aligned window, covered `seconds` versus `requestedSeconds`, whether the inputs covered it completely, and
+each series's resolution and freshness.
+
+For `completion` and `arrival`, `completionMetric` and `arrivalMetric` choose the numeric sum read from the series:
+`total` (default) sums explicit counter increments (`"type": "counter"`, such as the SDK's `counter.increment`; an
+ordinary event counts once), while `valueSum` sums numeric `value` samples from legacy sample-style events. A producer
+that used `counter.track(name, { value: amount })` for command volume should pass `"valueSum"`, or switch to
+`counter.increment(name, amount)` so its amounts are recorded in `total`.
+
+```json
+{
+  "name": "estimate_queue_completion",
+  "arguments": { "backlog": "whois_pending", "completion": "whois_completed", "arrival": "whois_arrived", "lookback": "1h" }
+}
+```
 
 **Charts.** Clients that support MCP Apps draw tool results as charts: the chart tools point at
 `ui://opencounter/chart.html`, a self-contained view with no network access. Other clients get the same data as JSON.
