@@ -886,6 +886,12 @@ points and never show a relative percentage, because one ratio divided by anothe
 whether the movement is the one the stat calls better (its `direction`); a stat whose history does not reach back over both windows
 shows partial history rather than a comparison partial data would fake, and one with nothing counted in the baseline shows no baseline.
 
+The dashboard updates its stat cards live: unfiltered counts, outcomes, value sums and formulas built from them add a pushed
+count at once, while filtered stats, ratios, averages, latest gauge readings and formulas that need them fetch the stats again
+at most every 30 seconds. Whenever the selected range window moves forward by a point, the panel fetches the stats again with its
+hidden-tab hold, so values, trends, comparisons and formulas drop events that have left the range even when no new events arrive.
+A hidden tab does not poll and catches up when shown again, and a refresh keeps open stat, chart and formula forms open.
+
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
