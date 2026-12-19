@@ -165,9 +165,10 @@ async function bucketHarness(rawRetention = "90", archive?: ReturnType<typeof fa
         }
       : {}),
   };
-  const bucket = new Bucket(ctx as never, env as never);
+  const make = () => new Bucket(ctx as never, env as never);
+  const bucket = make();
   await bucket.create("hash", "test-bucket");
-  return { db, bucket, tasks, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
+  return { db, bucket, tasks, reopen: make, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
 }
 
 describe("bucket alarm archiving", () => {
@@ -774,6 +775,28 @@ describe("raw coverage for web reports", () => {
       expect(after.events).toHaveLength(1);
       expect(after).toMatchObject({ rawFrom: T0 - 3 * DAY + 1, lostBefore: T0 - 3 * DAY + 1 });
       expect(await read(bucket, T0 - 2 * DAY)).toMatchObject({ rawFrom: T0 - 2 * DAY });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps raw purged under a legacy archive watermark uncertain for report scans", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, reopen } = await bucketHarness("10", archive);
+      const first = reopen();
+      await first.importEvents([view(T0 - 2 * DAY), view(T0 - DAY)]);
+      const purged = T0 - DAY + 1;
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('archived_id', '2') ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run();
+      db.prepare(`UPDATE meta SET v = ? WHERE k = 'purged_raw'`).run(String(purged));
+      db.prepare(`UPDATE meta SET v = '0' WHERE k = 'lost_raw'`).run();
+      db.exec(`DROP INDEX events_archived_ts_id`);
+      db.exec(`ALTER TABLE events DROP COLUMN archived`);
+
+      const upgraded = reopen();
+      expect(await read(upgraded)).toMatchObject({ lostBefore: purged });
     } finally {
       vi.useRealTimers();
     }
