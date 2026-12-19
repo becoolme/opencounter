@@ -958,7 +958,7 @@ tests and even redacted destination status are manager-only.
 
 | `condition` | Violates when | `metric` / threshold |
 | --- | --- | --- |
-| `noData` | No sample for the event in the trailing `window`; with no earlier sample, silence starts at rule creation | fixed `total` / `null`; observed is age in ms |
+| `noData` | No sample for the event in the trailing `window`; silence starts at the later of the last sample and the rule's baseline | fixed `total` / `null`; observed is age in ms |
 | `staleGauge` | The event's freshness monitor is `stale` (`never_seen` and `unmonitored` cannot decide) | fixed `lastValue` / `null`; observed is staleness age in ms, threshold expected interval plus grace |
 | `above`, `below` | The metric is strictly above or strictly below `threshold` | any metric; a true zero reading is zero, not missing |
 | `drop` | The percentage drop versus the previous equal window is at least `threshold` (greater than 0, at most 100) | any metric; a zero/non-positive baseline cannot decide |
@@ -966,6 +966,12 @@ tests and even redacted destination status are manager-only.
 
 Metrics and their value semantics match [Stats](#stats): `total`, `valueSum`, `valueAvg`, `lastValue` (gauges),
 `successRate`, `ok`, `fail`. Only `total` accepts a `status` of `ok` or `fail`; others need `status: "all"`.
+A `noData` rule stores a `silenceFrom` baseline: it starts at creation, and is reset when the event name or condition
+changes or when the watched event's data is deleted. Editing only the label, destinations, window or other fields keeps
+it. When the event name or condition changes or the watched event's data is deleted, an open incident recovers on the
+next evaluation while the new window has not elapsed, and a fresh incident can open after a full window. Pausing and
+resuming does not reset the baseline: the silence clock keeps running while paused, so a rule already silent past its
+window may fire on the first check after resume.
 A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long
@@ -985,7 +991,7 @@ cannot be evaluated from rollups alone and answers `unavailable` with reason `wi
 previous equal window ends where the current one starts, so the two never share events.
 
 ```bash
-# No samples for 15m (silence starts at rule creation if the event was never seen)
+# No samples for 15m (silence starts at creation, a name/condition change or event-data deletion)
 curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label":"Silent workers","name":"worker_heartbeat","condition":"noData","window":"15m"}'
 # Ready IPs gauge below 10
@@ -1084,7 +1090,8 @@ so idle buckets detect silence and stale gauges. Alert evaluations and delivery 
 work continues on later wakes. The dashboard **Alerts** tab has destination setup and tests, per-rule destination
 selection, the rule editor, preview, pause/resume, history and delete. Storage is additive: opening an existing bucket
 creates or upgrades `alerts`, `alert_transitions`, `alert_incidents`, `alert_destinations` and `alert_deliveries`
-automatically; existing rules start with no destinations, transitions written before incident-start tracking have `incidentStartedAt: null`, and existing clients, counts, marks, stats, monitors and
+automatically; existing rules start with no destinations and with their creation time as their silence baseline,
+transitions written before incident-start tracking have `incidentStartedAt: null`, and existing clients, counts, marks, stats, monitors and
 scoped access are unchanged. A runnable curl walkthrough lives in [examples/alerts](examples/alerts/README.md).
 
 ## Charts

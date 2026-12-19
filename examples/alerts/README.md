@@ -7,7 +7,7 @@ shown; read keys may only inspect rules and history, never destinations or their
 Create the three common rules. Durations accept compact strings such as `15m`, `30m`, `1h` and `7d`:
 
 ```bash
-# No samples for 15m. If the event has never been seen, silence is counted from rule creation.
+# No samples for 15m. Silence is counted from the last sample or creation, a name/condition change or event-data deletion.
 curl -X POST "$ORIGIN/v1/buckets/myapp/alerts" -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label":"Silent workers","name":"worker_heartbeat","condition":"noData","window":"15m"}'
 

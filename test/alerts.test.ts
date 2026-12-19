@@ -151,6 +151,120 @@ describe("AlertStore evaluation", () => {
     }
   });
 
+  it("restarts noData silence on a rename so an old rule waits a full window", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const dayAgo = T0 - DAY;
+      const { store, alerts } = setup(dayAgo);
+      alerts.create("al_rename", body({ window: "1h" }), dayAgo);
+      store.insert([ev("heartbeat", T0 - MIN)], T0 - MIN, true);
+      expect(tick(alerts, T0).deliveries).toEqual([]);
+      expect(alerts.get("al_rename")).toMatchObject({ state: "healthy", silenceFrom: new Date(dayAgo).toISOString() });
+
+      // Pointing the day-old rule at a new event restarts silence at the update, not at creation.
+      const renamed = alerts.update("al_rename", { name: "new_event" }, T0) as AlertRule;
+      expect(renamed).toMatchObject({
+        name: "new_event",
+        silenceFrom: new Date(T0).toISOString(),
+        nextEvaluationAt: new Date(T0 + 1000).toISOString(),
+      });
+      expect(tick(alerts, T0 + 1000).deliveries).toEqual([]);
+      expect(alerts.get("al_rename")!.nextEvaluationAt).toBe(new Date(T0 + HOUR).toISOString());
+      expect(tick(alerts, T0 + HOUR - 1).deliveries).toEqual([]);
+      expect(tick(alerts, T0 + HOUR).deliveries).toMatchObject([{ kind: "firing", observedValue: HOUR, threshold: HOUR }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restarts noData silence when the condition changes", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const dayAgo = T0 - DAY;
+      const { alerts } = setup(dayAgo);
+      alerts.create("al_cond", { label: "High", name: "heartbeat", condition: "above", metric: "total", threshold: 1, window: "1h" }, dayAgo);
+      const converted = alerts.update("al_cond", { condition: "noData" }, T0) as AlertRule;
+      expect(converted).toMatchObject({
+        condition: "noData",
+        silenceFrom: new Date(T0).toISOString(),
+        nextEvaluationAt: new Date(T0 + 1000).toISOString(),
+      });
+      expect(tick(alerts, T0 + 1000).deliveries).toEqual([]);
+      expect(alerts.get("al_cond")!.nextEvaluationAt).toBe(new Date(T0 + HOUR).toISOString());
+      expect(tick(alerts, T0 + HOUR - 1).deliveries).toEqual([]);
+      expect(tick(alerts, T0 + HOUR).deliveries).toMatchObject([{ kind: "firing", observedValue: HOUR, threshold: HOUR }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the noData baseline and deadline when unrelated fields change", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { db, alerts } = setup(T0);
+      alerts.create("al_edit", body({ window: "15m" }), T0);
+      db.prepare(
+        `INSERT INTO alert_destinations (id, kind, label, target, secret_enc, created_at, updated_at)
+         VALUES ('ad_keep', 'webhook', 'Ops', 'https://hooks.example.com/ops', 'sealed', ?, ?)`,
+      ).run(T0, T0);
+      expect(tick(alerts, T0 + 1000).deliveries).toEqual([]);
+      const before = alerts.get("al_edit")!;
+      expect(before.nextEvaluationAt).toBe(new Date(T0 + 15 * MIN).toISOString());
+
+      const edited = alerts.update("al_edit", { label: "Still silent", destinationIds: ["ad_keep"] }, T0 + 14 * MIN) as AlertRule;
+      expect(edited).toMatchObject({
+        label: "Still silent",
+        destinationIds: ["ad_keep"],
+        silenceFrom: before.silenceFrom,
+        nextEvaluationAt: before.nextEvaluationAt,
+      });
+      expect(tick(alerts, T0 + 15 * MIN - 1).deliveries).toEqual([]);
+      expect(tick(alerts, T0 + 15 * MIN).deliveries).toMatchObject([{ kind: "firing", observedValue: 15 * MIN }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers an open noData incident on the check after a rename, then starts a fresh window", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { alerts } = setup(T0);
+      alerts.create("al_inc_rename", body({ window: "15m" }), T0);
+      tick(alerts, T0 + 1000);
+      const fired = tick(alerts, T0 + 15 * MIN);
+      expect(fired.deliveries).toMatchObject([{ kind: "firing" }]);
+      const incident = alerts.get("al_inc_rename")!.incidentId!;
+
+      const changedAt = T0 + 20 * MIN;
+      const renamed = alerts.update("al_inc_rename", { name: "new_event" }, changedAt) as AlertRule;
+      expect(renamed).toMatchObject({
+        state: "firing",
+        incidentId: incident,
+        silenceFrom: new Date(changedAt).toISOString(),
+        nextEvaluationAt: new Date(changedAt + 1000).toISOString(),
+      });
+      const recovered = tick(alerts, changedAt + 1000);
+      expect(recovered.deliveries).toMatchObject([{ kind: "recovered", incidentId: incident }]);
+      expect(alerts.get("al_inc_rename")).toMatchObject({
+        state: "recovered",
+        incidentId: null,
+        nextEvaluationAt: new Date(changedAt + 15 * MIN).toISOString(),
+      });
+      expect(tick(alerts, changedAt + 15 * MIN - 1).deliveries).toEqual([]);
+      const refired = tick(alerts, changedAt + 15 * MIN);
+      expect(refired.deliveries).toMatchObject([{ kind: "firing" }]);
+      expect(refired.deliveries[0]!.incidentId).not.toBe(incident);
+      expect(alerts.transitions({ ruleId: "al_inc_rename", limit: 10 }).map((t) => t.kind)).toEqual(["firing", "recovered", "firing"]);
+      expect(alerts.incidents({ ruleId: "al_inc_rename", limit: 10 }).find((i) => i.id === incident)).toMatchObject({ status: "recovered" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("distinguishes a true zero gauge reading from a missing reading", () => {
     vi.useFakeTimers();
     try {
@@ -837,8 +951,9 @@ describe("AlertStore evaluation", () => {
       started_at INTEGER NOT NULL, recovered_at INTEGER, firing_event_id TEXT NOT NULL, recovery_event_id TEXT,
       observed_value REAL, threshold REAL, dashboard_link TEXT NOT NULL
     )`);
+    const oldCreated = T0 - DAY;
     db.prepare(`INSERT INTO alerts (id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, next_eval_at, created_at, updated_at)
-      VALUES ('al_old', 'Old rule', 'old', 'total', 'noData', NULL, 300000, 0, 1, 0, '{}', 'all', 0, 'healthy', 0, NULL, ?, ?)`).run(T0, T0);
+      VALUES ('al_old', 'Old rule', 'old', 'total', 'noData', NULL, 300000, 0, 1, 0, '{}', 'all', 0, 'healthy', 0, ?, ?, ?)`).run(T0, oldCreated, oldCreated);
     const oldSnapshot = JSON.stringify({
       id: "al_old", label: "Old rule", name: "old", metric: "total", condition: "noData", threshold: null,
       windowMs: 300000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", paused: false,
@@ -850,9 +965,16 @@ describe("AlertStore evaluation", () => {
     const reopened = new Store(sql, tx);
     expect(reopened.isReady()).toBe(true);
     const alerts = new AlertStore(sql, tx, reopened);
-    expect(alerts.get("al_old")).toMatchObject({ id: "al_old", destinationIds: [] });
+    expect(alerts.get("al_old")).toMatchObject({
+      id: "al_old",
+      destinationIds: [],
+      silenceFrom: new Date(oldCreated).toISOString(),
+      createdAt: new Date(oldCreated).toISOString(),
+    });
     expect(alerts.transitions({ limit: 10 })[0]).toMatchObject({ eventId: "ale_old", incidentStartedAt: null, windowFrom: null, windowTo: null, rule: { destinationIds: [] } });
     expect(alerts.create("al_new", { label: "New", name: "old", condition: "noData", window: "5m" }, T0)).toMatchObject({ id: "al_new" });
+    // The upgraded rule keeps its creation as the silence baseline: a day-old window fires as before.
+    expect(alerts.evaluateDue(T0, 10).deliveries).toMatchObject([{ kind: "firing", rule: { id: "al_old" } }]);
     const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('alert_destinations', 'alert_deliveries') ORDER BY name`).all().map((row) => row.name);
     expect(tables).toEqual(["alert_deliveries", "alert_destinations"]);
   });
