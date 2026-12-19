@@ -19,6 +19,10 @@ export interface FixtureOptions {
   referrer?: string;
   language?: string;
   innerWidth?: number;
+  innerHeight?: number;
+  scrollHeight?: number;
+  scrollY?: number;
+  sendBeacon?: boolean;
   visibilityState?: string;
   prerendering?: boolean;
   script?: { src?: string; attrs?: Record<string, string> } | null;
@@ -34,7 +38,10 @@ export interface BrowserFixture {
   document: TrackerDocument & Record<string, any>;
   navigator: TrackerNavigator;
   outgoing: OutgoingRequest[];
+  beacons: { url: string; body: any }[];
   logs: unknown[][];
+  clock: { now(): number; advance(ms: number): void };
+  setScroll(y: number, height?: number): void;
   setUrl(raw: string): void;
   dispatch(target: "window" | "document", type: string, event?: unknown): void;
   pending: Promise<unknown>[];
@@ -99,7 +106,15 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
     for (const listener of [...(map.get(type) ?? [])]) listener(event);
   };
   const outgoing: OutgoingRequest[] = [];
+  const beacons: { url: string; body: any }[] = [];
   const logs: unknown[][] = [];
+  let clockNow = 0;
+  const clock = {
+    now: () => clockNow,
+    advance(ms: number) {
+      clockNow += ms;
+    },
+  };
   const pending: Promise<unknown>[] = [];
   const fetchImpl = (url: string, init: Record<string, unknown>) => {
     outgoing.push({ url, init, body: JSON.parse(String(init.body)) });
@@ -116,6 +131,18 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
   const script = scriptElement(options.script === undefined ? null : options.script);
   const document = {
     referrer: options.referrer ?? "",
+    documentElement: {
+      clientHeight: options.innerHeight ?? 800,
+      scrollHeight: options.scrollHeight ?? 2_000,
+      scrollTop: options.scrollY ?? 0,
+      offsetHeight: options.scrollHeight ?? 2_000,
+    },
+    body: {
+      clientHeight: options.innerHeight ?? 800,
+      scrollHeight: options.scrollHeight ?? 2_000,
+      scrollTop: options.scrollY ?? 0,
+      offsetHeight: options.scrollHeight ?? 2_000,
+    },
     visibilityState: options.visibilityState ?? "visible",
     prerendering: options.prerendering ?? false,
     currentScript: script,
@@ -125,6 +152,14 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
   const navigator: TrackerNavigator = {
     language: options.language ?? "en-CA",
     languages: [options.language ?? "en-CA", "en"],
+    ...(options.sendBeacon
+      ? {
+          sendBeacon(url: string, data?: unknown) {
+            beacons.push({ url, body: JSON.parse(String(data)) });
+            return true;
+          },
+        }
+      : {}),
   };
   const win: TrackerWindow = {
     location,
@@ -132,6 +167,9 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
     document,
     navigator,
     innerWidth: options.innerWidth ?? 1366,
+    innerHeight: options.innerHeight ?? 800,
+    scrollY: options.scrollY ?? 0,
+    performance: { now: () => clockNow },
     fetch: ((url: any, init?: any) => {
       if (options.fetch) return options.fetch(String(url), init as Record<string, unknown>);
       return fetchImpl(String(url), init as Record<string, unknown>);
@@ -151,7 +189,20 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
     document: document as TrackerDocument & Record<string, any>,
     navigator,
     outgoing,
+    beacons,
     logs,
+    clock,
+    setScroll(y: number, height?: number) {
+      win.scrollY = y;
+      document.documentElement.scrollTop = y;
+      document.body.scrollTop = y;
+      if (height !== undefined) {
+        document.documentElement.scrollHeight = height;
+        document.documentElement.offsetHeight = height;
+        document.body.scrollHeight = height;
+        document.body.offsetHeight = height;
+      }
+    },
     setUrl,
     dispatch,
     pending,

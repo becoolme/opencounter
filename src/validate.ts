@@ -27,6 +27,11 @@ export type BatchMode = "live" | "import";
 export const NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv)$/;
 /** The built-in page view. Each one names its visitor's IP address, so it counts page views and unique visitors together. */
 export const PAGE_VIEW = "$pv";
+/**
+ * Internal raw-storage name for opt-in engagement updates. It is deliberately outside NAME_RE:
+ * callers cannot ingest, select, chart or delete it as a user-defined event.
+ */
+export const ENGAGEMENT_EVENT = "$engagement";
 /** Property keys stay simple so they can be used in a JSON path safely. */
 export const PROP_KEY_RE = /^[A-Za-z0-9_-]{1,50}$/;
 /** Bucket names: lowercase, digits and dashes. No underscores, which separate the parts of a key. */

@@ -29,6 +29,7 @@ import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention }
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
+import type { EngagementUpdate } from "./engagement";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import { validationErrorCode, type NormalizedEvent, type ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
@@ -380,6 +381,33 @@ export class Bucket extends DurableObject<Env> {
       this.alarmSet = true;
     }
     return { accepted: outcome.accepted, duplicates: outcome.duplicates };
+  }
+
+  /**
+   * Stores validated engagement measurement updates for an ingest key. They use raw-event
+   * retention and archiving, but bypass every event aggregate and short-lived visitor structure.
+   */
+  async ingestEngagement(
+    keyHash: string,
+    updates: EngagementUpdate[],
+    origin: string | null,
+    clientIp: string | null,
+  ): Promise<{ accepted: number; raw: number } | "unauthorized" | "forbidden" | "rate_limited" | "deleting"> {
+    if (!this.store.isReady()) return "unauthorized";
+    const now = Date.now();
+    const key = this.store.useIngestKeyInfo(keyHash, now);
+    if (!key) return "unauthorized";
+    if (!originAllowed(key.origins, origin)) return "forbidden";
+    if (key.origins && !this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    const retention = this.retention();
+    if (this.store.isDeleting()) return "deleting";
+    const raw = this.store.insertEngagementUpdates(updates, now, retention.raw !== 0, this.store.keptFrom(retention, now).raw);
+    if (hasLimit(retention) && !this.alarmSet) {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+      this.alarmSet = true;
+    }
+    return { accepted: updates.length, raw };
   }
 
   /**
@@ -788,7 +816,7 @@ export class Bucket extends DurableObject<Env> {
    * the current retention and not removed under an earlier one. Before `lostBefore` the archive may
    * lack events too. Null when there is no bucket.
    */
-  async webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; scan: boolean }) {
+  async webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; scan: boolean; name?: string }) {
     if (!this.store.isReady()) return null;
     const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
     const gap = this.store.rawGap();

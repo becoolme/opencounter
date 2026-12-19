@@ -2234,6 +2234,15 @@ it("keeps manual freshness settings and last seen time on a retry", () => {
   expect(store.monitoring("lat")).toBeNull();
 });
 
+it("stores engagement updates without rollup, unique-visitor or active-window state", () => {
+  const store = readyStore();
+  store.insertEngagementUpdates([{ token: `pv_${"c".repeat(32)}`, path: "/quiet", seq: 1, startedAt: T0, ts: T0 + 1_000, visibleMs: 1_000, maxDepth: 25, final: true }], T0 + 1_000, true);
+  expect(store.hasActiveState()).toBe(false);
+  expect(store.names({ from: T0 - 1, to: T0 + DAY, limit: 10 })).toEqual([]);
+  expect(store.active({ name: "$pv", windowMs: 300_000, identifiedOnly: false, asOf: T0 + 2_000 })).toMatchObject({ activeVisitors: 0, pageviews: 0 });
+  expect(store.webReportEvents({ from: T0 - 1, to: T0 + DAY, limit: 10, maxBytes: 10_000, fields: { web: [], props: ["token"], visitors: false }, name: "$engagement" }).events).toHaveLength(1);
+});
+
 it("counts a keyed web visit once, uses the normalized route and forgets deleted pages", () => {
   const store = readyStore();
   const parsed = parseBatch({name:"$pv", ip:"203.0.113.3", web:{url:"https://site.example/post?private=yes"}, idempotencyKey:"x"}, T0);
@@ -2241,8 +2250,15 @@ it("counts a keyed web visit once, uses the normalized route and forgets deleted
   const q = {name:"$pv", windowMs:300000, identifiedOnly:false, asOf:T0 + 200};
   for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:["same"]});
   expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
+  const usageBefore = store.usage(usageMonth(T0));
+  store.insertEngagementUpdates([{ token: `pv_${"a".repeat(32)}`, path: "/post", seq: 1, startedAt: T0, ts: T0 + 50, visibleMs: 50, maxDepth: 50, final: true }], T0 + 50, true);
+  expect(store.usage(usageMonth(T0))).toBe(usageBefore + 1);
+  expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
+  expect(store.webReportEvents({ from: T0 - 1, to: T0 + DAY, limit: 10, maxBytes: 10_000, fields: { web: [], props: ["token"], visitors: false }, name: "$engagement" }).events).toHaveLength(1);
   store.deleteEvent("$pv", T0+100);
   expect(store.active(q).pageviews).toBe(0);
+  expect(store.webReportEvents({ from: T0 - 1, to: T0 + DAY, limit: 10, maxBytes: 10_000, fields: { web: [], props: ["token"], visitors: false }, name: "$engagement" }).events).toHaveLength(0);
+  expect(store.eventDeletions().$engagement).toBeGreaterThan(0);
   store.purge({raw:null,"5m":null,"1h":null,"1d":null}, T0+DAY, 100);
   expect(store.hasActiveState()).toBe(false);
 });

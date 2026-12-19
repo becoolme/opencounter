@@ -1,5 +1,5 @@
 import vm from "node:vm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
 import { parseBatch } from "../src/validate";
 import { createPageviewTracker, type TrackerOptions } from "../sdk/tracker";
@@ -576,6 +576,37 @@ describe("browser tracker", () => {
     expect(f.outgoing[1]!.body.web.route).toBe("/next");
   });
 
+  it("reads engagement opt-in, sample rate and interval from script attributes", () => {
+    const f = browserFixture({
+      url: "https://shop.example/engaged",
+      script: {
+        src: "https://counter.example/tracker.js",
+        attrs: {
+          "data-key": KEY,
+          "data-endpoint": ENDPOINT,
+          "data-engagement": "",
+          "data-engagement-sample-rate": "1",
+          "data-engagement-interval": "60000",
+        },
+      },
+    });
+    const sandbox: Record<string, unknown> = { window: f.win, URL, URLSearchParams, Blob, console: f.win.console };
+    vm.runInNewContext(TRACKER_JS, sandbox);
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.outgoing[0]!.body.web.engagementToken).toMatch(/^pv_[0-9a-f]{32}$/);
+
+    const unsampled = browserFixture({
+      url: "https://shop.example/unsampled",
+      script: {
+        src: "https://counter.example/tracker.js",
+        attrs: { "data-key": KEY, "data-endpoint": ENDPOINT, "data-engagement-sample-rate": "0" },
+      },
+    });
+    vm.runInNewContext(TRACKER_JS, { window: unsampled.win, URL, URLSearchParams, Blob, console: unsampled.win.console });
+    expect(unsampled.outgoing).toHaveLength(1);
+    expect(unsampled.outgoing[0]!.body.web.engagementToken).toBeUndefined();
+  });
+
   it("finds its script tag from document.scripts and dataset attributes", () => {
     const f = browserFixture({ url: "https://shop.example/from-scripts?token=secret#private", script: null });
     f.document.currentScript = null;
@@ -689,6 +720,104 @@ describe("browser tracker", () => {
     f.history.pushState({}, "", "/b");
     f.history.pushState({}, "", "/c");
     expect(f.outgoing).toHaveLength(2);
+  });
+
+  it("measures only visible time across hidden time and flushes once on route change", () => {
+    const f = browserFixture({ url: "https://shop.example/start", scrollHeight: 800, innerHeight: 800 });
+    tracker(f, { engagement: { intervalMs: 60_000 } });
+    expect(f.outgoing).toHaveLength(1);
+    const token = f.outgoing[0]!.body.web.engagementToken as string;
+    expect(token).toMatch(/^pv_[0-9a-f]{32}$/);
+
+    f.clock.advance(10_000);
+    f.document.visibilityState = "hidden";
+    f.dispatch("document", "visibilitychange");
+    f.clock.advance(60_000);
+    f.document.visibilityState = "visible";
+    f.dispatch("document", "visibilitychange");
+    f.clock.advance(5_000);
+    f.history.pushState({}, "", "/next");
+
+    const updates = f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.body).toMatchObject({
+      token,
+      path: "/start",
+      seq: 1,
+      visibleMs: 15_000,
+      final: true,
+    });
+    expect(updates[0]!.body.visibleMs).not.toBe(75_000);
+    expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/events`)).toHaveLength(2);
+    expect(f.outgoing[2]!.body.web.engagementToken).toMatch(/^pv_[0-9a-f]{32}$/);
+    expect(f.outgoing[2]!.body.web.engagementToken).not.toBe(token);
+  });
+
+  it("keeps maximum scroll depth through upward scrolls, resize and dynamic content", () => {
+    const f = browserFixture({ url: "https://shop.example/long", innerHeight: 800, scrollHeight: 4_000, scrollY: 0 });
+    tracker(f, { engagement: { intervalMs: 60_000 } });
+    f.setScroll(2_400);
+    f.dispatch("window", "scroll");
+    f.setScroll(400);
+    f.dispatch("window", "scroll");
+    f.history.pushState({}, "", "/next");
+    const first = f.outgoing.find((r) => r.url === `${ENDPOINT}/v1/engagement`);
+    expect(first?.body.maxDepth).toBe(80);
+
+    const short = browserFixture({ url: "https://shop.example/short", innerHeight: 800, scrollHeight: 700, scrollY: 0 });
+    tracker(short, { engagement: { intervalMs: 60_000 } });
+    short.history.pushState({}, "", "/next");
+    expect(short.outgoing.find((r) => r.url === `${ENDPOINT}/v1/engagement`)?.body.maxDepth).toBe(100);
+  });
+
+  it("ends a measurement when its ephemeral token reaches the ten-minute lifetime", () => {
+    vi.useFakeTimers();
+    try {
+      const f = browserFixture({ url: "https://shop.example/long-read", scrollHeight: 800, innerHeight: 800 });
+      tracker(f, { engagement: { intervalMs: 120_000 } });
+      expect(f.outgoing).toHaveLength(1);
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      const finals = f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement` && r.body.final === true);
+      expect(finals).toHaveLength(1);
+      expect(finals[0]!.body.seq).toBeGreaterThan(0);
+      const sentAtExpiry = f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`).length;
+      // No second measurement starts while the unchanged route remains open.
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(sentAtExpiry);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("flushes engagement by beacon on pagehide without exposing anything but the keyed URL", () => {
+    const f = browserFixture({ url: "https://shop.example/mobile", sendBeacon: true, scrollHeight: 800, innerHeight: 800 });
+    tracker(f, { engagement: { intervalMs: 60_000 } });
+    const token = f.outgoing[0]!.body.web.engagementToken as string;
+    f.clock.advance(3_000);
+    f.dispatch("window", "pagehide");
+    expect(f.beacons).toHaveLength(1);
+    expect(f.beacons[0]!.url).toBe(`${ENDPOINT}/v1/engagement?key=${encodeURIComponent(KEY)}`);
+    expect(f.beacons[0]!.body).toMatchObject({ token, visibleMs: 3_000, final: true });
+    expect(f.beacons[0]!.body).not.toHaveProperty("key");
+    expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(0);
+  });
+
+  it("leaves page views unmeasured when engagement is off, unsampled or consent-disabled", () => {
+    for (const options of [{}, { engagement: { sampleRate: 0, intervalMs: 60_000 } }] as Partial<TrackerOptions>[]) {
+      const f = browserFixture({ url: "https://shop.example/plain" });
+      tracker(f, options);
+      f.history.pushState({}, "", "/next");
+      expect(f.outgoing.every((r) => r.url === `${ENDPOINT}/v1/events`)).toBe(true);
+      expect(f.outgoing.length).toBeGreaterThan(0);
+      for (const request of f.outgoing) expect(request.body.web.engagementToken).toBeUndefined();
+    }
+
+    const withdrawn = browserFixture({ url: "https://shop.example/consent" });
+    const state = tracker(withdrawn, { engagement: { intervalMs: 60_000 } });
+    expect(withdrawn.outgoing[0]!.body.web.engagementToken).toBeDefined();
+    state.disable();
+    withdrawn.history.pushState({}, "", "/after-consent-withdrawn");
+    expect(withdrawn.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(0);
   });
 
   it("ships a small standalone script with version metadata", () => {

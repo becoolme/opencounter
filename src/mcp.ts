@@ -1226,6 +1226,57 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "web_engagement",
+    chart: true,
+    description:
+      "Opt-in page engagement by canonical path, joined to $pv page views by ephemeral per-view tokens: summary, aligned time series and path rows. pageviews is unchanged web traffic; instrumentedViews carried a measurement token; measuredViews have usable cumulative updates and are the only views in averages and reach rates. measuredCoverage, reach and rates are percentages 0-100. missingViews means measurement data never arrived (for example offline loss), not a measured zero; partialViews lack a final update and contribute their best cumulative values. averageVisibleMs sums only visible intervals; simultaneous visible tabs are independent measured page views. averageMaxDepth and reach[25/50/75/100] use each view's maximum depth. coverage and cost semantics match web_report; narrow the scope on truncation rather than trusting partial aggregates.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: { ...RANGE, default: "24h" },
+        from: { type: "string", description: "Absolute start as an ISO 8601 time or epoch milliseconds. Overrides the range start." },
+        to: { type: "string", description: "Absolute end as an ISO 8601 time or epoch milliseconds. Defaults to now." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
+        tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
+        timezone: { type: "string", description: "Alias of tz; pass one, not both." },
+        limit: { ...LIMIT(100), default: 20 },
+        cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
+        source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured and authorized; read-only keys use raw only. raw: retained measurement rows only. archive: archived rows only, requires manage access", default: "auto" },
+        buckets: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: MAX_PROJECT_BUCKETS,
+          description: "For a project target only, narrow the report to some of its buckets.",
+        },
+      },
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const bucketSubset = list(args, "buckets", MAX_PROJECT_BUCKETS);
+      if (args.buckets !== undefined && args.buckets !== null) {
+        if (!bucketSubset) throw new ToolError("buckets must not be empty");
+        if (!ctx.at.startsWith("projects/")) throw new ToolError("buckets only narrows a project report");
+      }
+      return ok(
+        ctx,
+        "web/engagement",
+        params({
+          range: str(args, "range", "24h"),
+          from: str(args, "from"),
+          to: str(args, "to"),
+          interval: str(args, "interval"),
+          tz: str(args, "tz"),
+          timezone: str(args, "timezone"),
+          limit: int(args, "limit"),
+          cursor: str(args, "cursor"),
+          source: str(args, "source"),
+          buckets: bucketSubset,
+        }),
+      );
+    },
+  },
+  {
     name: "list_properties",
     description:
       "The property keys sent with one event in the range, with how many events carried each, most used first. Read from raw events, so only as far back as they are kept (rawFrom). Pass where to see what is left to split by after narrowing, then use breakdown with by: \"prop:<key>\".",
