@@ -4628,7 +4628,7 @@ describe("worker", () => {
     await make("first");
     const firstKeys = await waitForArchive();
     expect(firstKeys).toHaveLength(1);
-    expect(firstKeys[0]).toMatch(/^reused\/gen_[0-9a-f]{32}\/\d{4}-\d{2}-\d{2}\/\d{12}-\d{12}\.ndjson\.gz$/);
+    expect(firstKeys[0]).toMatch(/^reused\/gen_[0-9a-f]{32}\/\d{4}-\d{2}-\d{2}\/\d{12}-\d{12}-[0-9a-f]{32}\.ndjson\.gz$/);
     const firstGeneration = /^(reused\/gen_[0-9a-f]{32})\//.exec(firstKeys[0]!)![1];
 
     expect((await admin("/v1/buckets/reused", { method: "DELETE" })).status).toBe(200);

@@ -26,7 +26,7 @@ import { DIAGNOSTICS_MAX_ENTRIES, DIAGNOSTICS_TTL_MS, RejectionDiagnostics, insp
 import type { MetricComparisonRead, MetricQuery } from "./compare";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
-import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
+import { ARCHIVE_GENERATION_RE, archiveKeyForEvents, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
 import type { EngagementUpdate } from "./engagement";
@@ -1351,23 +1351,23 @@ export class Bucket extends DurableObject<Env> {
 
   /**
    * Writes raw events older than `before` to R2, one gzipped NDJSON object per UTC day and batch,
-   * before retention removes them. Returns the last id written, which is as far as the purge may
-   * go, and whether more are waiting. A failed write leaves the rest in place for the next alarm.
+   * before retention removes them. Rows are marked only after their own object's write succeeds;
+   * everything else stays in place for the next alarm. Object keys include the exact id set, so a
+   * retry cannot overwrite a different batch with the same first and last id.
    */
-  private async archive(r2: R2Bucket, before: number): Promise<{ more: boolean; throughId: number }> {
+  private async archive(r2: R2Bucket, before: number): Promise<{ more: boolean }> {
     const name = this.store.getMeta("name") ?? this.ctx.id.toString();
     const generation = this.ensureGeneration();
-    let through = Number(this.store.getMeta("archived_id") ?? 0);
     try {
       await this.migrateArchive(r2, generation);
       await this.registerGeneration(name, generation);
     } catch (err) {
       console.error("archive migration failed", err);
-      return { more: false, throughId: through };
+      return { more: false };
     }
     for (let round = 0; round < ARCHIVE_ROUNDS; round++) {
-      const rows = this.store.archivable(before, through, ARCHIVE_BATCH);
-      if (!rows.length) return { more: false, throughId: through };
+      const rows = this.store.archivable(before, ARCHIVE_BATCH);
+      if (!rows.length) return { more: false };
       const days = new Map<string, ArchivedEvent[]>();
       for (const e of rows) {
         const day = e.ts.slice(0, 10);
@@ -1375,23 +1375,23 @@ export class Bucket extends DurableObject<Env> {
         if (list) list.push(e);
         else days.set(day, [e]);
       }
-      try {
-        for (const [day, events] of days) {
-          const body = await gzipLines(events.map((e) => JSON.stringify(e)));
-          await r2.put(archiveKey(name, generation, day, events[0]!.id, events.at(-1)!.id), body, {
+      for (const [day, events] of days) {
+        const ordered = [...events].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts) || a.id - b.id);
+        try {
+          const body = await gzipLines(ordered.map((e) => JSON.stringify(e)));
+          await r2.put(await archiveKeyForEvents(name, generation, day, events), body, {
             httpMetadata: { contentType: "application/gzip" },
-            customMetadata: { events: String(events.length), first: events[0]!.ts, last: events.at(-1)!.ts, generation },
+            customMetadata: { events: String(events.length), first: ordered[0]!.ts, last: ordered.at(-1)!.ts, generation },
           });
+          this.store.markArchived(events.map((event) => event.id));
+        } catch (err) {
+          console.error("archive failed", err);
+          return { more: false };
         }
-      } catch (err) {
-        console.error("archive failed", err);
-        return { more: false, throughId: through };
       }
-      through = rows.at(-1)!.id;
-      this.store.setMeta("archived_id", String(through));
-      if (rows.length < ARCHIVE_BATCH) return { more: false, throughId: through };
+      if (rows.length < ARCHIVE_BATCH) return { more: false };
     }
-    return { more: true, throughId: through };
+    return { more: true };
   }
 
   /** Removes raw events and counts past their retention, then wakes again when more run out. */
@@ -1400,9 +1400,9 @@ export class Bucket extends DurableObject<Env> {
     if (!this.store.isReady()) return;
     const now = Date.now();
     const retention = this.retention();
-    let archived: { more: boolean; throughId: number | null } = { more: false, throughId: null };
+    let archived = { more: false };
     if (this.env.ARCHIVE && retention.raw !== null) archived = await this.archive(this.env.ARCHIVE, rawCutoff(retention.raw, now));
-    const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
+    const purged = this.store.purge(retention, now, PURGE_BATCH, this.env.ARCHIVE !== undefined);
     // Alerts run beside retention/archive work on the same bounded alarm. A failure in one rule
     // is recorded on that rule and never stops retention or the other rules; a failure of the
     // alert store itself must still leave the retention alarm scheduled.
