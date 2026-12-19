@@ -179,6 +179,88 @@ describe("Store", () => {
     expect(store.usage(usageMonth(T0))).toBe(6);
   });
 
+  it("marks a name mixed when explicit counters and untyped values are both accepted", () => {
+    const q = { from: T0, to: T0 + DAY, limit: 10 };
+
+    // The reported example: explicit increment first, then an untyped measurement in another batch.
+    const store = readyStore();
+    store.insert([ev("rows", T0 + 1, { type: "counter", value: 618 })], T0, false);
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 618, valueSum: 618, mixed: false });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({ mixed: false });
+    expect(store.typeConflicts([ev("rows", T0 + 2, { value: 250 })])).toEqual([]);
+    expect(() => store.insert([ev("rows", T0 + 2, { value: 250 })], T0, false)).not.toThrow();
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+
+    // The order does not matter, either across batches or inside one accepted batch.
+    const reverse = readyStore();
+    reverse.insert([ev("rows", T0 + 1, { value: 250 })], T0, false);
+    expect(reverse.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    reverse.insert([ev("rows", T0 + 2, { type: "counter", value: 618 })], T0, false);
+    expect(reverse.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
+
+    const sameBatch = readyStore();
+    expect(() =>
+      sameBatch.insert(
+        [ev("rows", T0 + 1, { value: 250 }), ev("rows", T0 + 2, { type: "counter", value: 618 })],
+        T0,
+        false,
+      ),
+    ).not.toThrow();
+    expect(sameBatch.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
+
+    // Untyped events without a value next to explicit counters are harmless and stay unmixed.
+    const plain = readyStore();
+    plain.insert([ev("rows", T0 + 1, { type: "counter", value: 5 }), ev("rows", T0 + 2)], T0, false);
+    expect(plain.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 6, mixed: false });
+    expect(plain.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).mixed).toBe(false);
+
+    // Gauge and timing conflict checks are unchanged and never look mixed.
+    const typed = readyStore();
+    typed.insert([ev("users", T0 + 1, { type: "gauge", value: 1 })], T0, false);
+    expect(typed.typeConflicts([ev("users", T0 + 2)])).toMatchObject([{ index: 0, message: expect.stringContaining("already a gauge") }]);
+    expect(() => typed.insert([ev("users", T0 + 3, { value: 2 })], T0, false)).toThrow(TypeConflictError);
+    expect(typed.names(q).find((n) => n.name === "users")!.mixed).toBe(false);
+
+    // Deleting the event clears its recorded kinds; a fresh start with one kind is not mixed.
+    store.deleteEvent("rows", T0 + 10);
+    expect(store.names(q).find((n) => n.name === "rows")).toBeUndefined();
+    store.insert([ev("rows", T0 + 20, { type: "counter", value: 2 })], T0, false);
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 2, mixed: false, kinds: ["explicit_counter"] });
+  });
+
+  it("keeps pre-upgrade event names unknown until new events show both kinds", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = memoryTransaction(db);
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    first.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { value: 5 })], T0, true);
+    // Simulate a bucket written before kinds were recorded: the table did not exist yet.
+    db.exec(`DROP TABLE IF EXISTS event_kinds`);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    const q = { from: T0, to: T0 + DAY, limit: 10 };
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({ mixed: false, kinds: [] });
+    // Only one new kind: the old unknown history does not warn.
+    upgraded.insert([ev("rows", T0 + 3, { type: "counter", value: 2 })], T0, false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    upgraded.insert([ev("rows", T0 + 4, { value: 3 })], T0, false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+  });
+
   it("exposes optional submission counts and mergeable extrema across batches, slots and tiers", () => {
     const store = readyStore();
     // Two explicit counters in separate batches: total 1354, two submissions and two samples.

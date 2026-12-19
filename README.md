@@ -189,6 +189,15 @@ of at most 1,000,000,000,000 (`1e12`), both live and on import. A stored value s
 written before this limit) saturates to ±`Number.MAX_VALUE` (`1.7976931348623157e308`) when updated and read, so
 responses remain valid JSON and new events can still be stored in that slot.
 
+When one name receives both an explicit counter (`type: "counter"`) and an untyped event with a `value`, `total`
+mixes increment amounts and counts; the bucket stays accepted and reports `mixed: true` on that event's `names` and
+`series` metadata (with the recorded `kinds`), and the dashboard marks its events-table row with a warning. Untyped events without a `value` next
+to explicit counters do not warn, and gauge/timing type conflicts are still rejected. Names stored before kinds were
+recorded stay unknown and are not warned about until new events show a mix. To fix the producer, use the name one way
+consistently: send `"type": "counter"` (or `counter.increment`) for amounts added to `total`, or omit `type` (or use
+`counter.track`) for measurements; `valueSum` remains the numeric sum of supplied values. Deleting an event name's
+data clears its recorded kinds, so it starts fresh.
+
 Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
 counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
@@ -376,7 +385,7 @@ counts back from `to`.
 | --- | --- |
 | `GET /v1/buckets` | All buckets |
 | `GET /v1/buckets/:b` | Bucket info |
-| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors and freshness state, most frequent first (default last 7 days) |
+| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors, freshness state, `mixed` (true when both explicit counters and untyped values were received) and `kinds` (recorded uses), most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/monitoring` | Freshness monitors; read keys may list them |
 | `PUT /v1/buckets/:b/monitoring` | Create or replace a freshness monitor (manage key) |
 | `DELETE /v1/buckets/:b/monitoring?name` | Clear a freshness monitor (manage key) |
@@ -411,7 +420,8 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; `mixed` is true when the
+  named event received both explicit counters and untyped values, and `kinds` lists the recorded uses. For a gauge, `lastValue` is its
   reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
   `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
   return null percentiles and mean, and non-timing series return `timing: null`.

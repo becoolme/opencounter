@@ -198,6 +198,14 @@ export function combineSeriesCoverage(states: SeriesCoverage[]): SeriesCoverage 
 export interface NameSummary extends Counts {
   name: string;
   type: EventType;
+  /**
+   * True when accepted events under this name include both an explicit counter
+   * (`type: "counter"`) and an untyped event with a `value`. Names stored before these
+   * kinds were recorded stay false until new events show the mix.
+   */
+  mixed: boolean;
+  /** The kinds of counter-like uses recorded for this name; empty for names from before kinds were kept. */
+  kinds: EventKind[];
   lastSeen: string | null;
   lastSeenAt: string | null;
   staleAt: string | null;
@@ -231,6 +239,10 @@ export interface SeriesLastValueContributor {
 export interface SeriesResult extends Freshness {
   /** The event's type; `counter` when the series covers every event name. */
   type: EventType;
+  /** True when this event name has received both explicit counters and untyped values. */
+  mixed: boolean;
+  /** The kinds of counter-like uses recorded for this name; empty for names from before kinds were kept. */
+  kinds: EventKind[];
   interval: Interval;
   /**
    * The stored counts the series was read from: `5m`, or `1h`/`1d` when finer counts for the
@@ -738,6 +750,28 @@ function statusOfMonitor(row: EventMonitorRow, now: number): MonitorStatus {
   };
 }
 
+/** Counter-like uses recorded for an event name, apart from gauge/timing type metadata. */
+export type EventKind = "explicit_counter" | "untyped_value" | "untyped" | "gauge" | "timing";
+
+const EVENT_KIND_ORDER: EventKind[] = ["explicit_counter", "untyped_value", "untyped", "gauge", "timing"];
+
+function eventKind(e: Pick<NormalizedEvent, "type" | "value">): EventKind {
+  if (e.type === "counter") return "explicit_counter";
+  if (e.type === "gauge" || e.type === "timing") return e.type;
+  return e.value !== null ? "untyped_value" : "untyped";
+}
+
+/** Sorts and deduplicates recorded kinds into a stable API order. */
+export function normalizeKinds(kinds: Iterable<EventKind>): EventKind[] {
+  const seen = new Set(kinds);
+  return EVENT_KIND_ORDER.filter((kind) => seen.has(kind));
+}
+
+/** Whether recorded kinds mix explicit counter increments and untyped measurements. */
+export function mixedKinds(kinds: readonly EventKind[]): boolean {
+  return kinds.includes("explicit_counter") && kinds.includes("untyped_value");
+}
+
 /** Thrown by `Store.insert` when events conflict with stored event types, before any write. */
 export class TypeConflictError extends Error {
   constructor(readonly errors: ValidationError[]) {
@@ -970,6 +1004,7 @@ export class Store {
     ensureStatFormula(this.sql);
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
+    this.ensureEventKinds();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
@@ -1049,6 +1084,21 @@ export class Store {
     if (!columns.some((c) => c.name === "origins")) {
       this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN origins TEXT`);
     }
+  }
+
+  /**
+   * Which counter-like kinds each event name has received since event kinds were recorded.
+   * Older names have no rows and stay unknown, so they do not warn until new events show a mix.
+   * Kept apart from event_types, which drives gauge/timing conflict rejection.
+   */
+  private ensureEventKinds(): void {
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS event_kinds (
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        PRIMARY KEY (name, kind)
+      ) WITHOUT ROWID`,
+    );
   }
 
   /**
@@ -1134,6 +1184,39 @@ export class Store {
       return { type: "counter", unit: null, histogram: null };
     }
     return null;
+  }
+
+  /** Recorded kinds per event name, in stable kind order. */
+  private kindsByName(): Map<string, EventKind[]> {
+    const out = new Map<string, Set<EventKind>>();
+    for (const row of this.sql
+      .exec<{ name: string; kind: string }>(`SELECT name, kind FROM event_kinds`)
+      .toArray()) {
+      const kinds = out.get(row.name) ?? new Set<EventKind>();
+      kinds.add(row.kind as EventKind);
+      out.set(row.name, kinds);
+    }
+    return new Map([...out].map(([name, kinds]) => [name, normalizeKinds(kinds)]));
+  }
+
+  private kindsOf(name: string): EventKind[] {
+    return normalizeKinds(
+      this.sql
+        .exec<{ kind: string }>(`SELECT kind FROM event_kinds WHERE name = ?`, name)
+        .toArray()
+        .map((r) => r.kind as EventKind),
+    );
+  }
+
+  private recordEventKinds(events: NormalizedEvent[]): void {
+    const seen = new Set<string>();
+    for (const e of events) {
+      const kind = eventKind(e);
+      const key = `${e.name}\u0000${kind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.sql.exec(`INSERT INTO event_kinds (name, kind) VALUES (?, ?) ON CONFLICT DO NOTHING`, e.name, kind);
+    }
   }
 
   /**
@@ -1238,6 +1321,7 @@ export class Store {
       this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
       for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].bins} WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM event_types WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM event_kinds WHERE name = ?`, name);
 
       // The bucket-wide visitor count overlaps other events, so rebuild it while who was seen is
       // still known. Older days keep their count: only the daily numbers remain by design, and
@@ -1886,6 +1970,7 @@ export class Store {
           name,
         );
       }
+      this.recordEventKinds(storedEvents);
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
       return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored, rawIds };
     });
@@ -2102,6 +2187,7 @@ export class Store {
       }
     }
     const now = Date.now();
+    const kindsByName = this.kindsByName();
     const monitors = new Map<string, EventMonitorRow>(
       this.sql
         .exec<EventMonitorRow>(
@@ -2136,9 +2222,12 @@ export class Store {
       const full = monitor
         ? statusOfMonitor(monitor, now)
         : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" as const };
+      const kinds = kindsByName.get(row.name) ?? [];
       return {
         name: row.name,
         type,
+        mixed: mixedKinds(kinds),
+        kinds,
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
         lastSeenAt: full.lastSeenAt,
@@ -2155,9 +2244,12 @@ export class Store {
       if (row.expected_interval_ms === null || present.has(row.name)) continue;
       const status = this.monitorStatus(row, now);
       const zero = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+      const kinds = kindsByName.get(row.name) ?? [];
       out.push({
         name: row.name,
-        type: status.type, timing: null,
+        type: status.type,
+        mixed: mixedKinds(kinds),
+        kinds, timing: null,
         ...counts(zero, status.type === "gauge" ? this.latestBefore(row.name, q.to) : null),
         lastSeen: status.lastSeenAt,
         lastSeenAt: status.lastSeenAt,
@@ -2364,8 +2456,11 @@ export class Store {
       : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" };
     const timingMeta = { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null };
     const timing = timingName !== null;
+    const kinds = q.name === null ? [] : this.kindsOf(q.name);
     return {
       type,
+      mixed: mixedKinds(kinds),
+      kinds,
       interval,
       resolution,
       countsFrom: this.rollupCoverageFrom() ? iso(this.rollupCoverageFrom()) : null,

@@ -432,6 +432,16 @@ describe("dashboard", () => {
     expect(html).toContain(".ev .seen.stale{color:var(--fail-ink);font-weight:500}");
   });
 
+  it("warns on an event row whose name mixes explicit counters and untyped values", () => {
+    const html = renderDashboard("n");
+    const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain("n.mixed");
+    expect(script).toContain("Mixed kinds:");
+    expect(script).toContain('text: "mixed"');
+    expect(html).toContain(".ev .name .mixed{");
+    expect(script).toContain('class: "nm"');
+  });
+
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {
     const html = renderDashboard("n");
     expect(html).toContain("Active now");
