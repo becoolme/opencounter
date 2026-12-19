@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { eventFingerprint, LIMITS, parseBatch, parseIp } from "../src/validate";
+import { WEB_LIMITS } from "../src/web";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -71,6 +72,22 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a" }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is required when importing" }] });
     expect(parseBatch({ name: "a", ts: NOW - 3651 * 86_400_000 }, NOW, "import")).toMatchObject({ ok: false });
     expect(parseBatch({ name: "a", ts: NOW + 3_600_000 }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is in the future" }] });
+  });
+
+  it("normalizes each $pv in a batch with its own web context", () => {
+    const r = parseBatch(
+      [
+        { name: "$pv", ip: "203.0.113.7", web: { url: "https://Shop.Example/One", referrer: "https://News.Example/" } },
+        { name: "$pv", ip: "203.0.113.8", web: { url: "https://Shop.Example/Two?utm_source=email", route: "/items/:id" } },
+      ],
+      NOW,
+    );
+    expect(r).toMatchObject({ ok: true, ips: ["203.0.113.7", "203.0.113.8"] });
+    if (!r.ok) return;
+    expect(r.events.map((e) => e.web)).toMatchObject([
+      { path: "/One", source: "news.example", channel: "referral", referrerHost: "news.example" },
+      { path: "/Two", route: "/items/:id", source: "email", channel: "Unknown", referrerHost: null },
+    ]);
   });
 
   it("takes a visitor IP for $pv and keeps it out of the event", () => {
@@ -193,6 +210,236 @@ describe("parseBatch", () => {
     expect(parseIp("::1")).toBe("::1");
     expect(parseIp("FE80::1")).toBe("fe80::1");
     expect(parseIp("1.2.3")).toBeNull();
+  });
+
+  const webOf = (web: unknown, options: Parameters<typeof parseBatch>[3] = {}) => {
+    const ip = options.browser ? undefined : "203.0.113.7";
+    const r = parseBatch({ name: "$pv", ...(ip ? { ip } : {}), web }, NOW, "live", options);
+    if (!r.ok) throw new Error(r.errors.map((e) => e.message).join("; "));
+    return r.events[0]!.web!;
+  };
+
+  it("normalizes $pv web context and keeps only allowed UTMs", () => {
+    const r = parseBatch(
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        web: {
+          url: "HTTPS://User:Pass@Shop.Example/Pricing/Plan?utm_source=newsletter&utm_medium=email&utm_campaign=launch&utm_content=hero&utm_term=plans&gclid=click123&token=secret#access_token=frag",
+          referrer: "https://News.Example/article?fbclid=click456#part",
+          language: "en-ca,en;q=0.9",
+          viewportWidth: 1366,
+          route: "/Pricing/Plan/:tier",
+        },
+        props: { variant: "B", page: "pricing", web: "user", host: "evil", source: "evil" },
+      },
+      NOW,
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.events[0]!.web).toEqual({
+      host: "shop.example",
+      path: "/Pricing/Plan",
+      route: "/Pricing/Plan/:tier",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      utmCampaign: "launch",
+      utmContent: "hero",
+      utmTerm: "plans",
+      language: "en-CA",
+      viewport: "lg",
+      browser: null,
+      os: null,
+      device: null,
+      bot: null,
+      country: null,
+      region: null,
+    });
+    // Built-in dimensions stay out of user props, and user props can use the same names.
+    expect(r.events[0]!.props).toEqual({ variant: "B", page: "pricing", web: "user", host: "evil", source: "evil" });
+    const serialized = JSON.stringify(r.events);
+    for (const forbidden of ["User", "Pass", "secret", "frag", "click123", "click456", "gclid", "fbclid", "token", "News.Example", "newsletter&utm"]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+  });
+
+  it("applies campaign, referral, direct and internal navigation precedence", () => {
+    expect(
+      webOf({
+        url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
+        referrer: "https://news.example/",
+      }),
+    ).toMatchObject({ source: "newsletter", channel: "email", referrerHost: "news.example" });
+
+    // Only campaign UTMs count, and an external referrer does not replace them.
+    expect(webOf({ url: "https://shop.example/pricing?utm_campaign=launch", referrer: "https://news.example/" })).toMatchObject({
+      source: "Unknown",
+      channel: "Unknown",
+      utmCampaign: "launch",
+      referrerHost: "news.example",
+    });
+
+    // External referral, without taking UTMs from the referrer.
+    expect(webOf({ url: "https://shop.example/pricing", referrer: "https://news.example/x?utm_source=ignored" })).toMatchObject({
+      referrerHost: "news.example",
+      source: "news.example",
+      channel: "referral",
+      utmSource: null,
+    });
+
+    // Internal navigation never counts as an external referral.
+    expect(webOf({ url: "https://shop.example/pricing", referrer: "https://shop.example/home" })).toMatchObject({
+      referrerHost: null,
+      source: "direct",
+      channel: "direct",
+    });
+    // Click IDs and other query parameters are dropped.
+    expect(webOf({ url: "https://shop.example/pricing?gclid=x&fbclid=y&email=a%40b.test" })).toMatchObject({
+      source: "direct",
+      channel: "direct",
+      utmSource: null,
+    });
+    expect(webOf({})).toMatchObject({ host: null, path: null, source: "Unknown", channel: "Unknown" });
+  });
+
+  it("treats malformed URLs as unavailable without keeping them", () => {
+    for (const url of ["not a url", "javascript:alert(1)", "https://user:secret@[bad/path#token=secret"]) {
+      const web = webOf({ url, viewportWidth: 800 });
+      expect(web).toMatchObject({ host: null, path: null, route: null, source: "Unknown", channel: "Unknown", viewport: "md" });
+      expect(JSON.stringify(web)).not.toContain("secret");
+      expect(JSON.stringify(web)).not.toContain("javascript");
+    }
+    expect(webOf({ url: "https://shop.example/", referrer: "not a url?token=secret" })).toMatchObject({
+      host: "shop.example",
+      referrerHost: null,
+      source: "Unknown",
+      channel: "Unknown",
+    });
+  });
+
+  it("derives audience from browser requests and trusts original visitor context from servers", () => {
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const r = parseBatch(
+      {
+        name: "$pv",
+        // Browser IP and audience overrides are ignored in favour of the request context.
+        ip: "198.51.100.9",
+        web: { url: "https://shop.example/pricing", userAgent: "Googlebot/2.1", country: "US", region: "TX" },
+      },
+      NOW,
+      "live",
+      { browser: true, userAgent: iphone, country: "ca", region: "ON" },
+    );
+    expect(r).toMatchObject({ ok: true, ips: [null] });
+    if (r.ok) {
+      expect(r.events[0]!.web).toMatchObject({
+        browser: "Safari",
+        os: "iOS",
+        device: "mobile",
+        bot: false,
+        country: "CA",
+        region: "ON",
+      });
+      expect(JSON.stringify(r.events[0])).not.toContain(iphone);
+    }
+
+    // A browser bot, desktop Chrome and missing geography.
+    expect(webOf({}, { browser: true, userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" })).toMatchObject({
+      browser: null,
+      os: null,
+      device: "bot",
+      bot: true,
+      country: null,
+      region: null,
+    });
+    expect(
+      webOf(
+        {},
+        {
+          browser: true,
+          userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
+        },
+      ),
+    ).toMatchObject({ browser: "Edge", os: "Windows", device: "desktop", bot: false });
+
+    // A server's own request UA and geography never reach the visitor. The event carries the
+    // original visitor's context instead.
+    const server = parseBatch(
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        web: { url: "https://shop.example/", userAgent: iphone, country: "gb", region: "ENG" },
+      },
+      NOW,
+      "live",
+      { browser: false, userAgent: "Googlebot/2.1", country: "US", region: "CA" },
+    );
+    expect(server).toMatchObject({ ok: true, ips: ["203.0.113.7"] });
+    if (server.ok) {
+      expect(server.events[0]!.web).toMatchObject({ browser: "Safari", os: "iOS", device: "mobile", bot: false, country: "GB", region: "ENG" });
+      expect(JSON.stringify(server)).not.toContain(iphone);
+    }
+    // Without original visitor context a server $pv attributes none of the server's own.
+    expect(webOf({}, { browser: false, userAgent: "Googlebot/2.1", country: "US", region: "CA" })).toMatchObject({
+      browser: null,
+      os: null,
+      device: null,
+      bot: null,
+      country: null,
+      region: null,
+      source: "Unknown",
+      channel: "Unknown",
+    });
+  });
+
+  it("buckets viewport widths and validates web fields", () => {
+    expect([479, 640, 1023, 1024, 1440, 2000].map((w) => webOf({ viewportWidth: w }).viewport)).toEqual([
+      "sm",
+      "md",
+      "md",
+      "lg",
+      "xl",
+      "xl",
+    ]);
+    expect(parseBatch({ name: "signup", web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web is only allowed on $pv" }],
+    });
+    expect(parseBatch({ name: "signup", web: null }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web is only allowed on $pv" }],
+    });
+    expect(parseBatch({ name: "$pv", ip: "203.0.113.7", web: null }, NOW)).toMatchObject({ ok: true });
+    expect(webOf({ route: "/products/:id" })).toMatchObject({ route: "/products/:id", path: null });
+    const bad: [unknown, string][] = [
+      ["web", "web must be an object"],
+      [{ utm_source: "x" }, "web has an unknown field"],
+      [{ url: 123 }, "web.url must be a string"],
+      [{ url: "https://shop.example/" + "a".repeat(WEB_LIMITS.maxUrlLength) }, `web.url is longer than ${WEB_LIMITS.maxUrlLength} characters`],
+      [{ url: "https://shop.example/" + "a".repeat(WEB_LIMITS.maxPathLength) }, `web.url path is longer than ${WEB_LIMITS.maxPathLength} characters`],
+      [{ url: "https://shop.example/?utm_source=" + "x".repeat(WEB_LIMITS.maxUtmLength + 1) }, `web url utm_source is longer than ${WEB_LIMITS.maxUtmLength} characters`],
+      [{ route: "pricing" }, "web.route must be a path starting with / without a query, fragment or whitespace"],
+      [{ route: "/pricing?token=x" }, "web.route must be a path starting with / without a query, fragment or whitespace"],
+      [{ language: "not a language" }, "web.language must be a language tag such as en-CA"],
+      [{ viewportWidth: 0 }, "web.viewportWidth must be an integer from 1 to 100000"],
+      [{ viewportWidth: 1.5 }, "web.viewportWidth must be an integer from 1 to 100000"],
+      [{ country: "USA" }, "web.country must be a 2-letter country code"],
+      [{ region: "x".repeat(WEB_LIMITS.maxRegionLength + 1) }, `web.region is longer than ${WEB_LIMITS.maxRegionLength} characters`],
+    ];
+    for (const [web, message] of bad) {
+      expect(parseBatch({ name: "$pv", ip: "203.0.113.7", web }, NOW), JSON.stringify(web)).toMatchObject({
+        ok: false,
+        errors: [{ message }],
+      });
+    }
+    // One bad event rejects the batch at its index and the error never repeats the input.
+    const batch = parseBatch([{ name: "$pv", ip: "203.0.113.7" }, { name: "$pv", ip: "203.0.113.7", web: { url: `https://shop.example/?secret=${"x".repeat(WEB_LIMITS.maxUrlLength)}` } }], NOW);
+    expect(batch).toMatchObject({ ok: false, errors: [{ index: 1, message: expect.stringContaining("web.url is longer") }] });
+    expect(JSON.stringify(batch)).not.toContain("secret");
   });
 });
 

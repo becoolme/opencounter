@@ -10,6 +10,7 @@ import {
   type BinCounts,
   type TimingStats,
 } from "./histogram";
+import type { WebContext } from "./web";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -232,6 +233,8 @@ export interface ArchivedEvent {
   distinctId: string | null;
   visitor: string | null;
   props: Record<string, PropValue> | null;
+  /** Normalized `$pv` dimensions; null for other events and for events stored before this field. */
+  web: WebContext | null;
 }
 
 export interface StoredEvent {
@@ -244,6 +247,7 @@ export interface StoredEvent {
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  web: WebContext | null;
 }
 
 /** What a key may do: read counts, or also change settings within its scope. */
@@ -443,6 +447,8 @@ const MIGRATIONS = [
   `CREATE INDEX IF NOT EXISTS timing_rollups_1h_slot ON timing_rollups_1h (slot)`,
   binTable("timing_rollups_1d"),
   `CREATE INDEX IF NOT EXISTS timing_rollups_1d_slot ON timing_rollups_1d (slot)`,
+  // Normalized web dimensions of a $pv, kept apart from user props.
+  `ALTER TABLE events ADD COLUMN web TEXT`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -1197,7 +1203,7 @@ export class Store {
           const h = storedVisitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
-            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             e.ts,
             receivedAt,
             e.name,
@@ -1208,6 +1214,7 @@ export class Store {
             h,
             e.props ? JSON.stringify(e.props) : null,
             totalIncrement(e),
+            e.web ? JSON.stringify(e.web) : null,
           );
         });
         // Raw events before this have no visitor, so breakdowns count visitors from here on.
@@ -1757,8 +1764,9 @@ export class Store {
         visitor: string | null;
         increment: number;
         props: string | null;
+        web: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web FROM events
          WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
         before,
         afterId,
@@ -1777,6 +1785,7 @@ export class Store {
         visitor: r.visitor,
         ...(r.increment !== 1 ? { increment: r.increment } : {}),
         props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+        web: r.web ? (JSON.parse(r.web) as WebContext) : null,
       }));
   }
 
@@ -1821,8 +1830,9 @@ export class Store {
         value: number | null;
         distinct_id: string | null;
         props: string | null;
+        web: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, props FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, props, web FROM events
          ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ts DESC, id DESC LIMIT ?`,
         ...bindings,
         q.limit,
@@ -1838,6 +1848,7 @@ export class Store {
       value: r.value,
       distinctId: r.distinct_id,
       props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+      web: r.web ? (JSON.parse(r.web) as WebContext) : null,
     }));
   }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LiveBuffer, TICKET_TTL_MS, readTicket, signTicket, verifyTicket } from "../src/live";
+import { parseBatch } from "../src/validate";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -64,6 +65,28 @@ describe("LiveBuffer", () => {
       ({ name: "users", type: "gauge" as const, ts, ok: null, value, reason: null, distinctId: null, props: null });
     buf.add([g(NOW + 20, 12), g(NOW + 10, 11)]);
     expect(buf.take()).toEqual([expect.objectContaining({ name: "users", type: "gauge", lastValue: 12, lastValueTs: NOW + 20 })]);
+  });
+
+  it("broadcasts only aggregated counts, never props or web context", () => {
+    const parsed = parseBatch(
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        props: { secret: "do-not-broadcast" },
+        web: { url: "https://shop.example/pricing?token=secret", referrer: "https://news.example/" },
+      },
+      NOW,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const buf = new LiveBuffer();
+    buf.add(parsed.events);
+    const items = buf.take();
+    expect(items).toHaveLength(1);
+    expect(items[0]).not.toHaveProperty("props");
+    expect(items[0]).not.toHaveProperty("web");
+    expect(JSON.stringify(items)).not.toContain("secret");
+    expect(JSON.stringify(items)).not.toContain("news.example");
   });
 
   it("keeps timing bins and approximate percentiles on live items", () => {

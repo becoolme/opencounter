@@ -531,6 +531,138 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/visits", { method: "DELETE" })).status).toBe(200);
   });
 
+  it("stores sanitized $pv web dimensions from browsers and server visitor context", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/pages", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}`, ...headers }, body: JSON.stringify(body) });
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    expect(
+      (
+        await send(
+          {
+            name: "$pv",
+            ip: "198.51.100.1",
+            web: {
+              url: "https://Shop.Example/Pricing/Plan?utm_source=newsletter&utm_medium=email&gclid=click123#token=secret",
+              referrer: "https://News.Example/article?secret=1",
+              language: "en-ca",
+              viewportWidth: 1366,
+              route: "/pricing/:plan",
+              userAgent: "Googlebot/2.1",
+              country: "US",
+              region: "TX",
+            },
+          },
+          { origin: "https://shop.example", "user-agent": iphone, "cf-ipcountry": "CA", "cf-region-code": "CA-ON" },
+        )
+      ).status,
+    ).toBe(202);
+    // A server's own UA and geography are not visitor dimensions; original visitor context is.
+    expect(
+      (
+        await send(
+          {
+            name: "$pv",
+            ip: "203.0.113.7",
+            web: {
+              url: "https://shop.example/pricing",
+              referrer: "https://shop.example/home",
+              userAgent: chrome,
+              country: "de",
+              region: "BE",
+            },
+          },
+          { "user-agent": "Googlebot/2.1", "cf-ipcountry": "US" },
+        )
+      ).status,
+    ).toBe(202);
+    // Legacy server $pv with props.page still works and attributes no server context.
+    expect(
+      (
+        await send(
+          { name: "$pv", ip: "203.0.113.8", props: { page: "home" } },
+          { "user-agent": "Googlebot/2.1", "cf-ipcountry": "US" },
+        )
+      ).status,
+    ).toBe(202);
+    expect((await send({ name: "signup", web: { url: "https://shop.example/" } })).status).toBe(400);
+
+    const res = await admin("/v1/buckets/pages/events?name=$pv&limit=10");
+    const body = (await res.json()) as { events: { name: string; props: unknown; web: Record<string, unknown> }[] };
+    expect(body.events).toHaveLength(3);
+    expect(body.events[0]).toMatchObject({ props: { page: "home" } });
+    expect(body.events[0]!.web).toMatchObject({
+      host: null,
+      path: null,
+      source: "Unknown",
+      channel: "Unknown",
+      browser: null,
+      os: null,
+      device: null,
+      bot: null,
+      country: null,
+      region: null,
+    });
+    expect(body.events[1]!.web).toMatchObject({
+      host: "shop.example",
+      path: "/pricing",
+      referrerHost: null,
+      source: "direct",
+      channel: "direct",
+      browser: "Chrome",
+      os: "Windows",
+      device: "desktop",
+      bot: false,
+      country: "DE",
+      region: "BE",
+    });
+    expect(body.events[2]!.web).toMatchObject({
+      host: "shop.example",
+      path: "/Pricing/Plan",
+      route: "/pricing/:plan",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      language: "en-CA",
+      viewport: "lg",
+      browser: "Safari",
+      os: "iOS",
+      device: "mobile",
+      bot: false,
+      country: "CA",
+      region: "CA-ON",
+    });
+    const text = JSON.stringify(body);
+    for (const forbidden of ["secret", "click123", "gclid", "token", iphone, chrome, "Googlebot", "198.51.100.1", "203.0.113.7"]) {
+      expect(text).not.toContain(forbidden);
+    }
+    expect((await admin("/v1/buckets/pages", { method: "DELETE" })).status).toBe(200);
+  });
+
+  it("ignores spoofed IP overrides from browser $pv events", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/pvspoof", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (ip: string) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ingestKey}`, origin: "https://shop.example", "user-agent": "test-browser" },
+        body: JSON.stringify({ name: "$pv", ip }),
+      });
+    expect((await send("198.51.100.1")).status).toBe(202);
+    expect((await send("198.51.100.2")).status).toBe(202);
+    const series = (await (await admin("/v1/buckets/pvspoof/series?name=$pv&range=1d")).json()) as {
+      points: { total: number; uniques: number | null }[];
+      summary: { total: number; uniques: number | null };
+    };
+    expect(series.summary).toMatchObject({ total: 2, uniques: 1 });
+    expect((await admin("/v1/buckets/pvspoof", { method: "DELETE" })).status).toBe(200);
+  });
+
   it("issues API keys that read aggregates and render embeds", async () => {
     await admin("/v1/buckets/charts", { method: "PUT" }).then((r) => r.json());
     const ingest = ((await (await admin("/v1/buckets/charts/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;

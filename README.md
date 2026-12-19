@@ -82,6 +82,20 @@ counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
 counter.gauge("users_total", 12873);                      // a reading: the latest one is shown
 counter.timing("request_duration", 350);                  // ms sample: count, mean, P50, P95, P99
 counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
+// From a server, pass the original visitor's context; the server's own UA and location are never used.
+counter.track("$pv", {
+  ip: req.ip,
+  web: {
+    url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
+    referrer: req.get("referer"),
+    language: req.get("accept-language"),
+    viewportWidth: 1366,
+    route: "/pricing/:plan",
+    userAgent: req.get("user-agent"),
+    country: req.get("cf-ipcountry"),
+    region: req.get("cf-region-code"),
+  },
+});
 
 await counter.shutdown(); // flush before a short-lived process exits
 ```
@@ -195,6 +209,7 @@ latest reading per slot, so gauge history lasts as long as the counts.
 | `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
+| `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
 
@@ -337,13 +352,71 @@ gauges.
 ### Page views: `$pv`
 
 `$pv` is a built-in event for page views: send it once per page view. From a server it needs `ip`, the visitor's
-address, or the request is rejected with `400`; from a browser the request's own address is used. It is always a
-counter, never a gauge. Props such as `{"page": "pricing"}` work as on any event.
+address, or the request is rejected with `400`; from a browser the request's own address is used, and an `ip` field on
+a browser event is ignored. It is always a counter, never a gauge, and one `$pv` always adds one page view even when it
+carries a `value`. Legacy props such as `{"page": "pricing"}` work as on any event.
 
 ```bash
 curl -X POST https://<worker>/v1/events -H "authorization: Bearer $INGEST_KEY" \
   -d '{"name": "$pv", "ip": "203.0.113.7", "props": {"page": "home"}}'
 ```
+
+Add an optional `web` object to record normalized page, attribution and audience dimensions on a `$pv`:
+
+```bash
+curl -X POST https://<worker>/v1/events -H "authorization: Bearer $INGEST_KEY" \
+  -d '{"name": "$pv", "ip": "203.0.113.7",
+       "web": {"url": "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
+               "referrer": "https://news.example/", "language": "en-CA",
+               "viewportWidth": 1366, "route": "/pricing/:plan"},
+       "props": {"variant": "B"}}'
+```
+
+**Sources and precedence.** `host` is the lowercase hostname without userinfo or port, and `path` is the
+case-sensitive pathname. Only `utm_source`, `utm_medium`, `utm_campaign`, `utm_content` and `utm_term` are read from
+the page URL's query; every other parameter, click ID, fragment and credential is discarded. `route` is the
+configured canonical route (`web.route`, for dynamic paths such as `/pricing/:plan`), falling back to `path`.
+Attribution applies in this order: **campaign** (any UTM present; `source` is `utm_source` or `Unknown`, `channel` is
+`utm_medium` or `Unknown`), **external referral** (no UTM and a referrer on another host; `source` is the referrer
+host, `channel` is `referral`, and `referrerHost` keeps the host), **internal navigation** (referrer on the same host,
+kept out of `referrerHost` and treated as direct), then **direct** (`direct` / `direct`). Unavailable URL data gives
+`Unknown` / `Unknown`. A malformed URL is discarded rather than stored, and no URL, referrer, query, fragment or
+credential survives.
+
+**Audience.** For browser requests (with an `Origin` and the request's own address), `browser`, `os`, `device` and
+`bot` are derived from the request's User-Agent, while `country` and `region` come from Cloudflare's edge context when
+present. A server request never attributes the server's own User-Agent or geography: pass the original visitor's
+`web.userAgent`, `web.country` and `web.region` from the server SDK, and the user agent is reduced to the same bounded
+dimensions before storage. `viewportWidth` is bucketed into `sm` (<640), `md` (640–1023), `lg` (1024–1439) and `xl`
+(≥1440). `web` is accepted only on `$pv` and is stored separately from user `props`, so a property named `host` or
+`web` never collides with a built-in dimension.
+
+**Field dictionary.** Every `$pv` has a `web` object on `GET /v1/buckets/:b/events` and in the R2 archive (other
+events, and raw events stored before this field existed, have `web: null`; older archive lines may omit it). All fields
+are bounded; attribution `source` and `channel` are non-null strings and all other fields are nullable.
+
+| Field | Source | Nullable | Meaning |
+| --- | --- | --- | --- |
+| `host` | `web.url` | yes | Lowercase hostname without userinfo or port |
+| `path` | `web.url` | yes | Case-sensitive pathname without query or fragment |
+| `route` | `web.route`, else `path` | yes | Configured canonical route for dynamic paths |
+| `referrerHost` | `web.referrer` | yes | External referrer host, kept with campaigns too; null when there is no external referrer |
+| `source` | UTMs, referrer, URL | no | Campaign source, referrer host, `direct` or `Unknown` |
+| `channel` | UTMs, referrer, URL | no | Campaign medium, `referral`, `direct` or `Unknown` |
+| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters |
+| `language` | `web.language` | yes | First normalized language tag (e.g. `en-CA`) |
+| `viewport` | `web.viewportWidth` | yes | `sm`, `md`, `lg` or `xl` bucket |
+| `browser` | request UA or `web.userAgent` | yes | Bounded browser family (Chrome, Safari, Firefox, Edge, Opera, IE) |
+| `os` | request UA or `web.userAgent` | yes | Windows, macOS, iOS, Android, Linux, ChromeOS |
+| `device` | request UA or `web.userAgent` | yes | `desktop`, `mobile`, `tablet` or `bot` |
+| `bot` | request UA or `web.userAgent` | yes | `true` for crawler/automation agents, `false` otherwise, null without a UA |
+| `country` | edge context or `web.country` | yes | ISO 3166-1 alpha-2 code |
+| `region` | edge context or `web.region` | yes | Bounded region name or code |
+
+The dimensions are stored with the raw event: they last as long as raw events (90 days by default), and are written
+to the [R2 archive](#archive-to-r2) before removal when it is configured. Count tiers do not keep per-page dimensions.
+Migration is additive: opening a bucket adds the `web` column and leaves existing events with `web: null`. Raw IP
+addresses and user agents are still only hashed or reduced and never stored, and no persistent visitor ID is added.
 
 When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
 `uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day.
@@ -707,7 +780,7 @@ making another with the same name starts a new generation, so the new bucket can
 one's archive, even when a write is retried.
 
 To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (one event per line, with `distinctId`,
-`visitor` and `props`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
+`visitor`, `props` and `web`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
 Both read at most 1000 objects per request. Without the binding they answer `501 archive_not_configured`.
 
 **Archive migration.** Versions before generations wrote at `<bucket>/<YYYY-MM-DD>/…`. On the first archive read or

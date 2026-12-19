@@ -1761,14 +1761,21 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   // address and user agent, hashed in the bucket with a salt that changes daily. Server requests
   // do not: their IP address is the server's, so they name the visitor's in each event's ip.
   const ip = req.headers.get("cf-connecting-ip");
-  const anon = req.headers.get("origin") && ip ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
-  const batch = parseBatch(body, Date.now(), "live", { browser: anon !== null });
+  const isBrowser = Boolean(req.headers.get("origin") && ip);
+  const anon = isBrowser ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
+  // Browser user agent and edge geography belong to that visitor; a server's own never do.
+  const batch = parseBatch(body, Date.now(), "live", {
+    browser: isBrowser,
+    userAgent: isBrowser ? req.headers.get("user-agent") : null,
+    country: isBrowser ? edgeCountry(req) : null,
+    region: isBrowser ? edgeRegion(req) : null,
+  });
   if (!batch.ok) {
     return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS);
   }
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
-  const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
+  const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
   const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
@@ -1781,6 +1788,25 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
 function tooLarge(): Response {
   return error(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`, {}, INGEST_CORS);
+}
+
+/** The visitor country Cloudflare supplies on the request, if any. */
+function edgeCountry(req: Request): string | null {
+  const header = req.headers.get("cf-ipcountry");
+  if (header) return header;
+  const cf = (req as Request & { cf?: Record<string, unknown> }).cf;
+  return typeof cf?.country === "string" ? cf.country : null;
+}
+
+/** The visitor region Cloudflare supplies on the request, preferring its code over its name. */
+function edgeRegion(req: Request): string | null {
+  const code = req.headers.get("cf-region-code");
+  if (code) return code;
+  const cf = (req as Request & { cf?: Record<string, unknown> }).cf;
+  if (typeof cf?.regionCode === "string") return cf.regionCode;
+  const region = req.headers.get("cf-region");
+  if (region) return region;
+  return typeof cf?.region === "string" ? cf.region : null;
 }
 
 /** The dashboard: the admin view, or with `pub` a public project's read-only view (404 when it is not public). */

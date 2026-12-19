@@ -14,6 +14,30 @@
 
 export type PropValue = string | number | boolean | null;
 
+/**
+ * Normalized page-view context for `$pv`. Send the browser's own location/referrer and viewport
+ * from a browser; from a server, pass the original visitor's user agent and geography in
+ * `userAgent`, `country` and `region` so the server's own never gets attributed to visitors.
+ */
+export interface WebContext {
+  /** Page URL; credentials, query, fragment and click IDs are discarded, keeping UTMs and page. */
+  url?: string;
+  /** Referring URL; only an external referrer's host is kept. */
+  referrer?: string | null;
+  /** Browser language or Accept-Language value, normalized to one tag such as en-CA. */
+  language?: string;
+  /** Viewport width in CSS pixels; stored bucketed as sm, md, lg or xl. */
+  viewportWidth?: number;
+  /** Configured canonical route for dynamic paths, such as "/products/:id". */
+  route?: string;
+  /** Original visitor's user agent from a server; derived to browser/OS/device/bot and discarded. */
+  userAgent?: string | null;
+  /** Original visitor's ISO 3166-1 alpha-2 country code from a server. */
+  country?: string | null;
+  /** Original visitor's region name or code from a server. */
+  region?: string | null;
+}
+
 export interface TrackOptions {
   /** true for success, false for failure; leave out for plain counts. */
   ok?: boolean;
@@ -25,6 +49,8 @@ export interface TrackOptions {
   distinctId?: string;
   /** The visitor's IP address, to count unique visitors from a server; hashed, never stored. Required on "$pv". */
   ip?: string;
+  /** Normalized page-view context; only on the built-in "$pv" event. */
+  web?: WebContext;
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
@@ -67,6 +93,7 @@ interface WireEvent {
   value?: number;
   distinctId?: string;
   ip?: string;
+  web?: WebContext;
   props?: Record<string, PropValue>;
   idempotencyKey?: string;
 }
