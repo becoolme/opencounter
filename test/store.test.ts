@@ -78,7 +78,7 @@ describe("Store", () => {
     expect(reopened.getMeta("key_hash")).toBe(null);
     expect(reopened.useIngestKey("legacy", T0 + 1)).toBe(true);
     expect(reopened.listIngestKeys()).toEqual([
-      { id: "ing_first", label: null, prefix: "oc_", origins: null, createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
+      { id: "ing_first", label: null, prefix: "oc_", origins: null, interactions: false, createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
     ]);
   });
 

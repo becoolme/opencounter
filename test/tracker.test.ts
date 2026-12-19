@@ -1031,6 +1031,219 @@ describe("browser tracker", () => {
     expect(withdrawn.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(0);
   });
 
+
+  interface FakeElement {
+    tag: string;
+    attrs: Record<string, string>;
+    parent: FakeElement | null;
+    getAttribute(name: string): string | null;
+    closest(selector: string): FakeElement | null;
+  }
+
+  function fakeElement(tag: string, attrs: Record<string, string> = {}, parent: FakeElement | null = null): FakeElement {
+    const element: FakeElement = {
+      tag,
+      attrs,
+      parent,
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name]! : null;
+      },
+      closest(selector) {
+        let current: FakeElement | null = element;
+        while (current) {
+          const matched =
+            selector === "[data-oc-event]"
+              ? Object.prototype.hasOwnProperty.call(current.attrs, "data-oc-event")
+              : selector === "a[href]"
+                ? current.tag === "a" && Object.prototype.hasOwnProperty.call(current.attrs, "href")
+                : selector === "form"
+                  ? current.tag === "form"
+                  : false;
+          if (matched) return current;
+          current = current.parent;
+        }
+        return null;
+      },
+    };
+    return element;
+  }
+
+  it("tracks explicit custom events with sanitized page context and validates them server-side", () => {
+    const f = browserFixture({
+      url: "https://shop.example/products/private-42?utm_source=newsletter&token=query-secret#fragment-secret",
+      referrer: "https://news.example/article?ref=secret",
+    });
+    const t = tracker(f, { props: { "global ignored": "not-a-valid-key" }, beforeSend: (page) => (page.path.startsWith("/products/") ? "/products/:id" : undefined) });
+    expect(f.outgoing).toHaveLength(1);
+
+    t.track("signup_completed", { props: { plan: "free", retries: 2, verified: true, nested: { secret: "dropped" } as never, "bad key": "x" } });
+    expect(f.outgoing).toHaveLength(2);
+    const body = f.outgoing[1]!.body;
+    expect(body).toEqual({
+      name: "signup_completed",
+      props: { plan: "free", retries: 2, verified: true },
+      web: {
+        url: "https://shop.example/products/:id?utm_source=newsletter",
+        route: "/products/:id",
+        language: "en-CA",
+        viewportWidth: 1280,
+      },
+    });
+    const wire = JSON.stringify(body);
+    for (const forbidden of ["private-42", "query-secret", "fragment-secret", "ref=secret", "nested", "bad key", "global ignored"]) {
+      expect(wire).not.toContain(forbidden);
+    }
+    const parsed = parseBatch(body, Date.now(), "live", { browser: true });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.events[0]).toMatchObject({ name: "signup_completed", web: { path: "/products/:id", route: "/products/:id", source: "newsletter" } });
+    }
+
+    t.track("server_side_event", { context: false });
+    expect(f.outgoing[2]!.body).toEqual({ name: "server_side_event" });
+    for (const invalid of ["$pv", "has space", "", "évent"]) {
+      const before = f.outgoing.length;
+      t.track(invalid);
+      expect(f.outgoing).toHaveLength(before);
+    }
+  });
+
+  it("honors beforeSend drops, exclusions, consent and rate limits for custom events", () => {
+    const dropped = browserFixture({ url: "https://shop.example/private" });
+    const dropper = tracker(dropped, { beforeSend: () => false });
+    dropper.track("signup_completed");
+    expect(dropped.outgoing).toHaveLength(0);
+
+    const excluded = browserFixture({ url: "https://shop.example/admin/settings" });
+    const excludedTracker = tracker(excluded, { exclude: ["/admin/*"] });
+    excludedTracker.track("signup_completed");
+    expect(excluded.outgoing).toHaveLength(0);
+
+    const limited = browserFixture({ url: "https://shop.example/" });
+    const limiter = tracker(limited, { maxEventsPerMinute: 2 });
+    expect(limited.outgoing).toHaveLength(1);
+    limiter.track("one");
+    limiter.track("two");
+    expect(limited.outgoing.map((r) => r.body.name)).toEqual(["$pv", "one"]);
+
+    const consent = browserFixture({ url: "https://shop.example/" });
+    const state = tracker(consent, { disabled: true });
+    state.track("off");
+    state.enable();
+    state.track("on");
+    expect(consent.outgoing.map((r) => r.body.name)).toEqual(["$pv", "on"]);
+    state.disable();
+    state.track("off-again");
+    expect(consent.outgoing).toHaveLength(2);
+  });
+
+  it("captures nothing automatically unless an interaction category is explicitly enabled", () => {
+    const f = browserFixture({ url: "https://shop.example/" });
+    tracker(f);
+    const anchor = fakeElement("a", { href: "https://external.example/file.pdf?download=secret#fragment" });
+    const tagged = fakeElement("button", { "data-oc-event": "cta_click", "data-oc-label": "Hero" });
+    const form = fakeElement("form", { action: "https://external.example/signup?secret=query" });
+    f.dispatch("document", "click", { target: anchor });
+    f.dispatch("document", "click", { target: tagged });
+    f.dispatch("document", "submit", { target: form });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
+    expect(f.listenerCount("document", "click")).toBe(0);
+    expect(f.listenerCount("document", "submit")).toBe(0);
+  });
+
+  it("captures outbound links without query, fragment, credentials or link text", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    tracker(f, { autocapture: { outboundLinks: true } });
+    const external = fakeElement("a", { href: "https://user:pass@external.example:8443/docs/page?token=query-secret#fragment-secret", "data-oc-label": "  Docs   launch  " });
+    const same = fakeElement("a", { href: "/internal?token=secret" });
+    const mail = fakeElement("a", { href: "mailto:person@example.com" });
+    f.dispatch("document", "click", { target: external });
+    f.dispatch("document", "click", { target: same });
+    f.dispatch("document", "click", { target: mail });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "outbound_link_click"]);
+    expect(f.outgoing[1]!.body.props).toEqual({ destination_host: "external.example:8443", destination_path: "/docs/page", label: "Docs launch" });
+    expect(f.outgoing[1]!.body.web.route).toBe("/start");
+    const wire = JSON.stringify(f.outgoing[1]!.body);
+    for (const forbidden of ["query-secret", "fragment-secret", "user:pass", "link text"]) expect(wire).not.toContain(forbidden);
+    const parsed = parseBatch(f.outgoing[1]!.body, Date.now(), "live", { browser: true });
+    expect(parsed.ok).toBe(true);
+  });
+
+  it("captures downloads independently, including same-site and download-attribute links", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    tracker(f, { autocapture: { downloads: true } });
+    const sameSite = fakeElement("a", { href: "/assets/report.pdf?token=query-secret" });
+    const explicit = fakeElement("a", { href: "https://cdn.example/archive?token=query-secret", download: "" });
+    const ordinary = fakeElement("a", { href: "https://external.example/page" });
+    f.dispatch("document", "click", { target: sameSite });
+    f.dispatch("document", "click", { target: explicit });
+    f.dispatch("document", "click", { target: ordinary });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "file_download", "file_download"]);
+    expect(f.outgoing[1]!.body.props).toEqual({ destination_host: "shop.example", destination_path: "/assets/report.pdf" });
+    expect(f.outgoing[2]!.body.props).toEqual({ destination_host: "cdn.example", destination_path: "/archive" });
+    expect(JSON.stringify(f.outgoing.slice(1))).not.toContain("query-secret");
+  });
+
+  it("captures explicitly tagged elements only from data attributes and never inner text", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    tracker(f, { autocapture: { taggedElements: true } });
+    const button = fakeElement("button", { "data-oc-event": "cta_click", "data-oc-label": "Upgrade\u0000 now" });
+    (button as any).textContent = "sensitive visible text";
+    const child = fakeElement("span", {}, button);
+    const invalid = fakeElement("button", { "data-oc-event": "not valid" });
+    f.dispatch("document", "click", { target: child });
+    f.dispatch("document", "click", { target: invalid });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "cta_click"]);
+    expect(f.outgoing[1]!.body.props).toEqual({ label: "Upgrade now" });
+    expect(JSON.stringify(f.outgoing[1]!.body)).not.toContain("sensitive visible text");
+  });
+
+  it("captures successful form submissions with only destination metadata and no field values", () => {
+    const f = browserFixture({ url: "https://shop.example/signup" });
+    tracker(f, { autocapture: { formSubmissions: true } });
+    const form = fakeElement("form", { action: "https://shop.example/api/signup?token=query-secret#fragment", "data-oc-label": "Signup" });
+    fakeElement("input", { name: "email", value: "person@example.com" }, form);
+    fakeElement("input", { name: "password", value: "password-secret" }, form);
+    f.dispatch("document", "submit", { target: form });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission"]);
+    expect(f.outgoing[1]!.body.props).toEqual({ destination_host: "shop.example", destination_path: "/api/signup", label: "Signup" });
+    const wire = JSON.stringify(f.outgoing[1]!.body);
+    for (const forbidden of ["person@example.com", "password-secret", "query-secret", "fragment"]) expect(wire).not.toContain(forbidden);
+  });
+
+  it("does not duplicate a tagged submit control when form capture is also enabled", () => {
+    const f = browserFixture({ url: "https://shop.example/signup" });
+    tracker(f, { autocapture: { taggedElements: true, formSubmissions: true } });
+    const form = fakeElement("form", { action: "/signup" });
+    const button = fakeElement("button", { "data-oc-event": "signup_click", type: "submit" }, form);
+    f.dispatch("document", "click", { target: button });
+    f.dispatch("document", "submit", { target: form });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission"]);
+  });
+
+  it("autocaptures interactions in manual pageview mode and detaches listeners with consent", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    const t = tracker(f, { manual: true, autocapture: { outboundLinks: true, formSubmissions: true } });
+    expect(f.outgoing).toHaveLength(0);
+    expect(f.listenerCount("document", "click")).toBe(1);
+    expect(f.listenerCount("document", "submit")).toBe(1);
+    const anchor = fakeElement("a", { href: "https://external.example/" });
+    f.dispatch("document", "click", { target: anchor });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["outbound_link_click"]);
+
+    t.disable();
+    expect(f.listenerCount("document", "click")).toBe(0);
+    expect(f.listenerCount("document", "submit")).toBe(0);
+    f.dispatch("document", "click", { target: anchor });
+    expect(f.outgoing).toHaveLength(1);
+    t.enable();
+    expect(f.listenerCount("document", "click")).toBe(1);
+    f.dispatch("document", "click", { target: anchor });
+    expect(f.outgoing).toHaveLength(2);
+    t.destroy();
+    expect(f.listenerCount("document", "click")).toBe(0);
+  });
+
   it("ships a small standalone script with version metadata", () => {
     expect(TRACKER_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
     expect(TRACKER_BYTES).toBe(Buffer.byteLength(TRACKER_JS));

@@ -547,14 +547,26 @@ describe("parseBatch", () => {
       "xl",
       "xl",
     ]);
-    expect(parseBatch({ name: "signup", web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
+    const interaction = parseBatch({ name: "signup", web: { url: "https://shop.example/products/1", route: "/products/:id" } }, NOW);
+    expect(interaction).toMatchObject({ ok: true, events: [{ name: "signup", web: { path: "/products/1", route: "/products/:id" } }] });
+    expect(parseBatch({ name: "signup", type: "counter", web: { url: "https://shop.example/" } }, NOW)).toMatchObject({ ok: true });
+    expect(parseBatch({ name: "signup", type: "gauge", value: 1, web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
       ok: false,
-      errors: [{ message: "web is only allowed on $pv" }],
+      errors: [{ message: "web is only allowed on ordinary events and $pv" }],
     });
-    expect(parseBatch({ name: "signup", web: null }, NOW)).toMatchObject({
+    expect(parseBatch({ name: "signup", type: "timing", value: 1, web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
       ok: false,
-      errors: [{ message: "web is only allowed on $pv" }],
+      errors: [{ message: "web is only allowed on ordinary events and $pv" }],
     });
+    expect(parseBatch({ name: "signup", expectedIntervalMs: 60_000, web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web is only allowed on ordinary events and $pv" }],
+    });
+    expect(parseBatch({ name: "signup", web: { engagementToken: `pv_${"a".repeat(32)}` } }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web.engagementToken is only allowed on $pv" }],
+    });
+    expect(parseBatch({ name: "signup", web: null }, NOW)).toMatchObject({ ok: true });
     expect(parseBatch({ name: "$pv", ip: "203.0.113.7", web: null }, NOW)).toMatchObject({ ok: true });
     expect(webOf({ route: "/products/:id" })).toMatchObject({ route: "/products/:id", path: null });
     const bad: [unknown, string][] = [

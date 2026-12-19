@@ -258,7 +258,7 @@ export function permissionDecision(who: Principal, resource: AuthzResource, oper
 }
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents", "GET /web/report", "GET /web/engagement", "GET /web/dimensions"]);
+const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents", "GET /web/report", "GET /web/engagement", "GET /web/dimensions", "GET /web/goals", "GET /web/goals/report"]);
 
 /** Whether a caller's access allows an endpoint action: everything but a read-only key does, scope aside. */
 export function accessAllowsAction(who: Principal, action: string): boolean {
