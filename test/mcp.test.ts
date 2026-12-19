@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleMcp, type McpCall, type McpScope } from "../src/mcp";
 
 const SIZE: Record<string, number> = { "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "1d": 86_400_000 };
@@ -42,12 +42,18 @@ function seriesBody(query: Record<string, string>) {
   };
 }
 
-function harness(scope: McpScope, deny = false) {
+function harness(
+  scope: McpScope,
+  deny = false,
+  respond?: (query: Record<string, string>, body: ReturnType<typeof seriesBody>) => unknown,
+) {
   const calls: { method: string; path: string; query?: Record<string, string>; body?: unknown }[] = [];
   const call: McpCall = async (method, path, query, body) => {
     calls.push({ method, path, query, body });
     if (deny && path.startsWith("buckets/other")) return { status: 403, body: { error: { message: "This key does not cover bucket \"other\"" } } };
-    return { status: 200, body: seriesBody(query ?? {}) };
+    const query_ = query ?? {};
+    const body_ = seriesBody(query_);
+    return { status: 200, body: respond ? respond(query_, body_) : body_ };
   };
   const rpc = (method: string, params?: unknown) => handleMcp({ jsonrpc: "2.0", id: 1, method, params }, scope, call) as Promise<any>;
   const invoke = async (name: string, args: Record<string, unknown>) => {
@@ -111,6 +117,123 @@ describe("estimate_queue_completion MCP tool", () => {
     expect(result.structuredContent.status).toBe("non_draining");
     expect(calls).toHaveLength(2);
     expect(new Set(calls.map((c) => c.query?.name))).toEqual(new Set(["pending", "done"]));
+  });
+
+  it("uses countsFrom from the series response and reports the shortened rate window partial", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 9, 0, 0, 0));
+      const { calls, invoke } = harness({ kind: "bucket", name: "q", access: "read" }, false, (query, body) => {
+        if (query.name === "pending") return body;
+        const to = Date.parse(query.to ?? "");
+        const countsFrom = new Date(to - 300_000).toISOString();
+        const total = query.name === "done" ? 1200 : 300;
+        const points = body.points.map((point, i) => ({
+          ...point,
+          total: i === body.points.length - 1 ? total : 0,
+          valueSum: i === body.points.length - 1 ? total : 0,
+          valueCount: i === body.points.length - 1 ? 1 : 0,
+        }));
+        return { ...body, countsFrom, points, summary: { ...body.summary, total, valueSum: total } };
+      });
+      const result = await invoke("estimate_queue_completion", {
+        backlog: "pending",
+        completion: "done",
+        arrival: "arrived",
+        lookback: "10m",
+      });
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent;
+      expect(sc.coverage).toMatchObject({
+        seconds: 300,
+        requestedSeconds: 600,
+        complete: false,
+        partial: true,
+        series: {
+          completion: { complete: false, seconds: 300 },
+          arrival: { complete: false, seconds: 300 },
+        },
+      });
+      expect(sc.coverage.from).toBe(sc.coverage.series.completion.countsFrom);
+      expect(sc).toMatchObject({
+        status: "ok",
+        completionRate: 4,
+        arrivalRate: 1,
+        netDrainRate: 3,
+        estimatedRemainingSeconds: 300,
+      });
+      expect(calls).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("looks up earlier daily activity before deciding quiet slots are missing", async () => {
+    const now = Date.UTC(2026, 11, 9, 0, 0, 0);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const quietThenActive = (query: Record<string, string>, body: ReturnType<typeof seriesBody>) => {
+        if (query.name !== "done" || query.interval === "1d") return body;
+        const points = body.points.map((point, i) => ({
+          ...point,
+          total: i === body.points.length - 1 ? 1200 : 0,
+          valueSum: i === body.points.length - 1 ? 1200 : 0,
+          valueCount: i === body.points.length - 1 ? 1 : 0,
+        }));
+        return { ...body, points, summary: { ...body.summary, total: 1200, valueSum: 1200, valueCount: 1 } };
+      };
+      const missingEarlier = harness({ kind: "bucket", name: "q", access: "read" }, false, (query, body) => {
+        if (query.name === "done" && query.interval === "1d") {
+          return { ...body, points: body.points.map((point) => ({ ...point, total: 0, valueSum: 0, valueCount: 0 })) };
+        }
+        return quietThenActive(query, body);
+      });
+      const result = await missingEarlier.invoke("estimate_queue_completion", {
+        backlog: "pending",
+        completion: "done",
+        lookback: "10m",
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        status: "ok",
+        completionRate: 4,
+        coverage: {
+          from: new Date(now - 5 * 60_000).toISOString(),
+          seconds: 300,
+          requestedSeconds: 600,
+          complete: false,
+          partial: true,
+          series: { completion: { from: new Date(now - 5 * 60_000).toISOString(), seconds: 300, complete: false } },
+        },
+      });
+      const daily = missingEarlier.calls.filter((call) => call.query?.interval === "1d");
+      expect(daily).toHaveLength(1);
+      expect(daily[0]!.query).toMatchObject({
+        name: "done",
+        from: new Date(now - 86_400_000 - 400 * 86_400_000).toISOString(),
+        to: new Date(now - 86_400_000).toISOString(),
+      });
+
+      const activeEarlier = harness({ kind: "bucket", name: "q", access: "read" }, false, (query, body) => {
+        if (query.name === "done" && query.interval === "1d") {
+          return { ...body, points: body.points.map((point) => ({ ...point, total: 10, valueSum: 10, valueCount: 1 })) };
+        }
+        return quietThenActive(query, body);
+      });
+      const activeResult = await activeEarlier.invoke("estimate_queue_completion", {
+        backlog: "pending",
+        completion: "done",
+        lookback: "10m",
+      });
+      expect(activeResult.structuredContent).toMatchObject({
+        status: "ok",
+        completionRate: 2,
+        coverage: { from: new Date(now - 10 * 60_000).toISOString(), seconds: 600, complete: true, partial: false },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("validates inputs and denies cross-bucket or out-of-scope targets", async () => {

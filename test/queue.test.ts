@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { forecastQueue, parseQueueLookback, queueInterval, type QueueSeries } from "../src/queue";
+import { DAY } from "../src/store";
+import { memoryStore } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 12, 0, 0);
 const MIN = 60_000;
@@ -304,6 +306,282 @@ describe("forecastQueue", () => {
     expect(neverRecorded).toMatchObject({ status: "unavailable", reasonCode: "backlog_missing" });
   });
 
+
+  it("measures completion and arrival rates from countsFrom and marks retention-shortened coverage partial", () => {
+    const lookbackMs = 30 * DAY;
+    const from = T0 - lookbackMs;
+    const to = T0;
+    const countsFrom = to - 7 * DAY;
+    const iso = (t: number) => new Date(t).toISOString();
+    const dayPoints = (ratePerSecond: number, zeroBefore?: number) =>
+      Array.from({ length: 30 }, (_, i) => {
+        const start = from + i * DAY;
+        const total = zeroBefore !== undefined && start < zeroBefore ? 0 : ratePerSecond * 86_400;
+        return { start: iso(start), total, valueSum: total, valueCount: total ? 1 : 0 };
+      });
+    const longBacklog = (value: number) =>
+      backlog(value, {
+        from: iso(from),
+        to: iso(to),
+        interval: "1d",
+        resolution: "1d",
+        points: Array.from({ length: 30 }, (_, i) => ({ start: iso(from + i * DAY) })),
+      });
+    const full = counter({
+      from: iso(from),
+      to: iso(to),
+      interval: "1d",
+      resolution: "1d",
+      points: dayPoints(1),
+      summary: { total: 30 * 86_400, valueSum: 30 * 86_400 },
+    });
+    const truncated = counter({
+      ...full,
+      countsFrom: iso(countsFrom),
+      points: dayPoints(1, countsFrom),
+    });
+
+    const completion = forecastQueue(
+      base({
+        lookback: "30d",
+        lookbackMs,
+        from,
+        to,
+        interval: "1d",
+        backlog: longBacklog(3600),
+        completion: truncated,
+        arrival: null,
+      }),
+    );
+    expect(completion).toMatchObject({
+      status: "ok",
+      completionRate: 1,
+      arrivalRate: null,
+      estimatedRemainingSeconds: 3600,
+      coverage: {
+        from: iso(countsFrom),
+        to: iso(to),
+        seconds: 7 * 86_400,
+        requestedSeconds: 30 * 86_400,
+        complete: false,
+        partial: true,
+        series: {
+          completion: { from: iso(countsFrom), seconds: 7 * 86_400, complete: false, countsFrom: iso(countsFrom) },
+        },
+      },
+    });
+
+    const arrival = forecastQueue(
+      base({
+        lookback: "30d",
+        lookbackMs,
+        from,
+        to,
+        interval: "1d",
+        backlog: longBacklog(3600),
+        completion: full,
+        arrival: counter({ ...truncated, countsFrom: iso(countsFrom), points: dayPoints(1, countsFrom) }),
+      }),
+    );
+    expect(arrival).toMatchObject({
+      status: "non_draining",
+      completionRate: 1,
+      arrivalRate: 1,
+      netDrainRate: 0,
+      estimatedRemainingSeconds: null,
+      completionAt: null,
+      coverage: {
+        from: iso(countsFrom),
+        seconds: 7 * 86_400,
+        complete: false,
+        partial: true,
+        series: {
+          arrival: { from: iso(countsFrom), seconds: 7 * 86_400, complete: false, countsFrom: iso(countsFrom) },
+        },
+      },
+    });
+  });
+
+  it("refuses a new metric whose first activity covers less than one series interval", () => {
+    const iso = (t: number) => new Date(t).toISOString();
+    const lookbackMs = 30 * DAY;
+    const from = T0 - lookbackMs;
+    const to = T0;
+    const slot = 30 * MIN;
+    const longBacklog = (value: number) =>
+      backlog(value, {
+        from: iso(from),
+        to: iso(to),
+        interval: "30m",
+        resolution: "5m",
+        points: [{ start: iso(from), total: 0, lastValue: value }, { start: iso(to - slot), total: 0, lastValue: value }],
+      });
+    const zeros = Array.from({ length: 30 * 48 }, (_, i) => ({
+      start: iso(from + i * slot),
+      total: 0,
+      valueSum: 0,
+      valueCount: 0,
+    }));
+    const firstEvent = { start: iso(to - MIN), total: 1, valueSum: 600, valueCount: 1 };
+    const steady = Array.from({ length: 30 * 48 }, (_, i) => ({
+      start: iso(from + i * slot),
+      total: 1,
+      valueSum: 1,
+      valueCount: 1,
+    }));
+
+    const newCompletion = forecastQueue(
+      base({
+        lookback: "30d",
+        lookbackMs,
+        from,
+        to,
+        interval: "30m",
+        backlog: longBacklog(3600),
+        completion: counter({ from: iso(from), to: iso(to), interval: "30m", resolution: "5m", points: [...zeros, firstEvent], summary: { total: 1, valueSum: 600, valueCount: 1 } }),
+        arrival: null,
+        completionMetric: "valueSum",
+      }),
+    );
+    expect(newCompletion).toMatchObject({
+      status: "unavailable",
+      available: false,
+      reasonCode: "insufficient_history",
+      backlog: 3600,
+      completionRate: null,
+      coverage: {
+        from: iso(to - MIN),
+        to: iso(to),
+        seconds: 60,
+        requestedSeconds: 30 * 86_400,
+        complete: false,
+        partial: true,
+        series: { completion: { from: iso(to - MIN), seconds: 60, complete: false } },
+      },
+    });
+
+    const newArrival = forecastQueue(
+      base({
+        lookback: "30d",
+        lookbackMs,
+        from,
+        to,
+        interval: "30m",
+        backlog: longBacklog(3600),
+        completion: counter({ from: iso(from), to: iso(to), interval: "30m", resolution: "5m", points: steady, summary: { total: 30 * 48, valueSum: 30 * 48 } }),
+        arrival: counter({ from: iso(from), to: iso(to), interval: "30m", resolution: "5m", points: [...zeros, firstEvent], summary: { total: 1, valueSum: 600, valueCount: 1 } }),
+        arrivalMetric: "valueSum",
+      }),
+    );
+    expect(newArrival).toMatchObject({
+      status: "unavailable",
+      available: false,
+      reasonCode: "insufficient_history",
+      backlog: 3600,
+      completionRate: null,
+      arrivalRate: null,
+      coverage: {
+        from: iso(to - MIN),
+        to: iso(to),
+        seconds: 60,
+        complete: false,
+        partial: true,
+        series: { arrival: { from: iso(to - MIN), seconds: 60, complete: false } },
+      },
+    });
+  });
+
+  it("keeps idle time after first activity in the average and uses earlier activity when known", () => {
+    const iso = (t: number) => new Date(t).toISOString();
+    const quietAfterActivity = counter({
+      points: [
+        { start: iso(T0 - 10 * MIN), total: 600, valueSum: 600, valueCount: 1 },
+        { start: iso(T0 - 5 * MIN), total: 0, valueSum: 0, valueCount: 0 },
+      ],
+      summary: { total: 600, valueSum: 600, valueCount: 1 },
+    });
+    const idle = forecastQueue(base({ completion: quietAfterActivity, arrival: null, backlog: backlog(900) }));
+    expect(idle).toMatchObject({
+      status: "ok",
+      completionRate: 1,
+      estimatedRemainingSeconds: 900,
+      coverage: { seconds: 600, complete: true, partial: false },
+    });
+
+    const quietBeforeActivity = counter({
+      points: [
+        { start: iso(T0 - 10 * MIN), total: 0, valueSum: 0, valueCount: 0 },
+        { start: iso(T0 - 5 * MIN), total: 300, valueSum: 300, valueCount: 1 },
+      ],
+      summary: { total: 300, valueSum: 300, valueCount: 1 },
+    });
+    const newMetric = forecastQueue(base({ completion: quietBeforeActivity, arrival: null, backlog: backlog(300) }));
+    expect(newMetric).toMatchObject({
+      status: "ok",
+      completionRate: 1,
+      coverage: {
+        from: iso(T0 - 5 * MIN),
+        seconds: 300,
+        complete: false,
+        partial: true,
+        series: { completion: { from: iso(T0 - 5 * MIN), seconds: 300, complete: false } },
+      },
+    });
+    const earlierActivity = forecastQueue(
+      base({ completion: { ...quietBeforeActivity, activeBeforeWindow: true }, arrival: null, backlog: backlog(300) }),
+    );
+    expect(earlierActivity).toMatchObject({
+      status: "ok",
+      completionRate: 0.5,
+      estimatedRemainingSeconds: 600,
+      coverage: { from: iso(T0 - 10 * MIN), seconds: 600, complete: true, partial: false },
+    });
+
+    const quietAllWindow = counter({
+      state: "unmonitored",
+      lastSeenAt: null,
+      points: points(T0 - 10 * MIN, 2, 5 * MIN, 0),
+      summary: { total: 0, valueSum: 0, valueCount: 0 },
+      activeBeforeWindow: true,
+    });
+    const quiet = forecastQueue(base({ completion: quietAllWindow, arrival: null, backlog: backlog(300) }));
+    expect(quiet).toMatchObject({
+      status: "non_draining",
+      draining: false,
+      completionRate: 0,
+      estimatedRemainingSeconds: null,
+      coverage: { seconds: 600, complete: true, partial: false },
+    });
+    expect(quiet.assumptions.join(" ")).toMatch(/stalled/i);
+  });
+
+  it("does not let project buckets with different coverage produce a complete-looking rate", () => {
+    const iso = (t: number) => new Date(t).toISOString();
+    const countsFrom = T0 - 5 * MIN;
+    const merged = counter({
+      countsFrom: iso(countsFrom),
+      points: [
+        { start: iso(T0 - 10 * MIN), total: 3000, valueSum: 3000, valueCount: 1 },
+        { start: iso(countsFrom), total: 600, valueSum: 600, valueCount: 1 },
+      ],
+      summary: { total: 3600, valueSum: 3600, valueCount: 2 },
+    });
+    const result = forecastQueue(base({ completion: merged, arrival: null, backlog: backlog(600) }));
+    expect(result).toMatchObject({
+      status: "ok",
+      completionRate: 2,
+      estimatedRemainingSeconds: 300,
+      coverage: {
+        from: iso(countsFrom),
+        seconds: 300,
+        requestedSeconds: 600,
+        complete: false,
+        partial: true,
+        series: { completion: { from: iso(countsFrom), seconds: 300, complete: false, countsFrom: iso(countsFrom) } },
+      },
+    });
+  });
+
   it("selects explicit increment totals or legacy sample value sums for each counter", () => {
     // A legacy sample-style producer: one event carrying a numeric value of 1200 is total 1, valueSum 1200.
     const legacy = counter({
@@ -317,6 +595,79 @@ describe("forecastQueue", () => {
     const fromTotals = forecastQueue(base({ completion: legacy, completionMetric: "total", arrival: null, backlog: backlog(900) }));
     expect(fromTotals.completionRate).toBeCloseTo(1 / 300);
     expect(fromTotals.estimatedRemainingSeconds).toBe(270000);
+  });
+});
+
+describe("queue forecast over a real retention purge", () => {
+  it("covers only retained counts and reports the full retention period partial", () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.UTC(2026, 0, 1, 0, 0, 0);
+      const now = start + 30 * DAY;
+      vi.setSystemTime(now);
+      const store = memoryStore();
+      store.initialize("hash", start);
+      const listed = (name: string, ts: number, increment: number) => ({
+        name,
+        type: "counter" as const,
+        value: increment,
+        ts,
+        ok: null,
+        reason: null,
+        distinctId: null,
+        props: null,
+      });
+      for (let day = 0; day < 30; day++) {
+        const ts = start + day * DAY + 3_600_000;
+        store.insert([listed("completed", ts, 86_400), listed("arrived", ts, 86_400)], start, false);
+      }
+      store.insert(
+        [{ name: "pending", type: "gauge" as const, value: 3600, ts: now - 60_000, ok: null, reason: null, distinctId: null, props: null }],
+        now,
+        false,
+      );
+      const retention = { raw: 7, "5m": 7, "1h": 7, "1d": 7 };
+      store.purge(retention, now, 100_000);
+      const q = { from: start, to: now, interval: "1d" as const, offsetMinutes: 0 };
+      const series = (name: string): QueueSeries => store.series({ ...q, name }) as unknown as QueueSeries;
+      const result = forecastQueue({
+        backlogName: "pending",
+        completionName: "completed",
+        arrivalName: "arrived",
+        completionMetric: "total",
+        arrivalMetric: "total",
+        lookback: "30d",
+        lookbackMs: 30 * DAY,
+        from: start,
+        to: now,
+        interval: "1d",
+        backlog: series("pending"),
+        completion: series("completed"),
+        arrival: series("arrived"),
+      });
+      const countsFrom = new Date(now - 7 * DAY).toISOString();
+      expect(result).toMatchObject({
+        status: "non_draining",
+        completionRate: 1,
+        arrivalRate: 1,
+        netDrainRate: 0,
+        estimatedRemainingSeconds: null,
+        completionAt: null,
+        coverage: {
+          from: countsFrom,
+          seconds: 7 * 86_400,
+          requestedSeconds: 30 * 86_400,
+          complete: false,
+          partial: true,
+          series: {
+            completion: { countsFrom, from: countsFrom, seconds: 7 * 86_400, complete: false },
+            arrival: { countsFrom, from: countsFrom, seconds: 7 * 86_400, complete: false },
+          },
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

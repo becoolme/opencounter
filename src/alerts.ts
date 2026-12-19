@@ -63,6 +63,7 @@ export const ALERTS_SCHEMA = [
     last_error TEXT,
     next_eval_at INTEGER,
     destination_ids TEXT NOT NULL DEFAULT '[]',
+    silence_from INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -145,6 +146,10 @@ export function ensureAlertSchema(sql: SqlLike): void {
   const columns = (table: string) => new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
   const rules = columns("alerts");
   if (rules.size && !rules.has("destination_ids")) sql.exec(`ALTER TABLE alerts ADD COLUMN destination_ids TEXT NOT NULL DEFAULT '[]'`);
+  if (rules.size && !rules.has("silence_from")) {
+    sql.exec(`ALTER TABLE alerts ADD COLUMN silence_from INTEGER`);
+    sql.exec(`UPDATE alerts SET silence_from = created_at WHERE silence_from IS NULL`);
+  }
   const transitions = columns("alert_transitions");
   if (transitions.size && !transitions.has("incident_started_at")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN incident_started_at INTEGER`);
   if (transitions.size && !transitions.has("window_from")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN window_from INTEGER`);
@@ -183,6 +188,8 @@ export interface AlertRule {
   /** A stable reason code when the last evaluation could not decide; null after a healthy or violating reading. */
   lastError: string | null;
   nextEvaluationAt: string | null;
+  /** When noData silence is measured from, unless a later sample exists. */
+  silenceFrom: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -528,6 +535,20 @@ function whereFilters(where: Record<string, PropValue>): PropFilter[] {
 }
 
 /**
+ * The start of a noData rule's current silence: the later of its stored baseline and the last
+ * sample. Resetting the baseline on a rename, condition change or event deletion keeps an older
+ * rule from firing at once for reasons unrelated to a newly silent event.
+ */
+function noDataBaseline(rule: AlertRule, source: AlertMetricSource, now: number): number {
+  const monitor = source.monitoring(rule.name, now);
+  const lastSeen = monitor?.lastSeenAt ? Date.parse(monitor.lastSeenAt) : NaN;
+  const stored = Date.parse(rule.silenceFrom);
+  const createdAt = Date.parse(rule.createdAt);
+  const baseline = Number.isFinite(stored) ? stored : Number.isFinite(createdAt) ? createdAt : now;
+  return Number.isFinite(lastSeen) && lastSeen > baseline ? lastSeen : baseline;
+}
+
+/**
  * Evaluates one rule's current reading against the bucket without changing any stored state.
  * Pure with respect to the rule and bucket: the same function powers alarms and previews.
  */
@@ -540,9 +561,7 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
   const to = now;
 
   if (rule.condition === "noData") {
-    const monitor = source.monitoring(rule.name, now);
-    const lastSeen = monitor?.lastSeenAt ? Date.parse(monitor.lastSeenAt) : null;
-    const baseline = lastSeen !== null && Number.isFinite(lastSeen) ? lastSeen : Date.parse(rule.createdAt);
+    const baseline = noDataBaseline(rule, source, now);
     const age = now - baseline;
     const violated = now >= baseline + windowMs;
     return {
@@ -716,6 +735,7 @@ interface AlertRow {
   last_error: string | null;
   next_eval_at: number | null;
   destination_ids: string | null;
+  silence_from: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -751,7 +771,7 @@ interface IncidentRow {
 }
 
 const ALERT_COLUMNS =
-  "id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, incident_id, incident_started_at, cooldown_until, last_evaluated_at, last_transition_at, last_observed_value, last_error, next_eval_at, destination_ids, created_at, updated_at";
+  "id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, incident_id, incident_started_at, cooldown_until, last_evaluated_at, last_transition_at, last_observed_value, last_error, next_eval_at, destination_ids, silence_from, created_at, updated_at";
 
 function iso(t: number): string {
   return new Date(t).toISOString();
@@ -813,6 +833,7 @@ function toRule(row: AlertRow): AlertRule {
     lastError: row.last_error,
     nextEvaluationAt: row.next_eval_at === null ? null : iso(Number(row.next_eval_at)),
     destinationIds: parseIdList(row.destination_ids),
+    silenceFrom: iso(row.silence_from === null || row.silence_from === undefined ? Number(row.created_at) : Number(row.silence_from)),
     createdAt: iso(Number(row.created_at)),
     updatedAt: iso(Number(row.updated_at)),
   };
@@ -905,9 +926,7 @@ function nextEvaluationAt(rule: AlertRule, now: number, source: AlertMetricSourc
   const cadence = Math.max(ALERT_MIN_CHECK_MS, Math.min(rule.windowMs, ALERT_MAX_CHECK_MS));
   if (rule.condition === "noData") {
     if (rule.state === "pending" || rule.state === "firing") return now + cadence;
-    const monitor = source.monitoring(rule.name, now);
-    const lastSeen = monitor?.lastSeenAt ? Date.parse(monitor.lastSeenAt) : null;
-    const baseline = lastSeen !== null && Number.isFinite(lastSeen) ? lastSeen : Date.parse(rule.createdAt);
+    const baseline = noDataBaseline(rule, source, now);
     const deadline = baseline + rule.windowMs;
     return deadline > now ? deadline : now + cadence;
   }
@@ -926,7 +945,8 @@ function nextEvaluationAt(rule: AlertRule, now: number, source: AlertMetricSourc
 function nextEvaluationAtFromInput(input: AlertInput, now: number): number {
   const cadence = Math.max(ALERT_MIN_CHECK_MS, Math.min(input.windowMs, ALERT_MAX_CHECK_MS));
   if (input.condition === "noData" || input.condition === "staleGauge") {
-    // An initial evaluation shortly after creation establishes the silence/staleness baseline, then exact deadlines follow.
+    // A prompt first check establishes the deadline from the stored baseline or freshness monitor;
+    // the exact deadline follows from there.
     return now + ALERT_INITIAL_EVAL_MS;
   }
   return now + cadence;
@@ -971,8 +991,8 @@ export class AlertStore {
     if (missing.length) return { error: `Unknown alert destination: ${missing.join(", ")}` };
     const next = parsed.paused ? null : nextEvaluationAtFromInput(parsed, now);
     this.sql.exec(
-      `INSERT INTO alerts (id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, next_eval_at, destination_ids, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', 0, ?, ?, ?, ?)`,
+      `INSERT INTO alerts (id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, next_eval_at, destination_ids, silence_from, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', 0, ?, ?, ?, ?, ?)`,
       id,
       parsed.label,
       parsed.name,
@@ -990,6 +1010,7 @@ export class AlertStore {
       JSON.stringify(parsed.destinationIds),
       now,
       now,
+      now,
     );
     return this.get(id)!;
   }
@@ -1002,7 +1023,10 @@ export class AlertStore {
     const missing = this.missingDestinations(parsed.destinationIds);
     if (missing.length) return { error: `Unknown alert destination: ${missing.join(", ")}` };
     const defChanged = definitionChanged(parsed, existing);
+    const watchChanged = parsed.name !== existing.name || parsed.condition !== existing.condition;
     const pauseChanged = parsed.paused !== existing.paused;
+    const previousSilenceFrom = Date.parse(existing.silenceFrom);
+    const silenceFrom = watchChanged || !Number.isFinite(previousSilenceFrom) ? now : previousSilenceFrom;
     let state = existing.state;
     let consecutive = existing.consecutive;
     if (defChanged) {
@@ -1017,7 +1041,7 @@ export class AlertStore {
     if (parsed.paused) next = null;
     else if (defChanged || pauseChanged) next = now + ALERT_INITIAL_EVAL_MS;
     this.sql.exec(
-      `UPDATE alerts SET label = ?, name = ?, metric = ?, condition = ?, threshold = ?, window_ms = ?, min_samples = ?, consecutive_violations = ?, cooldown_ms = ?, filter = ?, outcome = ?, paused = ?, state = ?, consecutive = ?, last_error = NULL, next_eval_at = ?, destination_ids = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE alerts SET label = ?, name = ?, metric = ?, condition = ?, threshold = ?, window_ms = ?, min_samples = ?, consecutive_violations = ?, cooldown_ms = ?, filter = ?, outcome = ?, paused = ?, state = ?, consecutive = ?, last_error = NULL, next_eval_at = ?, destination_ids = ?, silence_from = ?, updated_at = ? WHERE id = ?`,
       parsed.label,
       parsed.name,
       parsed.metric,
@@ -1034,6 +1058,7 @@ export class AlertStore {
       consecutive,
       next,
       JSON.stringify(parsed.destinationIds),
+      silenceFrom,
       now,
       id,
     );
@@ -1064,6 +1089,24 @@ export class AlertStore {
       this.sql.exec(`DELETE FROM alert_incidents WHERE rule_id = ?`, id);
       this.sql.exec(`DELETE FROM alerts WHERE id = ?`, id);
     });
+    return true;
+  }
+
+  /**
+   * Starts a fresh silence window for noData rules watching an event whose stored data was
+   * deleted, and wakes active rules so a past incident can recover on the next check.
+   */
+  eventDeleted(name: string, now: number): boolean {
+    const rows = this.sql
+      .exec<{ id: string }>(`SELECT id FROM alerts WHERE name = ? AND condition = 'noData'`, name)
+      .toArray();
+    if (!rows.length) return false;
+    this.sql.exec(
+      `UPDATE alerts SET silence_from = ?, next_eval_at = CASE WHEN paused = 0 THEN ? ELSE next_eval_at END WHERE name = ? AND condition = 'noData'`,
+      now,
+      now + ALERT_INITIAL_EVAL_MS,
+      name,
+    );
     return true;
   }
 
@@ -1324,16 +1367,19 @@ export class AlertStore {
       lastObservedValue: null,
       lastError: null,
       nextEvaluationAt: null,
+      silenceFrom: iso(now),
       createdAt: iso(now),
       updatedAt: iso(now),
     };
     let evaluation: AlertEvaluation;
     try {
+      // A saved rule waits a full window from its baseline; a preview reports the silence so far.
+      if (parsed.condition === "noData") draft.silenceFrom = this.metrics.monitoring(parsed.name, now)?.lastSeenAt ?? draft.silenceFrom;
       evaluation = evaluateAlert(draft, this.metrics, now);
     } catch {
       evaluation = unavailable("evaluation_failed", now - parsed.windowMs, now, parsed.threshold, null);
     }
-    const { id: _id, state: _s, consecutive: _c, incidentId: _i, incidentStartedAt: _is, cooldownUntil: _cu, lastEvaluatedAt: _le, lastTransitionAt: _lt, lastObservedValue: _lo, lastError: _err, nextEvaluationAt: _ne, createdAt: _cr, updatedAt: _up, ...input } = draft;
+    const { id: _id, state: _s, consecutive: _c, incidentId: _i, incidentStartedAt: _is, cooldownUntil: _cu, lastEvaluatedAt: _le, lastTransitionAt: _lt, lastObservedValue: _lo, lastError: _err, nextEvaluationAt: _ne, silenceFrom: _sf, createdAt: _cr, updatedAt: _up, ...input } = draft;
     return { rule: input, evaluation };
   }
 
