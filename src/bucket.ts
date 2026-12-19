@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
+import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
 import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
@@ -38,6 +39,7 @@ export class Bucket extends DurableObject<Env> {
   private readonly store: Store;
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
+  private readonly alerts: AlertStore;
   private readonly charts: ChartStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
@@ -66,10 +68,13 @@ export class Bucket extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.store = new Store(ctx.storage.sql as unknown as SqlLike, (fn) => ctx.storage.transactionSync(fn));
-    this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
-    this.stats = new StatStore(ctx.storage.sql as unknown as SqlLike);
-    this.charts = new ChartStore(ctx.storage.sql as unknown as SqlLike);
+    const sql = ctx.storage.sql as unknown as SqlLike;
+    const transaction = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
+    this.store = new Store(sql, transaction);
+    this.marks = new MarkStore(sql);
+    this.stats = new StatStore(sql);
+    this.alerts = new AlertStore(ctx.storage.sql as unknown as SqlLike, transaction, this.store, (ruleId) => this.alertDashboardLink(ruleId));
+    this.charts = new ChartStore(sql);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -429,11 +434,84 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }) {
-    return this.store.isReady() ? this.store.setMonitoring(name, settings) : null;
+    if (!this.store.isReady()) return null;
+    const monitor = this.store.setMonitoring(name, settings);
+    const now = Date.now();
+    this.alerts.refreshMonitored(now);
+    await this.scheduleAlertAlarm(now);
+    return monitor;
   }
 
   async clearMonitoring(name: string) {
-    return this.store.isReady() ? this.store.clearMonitoring(name) : null;
+    if (!this.store.isReady()) return null;
+    const cleared = this.store.clearMonitoring(name);
+    const now = Date.now();
+    this.alerts.refreshMonitored(now);
+    await this.scheduleAlertAlarm(now);
+    return cleared;
+  }
+
+  /** The dashboard page and query that opens an alert rule's state and history. */
+  private alertDashboardLink(ruleId: string): string {
+    const id = this.ctx.id as unknown as { name?: string };
+    const name = this.store.getMeta("name") ?? id.name ?? this.ctx.id.toString();
+    return `/dashboard#b/${encodeURIComponent(name)}/alerts?rule=${encodeURIComponent(ruleId)}`;
+  }
+
+  /** Moves the bucket alarm earlier when a new or changed alert needs evaluating sooner. */
+  private async scheduleAlertAlarm(now: number = Date.now()): Promise<void> {
+    const next = this.alerts.nextCheckAt();
+    if (next === null) return;
+    const at = next <= now ? now + 1_000 : next;
+    const scheduled = await this.ctx.storage.getAlarm();
+    if (scheduled === null || at < scheduled) {
+      await this.ctx.storage.setAlarm(at);
+      if (at <= now + HOUR) this.alarmSet = true;
+    }
+  }
+
+  async listAlerts() {
+    return this.store.isReady() ? this.alerts.list() : null;
+  }
+
+  async createAlert(id: string, body: Record<string, unknown>) {
+    if (!this.store.isReady()) return null;
+    const now = Date.now();
+    const result = this.alerts.create(id, body, now);
+    if (result !== "full" && !("error" in result)) await this.scheduleAlertAlarm(now);
+    return result;
+  }
+
+  async updateAlert(id: string, body: Record<string, unknown>) {
+    if (!this.store.isReady()) return null;
+    const now = Date.now();
+    const result = this.alerts.update(id, body, now);
+    if (result && !("error" in result)) await this.scheduleAlertAlarm(now);
+    return result;
+  }
+
+  async setAlertPaused(id: string, paused: boolean) {
+    if (!this.store.isReady()) return null;
+    const now = Date.now();
+    const result = this.alerts.setPaused(id, paused, now);
+    if (result) await this.scheduleAlertAlarm(now);
+    return result;
+  }
+
+  async deleteAlert(id: string): Promise<boolean> {
+    return this.store.isReady() && this.alerts.remove(id);
+  }
+
+  async previewAlert(body: Record<string, unknown>) {
+    return this.store.isReady() ? this.alerts.preview(body, Date.now()) : null;
+  }
+
+  async listAlertTransitions(q: AlertTransitionQuery) {
+    return this.store.isReady() ? this.alerts.transitions(q) : null;
+  }
+
+  async listAlertIncidents(q: AlertIncidentQuery) {
+    return this.store.isReady() ? this.alerts.incidents(q) : null;
   }
 
   async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] }) {
@@ -789,11 +867,30 @@ export class Bucket extends DurableObject<Env> {
     let archived: { more: boolean; throughId: number | null } = { more: false, throughId: null };
     if (this.env.ARCHIVE && retention.raw !== null) archived = await this.archive(this.env.ARCHIVE, rawCutoff(retention.raw, now));
     const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
+    // Alerts run beside retention/archive work on the same bounded alarm. A failure in one rule
+    // is recorded on that rule and never stops retention or the other rules; a failure of the
+    // alert store itself must still leave the retention alarm scheduled.
+    try {
+      this.alerts.evaluateDue(now, ALERT_EVALUATION_BATCH);
+    } catch (err) {
+      console.error("alert evaluation failed", err);
+    }
     const more = purged.more || archived.more;
     const nextExpiry = purged.nextExpiry;
     const regular = nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
     // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
-    const next = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
+    const retentionNext = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
+    // Wake for the earliest alert check too, even on an idle bucket.
+    let alertNext: number | null = null;
+    try {
+      alertNext = this.alerts.nextCheckAt();
+    } catch (err) {
+      console.error("alert schedule read failed", err);
+      alertNext = now + 60_000;
+    }
+    const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
+    const next =
+      retentionNext === null ? alertWake : alertWake === null ? retentionNext : Math.min(retentionNext, alertWake);
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);
       this.alarmSet = next <= now + HOUR;

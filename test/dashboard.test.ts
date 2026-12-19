@@ -58,6 +58,30 @@ describe("dashboard", () => {
     expect(html).toContain("if (!document.hidden) refreshActive();");
   });
 
+  it("ships the alerts editor with condition, metric, filter, window and thresholds", () => {
+    const html = renderDashboard("n");
+    const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    for (const text of [
+      "function alertsPage",
+      "Alerts",
+      "No data for the window",
+      "Stale gauge (freshness monitor)",
+      "Percentage drop vs previous window",
+      "Low success rate",
+      "Minimum samples",
+      "Consecutive violations",
+      "Cooldown",
+      "Property filter (optional JSON object)",
+      "Outcome filter",
+      "Preview",
+      "/alerts/preview",
+      "/alerts/transitions",
+      "History · ",
+    ]) {
+      expect(script).toContain(text);
+    }
+  });
+
   it("escapes a signed-in person's name in the page", () => {
     const html = renderDashboard("n", null, { who: "</script><b>", signIn: "/in", signOut: "/out", limit: 10 });
     const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
