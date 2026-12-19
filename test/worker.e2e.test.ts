@@ -2801,7 +2801,12 @@ describe("worker", () => {
 
     // Reordering and reloading keep formula definitions and stable input identities intact.
     const order = [move.id, successPct.id, inserted.id, updated.id, completed.id, backlog.id, attempts.id, ok.id, noOutcomes.id, empty.id, precedence.id, rate.id, drain.id, zeroRate.id, divZero.id, missingValue.id];
-    expect((await send("PUT", "/stats/order", { ids: order })).status).toBe(200);
+    const reorder = await send("PUT", "/stats/order", { ids: order });
+    expect(reorder.status).toBe(200);
+    const ordered = ((await reorder.json()) as { stats: Record<string, unknown>[] }).stats;
+    expect(ordered[0]).toMatchObject({ id: move.id, metric: "formula", formula: `${inserted.id} + ${updated.id}` });
+    // Reorder answers definitions in their new order, not a zero-width evaluation.
+    for (const key of ["value", "trend", "trendStep", "unavailable", "unavailableInput", "pointUnavailable", "since"]) expect(ordered[0]).not.toHaveProperty(key);
     expect((await send("PATCH", `/stats/${inserted.id}`, { label: "Inserted renamed" })).status).toBe(200);
     rows = await read();
     expect(rows.get("Inserted renamed")).toMatchObject({ id: inserted.id, value: 7 });

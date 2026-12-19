@@ -1312,7 +1312,9 @@ async function bucketAction(
       if (ok === null) return missing();
       if (!ok) return error(404, "stat_not_found", "No such stat");
       const r = await stub.listStats({ from: now, to: now });
-      return json(200, { stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, ...st }) => st) });
+      return json(200, {
+        stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, unavailable: _u, unavailableInput: _i, pointUnavailable: _p, since: _since, ...st }) => st),
+      });
     }
     case "DELETE /events": {
       if (q.getAll("name").length > 1) throw bad("Provide exactly one event name");

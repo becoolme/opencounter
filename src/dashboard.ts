@@ -4521,7 +4521,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const at = formulaInput.selectionStart === null || formulaInput.selectionStart === undefined ? text.length : formulaInput.selectionStart;
     const end = formulaInput.selectionEnd === null || formulaInput.selectionEnd === undefined ? at : formulaInput.selectionEnd;
     const before = text.slice(0, at), after = text.slice(end);
-    const left = before && !/[\\s(+\\-*/]]$/.test(before) ? " " : "";
+    const left = before && !/[\\s(+\\-*/]$/.test(before) ? " " : "";
     const right = after && !/^[\\s)+\\-*/]/.test(after) ? " " : "";
     formulaInput.value = before + left + id + right + after;
     const caret = (before + left + id + right).length;

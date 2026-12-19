@@ -196,7 +196,7 @@ describe("dashboard", () => {
     expect(scripts[0]).toContain("estimated drain time");
     // Regex escapes survive the nested template literals rather than turning into control characters.
     expect(scripts[0]).toContain(String.raw`/\bst_[0-9a-f]+\b/g`);
-    expect(scripts[0]).toContain(String.raw`[\s(+\-*/]`);
+    expect(scripts[0]).toContain(String.raw`/[\s(+\-*/]$/`);
     expect(scripts[0]).toContain("Custom order");
     expect(scripts[0]).toContain("Move stat left");
     // Monitored events expose their latest activity and an explicit overdue state.

@@ -653,7 +653,7 @@ const TOOLS: Tool[] = [
           description: "Derive the stat instead of aggregating an event: stat ids of this bucket, numeric constants, +, -, *, /, parentheses and seconds, such as 100 * st_ok / st_all. Give no name, where, status or metric with it.",
         },
         unit: { type: ["string", "null"], maxLength: 20, description: 'Display unit of a formula, such as %, events/s or s. No conversion is implied; write 100 * ... yourself for a percent.' },
-        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement a comparison calls better: higher, lower or neutral. Inferred from the metric and outcome when omitted (failures fall, successes rise)." },
+        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement a comparison calls better: higher, lower or neutral. Inferred from the metric and outcome for a metric stat when omitted (failures fall, successes rise); a formula defaults to neutral." },
       },
       required: ["label"],
       additionalProperties: false,
@@ -674,7 +674,7 @@ const TOOLS: Tool[] = [
     name: "update_stat",
     target: "bucket",
     manage: true,
-    description: "Changes a pinned stat's label, event, where, status, metric, formula, unit or direction. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges. A metric stat cannot become a formula stat; create a new stat instead.",
+    description: "Changes a pinned stat's label, event, where, status, metric, formula, unit or direction. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges. A metric stat cannot become a formula stat, nor the reverse; create a new stat instead.",
     inputSchema: {
       type: "object",
       properties: {
