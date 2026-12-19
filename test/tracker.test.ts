@@ -152,12 +152,12 @@ describe("browser tracker", () => {
     f.dispatch("document", "visibilitychange");
     expect(f.outgoing).toHaveLength(2);
 
-    // Query-only replaceState keeps the same canonical path and sends nothing.
-    f.history.replaceState({}, "", "/pricing?utm_source=newsletter");
-    expect(f.outgoing).toHaveLength(2);
-
     // Unchanged-route bfcache restores are still deduplicated.
     f.dispatch("window", "pageshow", { persisted: true });
+    expect(f.outgoing).toHaveLength(2);
+
+    // Query-only replaceState keeps the same canonical path and sends nothing.
+    f.history.replaceState({}, "", "/pricing?utm_source=newsletter");
     expect(f.outgoing).toHaveLength(2);
 
     // A real navigation after the virtual view still counts once.
