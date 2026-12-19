@@ -192,6 +192,8 @@ describe("sdk", () => {
       expect(() => c.increment("whois_inserted", bad)).toThrow(TypeError);
     }
     expect(() => c.increment("whois_inserted", -1)).toThrow(/nonnegative.*gauge/i);
+    await c.flush();
+    expect(calls).toHaveLength(1);
     // A disabled client is a true no-op, even for invalid amounts.
     const off = createClient({ ...base, fetch: fn, disabled: true });
     expect(() => off.increment("whois_inserted", Number.NaN)).not.toThrow();

@@ -64,8 +64,9 @@ or raise the success rate. A name cannot mix counter, gauge and timing types.
 `increment(name, amount, options)` forwards `ts`, `props` and `idempotencyKey`. `amount` must be a
 finite nonnegative number: zero and fractions are allowed, while a negative amount throws a
 `TypeError` before queueing; use `gauge` for a reading that goes up and down. Negative values stay
-valid on `track` measurements and gauge readings. `heartbeat(name, options)` accepts `expectedInterval`/`expectedIntervalMs`,
-`grace`/`graceMs`, `ts`, `props` and `idempotencyKey`; durations normalize to milliseconds. Keep one
+valid on `track` measurements and gauge readings. `heartbeat(name, options)` accepts
+`expectedInterval`/`expectedIntervalMs`, `grace`/`graceMs`, `ts`, `props` and `idempotencyKey`;
+durations normalize to milliseconds. Keep one
 stable heartbeat name per service or worker role, not one per process ID, so all beats stay in one
 series instead of creating a new time series per process. Repeating the same configuration is cheap:
 the server updates a monitor only when its configuration changes, and a manager's manual setting
