@@ -654,6 +654,16 @@ describe("Store", () => {
     const named = store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "amount")!;
     expect(named.valueSum).toBe(0);
     expect(store.countStats([{ name: "amount", where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value).toBe(0);
+
+    const positiveCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: max })), T0);
+    const negativeCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max })), T0 + 1);
+    expect(positiveCounters.ok && negativeCounters.ok).toBe(true);
+    if (!positiveCounters.ok || !negativeCounters.ok) return;
+    store.insert(positiveCounters.events, T0, false);
+    store.insert(negativeCounters.events, T0, false);
+    const weighted = store.series({ ...q, name: "weighted" });
+    expect(weighted.summary).toMatchObject({ total: 0, valueSum: 0 });
+    expect(JSON.parse(JSON.stringify(weighted.summary))).toMatchObject({ total: 0, valueSum: 0 });
   });
 
   it("keeps stored sums finite when a slot overflows and accepts new events in it", () => {

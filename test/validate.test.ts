@@ -107,8 +107,12 @@ describe("parseBatch", () => {
         expect(r, JSON.stringify(body)).toMatchObject({ ok: false, errors: [{ index: 0, message }] });
         expect(validationErrorCode(message)).toBe("invalid_value");
       }
-      for (const value of [LIMITS.maxValue, -LIMITS.maxValue]) {
-        expect(parseBatch({ name: "a", value, ts: NOW }, NOW, mode).ok, `${mode} ${value}`).toBe(true);
+      for (const type of [undefined, "counter", "gauge", "timing"] as const) {
+        for (const value of [LIMITS.maxValue, -LIMITS.maxValue]) {
+          if (type === "timing" && value < 0) continue;
+          const body = { name: "a", value, ts: NOW, ...(type === undefined ? {} : { type }) };
+          expect(parseBatch(body, NOW, mode).ok, `${mode} ${type} ${value}`).toBe(true);
+        }
       }
     }
   });
