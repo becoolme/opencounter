@@ -114,10 +114,15 @@ function statDelta(value, comparison, metric, direction) {
     return { cls: "none", text: "— no baseline", title: "Nothing was counted in " + vs + " to compare with yet." };
   }
   var rate = metric === "successRate";
+  var formula = metric === "formula";
   var compact = function (v) {
     // Formatters are costly enough to be worth keeping rather than rebuilding for every tile.
     compact.full = compact.full || new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
     compact.short = compact.short || new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+    if (formula && v && Math.abs(v) < 1) {
+      compact.small = compact.small || new Intl.NumberFormat("en", { maximumSignificantDigits: 3 });
+      return compact.small.format(v);
+    }
     return (Math.abs(v) >= 1e4 ? compact.short : compact.full).format(v);
   };
   var plain = function (v) {
@@ -127,6 +132,8 @@ function statDelta(value, comparison, metric, direction) {
     return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits);
   };
   var diff = value - comparison.baseline;
+  // Formula results carry rounding noise (0.1 + 0.2 against 0.3), which is not a movement.
+  if (formula && Math.abs(diff) < 1e-9 * Math.max(Math.abs(value), Math.abs(comparison.baseline))) diff = 0;
   var diffText = rate ? signedFixed(diff * 100, 1) + " pp" : (diff > 0 ? "+" : diff < 0 ? "−" : "±") + compact(Math.abs(diff));
   var relText = "";
   if (!rate && comparison.baseline !== 0) relText = " (" + signedFixed((diff / Math.abs(comparison.baseline)) * 100, 1) + "%)";
@@ -275,6 +282,13 @@ function evalStatFormula(node, resolve, seconds) {
   return out.ok ? { value: out.value, unavailable: null } : { value: null, unavailable: out.unavailable, input: out.input };
 }
 /**
+ * Whether a metric stat is a count over only part of the range, because raw events do not reach back
+ * over all of it. Formulas do not use such a headline; a latest reading stands for itself.
+ */
+function statInputPartial(st) {
+  return !st.formula && !!st.since && st.metric !== "lastValue";
+}
+/**
  * Evaluates source against the stats currently on screen of one bucket. A null point means the
  * headline; a number means that aligned trend point. Nested formulas are followed with a cycle
  * guard. The result uses the server's unavailable kinds, so zero stays a real zero.
@@ -292,7 +306,7 @@ function evaluateStatFormula(source, stats, bucket, selfId, seconds, point) {
     if (!st) return { found: false, value: null };
     if (!st.formula) {
       return point === null || point === undefined
-        ? { found: true, value: st.value === undefined ? null : st.value }
+        ? { found: true, value: st.value === undefined ? null : st.value, unavailable: statInputPartial(st) ? "input_unavailable" : null }
         : { found: true, value: st.trend && point < st.trend.length ? st.trend[point] : null, unavailable: st.pointUnavailable && st.pointUnavailable[point] };
     }
     if (id === selfId || stack.includes(id)) return { found: true, value: null, unavailable: "cycle" };
@@ -315,32 +329,46 @@ function evaluateStatFormula(source, stats, bucket, selfId, seconds, point) {
     if (typeof nested === "string") return false;
     return statFormulaInputs(nested).some((input) => reachesSelf(input, seen));
   };
-  if (refs.includes(selfId) || refs.some((ref) => reachesSelf(ref, new Set()))) return { error: "formula inputs must not form a cycle", value: null, unavailable: "cycle", input: selfId };
+  const walked = new Set();
+  if (refs.includes(selfId) || refs.some((ref) => reachesSelf(ref, walked))) return { error: "formula inputs must not form a cycle", value: null, unavailable: "cycle", input: selfId };
   for (const ref of refs) if (!byId.has(ref)) return { error: "input \\"" + ref + "\\" is not a stat in this bucket", value: null, unavailable: "missing_input", input: ref };
   const out = evalStatFormula(ast, (input) => inputState(input, []), seconds);
   return { value: out.value, unavailable: out.unavailable, input: out.input, refs };
 }
-/** Whether every transitive input is an unfiltered additive metric a live push has already updated exactly. */
-function liveFormulaExact(st, stats, seen) {
-  if (!st.formula) return !Object.keys(st.where).length && ["total", "ok", "fail", "valueSum"].includes(st.metric || "total");
-  if (seen.has(st.id)) return false;
-  seen.add(st.id);
+/**
+ * What a live push of the event name means for a stat: touched when it or a transitive input counts
+ * that event, exact when every transitive input is an unfiltered additive metric the push has already
+ * updated. Each formula is walked once per states map; one on a cycle never has a value to move.
+ */
+function liveFormulaState(st, stats, name, states) {
+  if (!st.formula) return { exact: !Object.keys(st.where).length && ["total", "ok", "fail", "valueSum"].includes(st.metric || "total"), touched: st.name === name };
+  if (states.has(st.id)) return states.get(st.id);
+  states.set(st.id, { exact: false, touched: false });
   const ast = parseStatFormula(st.formula);
-  if (typeof ast === "string") return false;
-  return statFormulaInputs(ast).every((id) => {
+  if (typeof ast === "string") return states.get(st.id);
+  const out = { exact: true, touched: false };
+  for (const id of statFormulaInputs(ast)) {
     const input = stats.find((x) => x.id === id && (x.bucket || "") === (st.bucket || ""));
-    return !!input && liveFormulaExact(input, stats, new Set(seen));
-  });
+    const state = input ? liveFormulaState(input, stats, name, states) : { exact: false, touched: false };
+    out.exact = out.exact && state.exact;
+    out.touched = out.touched || state.touched;
+  }
+  states.set(st.id, out);
+  return out;
 }
 /**
- * Re-evaluates formula cards of one bucket after their exactly-known inputs moved. More complex
- * inputs ask the caller for one server refresh instead of guessing a ratio, average or gauge.
+ * Re-evaluates the formula cards of one bucket that use the pushed event, after their exactly-known
+ * inputs moved. Formulas over other events are left alone. More complex inputs ask the caller for
+ * one server refresh instead of guessing a ratio, average or gauge.
  */
-function updateLiveFormulaStats(stats, bucket, project, seconds, pointSeconds) {
+function updateLiveFormulaStats(stats, name, bucket, project, seconds, pointSeconds) {
   let moved = false, refreshNeeded = false;
+  const states = new Map();
   for (const st of stats) {
     if (!st.formula || (project && st.bucket !== bucket)) continue;
-    if (!liveFormulaExact(st, stats, new Set())) { refreshNeeded = true; continue; }
+    const live = liveFormulaState(st, stats, name, states);
+    if (!live.touched) continue;
+    if (!live.exact) { refreshNeeded = true; continue; }
     const at = (point) => evaluateStatFormula(st.formula, stats, st.bucket || "", st.id, point === null ? seconds : pointSeconds(st, point), point);
     const headline = at(null);
     st.value = headline.value;
@@ -1289,6 +1317,8 @@ function ago(t) {
 /** How one metric is written; shared by plain text and the animated numbers. */
 function numOpts(v, metric) {
   if (metric === "successRate") return { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 };
+  // Formulas often give small rates (completions per second), which one decimal would write as zero.
+  if (metric === "formula" && v && Math.abs(v) < 1) return { maximumSignificantDigits: 3 };
   return Math.abs(v) >= 1e4 ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: 1 };
 }
 function fmt(v, metric) {
@@ -1379,13 +1409,14 @@ const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
 
 /**
  * A small line of one value over the range; it stretches to its box. A relative line spans its own
- * lowest to highest value, for numbers such as a success rate that move little against zero.
+ * lowest to highest value, for numbers such as a success rate that move little against zero. Any
+ * other line has zero in its span, at the bottom unless a value is negative.
  */
 function spark(points, key, color, relative) {
   const vals = points.map((p) => p[key] ?? null);
   const real = vals.filter((v) => v !== null);
   if (real.length < 2) return el("span", { class: "spark" });
-  const low = relative ? Math.min(...real) : 0;
+  const low = relative ? Math.min(...real) : Math.min(...real, 0);
   const span = Math.max(...real, 0) - low;
   const n = vals.length;
   // A relative line that never moves sits in the middle rather than on the floor.
@@ -4376,7 +4407,10 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const unavailableText = (st) => {
     if (!st.unavailable) return null;
     if (st.unavailable === "missing_input") return "missing input " + inputName(st, st.unavailableInput);
-    if (st.unavailable === "input_unavailable") return inputName(st, st.unavailableInput) + " has no value";
+    if (st.unavailable === "input_unavailable") {
+      const input = list.find((x) => x.id === st.unavailableInput && (x.bucket || "") === (st.bucket || ""));
+      return inputName(st, st.unavailableInput) + (input && statInputPartial(input) ? " has only partial history" : " has no value");
+    }
     if (st.unavailable === "division_by_zero") return "division by zero";
     if (st.unavailable === "cycle") return "formula cycle";
     if (st.unavailable === "non_finite") return "result is not finite";
@@ -4492,7 +4526,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const fields = el("div", { class: "sfields" });
   const formNote = el("span", { class: "msg" });
   const rangeSeconds = () => Math.round((RANGE_DAYS[prefs.range] || 1) * 86400);
-  const unitText = (value, unit) => fmt(value, "total") + (unit ? unit === "%" ? "%" : " " + unit : "");
+  const unitText = (value, unit) => fmt(value, "formula") + (unit ? unit === "%" ? "%" : " " + unit : "");
   const previewUnavailable = (r) => unavailableText({ unavailable: r.unavailable, unavailableInput: r.input, bucket });
   const updatePreview = () => {
     if (kind !== "formula") return;
@@ -4599,7 +4633,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
         title: "Insert a stat of this bucket by its stable id. The card keeps working when the label is renamed.",
         groups: [{ items: [{ value: "", text: candidates.length ? "Insert a stat…" : "No other stats in this bucket yet" }].concat(candidates.map((st) => ({
           value: st.id,
-          text: st.label + " · " + (st.value === null || st.value === undefined ? "—" : fmt(st.value, st.metric === "formula" ? "total" : st.metric)),
+          text: st.label + " · " + (st.value === null || st.value === undefined ? "—" : fmt(st.value, st.metric)),
         }))) }],
         onChange: (val) => { if (val) insertFormulaInput(val); } });
       const formulaField = el("div", { class: "fl" }, el("span", { text: "Formula" }), formulaInput,
@@ -4827,7 +4861,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       if (st.trend && st.trend.length) st.trend[st.trend.length - 1] = (st.trend[st.trend.length - 1] ?? 0) + n;
       moved = true;
     }
-    const formulas = updateLiveFormulaStats(list, bucket, project, rangeSeconds(), (st) => (st.trendStep || 0) / 1000 || rangeSeconds() / st.trend.length);
+    const formulas = updateLiveFormulaStats(list, it.name, bucket, project, rangeSeconds(), (st) => (st.trendStep || 0) / 1000 || rangeSeconds() / st.trend.length);
     moved = moved || formulas.moved;
     refreshNeeded = refreshNeeded || formulas.refreshNeeded;
     if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });

@@ -818,9 +818,12 @@ headline evaluates the input aggregates for the whole selected range, so a ratio
 of the trend-point ratios. Each trend point evaluates the aligned input points with that point's own `seconds`. Division by
 zero, a missing input or an input without a value makes that headline or point explicitly unavailable: the value is `null`,
 `unavailable` says `division_by_zero`, `missing_input`, `input_unavailable`, `invalid_formula`, `cycle` or `non_finite`,
-`unavailableInput` names the input when there is one, and `pointUnavailable` is parallel to `trend`. A real zero input or
-result remains zero. `PATCH` can change a formula and clear `unit` with `null`; deleting a referenced stat turns dependents
-into `missing_input` rather than breaking their stored definitions.
+`unavailableInput` names the input when there is one, and `pointUnavailable` is parallel to `trend`. A filtered input whose raw
+events do not reach back over the whole range (or trend point, or comparison window) is `input_unavailable` too, with `since`
+saying when they start: the filtered stat still shows its partial count, but a formula would set it against inputs and `seconds`
+of the full span. A latest gauge reading is used whenever there is one. A real zero input or result remains zero. The dashboard
+writes formula results between -1 and 1 with three significant digits, so a small rate does not read as zero. `PATCH` can change
+a formula and clear `unit` with `null`; deleting a referenced stat turns dependents into `missing_input` rather than breaking their stored definitions.
 
 For a metric stat, `label` (1 to 60 characters) and `name` are required; for a formula stat, `label` and `formula` are.
 `where` matches up to 3 properties exactly, by JSON value, so

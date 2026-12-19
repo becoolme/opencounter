@@ -17,6 +17,7 @@ import {
   type StatComparisonMode,
   type StatInput,
   type StatQuery,
+  statUsesRaw,
 } from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
@@ -38,6 +39,8 @@ const ARCHIVE_BATCH = 5_000;
 const ARCHIVE_ROUNDS = 4;
 /** How soon a changed retention setting is applied. */
 const APPLY_SOON = 5_000;
+/** How far past the start of a stats range the raw cutoff may land and still count as covering it. */
+const RAW_EDGE_MS = 10_000;
 const LIVE_TAG = "live";
 /** Also on the sockets share links opened. */
 const SHARED_TAG = "shared";
@@ -659,6 +662,15 @@ export class Bucket extends DurableObject<Env> {
     return Math.min(to, Math.max(from, Date.now() - days * 24 * HOUR));
   }
 
+  /**
+   * `rawFrom` for stats. A range as long as raw retention starts moments before the cutoff, because
+   * the request took its own time before this clock was read; that is full coverage, not a gap.
+   */
+  private statsRawFrom(from: number, to: number): number {
+    const at = this.rawFrom(from, to);
+    return at < to && at - from <= RAW_EDGE_MS ? from : at;
+  }
+
   async recent(q: { name: string | null; before: number | null; limit: number }) {
     return this.store.isReady() ? this.store.recent(q) : null;
   }
@@ -815,14 +827,17 @@ export class Bucket extends DurableObject<Env> {
     queryOwners.forEach((id, i) => {
       const s = byId.get(id)!;
       const c = counted[i]!;
-      // Within formulas, a filtered input point before raw retention is unavailable rather than
-      // a real zero. The headline keeps the established partial-range semantics and is marked by `since`.
+      // A filtered stat itself keeps its partial count, marked by `since`. Within formulas, a headline
+      // or point that raw events cover only in part is unavailable, because it would be combined with
+      // inputs and a duration of the whole span. A latest reading stands for itself whenever there is one.
       const raw = Object.keys(s.where).length > 0;
+      const covered = (start: number): FormulaUnavailable | null =>
+        raw && s.metric !== "lastValue" && rawFrom > start ? "input_unavailable" : null;
       base.set(id, {
         ...c,
         trend: c.trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * c.step) <= rawFrom ? null : v)),
-        unavailable: null,
-        pointUnavailable: c.trend.map(() => null),
+        unavailable: covered(from),
+        pointUnavailable: c.trend.map((_, j) => covered(from + j * c.step)),
       });
     });
 
@@ -879,22 +894,13 @@ export class Bucket extends DurableObject<Env> {
   private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
     const byId = new Map(stats.map((s) => [s.id, s]));
-    const usesRaw = (s: Stat, seen = new Set<string>()): boolean => {
-      if (!s.formula) return Object.keys(s.where).length > 0;
-      if (seen.has(s.id)) return false;
-      seen.add(s.id);
-      return s.inputs.some((id) => {
-        const input = byId.get(id);
-        return input ? usesRaw(input, new Set(seen)) : false;
-      });
-    };
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const rawFrom = this.statsRawFrom(q.from, q.to);
     const counts = this.evaluateStats(stats, q.from, q.to, rawFrom);
     const mode = q.comparison?.mode ?? "off";
     // Every stat in a baseline window is read in one batch; the week average reuses the same batch
     // for each of its seven windows rather than querying one stat at a time.
     const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
-    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
+    const rawStarts = windows.map((w) => this.statsRawFrom(w.from, w.to));
     // A clock change can collapse or reverse a shifted wall-clock interval.
     // Do not turn an invalid baseline into a measured zero.
     const baseline = windows.map((w, j) => (w.to > w.from ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!) : null));
@@ -904,7 +910,7 @@ export class Bucket extends DurableObject<Env> {
         const { value, trend, step, unavailable, input, pointUnavailable } = counts[i]!;
         // A stat with property filters, or a formula using one, has no input for steps that end
         // before raw events start.
-        const raw = usesRaw(s);
+        const raw = statUsesRaw(s, byId);
         let comparison: StatComparison | null = null;
         if (mode !== "off") {
           const values = windows.map((w, j) => ({

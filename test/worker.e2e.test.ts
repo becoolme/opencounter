@@ -2923,7 +2923,8 @@ describe("worker", () => {
     expect(rows.get(all.id)!.value).toBe(3);
     expect(filteredRow.since).toBeTruthy();
     expect(formula.since).toBe(filteredRow.since);
-    expect(formula.value).toBe(0);
+    // The filtered stat keeps its partial count; a formula does not turn it into a measured zero.
+    expect(formula).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: filtered.id });
     expect(formula.trend).toHaveLength(24);
     expect(formula.pointUnavailable).toHaveLength(24);
 
@@ -2941,6 +2942,59 @@ describe("worker", () => {
     });
     // Raw retention is disabled, so every aligned point of the filtered input is unavailable.
     expect(early).toBe(formula.trend.length);
+  });
+
+  it("does not mix a partly kept filtered count with whole-range inputs in a formula headline", async () => {
+    const path = "/v1/buckets/formulapart";
+    expect((await admin(path, { method: "PUT" })).status).toBe(201);
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const rows = [1, 20].flatMap((days) => Array.from({ length: 5 }, (_, i) => ({ name: "job", ts: new Date(now - days * DAY + i * 1000).toISOString(), props: { plan: "pro" } })));
+    const gauge = { name: "depth", type: "gauge", value: 8, ts: new Date(now - DAY).toISOString(), props: { plan: "pro" } };
+    expect((await admin(`${path}/import`, { method: "POST", body: JSON.stringify([...rows, gauge]) })).status).toBe(200);
+    const add = async (body: Record<string, unknown>) => {
+      const res = await admin(`${path}/stats`, { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const pro = await add({ label: "Pro", name: "job", where: { plan: "pro" } });
+    const all = await add({ label: "All", name: "job" });
+    const depth = await add({ label: "Depth", name: "depth", where: { plan: "pro" }, metric: "lastValue" });
+    const pct = await add({ label: "Percent", formula: `100 * ${pro} / ${all}` });
+    const nested = await add({ label: "Nested", formula: `${pct} + 1` });
+    const perJob = await add({ label: "Per job", formula: `${depth} / ${all}` });
+    const read = async (query: string) => {
+      const res = await admin(`${path}/stats?${query}`);
+      expect(res.status).toBe(200);
+      return new Map(((await res.json()) as { stats: any[] }).stats.map((st) => [st.id as string, st]));
+    };
+    expect((await read("range=30d")).get(pct)).toMatchObject({ value: 100, unavailable: null, since: null });
+
+    expect((await admin(`${path}/retention`, { method: "PUT", body: JSON.stringify({ raw: 7 }) })).status).toBe(200);
+    const part = await read("range=30d");
+    expect(part.get(pro)!.since).toBeTruthy();
+    expect(part.get(pro)!.value).not.toBeNull();
+    expect(part.get(all)!.value).toBe(10);
+    expect(part.get(pct)).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: pro });
+    expect(part.get(nested)).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: pct });
+    // A latest reading does not depend on how much of the range raw events cover.
+    expect(part.get(perJob)).toMatchObject({ value: 0.8, unavailable: null });
+    // Every point that raw events cover only in part is unavailable, the one the cutoff falls in included.
+    const rawFrom = Date.parse(part.get(pro)!.since);
+    const row = part.get(pct)!;
+    row.pointUnavailable.forEach((why: string | null, i: number) => {
+      if (now - 30 * DAY + i * row.trendStep < rawFrom - 60_000) expect(why, String(i)).toBe("input_unavailable");
+    });
+    // A window wholly past raw retention is unavailable, not zero.
+    const old = await read(`from=${now - 25 * DAY}&to=${now - 15 * DAY}`);
+    expect(old.get(pct)).toMatchObject({ value: null, unavailable: "input_unavailable" });
+
+    // A range exactly as long as raw retention is covered, whatever the request itself took.
+    const exact = await read("range=7d&compare=previous");
+    expect(exact.get(pct)).toMatchObject({ value: 100, unavailable: null, since: null });
+    // Its baseline is wholly past raw retention, so there is none rather than a wrong one.
+    expect(exact.get(pct)!.comparison).toMatchObject({ baseline: null, incomplete: true });
+    expect(exact.get(pct)!.comparison.windows[0]).toMatchObject({ value: null, complete: false });
   });
 
   it("compares stats with earlier windows and shows whether the change is favorable", async () => {
