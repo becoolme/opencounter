@@ -282,7 +282,10 @@ export function compareStatMetric(q: {
   return { baseline, difference, relative, unit, favorable, incomplete: !complete };
 }
 
-/** The value of one series point or summary under a metric, with missing values kept null. */
+/**
+ * The value of one series point or summary under a metric, or null when it has none. A series carries a gauge's reading
+ * forward into slots that received none; such a slot has no reading of its own, as on charts.
+ */
 export function metricValue(row: Counts, metric: StatMetric): number | null {
   const value =
     metric === "successRate"
@@ -292,13 +295,32 @@ export function metricValue(row: Counts, metric: StatMetric): number | null {
         : metric === "valueAvg"
           ? row.valueAvg
           : metric === "lastValue"
-            ? row.lastValue
+            ? row.valueCount
+              ? row.lastValue
+              : null
             : metric === "ok"
               ? row.ok
               : metric === "fail"
                 ? row.fail
                 : row.total;
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Relative distance within which two sums or averages of fractions count as equal: rounding in a
+ * sum of a million readings stays below it. Whole numbers are exact, so they are never blurred.
+ */
+const FLOAT_NOISE = 1e-10;
+
+/** Whether two values differ by no more than floating-point noise. */
+export function sameWithinNoise(a: number, b: number): boolean {
+  if (Number.isSafeInteger(a) && Number.isSafeInteger(b)) return a === b;
+  return Math.abs(a - b) <= FLOAT_NOISE * Math.max(Math.abs(a), Math.abs(b));
+}
+
+/** `value - center`, or exactly 0 when only floating-point noise separates them. */
+export function deviation(value: number, center: number): number {
+  return sameWithinNoise(value, center) ? 0 : value - center;
 }
 
 /** Median of a non-empty list, without mutating it. */
@@ -311,17 +333,23 @@ export function median(values: number[]): number {
 
 /** Median absolute deviation from `center` (itself the median when omitted). */
 export function medianAbsoluteDeviation(values: number[], center = median(values)): number {
-  return median(values.map((v) => Math.abs(v - center)));
+  return median(values.map((v) => Math.abs(deviation(v, center))));
+}
+
+/** Mean absolute deviation from `center` (the median when omitted); 0 only when every value equals it. */
+export function meanAbsoluteDeviation(values: number[], center = median(values)): number {
+  return values.reduce((sum, v) => sum + Math.abs(deviation(v, center)), 0) / values.length;
 }
 
 export interface SeriesWindowAggregate {
   value: number | null;
   /**
    * Evidence count for the metric: accepted submissions for counts, outcomes for rates,
-   * numeric values for value metrics and gauge readings. Null when historical rollups do not know it.
+   * numeric values for value metrics and gauge readings. Null when historical rollups do not know it
+   * for every row.
    */
   samples: number | null;
-  /** Accepted event entries in the window when the stored rollups know them. */
+  /** Accepted event entries in the window, or null when the stored rollups know none or only some of them. */
   submissionCount: number | null;
   slots: { expected: number; present: number; missing: number };
   /** Present slots over expected slots in the aligned window. */
@@ -357,9 +385,11 @@ export function aggregateSeriesPoints(points: SeriesPoint[], metric: StatMetric,
     parts.fail += point.fail;
     parts.valueSum += point.valueSum;
     parts.valueCount += point.valueCount;
-    if (point.lastValue !== null) parts.lastValue = point.lastValue;
+    // Without a reading in the slot, lastValue is only carried over from an earlier one.
+    if (point.valueCount && point.lastValue !== null) parts.lastValue = point.lastValue;
     if (submissionCount !== null) {
-      if (typeof point.submissionCount === "number" && Number.isFinite(point.submissionCount)) submissionCount += point.submissionCount;
+      // Partial coverage counts only the rows that recorded submissions, which understates the slot.
+      if (point.coverage !== "partial" && typeof point.submissionCount === "number" && Number.isFinite(point.submissionCount)) submissionCount += point.submissionCount;
       else submissionCount = null;
     }
   }
@@ -506,7 +536,7 @@ export interface PearsonResult {
   rightConstant: boolean;
 }
 
-/** Pearson's product-moment coefficient. A constant input has no defined coefficient. */
+/** Pearson's product-moment coefficient. An input constant within floating-point noise has none. */
 export function pearsonCorrelation(pairs: PairedMetricPoint[]): PearsonResult {
   const n = pairs.length;
   if (!n) return { coefficient: null, leftConstant: false, rightConstant: false };
@@ -522,8 +552,10 @@ export function pearsonCorrelation(pairs: PairedMetricPoint[]): PearsonResult {
     rightSS += r * r;
     cross += l * r;
   }
-  const leftConstant = leftSS === 0;
-  const rightConstant = rightSS === 0;
+  const constant = (values: number[], ss: number) =>
+    ss === 0 || sameWithinNoise(values.reduce((a, b) => Math.min(a, b)), values.reduce((a, b) => Math.max(a, b)));
+  const leftConstant = constant(pairs.map((p) => p.left), leftSS);
+  const rightConstant = constant(pairs.map((p) => p.right), rightSS);
   if (leftConstant || rightConstant) return { coefficient: null, leftConstant, rightConstant };
   const coefficient = Math.max(-1, Math.min(1, cross / Math.sqrt(leftSS * rightSS)));
   return { coefficient, leftConstant, rightConstant };

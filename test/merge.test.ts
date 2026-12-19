@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { aggregateSeriesPoints, mergeNames, mergeSeries } from "../src/merge";
+import { aggregateSeriesPoints, mergeNames, mergeSeries, pearsonCorrelation, sameWithinNoise } from "../src/merge";
 import { DAY, HOUR, Store, type SeriesResult } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction, memoryStore } from "./memory-store";
@@ -42,6 +42,40 @@ describe("series window aggregation", () => {
     expect(known).toMatchObject({ value: 20, samples: 3, submissionCount: 3 });
     const missing = aggregateSeriesPoints([point(T0, 1)], "total", T0, T0 + 2 * HOUR, HOUR);
     expect(missing).toMatchObject({ value: null, complete: false, slots: { expected: 2, present: 1, missing: 1 } });
+  });
+
+  it("reports unknown samples when a slot's submission coverage is partial", () => {
+    const point = (start: number, coverage?: "partial") => ({
+      start: new Date(start).toISOString(),
+      total: 10,
+      ok: 10,
+      fail: 0,
+      successRate: 1,
+      valueSum: 0,
+      valueCount: 0,
+      valueAvg: null,
+      lastValue: null,
+      submissionCount: coverage ? 2 : 10,
+      ...(coverage ? { coverage } : {}),
+      uniques: null,
+      timing: null,
+    });
+    const aggregate = aggregateSeriesPoints([point(T0, "partial"), point(T0 + HOUR)], "total", T0, T0 + 2 * HOUR, HOUR);
+    expect(aggregate).toMatchObject({ value: 20, samples: null, submissionCount: null, complete: true });
+  });
+
+  it("tells floating-point noise from small real variation", () => {
+    let sum = 0;
+    for (let i = 0; i < 1_000_000; i++) sum += 0.1;
+    expect(sum).not.toBe(100_000);
+    expect(sameWithinNoise(sum, 100_000)).toBe(true);
+    expect(sameWithinNoise(1e15, 1e15 + 1)).toBe(false);
+    expect(sameWithinNoise(0.1, 0.1 + 1e-9)).toBe(false);
+    const pairs = [1, 2, 3, 4].map((n) => ({ start: "", left: 1 + n * 1e-9, right: n }));
+    expect(pearsonCorrelation(pairs)).toMatchObject({ leftConstant: false, rightConstant: false });
+    expect(pearsonCorrelation(pairs).coefficient).toBeCloseTo(1);
+    const noisy = pairs.map((p) => ({ ...p, left: p.right % 2 ? 0.3 : 0.1 + 0.2 }));
+    expect(pearsonCorrelation(noisy)).toMatchObject({ coefficient: null, leftConstant: true, rightConstant: false });
   });
 
   it("derives rates and averages from combined parts rather than averaging slot values", () => {

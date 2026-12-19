@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleMcp, type McpCall, type McpScope } from "../src/mcp";
+import type { NormalizedEvent } from "../src/validate";
+import { memoryStore } from "./memory-store";
 
 const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
 const HOUR = 3_600_000;
@@ -175,8 +177,9 @@ describe("evidence MCP tools", () => {
       score: null,
       baseline: { median: 100, mad: 0, samples: 7, expectedSamples: 7, missingSamples: 0, zeroVariance: true },
     });
-    expect(anomaly.explanation).toMatch(/constant|MAD 0/);
-    expect(out.points.filter((p: any) => p.status === "normal")).toHaveLength(3);
+    expect(anomaly.explanation).toMatch(/All matched samples are equal/);
+    expect(out.points).toHaveLength(1);
+    expect(out.summary.normal).toBe(3);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: "GET", path: "buckets/app/series" });
 
@@ -205,9 +208,10 @@ describe("evidence MCP tools", () => {
 
   it("does not flag constant data and explains the zero-width robust baseline", async () => {
     const { invoke } = harness({ values: { signups: () => 100 } });
-    const result = await invoke("detect_anomalies", { name: "signups", range: "4h", history: "7d", interval: "1h", minHistory: 3 });
+    const result = await invoke("detect_anomalies", { name: "signups", range: "4h", history: "7d", interval: "1h", minHistory: 3, includeNormal: true });
     const out = result.structuredContent;
     expect(out.status).toBe("ok");
+    expect(out.points).toHaveLength(4);
     expect(out.summary.anomalies).toBe(0);
     expect(out.points.every((p: any) => p.status === "normal" && p.baseline.zeroVariance)).toBe(true);
     expect(out.points[0].explanation).toMatch(/constant matched baseline/);
@@ -410,7 +414,7 @@ describe("evidence MCP tools", () => {
   });
 
   it("explains current slots that precede aggregate coverage instead of calling their values missing", async () => {
-    const { invoke } = harness({ countsFrom: new Date(NOW - 2 * HOUR).toISOString() });
+    const { invoke } = harness({ values: { fetch: () => 10 }, countsFrom: new Date(NOW - 2 * HOUR).toISOString() });
     const result = await invoke("detect_anomalies", { name: "fetch", metric: "total", range: "4h", history: "2d", interval: "1h", minHistory: 2 });
     expect(result.isError).toBeFalsy();
     const preCoverage = result.structuredContent.points.find((p: any) => Date.parse(p.end) <= NOW - 2 * HOUR);
@@ -419,7 +423,7 @@ describe("evidence MCP tools", () => {
   });
 
   it("does not count slots before aggregate coverage as zero anomaly history", async () => {
-    const { invoke } = harness({ countsFrom: new Date(at(15, 12)).toISOString() });
+    const { invoke } = harness({ values: { fetch: () => 10 }, countsFrom: new Date(at(15, 12)).toISOString() });
     const result = await invoke("detect_anomalies", { name: "fetch", metric: "total", range: "24h", history: "7d", interval: "1h", minHistory: 3 });
     expect(result.isError).toBeFalsy();
     const first = result.structuredContent.points[0];
@@ -633,4 +637,180 @@ describe("evidence MCP tools", () => {
     expect(result.structuredContent.coverage.comparedSlots).toBe(0);
   });
 
+});
+
+describe("evidence edge cases", () => {
+  const DAY = 86_400_000;
+  const planted = at(18, 11);
+  /** One value per matched day before `planted`, nearest day first; every other slot holds 10. */
+  const matched = (current: number, history: number[]) => (t: number) => {
+    if (t === planted) return current;
+    const daysAgo = (planted - t) / DAY;
+    return Number.isInteger(daysAgo) && daysAgo >= 1 && daysAgo <= history.length ? history[daysAgo - 1]! : 10;
+  };
+  const args = { name: "jobs", range: "4h", history: "7d", interval: "1h", includeNormal: true };
+  const plantedPoint = (out: any) => out.points.find((p: any) => p.start === new Date(planted).toISOString());
+
+  /** Runs the tools over a real store, read the way the HTTP API reads it. */
+  function stored(events: Partial<NormalizedEvent>[], marks: any[] = []) {
+    const store = memoryStore();
+    store.initialize("h", NOW);
+    store.insert(events.map((e) => ({ name: "jobs", ts: NOW, type: "counter", ok: null, reason: null, value: null, increment: 1, user: null, props: null, ...e }) as NormalizedEvent), NOW, false);
+    const calls: Record<string, string>[] = [];
+    const call: McpCall = async (_method, path, query = {}, body) => {
+      if (path.endsWith("/marks")) return { status: 200, body: { marks } };
+      calls.push(query);
+      const q = { from: Date.parse(query.from!), to: Date.parse(query.to!), interval: query.interval as "1h", offsetMinutes: 0 };
+      if (path.endsWith("/charts/data")) return { status: 200, body: { charts: [{ data: store.chartData((body as any).charts[0].series, q, 0) }] } };
+      return { status: 200, body: store.series({ ...q, name: query.name!, include: query.include ? ["submissionCount"] : [] }) };
+    };
+    const invoke = async (name: string, input: Record<string, unknown>) => {
+      const res = (await handleMcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input } }, { kind: "bucket", name: "app", access: "read" }, call)) as any;
+      expect(res.result.isError).toBeFalsy();
+      return res.result.structuredContent;
+    };
+    return { invoke, calls };
+  }
+  const hourly = (from: number, to: number, event: (t: number) => Partial<NormalizedEvent>) => {
+    const out: Partial<NormalizedEvent>[] = [];
+    for (let t = from; t < to; t += HOUR) out.push({ ts: t + 60_000, ...event(t) });
+    return out;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("does not correlate two constant fractional series through rounding noise", async () => {
+    const { invoke } = harness({ values: { one: () => 0.1, two: () => 0.7 } });
+    const result = await invoke("get_metric_correlations", { series: [{ name: "one" }, { name: "two" }], range: "10h", interval: "1h" });
+    expect(result.structuredContent.correlations[0]).toMatchObject({
+      status: "unavailable",
+      unavailableReason: "constant_input",
+      coefficient: null,
+      constant: { left: true, right: true },
+    });
+  });
+
+  it("does not take the time before an event existed as a zero baseline", async () => {
+    const { invoke, calls } = stored(hourly(NOW - 2 * DAY, NOW, () => ({})));
+    const out = await invoke("detect_anomalies", { name: "jobs", range: "24h", history: "7d", interval: "1h" });
+    expect(out).toMatchObject({ status: "unavailable", unavailableReason: "insufficient_or_missing_evidence" });
+    expect(out.activity).toMatchObject({ firstActiveSlot: new Date(NOW - 2 * DAY).toISOString(), activeBeforeWindow: false });
+    expect(out.summary).toMatchObject({ anomalies: 0, evaluated: 0, insufficientHistory: 24 });
+    expect(out.points[0].baseline).toMatchObject({ samples: 1, missingSamples: 6 });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("keeps quiet slots as zeros for an event that was active before the window", async () => {
+    const { invoke } = stored([{ ts: NOW - 60 * DAY }, ...hourly(NOW - 2 * DAY, NOW, () => ({}))]);
+    const out = await invoke("detect_anomalies", { name: "jobs", range: "24h", history: "7d", interval: "1h" });
+    expect(out.activity.activeBeforeWindow).toBe(true);
+    expect(out.summary).toMatchObject({ evaluated: 24, missingHistorySamples: 0 });
+  });
+
+  it("answers an event with no recorded activity as unavailable", async () => {
+    const { invoke } = stored([]);
+    const out = await invoke("detect_anomalies", { name: "unknown_event" });
+    expect(out).toMatchObject({ status: "unavailable", unavailableReason: "no_recorded_activity", points: [], truncated: false });
+    expect(out.summary).toMatchObject({ evaluated: 0, anomalies: 0 });
+  });
+
+  it("does not take a gauge reading carried into silent slots as evidence", async () => {
+    const { invoke } = stored(
+      [
+        ...hourly(NOW - 9 * DAY, NOW - 5 * DAY, (t) => ({ type: "gauge", value: 40 + ((t / HOUR) % 5) })),
+        ...hourly(NOW - 8 * HOUR, NOW, (t) => ({ name: "other", value: (t / HOUR) % 3 })),
+      ],
+      [{ id: "mk_gauge", at: new Date(NOW - DAY).toISOString(), title: "Deploy" }],
+    );
+    const anomalies = await invoke("detect_anomalies", { ...args, metric: "lastValue" });
+    expect(anomalies.summary).toMatchObject({ evaluated: 0, missingCurrentSamples: 4 });
+    expect(anomalies.points[0].reason).toBe("missing_current_value");
+
+    const compared = await invoke("compare_before_after_deploy", { id: "mk_gauge", name: "jobs", metric: "lastValue", window: "12h", interval: "1h" });
+    expect(compared.before).toMatchObject({ value: null, samples: 0 });
+    expect(compared.comparison).toMatchObject({ baseline: null, difference: null });
+    expect(compared.caveats.join(" ")).toMatch(/no value in at least one/);
+  });
+
+  it("flags a deploy window whose submission count is only partly known", async () => {
+    const marks = [{ id: "mk_partial", at: new Date(NOW - 4 * HOUR).toISOString(), title: "Deploy" }];
+    const compare = async (partialAt: number | null) => {
+      const call: McpCall = async (_method, path, query = {}) => {
+        if (path.endsWith("/marks")) return { status: 200, body: { marks } };
+        const points = [];
+        for (let t = Date.parse(query.from!); t < Date.parse(query.to!); t += HOUR) {
+          points.push({ ...point(t, 10), submissionCount: t === partialAt ? 2 : 10, ...(t === partialAt ? { coverage: "partial" } : {}) });
+        }
+        return { status: 200, body: { interval: "1h", from: query.from, to: query.to, points } };
+      };
+      const args = { id: "mk_partial", name: "jobs", window: "4h", interval: "1h" };
+      const res = (await handleMcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "compare_before_after_deploy", arguments: args } }, { kind: "bucket", name: "app", access: "read" }, call)) as any;
+      return res.result.structuredContent;
+    };
+    const partial = await compare(NOW - 6 * HOUR);
+    expect(partial.before).toMatchObject({ value: 40, samples: null });
+    expect(partial.after.samples).toBe(40);
+    expect(partial.caveats.join(" ")).toMatch(/accepted submissions is unknown/);
+    const known = await compare(null);
+    expect(known.before.samples).toBe(40);
+    expect(known.caveats.join(" ")).not.toMatch(/accepted submissions is unknown/);
+  });
+
+  it("pairs the same gauge slots through the series and the chart reads", async () => {
+    const reading = (t: number) => (t / HOUR) % 3 === 0;
+    const { invoke } = stored([
+      ...hourly(NOW - 24 * HOUR, NOW, (t) => ({ name: "other", value: t / HOUR })),
+      ...hourly(NOW - 24 * HOUR, NOW, (t) => ({ type: "gauge", value: t / HOUR })).filter((e) => reading(e.ts! - 60_000)),
+    ]);
+    const gauge = { name: "jobs", metric: "lastValue" };
+    const plain = await invoke("get_metric_correlations", { range: "24h", series: [gauge, { name: "other", metric: "total" }, { name: "other", metric: "valueSum" }] });
+    const charted = await invoke("get_metric_correlations", { range: "24h", series: [gauge, { name: "other", metric: "total", status: "none" }, { name: "other", metric: "valueSum" }] });
+    expect(plain.correlations[1]).toMatchObject({ status: "ok", pairedSampleCount: 8 });
+    expect(charted.correlations[1].pairedSampleCount).toBe(8);
+    expect(charted.correlations[1].coefficient).toBe(plain.correlations[1].coefficient);
+  });
+
+  it("scores against the mean deviation when the MAD is zero but the samples vary", async () => {
+    const history = [10, 10, 10, 10, 20, 5, 12];
+    const near = plantedPoint((await harness({ values: { jobs: matched(11, history) } }).invoke("detect_anomalies", args)).structuredContent);
+    expect(near).toMatchObject({ status: "normal", baseline: { mad: 0, zeroVariance: false, scale: "mean-absolute-deviation" } });
+    expect(near.baseline.meanAbsoluteDeviation).toBeCloseTo(17 / 7);
+    expect(near.score).toBeCloseTo(1 / ((1.253314 * 17) / 7));
+    const far = plantedPoint((await harness({ values: { jobs: matched(40, history) } }).invoke("detect_anomalies", args)).structuredContent);
+    expect(far).toMatchObject({ status: "anomaly", direction: "increase" });
+    const constant = plantedPoint((await harness({ values: { jobs: matched(11, []) } }).invoke("detect_anomalies", args)).structuredContent);
+    expect(constant).toMatchObject({ status: "anomaly", score: null, baseline: { zeroVariance: true, scale: "none" } });
+  });
+
+  it("does not flag floating-point noise but keeps small real changes", async () => {
+    const noisy = 0.1 + Number.EPSILON / 4;
+    const point = async (current: number, history: number[]) => plantedPoint((await harness({ values: { jobs: matched(current, history) } }).invoke("detect_anomalies", args)).structuredContent);
+    expect(noisy).not.toBe(0.1);
+    expect(await point(noisy, Array(7).fill(0.1))).toMatchObject({ status: "normal", delta: 0, direction: null, baseline: { zeroVariance: true } });
+    expect(await point(0.1, [0.1, noisy, 0.1, noisy, 0.1, noisy, 0.1])).toMatchObject({ status: "normal", baseline: { zeroVariance: true } });
+    expect(await point(0.10001, Array(7).fill(0.1))).toMatchObject({ status: "anomaly", delta: 0.00001 });
+  });
+
+  it("returns only notable points by default and caps the rest with anomalies first", async () => {
+    const start = NOW - 7 * DAY;
+    const { invoke } = harness({ values: { jobs: (t) => (t === start + HOUR ? 500 : 100) } });
+    const wide = { name: "jobs", range: "7d", history: "7d", interval: "15m", minHistory: 2 };
+    const brief = (await invoke("detect_anomalies", wide)).structuredContent;
+    expect(brief.points.every((p: any) => p.status !== "normal")).toBe(true);
+    expect(brief).toMatchObject({ truncated: false, omitted: { anomalies: 0, unavailable: 0 } });
+    expect(brief.omitted.normal).toBe(brief.summary.normal);
+
+    const full = (await invoke("detect_anomalies", { ...wide, includeNormal: true })).structuredContent;
+    expect(full.points).toHaveLength(100);
+    expect(full.truncated).toBe(true);
+    expect(full.points[0]).toMatchObject({ start: new Date(start + HOUR).toISOString(), status: "anomaly" });
+    expect(full.points.map((p: any) => p.start)).toEqual(full.points.map((p: any) => p.start).sort());
+    expect(full.omitted.normal).toBe(full.summary.normal - 99);
+    expect(JSON.stringify(full).length).toBeLessThan(100_000);
+    expect((await invoke("detect_anomalies", { ...wide, includeNormal: "yes" })).isError).toBe(true);
+  });
 });

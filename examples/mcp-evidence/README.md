@@ -46,8 +46,9 @@ call_mcp '{
 
 The baseline for each completed current slot is the median of matching UTC time-of-day slots in the previous seven
 complete days, scaled by median absolute deviation. `minAbsoluteChange` is in the metric's unit (events here), so the
-threshold avoids interpreting a tiny count movement as an outage. Missing slots and zero-width robust baselines are
-explained in the response instead of hidden.
+threshold avoids interpreting a tiny count movement as an outage. Missing slots and constant
+baselines are explained in the response instead of hidden. Normal slots are only counted; add `"includeNormal": true` to
+list them, up to 100 points in all.
 
 ```bash
 call_mcp '{

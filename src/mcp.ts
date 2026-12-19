@@ -12,6 +12,8 @@ import {
   aggregateSeriesPoints,
   alignValuePairs,
   compareStatMetric,
+  deviation,
+  meanAbsoluteDeviation,
   median,
   medianAbsoluteDeviation,
   metricValue,
@@ -251,6 +253,11 @@ const DAY_MS = 86_400_000;
 const MAX_SERIES_POINTS = 2000;
 const MAX_CORRELATION_SERIES = 5;
 const MAX_GAP_RANGES = 100;
+const MAX_ANOMALY_POINTS = 100;
+/** How far before its window detect_anomalies looks, in days, for earlier activity of a quiet event. */
+const ACTIVITY_LOOKBACK_DAYS = 400;
+/** Scales the mean absolute deviation to a standard deviation under normality, as 1/0.6745 does the MAD. */
+const MEAN_AD_FACTOR = 1.253314;
 const INTERVAL_NAMES = Object.keys(INTERVALS) as Interval[];
 
 function iso(ms: number): string {
@@ -271,6 +278,12 @@ function finiteNumber(args: Record<string, unknown>, key: string, fallback?: num
 function integerNumber(args: Record<string, unknown>, key: string, fallback: number): number {
   const v = finiteNumber(args, key, fallback)!;
   if (!Number.isInteger(v)) throw new ToolError(`${key} must be an integer`);
+  return v;
+}
+
+function booleanArg(args: Record<string, unknown>, key: string): boolean {
+  const v = args[key] ?? false;
+  if (typeof v !== "boolean") throw new ToolError(`${key} must be true or false`);
   return v;
 }
 
@@ -361,6 +374,26 @@ function seriesPoints(body: any): SeriesPoint[] {
   return Array.isArray(body?.points) ? (body.points as SeriesPoint[]) : [];
 }
 
+/** Whether the event was recorded in the slot at all, whatever the metric. */
+function activePoint(point: SeriesPoint): boolean {
+  return Boolean(point.total || point.ok || point.fail || point.valueCount);
+}
+
+/** The rows worth returning within the cap: anomalies first, then unavailable slots, then normal ones, newest first. */
+function selectAnomalyRows(rows: any[], includeNormal: boolean) {
+  const eligible = includeNormal ? rows : rows.filter((row) => row.status !== "normal");
+  const newest = [...eligible].reverse();
+  const chosen = new Set(
+    ["anomaly", "unavailable", "normal"].flatMap((status) => newest.filter((row) => row.status === status)).slice(0, MAX_ANOMALY_POINTS),
+  );
+  const omitted = (status: string) => rows.filter((row) => row.status === status && !chosen.has(row)).length;
+  return {
+    points: rows.filter((row) => chosen.has(row)),
+    truncated: eligible.length > chosen.size,
+    omitted: { anomalies: omitted("anomaly"), unavailable: omitted("unavailable"), normal: omitted("normal") },
+  };
+}
+
 async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
   const name = eventName(args, "name", true)!;
   const metric = metricArg(args);
@@ -373,6 +406,7 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
   if (zThreshold < 1 || zThreshold > 20) throw new ToolError("zThreshold must be from 1 to 20");
   const minAbsoluteChange = finiteNumber(args, "minAbsoluteChange", 0)!;
   if (minAbsoluteChange < 0) throw new ToolError("minAbsoluteChange must be zero or positive");
+  const includeNormal = booleanArg(args, "includeNormal");
   checkPointBudget(range.ms + history.ms, interval, "range plus history");
 
   const now = Date.now();
@@ -394,6 +428,24 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
     if (Number.isFinite(at)) byStart.set(at, point);
   }
 
+  // The series fills slots from before an event existed with zeros. They are evidence only when the
+  // event was already active earlier, so a quiet start of the window costs one more daily read.
+  const firstActive = points.find(activePoint);
+  const firstActiveAt = firstActive ? Date.parse(firstActive.start) : Infinity;
+  let activeBeforeWindow: boolean | null = null;
+  if (points.some((point) => coverageComplete(point.start, countsFrom) && Date.parse(point.start) < firstActiveAt)) {
+    // Whole days only: the day the window starts in can hold activity from inside the window.
+    const before = Math.floor(historyFrom / DAY_MS) * DAY_MS;
+    const earlier = await ok(
+      ctx,
+      "series",
+      params({ name, from: iso(before - ACTIVITY_LOOKBACK_DAYS * DAY_MS), to: iso(before), interval: "1d" }),
+    );
+    activeBeforeWindow = seriesPoints(earlier).some(activePoint);
+  }
+  const evidenceFrom = activeBeforeWindow === false ? firstActiveAt : -Infinity;
+  const noActivity = evidenceFrom === Infinity;
+
   const firstStart = Math.ceil(currentFrom / size) * size;
   const edgePartialSlots = Math.floor(currentFrom / size) * size < firstStart ? 1 : 0;
   let partialCurrentSlots = 0;
@@ -411,26 +463,32 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
     lastCompleteEnd = end;
     const point = byStart.get(start);
     const currentCovered = point !== undefined && coverageComplete(point.start, countsFrom);
-    const value = point && currentCovered ? metricValue(point, metric) : null;
+    const beforeActivity = currentCovered && start < evidenceFrom;
+    const value = point && currentCovered && !beforeActivity ? metricValue(point, metric) : null;
     const historical: number[] = [];
     let expectedSamples = 0;
     let missingSamples = 0;
     for (let at = start - DAY_MS; at >= historyFrom; at -= DAY_MS) {
       expectedSamples++;
       const hp = byStart.get(at);
-      const hv = hp && coverageComplete(hp.start, countsFrom) ? metricValue(hp, metric) : null;
+      const hv = hp && at >= evidenceFrom && coverageComplete(hp.start, countsFrom) ? metricValue(hp, metric) : null;
       if (hv === null) missingSamples++;
       else historical.push(hv);
     }
     const center = historical.length ? median(historical) : null;
     const mad = center !== null ? medianAbsoluteDeviation(historical, center) : null;
+    const meanDeviation = center !== null ? meanAbsoluteDeviation(historical, center) : null;
+    // Most samples agreeing makes the MAD zero while the others still vary; only then is the mean deviation the scale.
+    const scale = meanDeviation === null ? null : mad ? "median-absolute-deviation" : meanDeviation ? "mean-absolute-deviation" : "none";
     const baseline = {
       median: center === null ? null : round6(center),
       mad: mad === null ? null : round6(mad),
+      meanAbsoluteDeviation: meanDeviation === null ? null : round6(meanDeviation),
+      scale,
       samples: historical.length,
       expectedSamples,
       missingSamples,
-      zeroVariance: mad === 0,
+      zeroVariance: meanDeviation === 0,
     };
     const baseRow = { start: iso(start), end: iso(end), value, baseline };
     if (value === null) {
@@ -439,13 +497,15 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       rows.push({
         ...baseRow,
         status: "unavailable",
-        reason: point ? (currentCovered ? "missing_current_value" : "incomplete_current_coverage") : "missing_current_point",
+        reason: point ? (currentCovered ? (beforeActivity ? "before_first_activity" : "missing_current_value") : "incomplete_current_coverage") : "missing_current_point",
         direction: null,
         delta: null,
         score: null,
         explanation: point
           ? currentCovered
-            ? "This completed slot has no value for the selected metric; it is left out rather than treated as zero."
+            ? beforeActivity
+              ? "No activity of this event is known up to this completed slot, so its zero is not evidence."
+              : "This completed slot has no value for the selected metric; it is left out rather than treated as zero."
             : "Aggregate coverage does not reach this completed slot, so its stored zero or partial value is not evidence."
           : "This completed slot is absent from the aligned series; it is left out rather than treated as zero.",
       });
@@ -465,17 +525,20 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       });
       continue;
     }
-    const deltaValue = value - center!;
-    const robustScore = mad === 0 ? null : (0.6745 * deltaValue) / mad!;
+    const deltaValue = deviation(value, center!);
+    const robustScore =
+      scale === "none" ? null : scale === "median-absolute-deviation" ? (0.6745 * deltaValue) / mad! : deltaValue / (MEAN_AD_FACTOR * meanDeviation!);
     const meetsAbsoluteChange = Math.abs(deltaValue) >= minAbsoluteChange;
-    const anomalous = meetsAbsoluteChange && (mad === 0 ? deltaValue !== 0 : Math.abs(robustScore!) >= zThreshold);
+    const anomalous = meetsAbsoluteChange && (robustScore === null ? deltaValue !== 0 : Math.abs(robustScore) >= zThreshold);
     const direction = deltaValue === 0 ? null : deltaValue < 0 ? "decrease" : "increase";
     if (anomalous) anomalyCount++;
     evaluated++;
-    const zeroExplanation =
-      mad === 0
-        ? " The robust scale is zero because the matched baseline is constant (MAD 0), so no finite z-score exists; any nonzero change meeting the absolute threshold is flagged."
-        : "";
+    const scaleExplanation =
+      scale === "none"
+        ? " All matched samples are equal, so no finite z-score exists; any nonzero change meeting the absolute threshold is flagged."
+        : scale === "mean-absolute-deviation"
+          ? " The MAD is zero although the matched samples vary, so the score uses their mean absolute deviation."
+          : "";
     rows.push({
       ...baseRow,
       status: anomalous ? "anomaly" : "normal",
@@ -484,17 +547,21 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       delta: round6(deltaValue),
       score: robustScore === null ? null : round6(robustScore),
       explanation: anomalous
-        ? `The value moved ${direction === "decrease" ? "down" : "up"} by ${round6(deltaValue)} from the matched median ${round6(center!)}.${zeroExplanation}`
-        : mad === 0
-          ? `The value matches or remains within the absolute threshold of a constant matched baseline.${zeroExplanation}`
-          : `The value is within ${zThreshold} robust z-scores of the matched median.`,
+        ? `The value moved ${direction === "decrease" ? "down" : "up"} by ${round6(deltaValue)} from the matched median ${round6(center!)}.${scaleExplanation}`
+        : robustScore === null
+          ? `The value matches or remains within the absolute threshold of a constant matched baseline.${scaleExplanation}`
+          : Math.abs(robustScore) >= zThreshold
+            ? `The change from the matched median is below minAbsoluteChange.${scaleExplanation}`
+            : `The value is within ${zThreshold} robust z-scores of the matched median.${scaleExplanation}`,
     });
   }
 
+  // Without any recorded activity every row would say the same, so the status alone does.
+  const selected = selectAnomalyRows(rows, includeNormal);
   const unit = metricUnit(metric, body);
   return {
     status: evaluated ? "ok" : "unavailable",
-    unavailableReason: evaluated ? null : rows.length ? "insufficient_or_missing_evidence" : "no_completed_slots",
+    unavailableReason: evaluated ? null : noActivity ? "no_recorded_activity" : rows.length ? "insufficient_or_missing_evidence" : "no_completed_slots",
     name,
     metric,
     unit,
@@ -504,10 +571,18 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       scale: "median-absolute-deviation",
       matching: "same UTC time of day in the preceding history window",
       robustZScore: "0.6745 * (value - median) / MAD",
+      fallbackScale: "mean-absolute-deviation",
+      fallbackZScore: `(value - median) / (${MEAN_AD_FACTOR} * mean absolute deviation), when MAD is 0 but the samples vary`,
       minHistory,
       zThreshold,
       minAbsoluteChange,
-      zeroVariance: "when MAD is 0 the score is null; a nonzero change meeting minAbsoluteChange is anomalous",
+      zeroVariance: "when all matched samples are equal the score is null; a nonzero change meeting minAbsoluteChange is anomalous",
+    },
+    activity: {
+      firstActiveSlot: firstActive?.start ?? null,
+      activeBeforeWindow,
+      lookback: `${ACTIVITY_LOOKBACK_DAYS}d`,
+      note: "Null activeBeforeWindow means the check was not needed. When it is false, slots before firstActiveSlot are missing samples, not zeros.",
     },
     window: {
       requested: { from: iso(currentFrom), to: iso(currentTo), range: range.raw, history: history.raw },
@@ -524,12 +599,14 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       minHistory: { min: 2, max: 30 },
       zThreshold: { min: 1, max: 20 },
       minAbsoluteChange: { min: 0 },
-      ordering: "points ascending by start",
+      maxReturnedPoints: MAX_ANOMALY_POINTS,
+      ordering: "points ascending by start; beyond maxReturnedPoints anomalies are kept before unavailable and normal slots, newest first",
     },
     summary: {
       completedSlots: rows.length,
       evaluated,
       anomalies: anomalyCount,
+      normal: evaluated - anomalyCount,
       unavailable,
       missingCurrentSamples,
       insufficientHistory,
@@ -538,7 +615,10 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       matchedHistorySamples: rows.reduce((sum, row) => sum + (row.baseline?.samples ?? 0), 0),
       missingHistorySamples: rows.reduce((sum, row) => sum + (row.baseline?.missingSamples ?? 0), 0),
     },
-    points: rows,
+    includeNormal,
+    truncated: !noActivity && selected.truncated,
+    omitted: noActivity ? { anomalies: 0, unavailable, normal: 0 } : selected.omitted,
+    points: noActivity ? [] : selected.points,
   };
 }
 
@@ -902,6 +982,9 @@ async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
   }
   if ((beforeAggregate?.complete && beforeAggregate.value === null) || (afterAggregate?.complete && afterAggregate.value === null)) {
     caveats.push("The selected metric has no value in at least one otherwise complete window; that null is not treated as zero.");
+  }
+  if (beforeAggregate?.submissionCount === null || afterAggregate?.submissionCount === null) {
+    caveats.push("Some stored slots predate submission counting, so the number of accepted submissions is unknown in at least one window and is null rather than understated.");
   }
   if (overlapping.length) caveats.push(`${overlapping.length} other mark${overlapping.length === 1 ? "" : "s"} overlap the evidence windows and may confound the change.`);
   caveats.push("Timing around a deployment does not establish causation; use this as evidence to investigate, not proof of cause.");
@@ -1356,7 +1439,7 @@ const TOOLS: Tool[] = [
   {
     name: "detect_anomalies",
     description:
-      "Detects anomalous completed slots in one metric. Each completed current slot is compared only with historical slots at the same UTC time of day, using a robust median baseline and median absolute deviation (MAD). The robust z-score is 0.6745 * (value - median) / MAD. At least minHistory usable matched samples are required; missing current or historical samples are reported rather than treated as zero. When MAD is zero the baseline is constant: no finite z-score exists, and a nonzero change meeting minAbsoluteChange is flagged with that uncertainty explained. The still-open current slot and partial range-edge slot are excluded. Counters' empty completed slots are real zero samples while aggregate coverage reaches them; null rates, averages and gauge readings are missing. Results are ascending by start and include units, windows, sample counts, resolution and explicit limits.",
+      "Detects anomalous completed slots in one metric. Each completed current slot is compared only with historical slots at the same UTC time of day, using a robust median baseline and median absolute deviation (MAD). The robust z-score is 0.6745 * (value - median) / MAD. When MAD is zero but the samples vary, the score is (value - median) / (1.253314 * mean absolute deviation), and each baseline names its scale. Only when all matched samples are equal (zeroVariance) is there no finite z-score; then a nonzero change meeting minAbsoluteChange is flagged with that uncertainty explained. At least minHistory usable matched samples are required; missing current or historical samples are reported rather than treated as zero. Slots before the event's first known activity are missing, not zero: when the window starts quiet, up to 400 earlier days are checked for activity, and an event with none anywhere is unavailable with no_recorded_activity. The still-open current slot and partial range-edge slot are excluded. Counters' empty completed slots are real zero samples while aggregate coverage reaches them; null rates, averages and slots without a gauge reading of their own are missing. By default only anomalous and unavailable slots are returned, with normal ones counted in summary; includeNormal returns all. At most 100 points are returned, anomalies first, and truncated and omitted say what was left out. Results are ascending by start and include units, windows, sample counts, resolution and explicit limits.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1368,20 +1451,21 @@ const TOOLS: Tool[] = [
         minHistory: { type: "integer", minimum: 2, maximum: 30, default: 3, description: "Minimum usable matched historical samples per slot." },
         zThreshold: { type: "number", minimum: 1, maximum: 20, default: 3.5, description: "Absolute robust z-score at or above which a slot is anomalous." },
         minAbsoluteChange: { type: "number", minimum: 0, default: 0, description: "Minimum absolute change in the metric's unit needed before any score is flagged; use it to suppress tiny movements." },
+        includeNormal: { type: "boolean", default: false, description: "Also return normal slots, within the limit of 100 points." },
       },
       required: ["name"],
       additionalProperties: false,
     },
     text: (r) =>
       r.status === "ok"
-        ? `${r.summary.anomalies} anomalous of ${r.summary.evaluated} evaluated ${r.window.interval} slots; ${r.summary.unavailable} unavailable, ${r.summary.partialCurrentSlots} still open.`
+        ? `${r.summary.anomalies} anomalous of ${r.summary.evaluated} evaluated ${r.window.interval} slots; ${r.summary.unavailable} unavailable, ${r.summary.partialCurrentSlots} still open.${r.truncated ? ` Only ${r.points.length} points are listed.` : ""}`
         : `Anomaly detection unavailable: ${r.unavailableReason}.`,
     run: detectAnomalies,
   },
   {
     name: "get_metric_correlations",
     description:
-      "Correlates a bounded list of 2 to 5 explicitly selected event series over one shared window and resolution. Each selection is an event and metric with optional property filters (where) and outcome filter (status), using the same aligned-series contract as charts; property- or outcome-filtered selections use the aligned chart-data contract of one bucket; raw-backed series report limitedFrom when retention truncates them. Series are aligned slot by slot; only positions where both metrics have finite values are paired, and excluded missing points or values and partial edge slots are coalesced into explicit gap ranges. Reports Pearson's method, coefficient (unitless), paired sample count, coverage as a ratio, constant-input flags and gaps in input order. A pair is unavailable rather than inventing a coefficient when it has fewer than minPairs paired samples (default 3) or either input is constant. This is correlation only, not causation.",
+      "Correlates a bounded list of 2 to 5 explicitly selected event series over one shared window and resolution. Each selection is an event and metric with optional property filters (where) and outcome filter (status), using the same aligned-series contract as charts; property- or outcome-filtered selections use the aligned chart-data contract of one bucket; raw-backed series report limitedFrom when retention truncates them. Series are aligned slot by slot; only positions where both metrics have finite values are paired (a slot without a gauge reading of its own has none), and excluded missing points or values and partial edge slots are coalesced into explicit gap ranges. Reports Pearson's method, coefficient (unitless), paired sample count, coverage as a ratio, constant-input flags and gaps in input order. A pair is unavailable rather than inventing a coefficient when it has fewer than minPairs paired samples (default 3) or either input is constant, ignoring floating-point noise. This is correlation only, not causation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1418,7 +1502,7 @@ const TOOLS: Tool[] = [
   {
     name: "compare_before_after_deploy",
     description:
-      "Resolves a deployment or change mark visible to this key, then compares equal aligned metric windows before and after it. window is the requested length (default 24h); warmup optionally excludes time after the mark. Because stored slots cannot be split, the slot containing a non-boundary mark is excluded and the actual aligned windows are returned beside the requested ones. If the after window is still partial, only the completed slots after the mark and an equal-length portion immediately before it are compared, and coverage says so. Missing slots and slots before countsFrom suppress the baseline instead of becoming zero. Other overlapping marks are listed as possible confounders. The result never infers causation from timing or correlation.",
+      "Resolves a deployment or change mark visible to this key, then compares equal aligned metric windows before and after it. window is the requested length (default 24h); warmup optionally excludes time after the mark. Because stored slots cannot be split, the slot containing a non-boundary mark is excluded and the actual aligned windows are returned beside the requested ones. If the after window is still partial, only the completed slots after the mark and an equal-length portion immediately before it are compared, and coverage says so. Missing slots and slots before countsFrom suppress the baseline instead of becoming zero; a gauge with no reading inside a window has no value there, and samples is null when stored counts know only part of it. Other overlapping marks are listed as possible confounders. The result never infers causation from timing or correlation.",
     inputSchema: {
       type: "object",
       properties: {

@@ -1029,18 +1029,27 @@ sample counts, coverage and explicit limits are part of the evidence, and output
 `detect_anomalies` inspects only completed slots of one event metric. A slot is compared with slots at the same UTC time of day in
 the preceding `history` window (default `7d`, at most `30d`); the current `range` defaults to `24h` and is at most `7d`. The baseline is
 the matched samples' median and their median absolute deviation (MAD), with robust z-score `0.6745 * (value - median) / MAD`.
-`minHistory` (default 3, 2 to 30) is the minimum number of usable matched samples. `zThreshold` defaults to 3.5 and
+When the MAD is zero but the samples still vary, the score is `(value - median) / (1.253314 * mean absolute deviation)` instead; each
+baseline names its `scale`. `minHistory` (default 3, 2 to 30) is the minimum number of usable matched samples. `zThreshold` defaults to 3.5 and
 `minAbsoluteChange` defaults to 0 in the metric's unit, so tiny movements can be suppressed explicitly. Empty counter slots are real
-zero samples while aggregate coverage reaches them, but missing points, null rates or averages, missing gauge readings and slots before
-`countsFrom` are excluded and explained. When MAD is zero the
-robust scale is zero: no finite z-score exists, and a nonzero change meeting the absolute threshold is flagged with that explanation.
-The open current slot and a partial first slot are never treated as complete. Rows are ascending by start.
+zero samples while aggregate coverage reaches them, but missing points, null rates or averages, slots in which a gauge reported nothing (its earlier reading is not carried over) and slots
+before `countsFrom` are excluded and explained. Slots before the event's first known activity are missing too, not zero. When the window
+starts quiet, one more daily read looks for activity up to 400 days earlier; only if it finds some are the quiet slots real zeros.
+`activity` reports this check. An event quiet for longer than that, or active earlier only on the day the window starts, is treated as new.
+An event with no activity at all answers `unavailable` with `no_recorded_activity`. Only when all matched samples are equal is
+`zeroVariance` true: no finite z-score exists, and a nonzero change meeting the absolute threshold is flagged with that explanation.
+Differences that are only floating-point noise count as equal.
+The open current slot and a partial first slot are never treated as complete. By default `points` holds only
+anomalous and unavailable slots, with normal ones counted in `summary`; `includeNormal: true` returns them too. At most 100 points are
+returned, anomalies before unavailable before normal slots and the newest of each; `truncated` and `omitted` say what was left out. Rows are
+ascending by start.
 
 `get_metric_correlations` aligns 2 to 5 explicitly selected series at one interval and resolution. Each selection is `name`, `metric`,
 optional `where` property filters and optional outcome `status` (`all`, `ok`, `fail` or `none`), following the saved-chart series
 contract. Selections without filters use the ordinary series API, also over projects. Any property- or outcome-filtered selection uses the aligned chart-data
 read of one bucket, so pass `bucket` under a project or all-scope key. The chart contract reads stored counts where they already represent
-the selection and raw events otherwise; raw-backed series are bounded by raw retention and `limitedFrom` says where they start. Pearson's coefficient is unitless and calculated only from non-partial slots where both sides have finite values. Every pair
+the selection and raw events otherwise; raw-backed series are bounded by raw retention and `limitedFrom` says where they start. Pearson's coefficient is unitless and calculated only from non-partial slots where both sides have finite values; a slot without a gauge
+reading of its own has none. Every pair
 reports its input positions, paired sample count, slot count, coverage ratio, constant-input flags and coalesced `excludedGaps` (at most
 100 ranges, with a count when truncated). A pair is `unavailable` for a constant input or fewer than `minPairs` pairs (default 3); it never
 invents a coefficient. Series keep input order, pairs are in nested input-position order, and gaps are chronological. Correlation is not
@@ -1071,7 +1080,8 @@ length on each side and `warmup` (default `0m`, at most `7d`) excludes time imme
 whole slot (at least one), while warm-up rounds up because partial slots cannot be excluded. Rollup slots cannot be split at
 the exact mark timestamp, so a slot containing a non-boundary mark is excluded; requested, aligned and actually compared windows are all
 returned. If the after side has not finished, the completed slots after the mark are compared with an equal-length portion immediately before it and `coverage.wallClock` is `partial`.
-Missing slots and slots before `countsFrom` suppress the comparison baseline rather than becoming zero. Other marks overlapping the before, boundary-exclusion, warm-up or after windows
+Missing slots and slots before `countsFrom` suppress the comparison baseline rather than becoming zero. A gauge with no reading inside a
+window has no value there, and `samples` of a count is null when only part of the stored rows recorded submissions. Other marks overlapping the before, boundary-exclusion, warm-up or after windows
 are listed in time order as possible confounders. The result always carries `causation: "not-established"`: timing near a deployment is
 evidence to investigate, never proof that the deployment caused the movement. A fuller walkthrough is in
 [examples/mcp-evidence](examples/mcp-evidence/README.md).
