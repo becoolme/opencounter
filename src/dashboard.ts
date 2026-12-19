@@ -320,6 +320,42 @@ function evaluateStatFormula(source, stats, bucket, selfId, seconds, point) {
   const out = evalStatFormula(ast, (input) => inputState(input, []), seconds);
   return { value: out.value, unavailable: out.unavailable, input: out.input, refs };
 }
+/** Whether every transitive input is an unfiltered additive metric a live push has already updated exactly. */
+function liveFormulaExact(st, stats, seen) {
+  if (!st.formula) return !Object.keys(st.where).length && ["total", "ok", "fail", "valueSum"].includes(st.metric || "total");
+  if (seen.has(st.id)) return false;
+  seen.add(st.id);
+  const ast = parseStatFormula(st.formula);
+  if (typeof ast === "string") return false;
+  return statFormulaInputs(ast).every((id) => {
+    const input = stats.find((x) => x.id === id && (x.bucket || "") === (st.bucket || ""));
+    return !!input && liveFormulaExact(input, stats, new Set(seen));
+  });
+}
+/**
+ * Re-evaluates formula cards of one bucket after their exactly-known inputs moved. More complex
+ * inputs ask the caller for one server refresh instead of guessing a ratio, average or gauge.
+ */
+function updateLiveFormulaStats(stats, bucket, project, seconds, pointSeconds) {
+  let moved = false, refreshNeeded = false;
+  for (const st of stats) {
+    if (!st.formula || (project && st.bucket !== bucket)) continue;
+    if (!liveFormulaExact(st, stats, new Set())) { refreshNeeded = true; continue; }
+    const at = (point) => evaluateStatFormula(st.formula, stats, st.bucket || "", st.id, point === null ? seconds : pointSeconds(st, point), point);
+    const headline = at(null);
+    st.value = headline.value;
+    st.unavailable = headline.unavailable;
+    if (headline.input) st.unavailableInput = headline.input; else delete st.unavailableInput;
+    if (st.trend && st.trend.length) {
+      const point = st.trend.length - 1;
+      const atPoint = at(point);
+      st.trend[point] = atPoint.value;
+      if (st.pointUnavailable) st.pointUnavailable[point] = atPoint.unavailable;
+    }
+    moved = true;
+  }
+  return { moved, refreshNeeded };
+}
 `;
 
 export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
@@ -4791,33 +4827,9 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       if (st.trend && st.trend.length) st.trend[st.trend.length - 1] = (st.trend[st.trend.length - 1] ?? 0) + n;
       moved = true;
     }
-    const exactLive = (st, seen) => {
-      if (!st.formula) return !Object.keys(st.where).length && ["total", "ok", "fail", "valueSum"].includes(st.metric || "total");
-      if (seen.has(st.id)) return false;
-      seen.add(st.id);
-      const ast = parseStatFormula(st.formula);
-      if (typeof ast === "string") return false;
-      return statFormulaInputs(ast).every((id) => {
-        const input = list.find((x) => x.id === id && (x.bucket || "") === (st.bucket || ""));
-        return !!input && exactLive(input, new Set(seen));
-      });
-    };
-    for (const st of list) {
-      if (!st.formula || (project && st.bucket !== bucket)) continue;
-      if (!exactLive(st, new Set())) { refreshNeeded = true; continue; }
-      const headline = evaluateStatFormula(st.formula, list, st.bucket || "", st.id, rangeSeconds(), null);
-      st.value = headline.value;
-      st.unavailable = headline.unavailable;
-      if (headline.input) st.unavailableInput = headline.input; else delete st.unavailableInput;
-      if (st.trend && st.trend.length) {
-        const point = st.trend.length - 1;
-        const pointSeconds = (st.trendStep || 0) / 1000 || rangeSeconds() / st.trend.length;
-        const atPoint = evaluateStatFormula(st.formula, list, st.bucket || "", st.id, pointSeconds, point);
-        st.trend[point] = atPoint.value;
-        if (st.pointUnavailable) st.pointUnavailable[point] = atPoint.unavailable;
-      }
-      moved = true;
-    }
+    const formulas = updateLiveFormulaStats(list, bucket, project, rangeSeconds(), (st) => (st.trendStep || 0) / 1000 || rangeSeconds() / st.trend.length);
+    moved = moved || formulas.moved;
+    refreshNeeded = refreshNeeded || formulas.refreshNeeded;
     if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
     if (refreshNeeded && !timer) timer = setTimeout(() => { timer = 0; if (current() && !holdWhileHidden()) refresh(); }, STATS_MS);
   };

@@ -434,8 +434,9 @@ describe("Stat formulas in the dashboard script", () => {
     statFormulaInputs(node: unknown): string[];
     evalStatFormula(node: unknown, resolve: (id: string) => { found: boolean; value: number | null; unavailable?: string | null }, seconds: number): { value: number | null; unavailable: string | null; input?: string };
     evaluateStatFormula(source: string, stats: Record<string, unknown>[], bucket: string, selfId: string, seconds: number, point: number | null): { value: number | null; unavailable: string | null; input?: string; error?: string };
+    updateLiveFormulaStats(stats: Record<string, any>[], bucket: string, project: boolean, seconds: number, pointSeconds: (st: Record<string, any>, point: number) => number): { moved: boolean; refreshNeeded: boolean };
   };
-  const formulas = new Function(STATS_FORMULA_SCRIPT + "; return { parseStatFormula, statFormulaInputs, evalStatFormula, evaluateStatFormula };")() as FormulaScript;
+  const formulas = new Function(STATS_FORMULA_SCRIPT + "; return { parseStatFormula, statFormulaInputs, evalStatFormula, evaluateStatFormula, updateLiveFormulaStats };")() as FormulaScript;
 
   it("parses precedence and evaluates constants, inputs, zero and seconds without eval", () => {
     const ast = formulas.parseStatFormula("2 * (st_a + 3) - 4 / 2 + seconds / 60");
@@ -462,5 +463,34 @@ describe("Stat formulas in the dashboard script", () => {
     expect(formulas.evaluateStatFormula("st_a + 1", stats, "web", "st_a", 60, null).error).toContain("cycle");
     const indirect = [...stats, { id: "st_edit", label: "Edit", bucket: "web", value: 1 }, { id: "st_back", label: "Back", bucket: "web", formula: "st_edit + 1" }];
     expect(formulas.evaluateStatFormula("st_back + 1", indirect, "web", "st_edit", 60, null).error).toContain("cycle");
+  });
+
+  it("re-evaluates exactly known live formulas and defers filtered or ratio inputs", () => {
+    const base = { id: "st_base", label: "Base", bucket: "web", where: {}, metric: "total", status: "all", value: 1, trend: [1] };
+    const double = { id: "st_double", label: "Double", bucket: "web", formula: "st_base * 2", value: 2, trend: [2], trendStep: 30000, pointUnavailable: [null] };
+    const nested = { id: "st_nested", label: "Nested", bucket: "web", formula: "st_double + 1", value: 3, trend: [3], trendStep: 30000, pointUnavailable: [null] };
+    const filtered = { id: "st_filtered", label: "Filtered", bucket: "web", where: { plan: "pro" }, metric: "total", value: 1, trend: [1] };
+    const usesFiltered = { id: "st_uses_filtered", label: "Uses filtered", bucket: "web", formula: "st_filtered + 1", value: 2, trend: [2] };
+    const stats = [base, double, nested, filtered, usesFiltered];
+    // The ordinary live path has already added the pushed event to every exact metric input.
+    base.value = 2;
+    base.trend[0] = 2;
+    const live = formulas.updateLiveFormulaStats(stats, "web", true, 60, (st) => (st.trendStep || 0) / 1000);
+    expect(live).toEqual({ moved: true, refreshNeeded: true });
+    expect(double).toMatchObject({ value: 4, unavailable: null });
+    expect(double.trend).toEqual([4]);
+    expect(double.pointUnavailable).toEqual([null]);
+    expect(nested).toMatchObject({ value: 5 });
+    expect(nested.trend).toEqual([5]);
+    expect(usesFiltered.value).toBe(2);
+
+    const zero = { id: "st_zero", label: "Zero", bucket: "web", where: {}, metric: "total", value: 0, trend: [0] };
+    const ratio = { id: "st_ratio", label: "Ratio", bucket: "web", formula: "st_base / st_zero", value: null as number | null, unavailable: null as string | null, trend: [null], pointUnavailable: [null] };
+    const unavailable = formulas.updateLiveFormulaStats([base, zero, ratio], "web", true, 60, () => 30);
+    expect(unavailable).toEqual({ moved: true, refreshNeeded: false });
+    expect(ratio.value).toBeNull();
+    expect(ratio.unavailable).toBe("division_by_zero");
+    expect(ratio.trend).toEqual([null]);
+    expect(ratio.pointUnavailable).toEqual(["division_by_zero"]);
   });
 });

@@ -1412,6 +1412,9 @@ describe("worker", () => {
     expect(byName.create_bucket).toBeUndefined();
     expect(byName.set_public).toBeUndefined();
     expect(byName.create_stat.inputSchema.properties.bucket).toBeUndefined();
+    // Formula stats reject metric/status, so those alternatives must not be silently prefilled as defaults.
+    expect(byName.create_stat.inputSchema.properties.metric.default).toBeUndefined();
+    expect(byName.create_stat.inputSchema.properties.status.default).toBeUndefined();
     const st = await call(bucketKey, "create_stat", { label: "Runs", name: "run", status: "fail" });
     expect(st.isError).toBeFalsy();
     const statId = st.structuredContent.id as string;
