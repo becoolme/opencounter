@@ -2687,7 +2687,7 @@ function chartColor(s, index) {
 function chartPointStep(data) {
   const pts = data.series[0] && data.series[0].points;
   if (pts && pts.length > 1) return Date.parse(pts[1].start) - Date.parse(pts[0].start);
-  return STEP_MS[data.interval] || 300000;
+  return { "5m": 300000, "15m": 900000, "30m": 1800000, "1h": 3600000, "1d": 86400000 }[data.interval] || 300000;
 }
 function chartTick(v, unit) {
   if (unit === "rate") return Math.round(v * 100) + "%";

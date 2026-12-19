@@ -573,8 +573,8 @@ A saved chart draws several series on one aligned timeline in the dashboard: cou
 a left and right axis of their own units, filtered by properties and outcome, optionally broken down by a property,
 as lines or stacked bars. **Add chart** opens the editor on a bucket's view; each series is an event, a metric
 (`total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` or `lastValue` for gauges), optional property filters
-and outcome, a label, color and axis, and an optional `groupBy` property that breaks the series into its top values
-with the rest combined and marked as truncated. Bars stack per axis, so the series on one axis must share a unit. All
+and outcome, a label, color and axis, and an optional `groupBy` property that breaks the series into its top values,
+leaving smaller ones out and marked as truncated. Bars stack per axis, so the series on one axis must share a unit. All
 series share the range, timezone and resolution on screen, gaps in a reading stay gaps, and the charts refresh as live
 counts arrive. Readers can inspect a chart, toggle its series and change the range; saving, editing and deleting need
 a manage key. Up to 8 charts of up to 8 series per bucket.
