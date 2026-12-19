@@ -2627,6 +2627,7 @@ function mergeActivePages(list) {
 /* ---------------- Web analytics ---------------- */
 
 const WEB_FILTER_MAX = 5;
+const WEB_FILTER_VALUE_MAX = 500;
 const WEB_TABLE_LIMIT = 100;
 const WEB_TABLE_SHOWN = 10;
 const WEB_GROUPS = [
@@ -2667,7 +2668,7 @@ function normalizeWebFilters(input) {
   const out = {};
   if (!input || typeof input !== "object" || Array.isArray(input)) return out;
   for (const [key, value] of Object.entries(input)) {
-    if (!WEB_DIMENSIONS.has(key) || typeof value !== "string" || !value || value.length > 300) continue;
+    if (!WEB_DIMENSIONS.has(key) || typeof value !== "string" || !value || value.length > WEB_FILTER_VALUE_MAX) continue;
     if (Object.keys(out).length >= WEB_FILTER_MAX) break;
     out[key] = value;
   }
@@ -2825,10 +2826,13 @@ async function runLimited(items, concurrency, worker) {
 
 let webReportSeq = 0;
 let webAbort = null;
+let webActiveTimer = 0;
 function cancelWebAnalytics() {
   webReportSeq++;
   if (webAbort) webAbort.abort();
   webAbort = null;
+  if (webActiveTimer) clearInterval(webActiveTimer);
+  webActiveTimer = 0;
 }
 
 /**
@@ -2991,8 +2995,8 @@ function webAnalyticsPage(v) {
           to: state.report.to,
           interval: state.report.interval,
           series: [
-            { key: "pageviews", label: "Page views", metric: "total", unit: "events", axis: "left", color: "12A36E", points: state.report.series.map((point) => ({ start: point.start, value: point.pageviews || 0 })) },
-            { key: "visitors", label: "Visitors", metric: "total", unit: "events", axis: "left", color: "7C5CE0", points: state.report.series.map((point) => ({ start: point.start, value: point.visitors || 0 })) },
+            { key: "pageviews", label: "Page views", metric: "total", unit: "count", axis: "left", color: "12A36E", points: state.report.series.map((point) => ({ start: point.start, value: point.pageviews || 0 })) },
+            { key: "visitors", label: "Visitors", metric: "total", unit: "count", axis: "left", color: "7C5CE0", points: state.report.series.map((point) => ({ start: point.start, value: point.visitors || 0 })) },
           ],
         },
       }, new Set(), []);
@@ -3059,9 +3063,23 @@ function webAnalyticsPage(v) {
       el("div", { class: "webgroups" }, groups.map(groupPanel)));
   };
 
+  const startActiveTimer = () => {
+    if (!alive() || webActiveTimer) return;
+    const activeTimer = setInterval(() => {
+      if (!alive()) {
+        clearInterval(activeTimer);
+        if (webActiveTimer === activeTimer) webActiveTimer = 0;
+        return;
+      }
+      if (!document.hidden) readActive(false);
+    }, ACTIVE_POLL_MS);
+    webActiveTimer = activeTimer;
+  };
   const finishJob = () => {
     state.done++;
-    if (alive()) draw();
+    if (!alive()) return;
+    draw();
+    if (state.done >= state.total) startActiveTimer();
   };
   const reportJob = (dimension, reportFrom, reportTo, assign) => async () => {
     try {
@@ -3076,27 +3094,35 @@ function webAnalyticsPage(v) {
       finishJob();
     }
   };
+  let activeBusy = false;
+  const readActive = async (countsTowardLoad) => {
+    if (activeBusy) return;
+    activeBusy = true;
+    try {
+      const parts = [];
+      for (const bucket of buckets) {
+        if (controller.signal.aborted) return;
+        parts.push(await api("/v1/buckets/" + encodeURIComponent(bucket) + "/active?window=5m", undefined, undefined, { signal: controller.signal }));
+      }
+      if (!alive()) return;
+      state.active = mergeActive(parts);
+      state.activeError = null;
+    } catch (x) {
+      if (!alive()) return;
+      if (x instanceof Unauthorized) fail(x);
+      state.active = null;
+      state.activeError = x;
+    } finally {
+      activeBusy = false;
+      if (countsTowardLoad) finishJob();
+      else if (alive()) draw();
+    }
+  };
   const jobs = [
     reportJob(null, from, to, (report, error) => { state.report = report; state.reportError = error; }),
     reportJob(null, from - span, from, (report, error) => { state.previous = report; state.previousError = error; }),
     ...groups.map((group) => reportJob(group.dimension, from, to, (report, error) => { group.report = report; group.error = error; })),
-    async () => {
-      try {
-        const parts = [];
-        for (const bucket of buckets) {
-          if (controller.signal.aborted) return;
-          parts.push(await api("/v1/buckets/" + encodeURIComponent(bucket) + "/active?window=5m", undefined, undefined, { signal: controller.signal }));
-        }
-        if (!alive()) return;
-        state.active = mergeActive(parts);
-      } catch (x) {
-        if (!alive()) return;
-        if (x instanceof Unauthorized) fail(x);
-        state.activeError = x;
-      } finally {
-        finishJob();
-      }
-    },
+    () => readActive(true),
   ];
   state.total = jobs.length;
   draw();

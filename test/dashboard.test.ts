@@ -108,6 +108,7 @@ interface WebPageHarness {
   signals: AbortSignal[];
   location: { hash: string };
   cancel: () => void;
+  intervals: Array<() => void>;
 }
 
 /** Runs the real web analytics page against a fake DOM and API. */
@@ -123,6 +124,7 @@ function makeWebAnalyticsPage(options: {
   expect(end).toBeGreaterThan(start);
   const paths: string[] = [];
   const signals: AbortSignal[] = [];
+  const intervals: Array<() => void> = [];
   const location = { hash: "" };
   const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
     const node = fakeEl(tag, attrs, ...children) as FakeElement & { style: Record<string, string> };
@@ -199,6 +201,10 @@ function makeWebAnalyticsPage(options: {
     fail: () => false,
     Unauthorized,
     mergeActive: (list: unknown[]) => list[0],
+    ACTIVE_POLL_MS: 20000,
+    document: { hidden: false },
+    setInterval: (callback: () => void) => intervals.push(callback),
+    clearInterval: (id: number) => { intervals[id - 1] = () => undefined; },
   };
   const factory = new Function(
     ...Object.keys(env),
@@ -207,7 +213,7 @@ function makeWebAnalyticsPage(options: {
   const page = factory(...Object.values(env));
   const view = { kind: "project", name: "shop", tab: "web", sel: [], wr: "24h", wf: {}, wd: null, ...(options.view || {}) };
   const panel = page.webAnalyticsPage(view);
-  return { panel, paths, signals, location, cancel: page.cancelWebAnalytics };
+  return { panel, paths, signals, location, cancel: page.cancelWebAnalytics, intervals };
 }
 
 function inspectorSource(): string {
@@ -451,6 +457,8 @@ describe("dashboard", () => {
       utm_campaign: "launch",
     });
     expect(helpers.parseWebFilterParam("not json")).toEqual({});
+    expect(helpers.parseWebFilterParam(JSON.stringify({ pathname: "/" + "x".repeat(499) }))).toEqual({ pathname: "/" + "x".repeat(499) });
+    expect(helpers.parseWebFilterParam(JSON.stringify({ pathname: "/" + "x".repeat(500) }))).toEqual({});
 
     const dims = helpers.parseWebDimParam(JSON.stringify({ pages: "hostname", devices: "viewport", sources: "not-real" }));
     expect(dims).toMatchObject({ pages: "hostname", devices: "viewport", sources: "source", campaigns: "utm_campaign", locations: "country" });
@@ -561,6 +569,11 @@ describe("dashboard", () => {
     expect(reports).toHaveLength(7);
     expect(ui.paths.some((path) => path.includes("/events"))).toBe(false);
     expect(ui.paths).toContain("/v1/buckets/shop-web/active?window=5m");
+    expect(ui.intervals).toHaveLength(1);
+    const activeBefore = ui.paths.filter((path) => path.includes("/active?")).length;
+    ui.intervals[0]!();
+    await flushPromises();
+    expect(ui.paths.filter((path) => path.includes("/active?")).length).toBe(activeBefore + 1);
     const first = new URL(reports[0]!, "https://dashboard.test");
     expect(first.searchParams.get("metrics")).toBe("pageviews,visitors");
     expect(first.searchParams.get("interval")).toBe("15m");
@@ -613,6 +626,14 @@ describe("dashboard", () => {
     expect(waiting.signals.length).toBeGreaterThan(0);
     waiting.cancel();
     expect(waiting.signals.every((signal) => signal.aborted)).toBe(true);
+
+    const cancellable = makeWebAnalyticsPage();
+    await flushPromises();
+    const activeBefore = cancellable.paths.filter((path) => path.includes("/active?")).length;
+    cancellable.cancel();
+    cancellable.intervals[0]!();
+    await flushPromises();
+    expect(cancellable.paths.filter((path) => path.includes("/active?")).length).toBe(activeBefore);
   });
 
   it("labels current and previous partial-history coverage separately", async () => {
