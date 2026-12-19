@@ -74,6 +74,69 @@ function orderStatCards(cards, mode) {
 }
 `;
 
+/**
+ * Stat comparisons, as plain functions the tests can run without a DOM. `statDelta` mirrors the
+ * server's comparison math so a tile can redraw from a live-updated value without fetching again.
+ */
+export const STATS_COMPARE_SCRIPT = `
+function normalizeStatsCompare(mode) {
+  return mode === "previous" || mode === "yesterday" || mode === "lastWeek" || mode === "weekAverage" ? mode : "off";
+}
+function statsCompareStorageKey(project) {
+  return "opencounter.statsCompare." + project;
+}
+/** The server's starting direction for a stat whose owner did not pick one; keep in sync with it. */
+function inferStatDirection(metric, status) {
+  return metric === "fail" || (metric === "total" && status === "fail") ? "lower"
+    : metric === "successRate" || metric === "ok" || (metric === "total" && status === "ok") ? "higher" : "neutral";
+}
+var STAT_COMPARE_VS = {
+  previous: "the previous period",
+  yesterday: "the same time yesterday",
+  lastWeek: "the same time last week",
+  weekAverage: "the average of the previous seven days",
+};
+/**
+ * What a stat tile shows under its value: the signed difference with the baseline, and for counts
+ * and sums the relative change behind it. Rates move in percentage points and never show a
+ * relative percentage, because one ratio divided by another reads as something it is not.
+ */
+function statDelta(value, comparison, metric, direction) {
+  if (!comparison) return null;
+  var vs = STAT_COMPARE_VS[comparison.mode] || "the baseline";
+  if (value === null || value === undefined) {
+    return { cls: "none", text: "— no data", title: "Nothing is counted in the current range, so there is nothing to compare with " + vs + "." };
+  }
+  if (comparison.baseline === null || comparison.baseline === undefined) {
+    if (comparison.incomplete) {
+      return { cls: "none", text: "— partial history", title: "Part of the comparison with " + vs + " is older than the kept history, so no baseline is shown rather than a misleading one." };
+    }
+    return { cls: "none", text: "— no baseline", title: "Nothing was counted in " + vs + " to compare with yet." };
+  }
+  var rate = metric === "successRate";
+  var compact = function (v) {
+    return new Intl.NumberFormat("en", Math.abs(v) >= 1e4 ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: 1 }).format(v);
+  };
+  var plain = function (v) {
+    return rate ? (v * 100).toFixed(1) + "%" : compact(v);
+  };
+  var signedFixed = function (v, digits) {
+    return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits);
+  };
+  var diff = value - comparison.baseline;
+  var diffText = rate ? signedFixed(diff * 100, 1) + " pp" : (diff > 0 ? "+" : diff < 0 ? "−" : "±") + compact(Math.abs(diff));
+  var relText = "";
+  if (!rate && comparison.baseline !== 0) relText = " (" + signedFixed((diff / Math.abs(comparison.baseline)) * 100, 1) + "%)";
+  var favorable = null;
+  if (diff !== 0 && direction !== "neutral") favorable = diff > 0 === (direction === "higher");
+  var cls = diff === 0 || direction === "neutral" ? "flat" : favorable ? "good" : "worse";
+  var arrow = diff > 0 ? "▲" : diff < 0 ? "▼" : "•";
+  var judge = favorable === null ? "" : favorable ? " That is the direction this stat calls better." : " That is against the direction this stat calls better.";
+  var title = "Now " + plain(value) + " against " + plain(comparison.baseline) + " in " + vs + "." + judge;
+  return { cls, text: arrow + " " + diffText + relText, title };
+}
+`;
+
 export function renderDashboard(nonce: string, pub: PublicView | null = null, session: DashboardSession | null = null): string {
   const title = pub && "project" in pub ? `${pub.project} · OpenCounter` : "OpenCounter dashboard";
   // Project and bucket names are lowercase letters, digits and dashes; escape "<" all the same.
@@ -370,6 +433,10 @@ button.ev:hover{background:var(--sel)}
 .st .pvuv{display:flex;flex-wrap:wrap;align-items:baseline}.st .pvuv>span{white-space:nowrap}.st .pvuv .sep{color:var(--faint);margin:0 .25em}
 .st .q .key{display:inline-block;width:8px;height:2px;border-radius:1px;margin-right:5px;vertical-align:middle}.st .q .key.pv{background:var(--green)}.st .q .key.uv{background:var(--uv)}
 .st .spark{height:28px;margin:4px 3px 4px 0}
+.st .cmp{font-family:"IBM Plex Mono",monospace;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st .cmp.good{color:var(--green-ink)}
+.st .cmp.worse{color:var(--fail-ink)}
+.st .cmp.flat,.st .cmp.none{color:var(--faint)}
 .st .q{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .statp .phead .acts2{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
 .statp .phead .acts2 .ssort{min-width:150px}
@@ -519,6 +586,7 @@ let pollTimer = 0;
 const HIDDEN_CLOSE_MS = 60000;
 const PREFS = "opencounter.dashboard";
 ${STATS_ORDER_SCRIPT}
+${STATS_COMPARE_SCRIPT}
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
@@ -2183,6 +2251,12 @@ async function load(main, quiet, keepLive) {
   // The whole page in one request: see GET …/overview.
   const q = new URLSearchParams({ range: prefs.range, interval, tz: tz() });
   if (v.event) q.set("name", v.event);
+  // Stats compare in the dashboard's own time zone, so "yesterday" means the viewer's yesterday.
+  const cmp = normalizeStatsCompare(read(statsCompareStorageKey(v.name)));
+  if (cmp !== "off") {
+    q.set("compare", cmp);
+    q.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  }
   let o;
   try {
     o = await api(root + "/overview?" + q);
@@ -2855,6 +2929,11 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   let editing = null;
   const orderKey = statsSortStorageKey(view.name);
   let sortMode = normalizeStatsSortMode(read(orderKey));
+  const cmpKey = statsCompareStorageKey(view.name);
+  let cmpMode = normalizeStatsCompare(read(cmpKey));
+  /** The browser's own zone, so a baseline window lands on the viewer's yesterday, not the server's. */
+  const zoneName = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const cmpParams = () => cmpMode === "off" ? {} : { compare: cmpMode, timeZone: zoneName() };
 
   const query = (st) => {
     const metric = st.metric || "total";
@@ -2911,11 +2990,13 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       const metric = st.metric || "total";
       const bad = metric === "fail" || (metric === "total" && st.status === "fail");
       const color = bad ? "var(--fail)" : metric === "lastValue" ? "var(--gauge)" : "var(--green)";
+      const delta = statDelta(st.value, st.comparison, metric, st.direction || "neutral");
       tiles.push({label:st.label,value:st.value,node:el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
-        title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (readOnly ? "" : " · click to edit"),
+        title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (delta ? " · " + delta.title : "") + (readOnly ? "" : " · click to edit"),
         onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
         el("span", { class: "l", text: st.label }),
         el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric)),
+        delta ? el("span", { class: "cmp " + delta.cls, title: delta.title, text: delta.text }) : null,
         st.trend ? spark(st.trend.map((v) => ({ value: v })), "value", color, metric === "successRate") : null,
         el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : ""))) });
     }
@@ -2940,9 +3021,11 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const refresh = async () => {
     if (busy) { again = true; return; }
     busy = true;
+    // A mode switch while a fetch is in flight redraws with the new one, not the stale answer.
+    const mode = cmpMode;
     try {
-      const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range }));
-      if (current()) { list = r.stats; syncMove(); draw(); }
+      const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range, ...cmpParams() }));
+      if (current() && mode === cmpMode) { list = r.stats; syncMove(); draw(); }
     } catch (x) { soft(x); }
     busy = false;
     if (again) { again = false; refresh(); }
@@ -2951,7 +3034,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   // The form, for a new stat or the one being edited. The event, each property and each value are
   // picked from what the bucket has seen in the range on screen.
   const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); if (editing) syncMove(); } });
-  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", propSeq = 0, bucket = multi ? multi[0] : "";
+  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", direction = "neutral", propSeq = 0, bucket = multi ? multi[0] : "";
   const keyCache = new Map(), valCache = new Map();
   const fields = el("div", { class: "sfields" });
   const MAX_FILTERS = 3;
@@ -2980,22 +3063,27 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
         filters = [];
         if (metric === "lastValue" && !isGauge(val)) metric = "total";
         if (metric !== "total") status = "all";
+        direction = inferStatDirection(metric, status);
         syncLabel();
         renderFields();
       } });
     const metricPick = pickOne({ label: "Metric", value: metric,
       groups: [{ items: METRIC_OPTIONS.filter((o) => o.value !== "lastValue" || isGauge(ev) || metric === "lastValue") }],
-      onChange: (val) => { metric = val; if (metric !== "total") status = "all"; syncLabel(); renderFields(); } });
+      onChange: (val) => { metric = val; if (metric !== "total") status = "all"; direction = inferStatDirection(metric, status); syncLabel(); renderFields(); } });
     const statusPick = pickOne({ label: "Outcome", value: status, groups: [{ items: [{ value: "all", text: "All events" }, { value: "ok", text: "Succeeded only" }, { value: "fail", text: "Failed only" }] }],
-      onChange: (val) => { status = val; syncLabel(); renderFields(); } });
+      onChange: (val) => { status = val; direction = inferStatDirection(metric, status); syncLabel(); renderFields(); } });
     const top = el("div", { class: "two" }, el("div", { class: "fl" }, el("span", { text: "Event" }), evPick), el("div", { class: "fl" }, el("span", { text: "Metric" }), metricPick));
     const outcome = el("div", { class: "fl" }, el("span", { text: "Outcome" }), statusPick);
+    const dirPick = pickOne({ label: "Better when", value: direction, title: "Which movement a comparison calls good news",
+      groups: [{ items: [{ value: "higher", text: "Higher is better" }, { value: "lower", text: "Lower is better" }, { value: "neutral", text: "Neither, just watch it" }] }],
+      onChange: (val) => { direction = val; } });
+    const better = el("div", { class: "fl" }, el("span", { text: "Better when" }), dirPick);
     // With several buckets on screen, the stat goes to one of them; an existing stat stays where it is.
     const bucketRow = project ? el("div", { class: "fl" }, el("span", { text: "Bucket" }),
       pickOne({ label: "Bucket", value: bucket, disabled: !!editing, title: editing ? "A stat stays in its bucket" : null, groups: [{ items: multi.map((b) => ({ value: b, text: b })) }],
         onChange: (val) => { bucket = val; keyCache.clear(); valCache.clear(); filters = []; syncLabel(); renderFields(); } })) : null;
     const where = el("div", { class: "fl" }, el("span", { text: "Only where (optional)" }));
-    fields.replaceChildren(...[bucketRow, top, metric === "total" ? outcome : null, ev ? where : null].filter(Boolean));
+    fields.replaceChildren(...[bucketRow, top, metric === "total" ? outcome : null, ev ? better : null, ev ? where : null].filter(Boolean));
     if (!ev) return;
     const known = await propKeys(ev);
     if (my !== propSeq) return;
@@ -3042,6 +3130,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     filters = (st.where || []).map((w) => ({ key: w.key, value: w.value, has: true }));
     metric = st.metric || "total";
     status = metric === "total" ? st.status || "all" : "all";
+    direction = st.direction || inferStatDirection(metric, status);
     label.value = st.label || "";
     autoLabel = !st.id && (!label.value || label.value === autoText());
     syncLabel();
@@ -3118,7 +3207,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     if (filters.some((f) => f.key && !f.has)) { msg.className = "msg bad"; msg.textContent = "Pick a value for each property, or remove the filter."; return; }
     const where = {};
     for (const f of filters) if (f.key) where[f.key] = f.value;
-    const body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric };
+    const body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric, direction };
     send(() => editing ? api(home(editing.bucket) + "/stats/" + editing.id, "PATCH", body) : api(home(bucket) + "/stats", "POST", body));
   } },
     fields,
@@ -3147,9 +3236,29 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       draw();
     } });
   sortPick = makeSortPick();
+  let cmpPick = null;
+  const makeCmpPick = () => dropdown({ cls: "ssort", label: "Compare stats", value: cmpMode, align: "end", title: "Compare each stat with an earlier baseline, in your time zone.",
+    groups: [{ items: [
+      { value: "off", text: "No comparison" },
+      { value: "previous", text: "Previous period" },
+      { value: "yesterday", text: "Same time yesterday" },
+      { value: "lastWeek", text: "Same time last week" },
+      { value: "weekAverage", text: "Average of last 7 days" },
+    ] }],
+    onChange: (val) => {
+      cmpMode = normalizeStatsCompare(val);
+      write(cmpKey, cmpMode === "off" ? null : cmpMode);
+      const next = makeCmpPick();
+      cmpPick.replaceWith(next);
+      cmpPick = next;
+      const btn = cmpPick.querySelector("button");
+      if (btn) btn.focus();
+      refresh();
+    } });
+  cmpPick = makeCmpPick();
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
-    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, sortPick, addBtn)),
+    el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, cmpPick, sortPick, addBtn)),
     hint, grid, activeDetails, form);
   draw();
 

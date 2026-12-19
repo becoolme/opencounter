@@ -14,6 +14,7 @@ describe("parseStat", () => {
       where: [],
       status: "all",
       metric: "total",
+      direction: "neutral",
     });
     expect(parseStat({ label: "Avg", name: "fetch", metric: "valueAvg" }, false)).toMatchObject({ metric: "valueAvg", status: "all" });
     expect(parseStat({ label: "x", name: "fetch", metric: "median" }, false)).toContain("metric must be one of");
@@ -31,6 +32,21 @@ describe("parseStat", () => {
     expect(statProblem("lastValue", "all", true)).toBeNull();
     expect(statProblem("fail", "fail", true)).toBe('metric "fail" needs status "all"');
   });
+
+  it("validates direction and infers it from the metric and outcome", () => {
+    expect(parseStat({ label: "x", name: "fetch", direction: "sideways" }, false)).toContain("direction must be one of");
+    expect(parseStat({ direction: "sideways" }, true)).toContain("direction must be one of");
+    expect(parseStat({ direction: "lower" }, true)).toEqual({ direction: "lower" });
+    // Inferred: failures better falling, successes better rising, everything else neutral.
+    expect(parseStat({ label: "x", name: "fetch", status: "fail" }, false)).toMatchObject({ direction: "lower" });
+    expect(parseStat({ label: "x", name: "fetch", metric: "fail" }, false)).toMatchObject({ direction: "lower" });
+    expect(parseStat({ label: "x", name: "fetch", status: "ok" }, false)).toMatchObject({ direction: "higher" });
+    expect(parseStat({ label: "x", name: "fetch", metric: "successRate" }, false)).toMatchObject({ direction: "higher" });
+    expect(parseStat({ label: "x", name: "fetch", metric: "ok" }, false)).toMatchObject({ direction: "higher" });
+    expect(parseStat({ label: "x", name: "fetch", metric: "valueAvg" }, false)).toMatchObject({ direction: "neutral" });
+    // An explicit direction wins over the inference.
+    expect(parseStat({ label: "x", name: "fetch", metric: "successRate", direction: "neutral" }, false)).toMatchObject({ direction: "neutral" });
+  });
 });
 
 describe("StatStore", () => {
@@ -43,6 +59,14 @@ describe("StatStore", () => {
     expect(first.metric).toBe("total");
     const second = stats.add("st_second", { label: "Avg", name: "fetch", where: [{ key: "plan", value: "pro" }], status: "all", metric: "valueAvg" }, T0 + 1)!;
     expect(second.metric).toBe("valueAvg");
+
+    // Directions are stored and edited like the other fields, and inferred when omitted.
+    expect(first.direction).toBe("neutral");
+    const directed = stats.add("st_dir", { label: "Queue", name: "queue", where: [], status: "all", metric: "total", direction: "lower" }, T0 + 2)!;
+    expect(directed.direction).toBe("lower");
+    expect(stats.update("st_dir", { label: "Queue depth" })!.direction).toBe("lower");
+    expect(stats.update("st_dir", { direction: "higher" })!.direction).toBe("higher");
+    stats.delete("st_dir");
 
     // Editing only the label keeps metric, filters and status; editing metric keeps the rest.
     expect(stats.update("st_second", { label: "Average fetch" })!.metric).toBe("valueAvg");
@@ -81,9 +105,10 @@ describe("StatStore", () => {
     const upgraded = new Store(sql, transaction);
     expect(upgraded.isReady()).toBe(true);
     const stats = new StatStore(sql);
-    expect(stats.list().map((s) => [s.id, s.label, s.status, s.metric])).toEqual([
-      ["st_old", "Old count", "fail", "total"],
-      ["st_next", "Old second", "all", "total"],
+    // Rows from before either column load as total, with the direction their outcome implies.
+    expect(stats.list().map((s) => [s.id, s.label, s.status, s.metric, s.direction])).toEqual([
+      ["st_old", "Old count", "fail", "total", "lower"],
+      ["st_next", "Old second", "all", "total", "neutral"],
     ]);
     // Editing and adding work with the new column after the upgrade.
     expect(stats.update("st_old", { metric: "successRate", status: "all" })).toMatchObject({ id: "st_old", metric: "successRate", status: "all" });
@@ -91,5 +116,40 @@ describe("StatStore", () => {
       id: "st_new",
       metric: "lastValue",
     });
+  });
+
+  it("backfills direction for stats stored before it existed, by metric and outcome", () => {
+    const db = new DatabaseSync(":memory:");
+    const transaction = memoryTransaction(db);
+    const sql = memorySql(db);
+    new Store(sql, transaction).initialize("hash", T0);
+    // The state of a bucket written after metric but before direction: drop only direction.
+    db.exec(`ALTER TABLE stats DROP COLUMN direction`);
+    const add = (id: string, metric: string, status = "all") =>
+      db.prepare(`INSERT INTO stats (id, position, label, name, filter, status, metric, created_at) VALUES (?, 0, ?, 'fetch', '[]', ?, ?, ?)`).run(id, id, status, metric, T0);
+    add("st_rate", "successRate");
+    add("st_ok", "ok");
+    add("st_failm", "fail");
+    add("st_avg", "valueAvg");
+    add("st_totalok", "total", "ok");
+    add("st_totalfail", "total", "fail");
+    add("st_totalall", "total", "all");
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    const stats = new StatStore(sql);
+    expect(Object.fromEntries(stats.list().map((s) => [s.id, s.direction]))).toEqual({
+      st_rate: "higher",
+      st_ok: "higher",
+      st_failm: "lower",
+      st_avg: "neutral",
+      st_totalok: "higher",
+      st_totalfail: "lower",
+      st_totalall: "neutral",
+    });
+    // Ensuring again changes nothing, and an explicit direction survives.
+    stats.update("st_rate", { direction: "neutral" });
+    expect(new Store(sql, transaction).isReady()).toBe(true);
+    expect(new StatStore(sql).list().find((s) => s.id === "st_rate")!.direction).toBe("neutral");
   });
 });

@@ -9,7 +9,7 @@
 
 import type { KeyPrincipal } from "./authz";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
-import { STAT_METRICS } from "./stats";
+import { STAT_COMPARISONS, STAT_DIRECTIONS, STAT_METRICS } from "./stats";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -333,13 +333,17 @@ const TOOLS: Tool[] = [
   {
     name: "list_stats",
     description:
-      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves (an event name, optional property values in where, status all, ok or fail, and metric: total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail), with its value over the range and a trend. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where counts raw events only; since is when that count starts when raw events do not reach back over the whole range.",
+      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves (an event name, optional property values in where, status all, ok or fail, and metric: total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail), with its value over the range and a trend. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where counts raw events only; since is when that count starts when raw events do not reach back over the whole range. With compare, each stat also carries a comparison with a baseline window: its baseline value, the signed difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction the stat calls better, and whether kept history covers both windows; a null baseline means there is nothing sound to compare with.",
     inputSchema: {
       type: "object",
-      properties: { range: { ...RANGE, default: "24h" } },
+      properties: {
+        range: { ...RANGE, default: "24h" },
+        compare: { type: "string", enum: [...STAT_COMPARISONS], description: "off (default), previous (the equal period just before), yesterday or lastWeek (the same elapsed window a day or a week before), weekAverage (the average of the seven matching daily windows before)." },
+        timeZone: { type: "string", description: "The IANA time zone yesterday and lastWeek are calendar days in, such as Europe/Berlin; UTC when omitted." },
+      },
       additionalProperties: false,
     },
-    run: (args, ctx) => ok(ctx, "stats", params({ range: str(args, "range", "24h") })),
+    run: (args, ctx) => ok(ctx, "stats", params({ range: str(args, "range", "24h"), compare: str(args, "compare"), timeZone: str(args, "timeZone") })),
   },
   {
     name: "compare_ranges",
@@ -411,6 +415,7 @@ const TOOLS: Tool[] = [
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"], default: "all" },
         metric: { type: "string", enum: [...STAT_METRICS], default: "total", description: "What to compute: total event count (default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
+        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement a comparison calls better: higher, lower or neutral. Inferred from the metric and outcome when omitted (failures fall, successes rise)." },
       },
       required: ["label", "name"],
       additionalProperties: false,
@@ -422,13 +427,14 @@ const TOOLS: Tool[] = [
         where: args.where ?? undefined,
         status: str(args, "status"),
         metric: str(args, "metric"),
+        direction: str(args, "direction"),
       }),
   },
   {
     name: "update_stat",
     target: "bucket",
     manage: true,
-    description: "Changes a pinned stat's label, event, where, status or metric. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges.",
+    description: "Changes a pinned stat's label, event, where, status, metric or direction. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges.",
     inputSchema: {
       type: "object",
       properties: {
@@ -438,6 +444,7 @@ const TOOLS: Tool[] = [
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"] },
         metric: { type: "string", enum: [...STAT_METRICS], description: "total, valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail." },
+        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "higher, lower or neutral: which movement a comparison calls better." },
       },
       required: ["id"],
       additionalProperties: false,

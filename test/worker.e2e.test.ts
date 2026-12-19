@@ -2172,6 +2172,112 @@ describe("worker", () => {
     expect(afterMcp.stats.find((st: { label: string }) => st.label === "MCP average")).toMatchObject({ metric: "valueSum", value: 1354 });
   });
 
+  it("compares stats with earlier windows and shows whether the change is favorable", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/statscmp", { method: "PUT" })).json()) as { ingestKey: string };
+    // A one-hour current window ending now, and the matching hours yesterday and the day before.
+    const now = Math.floor(Date.now() / 60_000) * 60_000;
+    const H = 3_600_000;
+    const minsAgo = (n: number) => now - n * 60_000;
+    const events = [
+      // The current hour: 5 signups, 1 failure of 4 outcomes, a 75% success rate.
+      ...Array.from({ length: 5 }, (_, i) => ({ name: "signup", ts: minsAgo(5 + i) })),
+      { name: "outcome", ts: minsAgo(5), ok: true },
+      { name: "outcome", ts: minsAgo(6), ok: true },
+      { name: "outcome", ts: minsAgo(7), ok: true },
+      { name: "outcome", ts: minsAgo(8), ok: false },
+      // Yesterday's matching hour: 4 signups, 4 failures of 8 outcomes, a 50% success rate.
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "signup", ts: minsAgo(24 * 60 + 5 + i) })),
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "outcome", ts: minsAgo(24 * 60 + 5 + i), ok: true })),
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "outcome", ts: minsAgo(24 * 60 + 9 + i), ok: false })),
+    ];
+    const ingest = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    expect(ingest.status).toBe(202);
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/statscmp${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: Record<string, unknown>) => {
+      const res = await send("POST", "/stats", body);
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string; direction: string };
+    };
+    const signups = await add({ label: "Signups", name: "signup", direction: "higher" });
+    expect(signups.direction).toBe("higher");
+    const fails = await add({ label: "Failures", name: "outcome", metric: "fail" });
+    // Failure counts infer lower-is-better; a success rate infers higher.
+    expect(fails.direction).toBe("lower");
+    expect((await add({ label: "Rate", name: "outcome", metric: "successRate" })).direction).toBe("higher");
+    await add({ label: "Silent rate", name: "signup", metric: "successRate" });
+    expect((await send("POST", "/stats", { label: "x", name: "signup", direction: "sideways" })).status).toBe(400);
+
+    type Cmp = {
+      mode: string; baseline: number | null; difference: number | null; relative: number | null;
+      unit: string; favorable: boolean | null; incomplete: boolean; windows: { from: string; to: string; value: number | null; complete: boolean }[];
+    };
+    type Listed = { stats: { label: string; value: number | null; direction: string; comparison?: Cmp }[] };
+    const read = async (qs: string) => {
+      const res = await admin(`/v1/buckets/statscmp/stats?${qs}`);
+      expect(res.status, qs).toBe(200);
+      return (await res.json()) as Listed;
+    };
+    const from = new Date(now - H).toISOString();
+    const to = new Date(now).toISOString();
+    const span = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    const byLabel = (l: Listed) => new Map(l.stats.map((st) => [st.label, st]));
+
+    // Without compare the answer is exactly what it was before comparisons existed.
+    const plain = await read(span);
+    expect(plain.stats.every((st) => st.comparison === undefined)).toBe(true);
+
+    const compared = byLabel(await read(`${span}&compare=yesterday&timeZone=UTC`));
+    const signupsCmp = compared.get("Signups")!;
+    expect(signupsCmp.value).toBe(5);
+    expect(signupsCmp.comparison).toMatchObject({ mode: "yesterday", baseline: 4, difference: 1, unit: "percent", favorable: true, incomplete: false });
+    expect(signupsCmp.comparison!.relative).toBeCloseTo(0.25);
+    // The baseline window is the same elapsed hour one day before.
+    expect(Date.parse(signupsCmp.comparison!.windows[0]!.to) - Date.parse(signupsCmp.comparison!.windows[0]!.from)).toBe(H);
+    expect(Date.parse(signupsCmp.comparison!.windows[0]!.to)).toBeLessThanOrEqual(now - 23 * H);
+
+    // Failures fell from 4 to 1: favorable when lower is better.
+    const failsCmp = compared.get("Failures")!;
+    expect(failsCmp.comparison).toMatchObject({ baseline: 4, difference: -3, favorable: true });
+    // The rate rose from 50% to 75%: 25 percentage points, never a relative percentage.
+    const rateCmp = compared.get("Rate")!;
+    expect(rateCmp.value).toBeCloseTo(0.75);
+    expect(rateCmp.comparison!.baseline).toBeCloseTo(0.5);
+    expect(rateCmp.comparison!.difference).toBeCloseTo(0.25);
+    expect(rateCmp.comparison).toMatchObject({ unit: "percentage-points", relative: null, favorable: true });
+    // Signups carried no ok or fail in either window, so the rate has no baseline.
+    expect(compared.get("Silent rate")!.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null });
+
+    // The previous equal period of this hour is the hour before it, which has nothing counted.
+    const prev = byLabel(await read(`${span}&compare=previous`));
+    expect(prev.get("Signups")!.comparison).toMatchObject({ baseline: 0, difference: 5, relative: null, favorable: true });
+    expect(Date.parse(prev.get("Signups")!.comparison!.windows[0]!.to)).toBe(now - H);
+
+    // A week average reads seven matching windows; six empty ones and yesterday's pull it down.
+    const week = byLabel(await read(`${span}&compare=weekAverage`));
+    const weekCmp = week.get("Signups")!.comparison!;
+    expect(weekCmp.windows).toHaveLength(7);
+    expect(weekCmp.baseline).toBeCloseTo(4 / 7);
+
+    // Bad parameters answer 400; the same parameters reach through the project read.
+    expect((await admin(`/v1/buckets/statscmp/stats?${span}&compare=sideways`)).status).toBe(400);
+    expect((await admin(`/v1/buckets/statscmp/stats?${span}&compare=yesterday&timeZone=Nowhere/Such`)).status).toBe(400);
+    expect((await admin("/v1/projects/statscmpproj", { method: "PUT", body: JSON.stringify({ buckets: ["statscmp"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin(`/v1/projects/statscmpproj/stats?${span}&compare=yesterday&timeZone=UTC`)).json()) as { stats: { bucket: string; label: string; comparison?: Cmp }[] };
+    expect(projected.stats.find((st) => st.label === "Signups")).toMatchObject({ bucket: "statscmp" });
+    expect(projected.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ baseline: 4, difference: 1 });
+
+    // MCP list_stats passes compare and timeZone through.
+    const { key } = (await (await admin("/v1/buckets/statscmp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
+    const mcp = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_stats", arguments: { range: "1h", compare: "yesterday", timeZone: "UTC" } } }),
+    });
+    const tool = ((await mcp.json()) as any).result.structuredContent;
+    expect(tool.stats.find((st: { label: string }) => st.label === "Signups").comparison).toMatchObject({ mode: "yesterday" });
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
