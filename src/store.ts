@@ -26,7 +26,7 @@ import {
 import type { WebContext } from "./web";
 import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
 import type { WebReportEventRow, WebReportFields } from "./report";
-import { VISIT_REBUILD_MAX_EVENTS, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
+import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -1303,6 +1303,7 @@ export class Store {
         this.sql.exec(`DELETE FROM visit_sessions`);
         this.sql.exec(`DELETE FROM visit_links`);
         this.sql.exec(`DELETE FROM visit_state`);
+        if (now > Number(this.getMeta("visits_purged") ?? 0)) this.setMeta("visits_purged", String(now));
       } else {
         for (const key of visitKeys) this.rebuildVisitKey(key.key, key.day, now);
       }
@@ -1645,10 +1646,15 @@ export class Store {
          LEFT JOIN event_types ON event_types.name = events.name
          LEFT JOIN event_monitoring ON event_monitoring.name = events.name
          WHERE events.visitor = ? AND events.ts >= ? AND events.ts < ?
+           AND (events.name = ?
+             OR (COALESCE(event_types.type, event_monitoring.type) IS NOT 'gauge'
+               AND COALESCE(event_types.type, event_monitoring.type) IS NOT 'timing'
+               AND event_monitoring.expected_interval_ms IS NULL))
          ORDER BY events.ts, events.id LIMIT ?`,
         visitorKey,
         day,
         day + DAY,
+        PAGE_VIEW,
         VISIT_REBUILD_MAX_EVENTS + 1,
       )
       .toArray();
@@ -1931,7 +1937,7 @@ export class Store {
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           const id = nextId++;
           rawIds[stored[i]!] = id;
-          if (h !== null) visitKeys.set(h, floorTo(e.ts, DAY));
+          if (h !== null && (e.name === PAGE_VIEW || qualifyingInteraction(e))) visitKeys.set(h, floorTo(e.ts, DAY));
           this.sql.exec(
             `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id,
@@ -3286,7 +3292,7 @@ export class Store {
    * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
    * bounded reconciliation scan. No key, raw IP or persistent identifier is part of the result.
    */
-  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number; keepDays: number | null }): {
+  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number }): {
     sessions: StoredVisitSession[];
     bytes: number;
     truncated: boolean;
@@ -3400,9 +3406,10 @@ export class Store {
         .toArray()[0]?.n ?? 0,
     ) > 0;
     const since = Number(this.getMeta("visits_since") ?? 0);
-    // The horizon purge() keeps visitor-day keys for; null raw retention keeps them forever.
-    const retentionFrom = q.keepDays === null ? 0 : floorTo(q.asOf, DAY) - (q.keepDays - 1) * DAY;
-    return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, retentionFrom), incomplete };
+    // Where visit evidence actually survives: derivation start, or after the keys a purge removed.
+    // Keys not yet purged are still there to answer, whatever the current retention would say.
+    const purged = Number(this.getMeta("visits_purged") ?? 0);
+    return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
   }
 
   /** Raw events older than `before` that were not archived yet (id above `afterId`), oldest id first. */
@@ -3635,7 +3642,11 @@ export class Store {
         const expiredVisits = this.sql
           .exec<{ visitor_key: string }>(`SELECT visitor_key FROM visit_state WHERE day < ? LIMIT ?`, visitCutoff, limit)
           .toArray();
-        for (const row of expiredVisits) this.deleteVisitKey(row.visitor_key);
+        if (expiredVisits.length) {
+          for (const row of expiredVisits) this.deleteVisitKey(row.visitor_key);
+          // Keys before the cutoff are gone even when a later setting would have kept them.
+          if (visitCutoff > Number(this.getMeta("visits_purged") ?? 0)) this.setMeta("visits_purged", String(visitCutoff));
+        }
         if (expiredVisits.length === limit) more = true;
         const firstVisitDay = oldest("visit_state", "day");
         if (firstVisitDay !== null) soonest(firstVisitDay + visitDays * DAY);

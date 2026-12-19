@@ -1,4 +1,4 @@
-import { LIMITS, PAGE_VIEW, type EventType, type PropValue } from "./validate";
+import { PAGE_VIEW, type EventType, type PropValue } from "./validate";
 import type { WebContext } from "./web";
 
 /**
@@ -7,8 +7,6 @@ import type { WebContext } from "./web";
  * UTC midnight, so visits never carry a persistent cross-day or cross-site identity.
  */
 export const VISIT_TIMEOUT_MS = 30 * 60_000;
-/** Live events may arrive this late; visitor keys are kept just long enough to reconcile them. */
-export const VISIT_RECONCILIATION_MS = LIMITS.maxPastMs;
 /**
  * One visitor-day is rebuilt at a time after a write. This bound stops an abusive event volume
  * from making a reconciliation scan unbounded; buckets that hit it report incomplete visit coverage.
