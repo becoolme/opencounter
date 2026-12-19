@@ -459,6 +459,47 @@ describe("browser tracker", () => {
     expect(f.history.replaceState).toBe(originalReplace);
   });
 
+  it("standalone script keeps navigation working through disable, enable and destroy with an outer wrapper", () => {
+    const f = browserFixture({
+      url: "https://shop.example/start",
+      script: { src: "https://counter.example/tracker.js", attrs: { "data-key": KEY, "data-endpoint": ENDPOINT } },
+    });
+    const sandbox: Record<string, unknown> = { window: f.win, URL, URLSearchParams, Blob, console: f.win.console };
+    vm.runInNewContext(TRACKER_JS, sandbox);
+    expect(f.outgoing).toHaveLength(1);
+    const api = f.win.opencounter as { enable(): void; disable(): void; destroy(): void };
+    const innerPush = f.history.pushState;
+    const innerReplace = f.history.replaceState;
+    f.history.pushState = function (this: unknown, ...args: any[]) {
+      return innerPush.apply(this, args);
+    };
+    f.history.replaceState = function (this: unknown, ...args: any[]) {
+      return innerReplace.apply(this, args);
+    };
+
+    api.disable();
+    expect(() => f.history.pushState({}, "", "/disabled-push")).not.toThrow();
+    expect(() => f.history.replaceState({}, "", "/disabled-replace")).not.toThrow();
+    expect(f.location.pathname).toBe("/disabled-replace");
+    expect(f.outgoing).toHaveLength(1);
+
+    api.enable();
+    expect(f.outgoing).toHaveLength(2);
+    expect(f.outgoing[1]!.body.web.route).toBe("/disabled-replace");
+    expect(() => f.history.pushState({}, "", "/enabled-push")).not.toThrow();
+    expect(() => f.history.replaceState({}, "", "/enabled-replace")).not.toThrow();
+    expect(f.location.pathname).toBe("/enabled-replace");
+    expect(f.outgoing).toHaveLength(4);
+    expect(f.outgoing[2]!.body.web.route).toBe("/enabled-push");
+    expect(f.outgoing[3]!.body.web.route).toBe("/enabled-replace");
+
+    api.destroy();
+    expect(() => f.history.pushState({}, "", "/after-destroy-push")).not.toThrow();
+    expect(() => f.history.replaceState({}, "", "/after-destroy-replace")).not.toThrow();
+    expect(f.location.pathname).toBe("/after-destroy-replace");
+    expect(f.outgoing).toHaveLength(4);
+  });
+
   it("fixture: duplicate script initialization counts one initial view and wraps history once", () => {
     const f = browserFixture({
       url: "https://shop.example/?utm_source=news#private",
