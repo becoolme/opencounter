@@ -1251,7 +1251,163 @@ pnpm test        # unit tests on node:sqlite, plus an end-to-end test that runs 
 pnpm typecheck
 ```
 
-### Embedding the worker
+### Embedding the Core
+
+A Worker can run OpenCounter's engine in its own process instead of calling a separate OpenCounter HTTP service. The
+importable entry point is `opencounter/core`. It is separate from the browser/server ingest SDK: it does not parse HTTP
+requests, and it never calls OpenCounter over HTTP.
+
+Core is not published to npm. The npm package `opencounter` is the ingest SDK only and has no `opencounter/core`. Install
+Core from this repository instead, pinned to a commit. Under the name `opencounter`, the imports below work as written:
+
+```jsonc
+"dependencies": { "opencounter": "github:becoolme/opencounter#<commit>" }
+```
+
+A host that also uses the npm SDK needs a different name for one of them, for example
+`"opencounter-core": "github:becoolme/opencounter#<commit>"`, and then imports `opencounter-core/core` and
+`opencounter-core/core/objects`. Core ships as TypeScript source, so the host's bundler compiles it (Wrangler does) and
+type-checking it needs `@cloudflare/workers-types`.
+
+```ts
+import { createCore, systemAdmin, type CoreBindings } from "opencounter/core";
+export { Bucket, Registry } from "opencounter/core/objects";
+
+export default {
+  async fetch(request: Request, env: CoreBindings): Promise<Response> {
+    const core = createCore(env);
+    // The host authenticates first, then chooses the caller explicitly.
+    const caller = systemAdmin();             // the whole deployment
+    // const caller = ownerAdmin("tenant-1"); // one tenant's namespace
+
+    const created = await core.manage.createBucket(caller, { name: "shop", project: "storefront" });
+    if (!created.ok) return Response.json(created, { status: 409 });
+
+    const ingested = await core.ingest.recordBatch(created.value.ingestKey, [
+      { name: "checkout", ok: true, distinctId: "u_123", idempotencyKey: "checkout-u_123" },
+    ]);
+    if (ingested.kind !== "accepted") return Response.json(ingested, { status: 400 });
+
+    const now = Date.now();
+    const series = await core.query.series(caller, {
+      bucket: "shop",
+      name: "checkout",
+      from: now - 3_600_000,
+      to: now,
+      interval: "5m",
+    });
+    return Response.json(series);
+  },
+};
+```
+
+`CoreBindings` is exported from `opencounter/core` as a type. The host chooses how its own authentication maps to a
+caller; nothing in `manage` or `query` reads a bearer token, cookie or `Request`.
+
+#### Binding setup
+
+The Workers adapter uses the same SQLite Durable Object bindings as the standalone service. A host that owns the objects
+exports the binding entrypoint shown above and declares the same binding names, class names and SQLite migrations:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket" },
+      { "name": "REGISTRY", "class_name": "Registry" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Bucket", "Registry"] }]
+}
+```
+
+The snippet is for a host that owns the objects. `opencounter/core/objects` exists only so the runtime can construct the
+two classes. Their methods are not the Core API; call them through `createCore`. Storage tables, transactions, live sockets
+and retention alarms stay inside those classes. `RAW_RETENTION_DAYS` remains the optional raw-retention variable, and an
+`ARCHIVE` R2 binding with that exact name keeps archive-before-delete enabled; both are deployment configuration rather
+than Core method inputs. Because the class names, object ids and schemas are unchanged, upgrading the standalone Worker to
+this implementation does not reprovision, copy or move existing data.
+
+A differently named consumer can bind to existing objects with `script_name` pointing at the Worker that exports those
+classes:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket", "script_name": "opencounter" },
+      { "name": "REGISTRY", "class_name": "Registry", "script_name": "opencounter" }
+    ]
+  }
+}
+```
+
+That is a Durable Object storage binding, not an HTTP service call. In this topology the consumer does not export or
+migrate the classes; the Worker named by `script_name` remains their owner. To make the consumer the permanent owner, use
+Cloudflare's Durable Object transfer migration flow. Do not create fresh namespaces when existing data must be read.
+
+#### Caller authorization model
+
+Management and query methods take a `Principal` as their first argument. Construct the narrowest one the host means to
+allow:
+
+```ts
+systemAdmin();                                             // unrestricted, like the admin token
+ownerAdmin("tenant-1");                                    // admin of one owner's namespace
+allKey("read", systemTenancy());                           // read every owner's namespace
+allKey("manage", ownerTenancy("tenant-1"));                // manage one owner's namespace
+multiKey(["storefront"], ["shop"], "read", systemTenancy());
+```
+
+Owner-scoped callers cannot see other owners' buckets, projects, retention or usage; another owner's resource is reported
+as missing, while a conflicting create reports its name as taken. Bucket, project and limited multi-resource callers keep
+their existing membership rules. Read-only callers cannot mutate, and they read only what a read-only API key can: raw
+events (`query.recent`), `getBucket`, `getProject` and bucket or project retention need `manage`. The host is responsible
+for authenticating before it constructs one of these callers: possession of the `core` object is not itself
+authentication.
+
+The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
+ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
+`core.manage` or `core.query`.
+
+#### Typed API
+
+Methods return `CoreResult<T>` (`{ ok: true, value }` or `{ ok: false, error }`) rather than throwing for validation,
+authorization or not-found failures. Times in inputs are milliseconds since the epoch; stored timestamps in results use
+the same ISO strings as the standalone API. Ingest uses its own result union because retries are a successful outcome:
+
+| Group | Methods |
+| --- | --- |
+| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
+| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
+| `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
+
+`recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
+does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
+size before parsing it. Its result is:
+
+- `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
+- `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
+- `{ kind: "type_conflict" | "idempotency_conflict", errors }` — nothing in that batch was stored;
+- `{ kind: "unauthorized" | "forbidden" | "rate_limited" | "deleting" }`.
+
+`context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`) for a host that already has an inbound
+request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
+present. Event `ip` values are used only for visitor hashes and are never stored.
+
+`query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
+events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
+property keys. Raw-event results and raw breakdowns reach only as far as raw retention; their `rawFrom` fields expose that
+boundary. Series continue through the 5-minute, hourly and daily rollups according to their configured retention.
+Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
+pushed to existing buckets when changed.
+
+The standalone service uses this same Core implementation for ingest, bucket and project lifecycle, retention,
+monitoring, project visibility, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
+live sockets, charts, alerts, archive reads and other transport-specific features remain outside the Core contract.
+
+### Embedding the HTTP handler
 
 `handleRequest(request, env)` authenticates the bearer token itself. A downstream worker that has
 already authenticated the caller passes the caller as the third argument. Make the intended reach
