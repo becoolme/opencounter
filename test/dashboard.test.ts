@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STATS_COMPARE_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
+import { STATS_COMPARE_SCRIPT, STATS_FORMULA_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
 
 type FakeChild = FakeElement | string | null | undefined | false;
 
@@ -274,6 +274,13 @@ describe("dashboard", () => {
     expect(scripts[0]!).toContain("approx. bin lower edge");
     expect(scripts[0]).toContain(STATS_ORDER_SCRIPT);
     expect(scripts[0]).toContain(STATS_COMPARE_SCRIPT);
+    expect(scripts[0]).toContain(STATS_FORMULA_SCRIPT);
+    expect(scripts[0]).toContain("Formula from stats");
+    expect(scripts[0]).toContain("seconds is the range duration in seconds");
+    expect(scripts[0]).toContain("estimated drain time");
+    // Regex escapes survive the nested template literals rather than turning into control characters.
+    expect(scripts[0]).toContain(String.raw`/\bst_[0-9a-f]+\b/g`);
+    expect(scripts[0]).toContain(String.raw`/[\s(+\-*/]$/`);
     expect(scripts[0]).toContain("Custom order");
     expect(scripts[0]).toContain("Move stat left");
     // Monitored events expose their latest activity and an explicit overdue state.
@@ -499,7 +506,169 @@ describe("Stat comparisons", () => {
     expect(cmp.inferStatDirection("valueAvg", "all")).toBe("neutral");
   });
 
+  it("keeps small formula values, differences and baselines apart from zero", () => {
+    const rate = cmp.statDelta(0.0347, comparison({ baseline: 0.0301 }), "formula", "higher")!;
+    expect(rate.text).toBe("▲ +0.0046 (+15.3%) vs 0.0301");
+    expect(rate.title).toContain("Now 0.0347 against 0.0301");
+    expect(cmp.statDelta(125, comparison(), "formula", "higher")!.text).toBe("▲ +25 (+25.0%) vs 100");
+    // Rounding noise of the arithmetic is not a movement, and metric stats keep one decimal.
+    expect(cmp.statDelta(0.1 + 0.2, comparison({ baseline: 0.3 }), "formula", "higher")).toMatchObject({ cls: "flat", text: "• ±0 (±0.0%) vs 0.3" });
+    expect(cmp.statDelta(0.0347, comparison({ baseline: 0 }), "valueAvg", "higher")!.text).toBe("▲ +0 vs 0");
+  });
+
   it("returns nothing without a comparison", () => {
     expect(cmp.statDelta(5, null, "total", "higher")).toBeNull();
+  });
+});
+
+
+describe("Stat formulas in the dashboard script", () => {
+  type FormulaScript = {
+    parseStatFormula(source: string): unknown;
+    statFormulaInputs(node: unknown): string[];
+    evalStatFormula(node: unknown, resolve: (id: string) => { found: boolean; value: number | null; unavailable?: string | null }, seconds: number): { value: number | null; unavailable: string | null; input?: string };
+    evaluateStatFormula(source: string, stats: Record<string, unknown>[], bucket: string, selfId: string, seconds: number, point: number | null): { value: number | null; unavailable: string | null; input?: string; error?: string };
+    updateLiveFormulaStats(stats: Record<string, any>[], name: string, bucket: string, project: boolean, seconds: number, pointSeconds: (st: Record<string, any>, point: number) => number): { moved: boolean; refreshNeeded: boolean };
+  };
+  const formulas = new Function(STATS_FORMULA_SCRIPT + "; return { parseStatFormula, statFormulaInputs, evalStatFormula, evaluateStatFormula, updateLiveFormulaStats };")() as FormulaScript;
+
+  it("parses precedence and evaluates constants, inputs, zero and seconds without eval", () => {
+    const ast = formulas.parseStatFormula("2 * (st_a + 3) - 4 / 2 + seconds / 60");
+    expect(typeof ast).not.toBe("string");
+    const resolve = (id: string) => ({ found: id === "st_a", value: id === "st_a" ? 0 : null });
+    expect(formulas.statFormulaInputs(ast)).toEqual(["st_a"]);
+    expect(formulas.evalStatFormula(ast, resolve, 120)).toMatchObject({ value: 0 + 6 - 2 + 2, unavailable: null });
+    expect(formulas.evalStatFormula(formulas.parseStatFormula("st_a / st_a"), resolve, 120)).toMatchObject({ value: null, unavailable: "division_by_zero" });
+    expect(formulas.evalStatFormula(formulas.parseStatFormula("st_missing + 1"), resolve, 120)).toMatchObject({ value: null, unavailable: "missing_input", input: "st_missing" });
+  });
+
+  it("evaluates nested same-bucket stats for cards and reports missing inputs and cycles", () => {
+    const stats = [
+      { id: "st_a", label: "A", bucket: "web", value: 7, trend: [7], pointUnavailable: [null] },
+      { id: "st_b", label: "B", bucket: "web", value: 5, trend: [5], pointUnavailable: [null] },
+      { id: "st_sum", label: "Sum", bucket: "web", formula: "st_a + st_b" },
+      { id: "st_other", label: "Other", bucket: "api", value: 100 },
+    ];
+    expect(formulas.evaluateStatFormula("2 * st_sum", stats, "web", "st_new", 60, null)).toMatchObject({ value: 24, unavailable: null });
+    expect(formulas.evaluateStatFormula("st_sum", stats, "web", "st_new", 60, 0)).toMatchObject({ value: 12, unavailable: null });
+    expect(formulas.evaluateStatFormula("st_other + 1", stats, "web", "st_new", 60, null).error).toContain("not a stat in this bucket");
+    const cyclic = [...stats, { id: "st_c", label: "C", bucket: "web", formula: "st_d + 1" }, { id: "st_d", label: "D", bucket: "web", formula: "st_c + 1" }];
+    expect(formulas.evaluateStatFormula("st_c + 1", cyclic, "web", "st_new", 60, null).unavailable).toBe("input_unavailable");
+    expect(formulas.evaluateStatFormula("st_a + 1", stats, "web", "st_a", 60, null).error).toContain("cycle");
+    const indirect = [...stats, { id: "st_edit", label: "Edit", bucket: "web", value: 1 }, { id: "st_back", label: "Back", bucket: "web", formula: "st_edit + 1" }];
+    expect(formulas.evaluateStatFormula("st_back + 1", indirect, "web", "st_edit", 60, null).error).toContain("cycle");
+  });
+
+  it("re-evaluates exactly known live formulas and defers filtered or ratio inputs", () => {
+    const base = { id: "st_base", label: "Base", name: "job", bucket: "web", where: {}, metric: "total", status: "all", value: 1, trend: [1] };
+    const double = { id: "st_double", label: "Double", bucket: "web", formula: "st_base * 2", value: 2, trend: [2], trendStep: 30000, pointUnavailable: [null] };
+    const nested = { id: "st_nested", label: "Nested", bucket: "web", formula: "st_double + 1", value: 3, trend: [3], trendStep: 30000, pointUnavailable: [null] };
+    const filtered = { id: "st_filtered", label: "Filtered", name: "job", bucket: "web", where: { plan: "pro" }, metric: "total", value: 1, trend: [1] };
+    const usesFiltered = { id: "st_uses_filtered", label: "Uses filtered", bucket: "web", formula: "st_filtered + 1", value: 2, trend: [2] };
+    const stats = [base, double, nested, filtered, usesFiltered];
+    // The ordinary live path has already added the pushed event to every exact metric input.
+    base.value = 2;
+    base.trend[0] = 2;
+    const live = formulas.updateLiveFormulaStats(stats, "job", "web", true, 60, (st) => (st.trendStep || 0) / 1000);
+    expect(live).toEqual({ moved: true, refreshNeeded: true });
+    expect(double).toMatchObject({ value: 4, unavailable: null });
+    expect(double.trend).toEqual([4]);
+    expect(double.pointUnavailable).toEqual([null]);
+    expect(nested).toMatchObject({ value: 5 });
+    expect(nested.trend).toEqual([5]);
+    expect(usesFiltered.value).toBe(2);
+
+    const zero = { id: "st_zero", label: "Zero", name: "none", bucket: "web", where: {}, metric: "total", value: 0, trend: [0] };
+    const ratio = { id: "st_ratio", label: "Ratio", bucket: "web", formula: "st_base / st_zero", value: null as number | null, unavailable: null as string | null, trend: [null], pointUnavailable: [null] };
+    const unavailable = formulas.updateLiveFormulaStats([base, zero, ratio], "job", "web", true, 60, () => 30);
+    expect(unavailable).toEqual({ moved: true, refreshNeeded: false });
+    expect(ratio.value).toBeNull();
+    expect(ratio.unavailable).toBe("division_by_zero");
+    expect(ratio.trend).toEqual([null]);
+    expect(ratio.pointUnavailable).toEqual(["division_by_zero"]);
+  });
+
+  it("does not preview a formula over a filtered count that covers only part of the range", () => {
+    const since = "2026-01-01T00:00:00.000Z";
+    const stats = [
+      { id: "st_part", bucket: "web", where: { plan: "pro" }, metric: "total", value: 10, since },
+      { id: "st_last", bucket: "web", where: { plan: "pro" }, metric: "lastValue", value: 4, since },
+      { id: "st_all", bucket: "web", where: {}, metric: "total", value: 20, since: null },
+      { id: "st_pct", bucket: "web", formula: "100 * st_part / st_all", value: null, since },
+    ];
+    const preview = (source: string) => formulas.evaluateStatFormula(source, stats, "web", "", 60, null);
+    expect(preview("100 * st_part / st_all")).toMatchObject({ value: null, unavailable: "input_unavailable", input: "st_part" });
+    expect(preview("st_pct + 1")).toMatchObject({ value: null, unavailable: "input_unavailable", input: "st_pct" });
+    expect(preview("st_last / st_all")).toMatchObject({ value: 0.2, unavailable: null });
+  });
+
+  it("leaves an unavailable headline over a filtered input alone on a live push", () => {
+    const all = { id: "st_all", name: "job", bucket: "web", where: {}, metric: "total", value: 21, trend: [21] };
+    const part = { id: "st_part", name: "job", bucket: "web", where: { plan: "pro" }, metric: "total", value: 10, trend: [10], since: "2026-01-01T00:00:00.000Z" };
+    const pct = { id: "st_pct", bucket: "web", formula: "100 * st_part / st_all", value: null, unavailable: "input_unavailable", trend: [null], pointUnavailable: ["input_unavailable"] };
+    expect(formulas.updateLiveFormulaStats([all, part, pct], "job", "web", true, 60, () => 60)).toEqual({ moved: false, refreshNeeded: true });
+    expect(pct).toMatchObject({ value: null, unavailable: "input_unavailable", trend: [null] });
+  });
+
+  it("asks for a refresh only for formulas that depend on the pushed event", () => {
+    const stat = (id: string, name: string, metric = "total") => ({ id, name, bucket: "web", where: {}, metric, value: 1, trend: [1] });
+    const formula = (id: string, source: string) => ({ id, bucket: "web", formula: source, value: -1, trend: [-1] });
+    const stats = [stat("st_job", "job"), stat("st_rate", "lookup", "successRate"), stat("st_page", "page"), formula("st_pct", "100 * st_rate"), formula("st_nested", "st_pct + 1"), formula("st_pages", "st_page * 2")];
+    const push = (name: string) => formulas.updateLiveFormulaStats(stats, name, "web", true, 60, () => 60);
+    expect(push("job")).toEqual({ moved: false, refreshNeeded: false });
+    expect(stats.find((st) => st.id === "st_pages")!.value).toBe(-1);
+    expect(push("page")).toEqual({ moved: true, refreshNeeded: false });
+    expect(stats.find((st) => st.id === "st_pages")!.value).toBe(2);
+    expect(push("lookup")).toEqual({ moved: false, refreshNeeded: true });
+    // A cycle has no value to move: it neither hangs nor refreshes, whichever formula comes first.
+    const cyclic = [stat("st_job", "job"), formula("st_a", "st_b + 1"), formula("st_b", "st_a + st_job"), formula("st_c", "st_a + 1")];
+    for (const order of [cyclic, [...cyclic].reverse()]) {
+      const out = formulas.updateLiveFormulaStats(order, "job", "web", true, 60, () => 60);
+      expect(out.moved).toBe(false);
+      expect(order.filter((st) => "formula" in st).every((st) => st.value === -1)).toBe(true);
+    }
+  });
+
+  it("walks densely nested formulas once per stat on a live push", () => {
+    let reads = 0;
+    const stats: Record<string, any>[] = [{ id: "st_0", name: "job", bucket: "web", where: {}, metric: "total", value: 1, trend: [1] }];
+    for (let i = 1; i < 24; i++) {
+      const source = stats.slice(-12).map((st) => st.id).join(" + ");
+      stats.push({ id: "st_" + i, bucket: "web", get formula() { reads++; return source; }, value: 0, trend: [0] });
+    }
+    expect(formulas.updateLiveFormulaStats(stats, "job", "web", true, 60, () => 60)).toEqual({ moved: true, refreshNeeded: false });
+    expect(stats[3]!.value).toBe(4);
+    // Following every path through this graph reads the formulas millions of times.
+    expect(reads).toBeLessThan(50_000);
+  });
+});
+
+describe("Stat card drawing", () => {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const cut = (from: string, to: string) => script.slice(script.indexOf(from), script.indexOf(to, script.indexOf(from)));
+
+  it("writes small formula values with significant digits and leaves metric stats at one decimal", () => {
+    const fmt = new Function(cut("function numOpts(", "/**") + "; return fmt;")() as (v: number | null, metric: string) => string;
+    expect(fmt(3000 / 86_400, "formula")).toBe("0.0347");
+    expect(fmt(-0.00116, "formula")).toBe("-0.00116");
+    expect(fmt(0, "formula")).toBe("0");
+    for (const v of [1.25, 80, 12_345, 1_234_567]) expect(fmt(v, "formula")).toBe(fmt(v, "total"));
+    expect(fmt(0.0347, "valueAvg")).toBe("0");
+    // The editor preview and the input picker write formula values the same way.
+    expect(script).toContain('const unitText = (value, unit) => fmt(value, "formula")');
+    expect(script).not.toContain('st.metric === "formula" ? "total"');
+  });
+
+  it("keeps negative and mixed-sign trend lines inside the sparkline", () => {
+    const svg = (tag: string, attrs: Record<string, unknown>) => Object.assign(fakeEl(tag, attrs), { append(this: FakeElement, ...c: FakeElement[]) { this.children.push(...c); } });
+    const el = (tag: string, attrs: Record<string, unknown>, ...children: FakeElement[]) => Object.assign(fakeEl(tag, attrs, ...children), { style: {} });
+    const spark = new Function("el", "svg", cut("function spark(", "/**") + "; return spark;")(el, svg) as (points: { v: number | null }[], key: string, color: string, relative?: boolean) => FakeElement;
+    const ys = (...values: (number | null)[]) =>
+      descendants(spark(values.map((v) => ({ v })), "v", "red")).find((n) => n.tagName === "polyline")!.attrs.points!.split(" ").map((p) => Number(p.split(",")[1]));
+    expect(ys(0, 5, 10)).toEqual([22, 12, 2]);
+    expect(ys(0, 0)).toEqual([22, 22]);
+    expect(ys(-10, -5, 0)).toEqual([22, 12, 2]);
+    expect(ys(-5, 0, 5)).toEqual([22, 12, 2]);
+    expect(ys(-5, -5)).toEqual([22, 22]);
   });
 });

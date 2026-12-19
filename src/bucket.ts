@@ -3,7 +3,23 @@ import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
 import { ALERT_DELIVERY_BACKSTOP_MS, ALERT_DELIVERY_BATCH, ALERT_TESTS_PER_WINDOW, ALERT_TEST_WINDOW_MS, AlertDeliveryStore } from "./alert-deliveries";
-import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
+import {
+  FORMULA_METRIC,
+  StatStore,
+  evaluateFormula,
+  formulaInputs,
+  formulaProblem,
+  parseFormula,
+  statProblem,
+  statQuery,
+  type FormulaNode,
+  type FormulaUnavailable,
+  type Stat,
+  type StatComparisonMode,
+  type StatInput,
+  type StatQuery,
+  statUsesRaw,
+} from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { DIAGNOSTICS_MAX_ENTRIES, DIAGNOSTICS_TTL_MS, RejectionDiagnostics, inspectStoredEvent, type RejectionInput } from "./inspection";
@@ -24,6 +40,8 @@ const ARCHIVE_BATCH = 5_000;
 const ARCHIVE_ROUNDS = 4;
 /** How soon a changed retention setting is applied. */
 const APPLY_SOON = 5_000;
+/** How far past the start of a stats range the raw cutoff may land and still count as covering it. */
+const RAW_EDGE_MS = 10_000;
 const LIVE_TAG = "live";
 /** Also on the sockets share links opened. */
 const SHARED_TAG = "shared";
@@ -771,6 +789,15 @@ export class Bucket extends DurableObject<Env> {
     return Math.min(to, Math.max(from, Date.now() - days * 24 * HOUR));
   }
 
+  /**
+   * `rawFrom` for stats. A range as long as raw retention starts moments before the cutoff, because
+   * the request took its own time before this clock was read; that is full coverage, not a gap.
+   */
+  private statsRawFrom(from: number, to: number): number {
+    const at = this.rawFrom(from, to);
+    return at < to && at - from <= RAW_EDGE_MS ? from : at;
+  }
+
   async recent(q: { name: string | null; before: number | null; limit: number }) {
     return this.store.isReady() ? this.store.recent(q) : null;
   }
@@ -862,25 +889,155 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
+  /**
+   * Evaluates every pinned stat over one range. Metric stats are passed to `countStats` in one
+   * batch, including the transitive metric inputs of every formula, so shared reads are reused.
+   * Formula headlines evaluate the whole-range input aggregates; trend points evaluate the aligned
+   * input points with that point's own duration in seconds.
+   */
+  private evaluateStats(stats: Stat[], from: number, to: number, rawFrom: number): {
+    value: number | null;
+    trend: (number | null)[];
+    step: number;
+    samples: number;
+    unavailable: FormulaUnavailable | null;
+    input?: string;
+    pointUnavailable: (FormulaUnavailable | null)[];
+  }[] {
+    type Evaluated = {
+      value: number | null;
+      trend: (number | null)[];
+      step: number;
+      samples: number;
+      unavailable: FormulaUnavailable | null;
+      input?: string;
+      pointUnavailable: (FormulaUnavailable | null)[];
+    };
+    const failed = (unavailable: FormulaUnavailable, input?: string): Evaluated => ({
+      value: null,
+      trend: [],
+      step: 0,
+      samples: 0,
+      unavailable,
+      ...(input ? { input } : {}),
+      pointUnavailable: [],
+    });
+    const byId = new Map(stats.map((s) => [s.id, s]));
+    const parsed = new Map<string, FormulaNode | string>();
+    const parseCached = (s: Stat): FormulaNode | string => {
+      if (!parsed.has(s.id)) parsed.set(s.id, s.formula ? parseFormula(s.formula) : "formula is required");
+      return parsed.get(s.id)!;
+    };
+
+    const queries: StatQuery[] = [];
+    const queryOwners: string[] = [];
+    const collected = new Set<string>();
+    const collect = (id: string, stack: string[]): void => {
+      const s = byId.get(id);
+      if (!s || collected.has(id) || stack.includes(id)) return;
+      if (!s.formula) {
+        collected.add(id);
+        queries.push(statQuery(s));
+        queryOwners.push(id);
+        return;
+      }
+      collected.add(id);
+      const ast = parseCached(s);
+      if (typeof ast === "string") return;
+      for (const input of formulaInputs(ast)) collect(input, [...stack, id]);
+    };
+    for (const s of stats) collect(s.id, []);
+
+    const shape = this.store.statTrendShape(from, to);
+    const counted = this.store.countStats(queries, from, to);
+    const base = new Map<string, Evaluated>();
+    queryOwners.forEach((id, i) => {
+      const s = byId.get(id)!;
+      const c = counted[i]!;
+      // A filtered stat itself keeps its partial count, marked by `since`. Within formulas, a headline
+      // or point that raw events cover only in part is unavailable, because it would be combined with
+      // inputs and a duration of the whole span. A latest reading stands for itself whenever there is one.
+      const raw = Object.keys(s.where).length > 0;
+      const covered = (start: number): FormulaUnavailable | null =>
+        raw && s.metric !== "lastValue" && rawFrom > start ? "input_unavailable" : null;
+      base.set(id, {
+        ...c,
+        trend: c.trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * c.step) <= rawFrom ? null : v)),
+        unavailable: covered(from),
+        pointUnavailable: c.trend.map((_, j) => covered(from + j * c.step)),
+      });
+    });
+
+    const memo = new Map<string, Evaluated>();
+    const evalOne = (id: string, stack: string[]): Evaluated => {
+      const s = byId.get(id);
+      if (!s) return failed("missing_input", id);
+      const direct = base.get(id);
+      if (direct) return direct;
+      if (memo.has(id)) return memo.get(id)!;
+      if (stack.includes(id)) return failed("cycle", id);
+      if (!s.formula) return failed("missing_input", id);
+      const ast = parseCached(s);
+      if (typeof ast === "string") return failed("invalid_formula", id);
+      const inputIds = formulaInputs(ast);
+      const inputStates = inputIds.map((input) => evalOne(input, [...stack, id]));
+      const resolveAt = (point: number | null) => (input: string) => {
+        if (!byId.has(input)) return { found: false, value: null };
+        const state = inputStates[inputIds.indexOf(input)];
+        if (!state) return { found: false, value: null };
+        return point === null
+          ? { found: true, value: state.value, unavailable: state.unavailable }
+          : { found: true, value: state.trend[point] ?? null, unavailable: state.pointUnavailable[point] ?? null };
+      };
+      const headline = evaluateFormula(ast, resolveAt(null), (to - from) / 1000);
+      // Missing inputs have no points of their own, but their dependents still answer every
+      // aligned point explicitly instead of losing the trend line.
+      const step = shape.step;
+      const length = shape.points;
+      const trend: (number | null)[] = [];
+      const pointUnavailable: (FormulaUnavailable | null)[] = [];
+      for (let i = 0; i < length; i++) {
+        const start = from + i * step;
+        const end = Math.min(to, start + step);
+        const result = evaluateFormula(ast, resolveAt(i), Math.max(0, end - start) / 1000);
+        trend.push(result.value);
+        pointUnavailable.push(result.unavailable);
+      }
+      const out: Evaluated = {
+        value: headline.value,
+        trend,
+        step,
+        samples: 0,
+        unavailable: headline.unavailable,
+        ...(headline.input ? { input: headline.input } : {}),
+        pointUnavailable,
+      };
+      memo.set(id, out);
+      return out;
+    };
+    return stats.map((s) => evalOne(s.id, []));
+  }
+
   private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
-    const queries = stats.map(statQuery);
-    const counts = this.store.countStats(queries, q.from, q.to);
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const byId = new Map(stats.map((s) => [s.id, s]));
+    const rawFrom = this.statsRawFrom(q.from, q.to);
+    const counts = this.evaluateStats(stats, q.from, q.to, rawFrom);
     const mode = q.comparison?.mode ?? "off";
-    // Every stat in a baseline window is read in one countStats call; the week average reuses the
-    // same batch for each of its seven windows rather than querying one stat at a time.
+    // Every stat in a baseline window is read in one batch; the week average reuses the same batch
+    // for each of its seven windows rather than querying one stat at a time.
     const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
+    const rawStarts = windows.map((w) => this.statsRawFrom(w.from, w.to));
     // A clock change can collapse or reverse a shifted wall-clock interval.
     // Do not turn an invalid baseline into a measured zero.
-    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const baseline = windows.map((w, j) => (w.to > w.from ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!) : null));
     const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
-    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
-        const { value, trend, step } = counts[i]!;
-        // A stat with property filters has no count for steps that end before raw events start.
-        const raw = Object.keys(s.where).length > 0;
+        const { value, trend, step, unavailable, input, pointUnavailable } = counts[i]!;
+        // A stat with property filters, or a formula using one, has no input for steps that end
+        // before raw events start.
+        const raw = statUsesRaw(s, byId);
         let comparison: StatComparison | null = null;
         if (mode !== "off") {
           const values = windows.map((w, j) => ({
@@ -890,7 +1047,9 @@ export class Bucket extends DurableObject<Env> {
           }));
           const compared = compareStatMetric({
             mode,
-            metric: s.metric,
+            // Formula values are plain numbers in whatever unit the owner wrote; the API does
+            // not infer rate semantics from the display unit.
+            metric: s.metric === FORMULA_METRIC ? "total" : s.metric,
             direction: s.direction,
             current: value,
             windows: values,
@@ -911,8 +1070,16 @@ export class Bucket extends DurableObject<Env> {
         return {
           ...s,
           value,
-          trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)),
+          trend,
           trendStep: step,
+          ...(s.formula
+            ? {
+                unavailable,
+                ...(input ? { unavailableInput: input } : {}),
+                pointUnavailable,
+                since: raw && rawFrom > q.from ? new Date(rawFrom).toISOString() : null,
+              }
+            : {}),
           ...(comparison ? { comparison } : {}),
         };
       }),
@@ -1001,21 +1168,47 @@ export class Bucket extends DurableObject<Env> {
   /** Null when the bucket does not exist; "full" when it has as many stats as it may; an error for an unsupported combination. */
   async addStat(id: string, s: StatInput) {
     if (!this.store.isReady()) return null;
+    if (typeof s.formula === "string") {
+      if (s.name !== undefined || s.where !== undefined || s.status !== undefined || s.metric !== undefined) {
+        return { error: "a formula stat does not take name, where, status or metric" };
+      }
+      const problem = formulaProblem(s.formula, this.stats.list(), id);
+      if (problem) return { error: problem };
+      return this.stats.add(id, s, Date.now()) ?? "full";
+    }
+    if (s.unit !== undefined) return { error: "unit is only for formula stats" };
+    if (!s.name) return { error: "name must be a valid event name" };
     const metric = s.metric ?? "total";
-    const problem = statProblem(metric, s.status, this.store.typeOf(s.name) === "gauge");
+    const status = s.status ?? "all";
+    const problem = statProblem(metric, status, this.store.typeOf(s.name) === "gauge");
     if (problem) return { error: problem };
-    return this.stats.add(id, { ...s, metric }, Date.now()) ?? "full";
+    return this.stats.add(id, { ...s, status, metric }, Date.now()) ?? "full";
   }
 
   /** Null when the bucket or the stat does not exist; an error for an unsupported combination. */
   async updateStat(id: string, s: Partial<StatInput>) {
     if (!this.store.isReady()) return null;
-    const current = this.stats.list().find((x) => x.id === id);
+    const stats = this.stats.list();
+    const current = stats.find((x) => x.id === id);
     if (!current) return null;
+    if (current.formula) {
+      if (s.name !== undefined || s.where !== undefined || s.status !== undefined || s.metric !== undefined) {
+        return { error: "a formula stat does not take name, where, status or metric" };
+      }
+      // Validate a changed expression against the other cards. Renaming or changing the unit of a
+      // formula whose input was later deleted stays possible, so the broken card remains editable.
+      if (s.formula !== undefined) {
+        const problem = formulaProblem(s.formula, stats, id);
+        if (problem) return { error: problem };
+      }
+      return this.stats.update(id, s);
+    }
+    if (s.formula !== undefined) return { error: "a metric stat cannot become a formula stat; create a new stat" };
+    if (s.unit !== undefined) return { error: "unit is only for formula stats" };
     const problem = statProblem(
-      s.metric ?? current.metric,
+      s.metric ?? (current.metric === FORMULA_METRIC ? "total" : current.metric),
       s.status ?? current.status,
-      this.store.typeOf(s.name ?? current.name) === "gauge",
+      this.store.typeOf(s.name ?? current.name ?? "") === "gauge",
     );
     if (problem) return { error: problem };
     return this.stats.update(id, s);

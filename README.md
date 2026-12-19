@@ -771,12 +771,23 @@ application-to-target mapping, completion-time placement and retry deduplication
 
 ## Stats
 
-A stat is a number pinned above a bucket's chart: an event of one name in the range on screen, optionally only those
-whose properties match and only those that succeeded or failed, and a `metric` under a label you pick. `metric` is
+A stat is a number pinned above a bucket's chart. A metric stat aggregates an event of one name in the range on screen,
+optionally only those whose properties match and only those that succeeded or failed, under a label you pick. `metric` is
 `total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
 Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
 (empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
-and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`. On the dashboard,
+and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`.
+
+A formula stat instead derives its number from other pinned stats of the same bucket. Its `formula` references them by
+their stable ids (shown as `st_…` in API responses; labels may be renamed without breaking the formula) and may use
+numeric constants, parentheses, `+`, `-`, `*`, `/` and `seconds`, the duration of the selected range or trend point in
+seconds. Expressions are parsed into a bounded tree (at most 500 characters, 80 nodes, 16 levels and 12 distinct inputs)
+and never executed as code. Missing inputs, references outside the bucket and direct or indirect cycles are rejected with
+`400 invalid_stat`. A formula stat takes no `name`, `where`, `status` or `metric` of its own; its response `metric` is
+`"formula"`, with `formula`, the distinct `inputs` in first-use order, and an optional display `unit` of up to 20
+characters. The unit is only written next to the number — no conversion is implied, so write `100 * …` yourself for a
+percent. The dashboard formula editor inserts inputs by label, previews the expression over the range on screen and
+shows validation and unavailable-result feedback. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
 project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. The panel's order menu
@@ -795,18 +806,38 @@ curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "Average export size", "name": "export", "metric": "valueAvg"}'
+# With stat ids st_inserted, st_updated, st_ok, st_attempts, st_completed and st_backlog:
+curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "Success percent", "formula": "100 * st_ok / st_attempts", "unit": "%", "direction": "higher"}'
 ```
 
-`label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
+Useful formulas include `st_inserted + st_updated`, `100 * st_successes / st_attempts`,
+`st_completed / seconds` (completions per second over the range), and `st_backlog * seconds / st_completed`
+(estimated drain seconds if no new work arrives; keep that assumption with the card, for example in its label). A formula
+headline evaluates the input aggregates for the whole selected range, so a ratio is the ratio of totals rather than the mean
+of the trend-point ratios. Each trend point evaluates the aligned input points with that point's own `seconds`. Division by
+zero, a missing input or an input without a value makes that headline or point explicitly unavailable: the value is `null`,
+`unavailable` says `division_by_zero`, `missing_input`, `input_unavailable`, `invalid_formula`, `cycle` or `non_finite`,
+`unavailableInput` names the input when there is one, and `pointUnavailable` is parallel to `trend`. A filtered input whose raw
+events do not reach back over the whole range (or trend point, or comparison window) is `input_unavailable` too, with `since`
+saying when they start: the filtered stat still shows its partial count, but a formula would set it against inputs and `seconds`
+of the full span. A latest gauge reading is used whenever there is one. A real zero input or result remains zero. The dashboard
+writes formula results between -1 and 1 with three significant digits, so a small rate does not read as zero. `PATCH` can change
+a formula and clear `unit` with `null`; deleting a referenced stat turns dependents into `missing_input` rather than breaking their stored definitions.
+
+For a metric stat, `label` (1 to 60 characters) and `name` are required; for a formula stat, `label` and `formula` are.
+`where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
 `metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
 `total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
 metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
-it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. `GET /v1/buckets/:b/stats` (`range` or
+it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. Formula
+source and units are nullable columns added in the same idempotent fashion; existing metric stats are unchanged and older clients
+simply do not create formulas. `GET /v1/buckets/:b/stats` (`range` or
 `from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
 steps of `trendStep` ms from `from` on), with the admin token or an API key.
 `compare` (`previous`, `yesterday`, `lastWeek` or `weekAverage`, default `off`) adds a `comparison` to each stat: the same metric,
-filters and status counted over the baseline window or windows, batched across all stats. `yesterday` and `lastWeek` are the same
+filters and status counted over the baseline window or windows, or the same formula evaluated from them, batched across all stats. `yesterday` and `lastWeek` are the same
 elapsed window one or seven calendar days before in `timeZone` (an IANA zone such as `Europe/Berlin`, default `UTC`), so a partial
 today compares with the same part of the earlier day and daylight-saving shifts move with the wall clock; `previous` is the equal
 period just before `from`; `weekAverage` averages the seven matching daily windows. The comparison carries the `baseline`, the signed

@@ -36,6 +36,23 @@ amounts as numeric `value` samples on ordinary events instead of explicit increm
 `"completionMetric": "valueSum"` (and `"arrivalMetric": "valueSum"`) so the numeric sample sum is
 used instead of `total`.
 
+## Deriving formula stats
+
+Once the base series exist, pin stats for them and combine those stats without adding ingest events. Formula inputs are
+the stable stat ids returned by `POST /v1/buckets/:bucket/stats` or `GET .../stats`, not event names. Pin the gauge as
+`lastValue`, the completion/arrival counters as `total`, and the outcome attempts as `total` plus `ok` or `fail`. For example:
+
+| Question | Formula | Unit |
+| --- | --- | --- |
+| Inserted plus updated records | `st_inserted + st_updated` | `events` |
+| Success percentage | `100 * st_lookup_ok / st_lookup_attempts` | `%` |
+| Completions per second | `st_queue_completed / seconds` | `events/s` |
+| Estimated drain time, assuming no new arrivals | `st_queue_depth * seconds / st_queue_completed` | `s` |
+
+`seconds` is the selected range's duration in seconds (or each trend point's duration inside a trend). The drain-time
+formula intentionally ignores arrivals; pair it with the queue forecaster when arrival rates matter. Units are display
+text only, so the `100 *` in a percentage is part of the formula itself.
+
 ## Run locally
 
 ```bash

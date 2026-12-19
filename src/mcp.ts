@@ -362,7 +362,7 @@ const TOOLS: Tool[] = [
   {
     name: "list_stats",
     description:
-      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves (an event name, optional property values in where, status all, ok or fail, and metric: total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail), with its value over the range and a trend. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where counts raw events only; since is when that count starts when raw events do not reach back over the whole range. With compare, each stat also carries a comparison with a baseline window: its baseline value, the signed difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction the stat calls better, and whether kept history covers both windows; a null baseline means there is nothing sound to compare with.",
+      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves, with its value over the range and a trend. A metric stat aggregates an event name, optional property values in where and status all, ok or fail with metric total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail. A formula stat has metric formula, name null, its formula source, the input stat ids it uses and an optional display unit; seconds in a formula is the range or trend-point duration in seconds. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Formula division by zero, missing inputs and non-finite results are also null, with unavailable, unavailableInput and pointUnavailable saying why; a real zero stays zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where, or a formula using one, counts raw events only for filtered input points; since is when that count starts when raw events do not reach back over the whole range. The filtered stat then gives a partial count, while a formula using it is null with unavailable input_unavailable (a latest gauge reading is still used). With compare, each stat also carries a comparison with a baseline window: its baseline value, the signed difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction the stat calls better, and whether kept history covers both windows; a null baseline means there is nothing sound to compare with.",
     inputSchema: {
       type: "object",
       properties: {
@@ -638,18 +638,24 @@ const TOOLS: Tool[] = [
     target: "bucket",
     manage: true,
     description:
-      "Pins a stat on the dashboard: a label and the number it saves: an event name with optional property values (where), status all, ok or fail, and metric to aggregate. Metrics: total (default event count), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Shown last; reorder_stats moves it.",
+      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default event count), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
     inputSchema: {
       type: "object",
       properties: {
         label: { type: "string", minLength: 1, maxLength: 60, description: "What the dashboard calls it, such as Failed checkouts." },
         name: NAME,
         where: WHERE,
-        status: { type: "string", enum: ["all", "ok", "fail"], default: "all" },
-        metric: { type: "string", enum: [...STAT_METRICS], default: "total", description: "What to compute: total event count (default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
-        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement a comparison calls better: higher, lower or neutral. Inferred from the metric and outcome when omitted (failures fall, successes rise)." },
+        status: { type: "string", enum: ["all", "ok", "fail"], description: "Outcome filter for a metric stat; total defaults to all." },
+        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total event count (the default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
+        formula: {
+          type: "string",
+          maxLength: 500,
+          description: "Derive the stat instead of aggregating an event: stat ids of this bucket, numeric constants, +, -, *, /, parentheses and seconds, such as 100 * st_ok / st_all. Give no name, where, status or metric with it.",
+        },
+        unit: { type: ["string", "null"], maxLength: 20, description: 'Display unit of a formula, such as %, events/s or s. No conversion is implied; write 100 * ... yourself for a percent.' },
+        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement a comparison calls better: higher, lower or neutral. Inferred from the metric and outcome for a metric stat when omitted (failures fall, successes rise); a formula defaults to neutral." },
       },
-      required: ["label", "name"],
+      required: ["label"],
       additionalProperties: false,
     },
     run: (args, ctx) =>
@@ -659,6 +665,8 @@ const TOOLS: Tool[] = [
         where: args.where ?? undefined,
         status: str(args, "status"),
         metric: str(args, "metric"),
+        formula: str(args, "formula"),
+        unit: args.unit === null ? null : str(args, "unit"),
         direction: str(args, "direction"),
       }),
   },
@@ -666,7 +674,7 @@ const TOOLS: Tool[] = [
     name: "update_stat",
     target: "bucket",
     manage: true,
-    description: "Changes a pinned stat's label, event, where, status, metric or direction. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges.",
+    description: "Changes a pinned stat's label, event, where, status, metric, formula, unit or direction. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges. A metric stat cannot become a formula stat, nor the reverse; create a new stat instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -676,6 +684,8 @@ const TOOLS: Tool[] = [
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"] },
         metric: { type: "string", enum: [...STAT_METRICS], description: "total, valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail." },
+        formula: { type: "string", maxLength: 500, description: "New formula for an existing formula stat, with stat ids, constants, +, -, *, /, parentheses and seconds." },
+        unit: { type: ["string", "null"], maxLength: 20, description: "Display unit of a formula stat; null clears it." },
         direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "higher, lower or neutral: which movement a comparison calls better." },
       },
       required: ["id"],
@@ -691,7 +701,7 @@ const TOOLS: Tool[] = [
     target: "bucket",
     manage: true,
     destructive: true,
-    description: "Unpins a stat from the dashboard. The events it counted stay.",
+    description: "Unpins a stat from the dashboard. The events it counted stay; formulas that referenced it become explicitly missing-input rather than zero.",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
     run: (args, ctx) => send(ctx, "DELETE", `${ctx.at}/stats/${id(args)}`),
   },
