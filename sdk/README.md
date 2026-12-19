@@ -19,6 +19,7 @@ counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
 counter.gauge("users_total", 12873); // a reading: the latest one is shown
 counter.timing("request_duration", 350); // a millisecond sample: count, mean, P50, P95, P99
+counter.track("export_run", { idempotencyKey: job.id, value: 1240 }); // retries collapse for 24 hours
 
 await counter.shutdown(); // flush before a short-lived process exits
 ```
@@ -65,6 +66,11 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `fetch` | global `fetch` | A custom fetch |
 
 Events are batched and retried on network errors, 429 and 5xx. A 4xx (a wrong key, an invalid event) is not retried.
+
+Pass an optional `idempotencyKey` (an opaque string of 1 to 200 characters) in the options of `track`, `success`,
+`failure`, `result` or `gauge` to make retries safe across timeouts and deploys. The server collapses identical
+retries for 24 hours from first acceptance and rejects the same key reused with different content with a 400; see the
+[Idempotency keys](https://opencounter.app/docs#ingest) section of the API reference.
 
 In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` at the end of each request.
 

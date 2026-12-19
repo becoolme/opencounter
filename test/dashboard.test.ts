@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderDashboard } from "../src/dashboard";
+import { STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
 
 describe("dashboard", () => {
   it("ships an inline script that parses", () => {
@@ -14,6 +14,9 @@ describe("dashboard", () => {
     expect(scripts[0]!).toContain("P99 (");
     expect(scripts[0]!).toContain("TIMING_BOUNDS");
     expect(scripts[0]!).toContain("approx. bin lower edge");
+    expect(scripts[0]).toContain(STATS_ORDER_SCRIPT);
+    expect(scripts[0]).toContain("Custom order");
+    expect(scripts[0]).toContain("Move stat left");
   });
 
   it("escapes a signed-in person's name in the page", () => {
@@ -21,5 +24,58 @@ describe("dashboard", () => {
     const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
     expect(script).toContain('"who":"\\u003c/script>\\u003cb>"');
     expect(() => new Function(script)).not.toThrow();
+  });
+});
+
+describe("Stats card ordering", () => {
+  type Mode = "manual" | "name-asc" | "name-desc" | "value-asc" | "value-desc";
+  type Order = {
+    normalizeStatsSortMode(mode: unknown): Mode;
+    statsSortStorageKey(project: string): string;
+    orderStatCards<T extends { label: string; value: number | null | undefined }>(cards: T[], mode: unknown): T[];
+  };
+  const order = new Function(STATS_ORDER_SCRIPT + "; return { normalizeStatsSortMode, statsSortStorageKey, orderStatCards };")() as Order;
+  const ids = (cards: { id: string }[]) => cards.map((c) => c.id);
+
+  it("keeps the custom order in manual mode, including for unknown stored modes", () => {
+    const cards = [
+      { id: "c", label: "Charlie", value: 3 },
+      { id: "a", label: "Alpha", value: 10 },
+      { id: "b", label: "Bravo", value: null },
+    ];
+    expect(ids(order.orderStatCards(cards, "manual"))).toEqual(["c", "a", "b"]);
+    expect(ids(order.orderStatCards(cards, "not-a-mode"))).toEqual(["c", "a", "b"]);
+    expect(ids(cards)).toEqual(["c", "a", "b"]);
+    expect(order.normalizeStatsSortMode("value-desc")).toBe("value-desc");
+    expect(order.normalizeStatsSortMode("not-a-mode")).toBe("manual");
+  });
+
+  it("sorts by name in either direction and keeps exact ties in custom order", () => {
+    const cards = [
+      { id: "z", label: "zulu", value: 0 },
+      { id: "tie1", label: "same", value: 0 },
+      { id: "A", label: "alpha", value: 0 },
+      { id: "tie2", label: "same", value: 0 },
+    ];
+    expect(ids(order.orderStatCards(cards, "name-asc"))).toEqual(["A", "tie1", "tie2", "z"]);
+    expect(ids(order.orderStatCards(cards, "name-desc"))).toEqual(["z", "tie1", "tie2", "A"]);
+  });
+
+  it("compares values numerically, ties by name and keeps missing readings last", () => {
+    const cards = [
+      { id: "ten", label: "Ten", value: 10 },
+      { id: "missing-z", label: "Zed missing", value: null },
+      { id: "two-b", label: "Beta", value: 2 },
+      { id: "minus", label: "Minus", value: -1 },
+      { id: "two-a", label: "Alpha", value: 2 },
+      { id: "missing-a", label: "Alpha missing", value: undefined },
+      { id: "nan", label: "Nan missing", value: NaN },
+    ];
+    expect(ids(order.orderStatCards(cards, "value-asc"))).toEqual(["minus", "two-a", "two-b", "ten", "missing-a", "nan", "missing-z"]);
+    expect(ids(order.orderStatCards(cards, "value-desc"))).toEqual(["ten", "two-a", "two-b", "minus", "missing-a", "nan", "missing-z"]);
+  });
+
+  it("uses a project-scoped browser storage key", () => {
+    expect(order.statsSortStorageKey("my-project")).toBe("opencounter.statsOrder.my-project");
   });
 });

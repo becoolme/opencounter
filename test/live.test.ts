@@ -45,6 +45,19 @@ describe("LiveBuffer", () => {
     expect(buf.size).toBe(0);
   });
 
+  it("uses an explicit counter's value as its increment", () => {
+    const buf = new LiveBuffer();
+    const ev = (name: string, ts: number, value: number | null, type?: "counter") =>
+      ({ name, ts, ok: null, value, reason: null, distinctId: null, props: null, ...(type ? { type } : {}) });
+    buf.add([ev("jobs", NOW + 1, 738, "counter"), ev("jobs", NOW + 2, 0, "counter"), ev("jobs", NOW + 3, null, "counter")]);
+    buf.add([ev("jobs", NOW + 4, 616, "counter"), ev("latency", NOW + 5, 100), ev("latency", NOW + 6, 200)]);
+
+    expect(buf.take()).toEqual([
+      { name: "jobs", slot: NOW, total: 1355, ok: 0, fail: 0, valueSum: 1354, valueCount: 3, last: NOW + 4, lastValue: 616, lastValueTs: NOW + 4 },
+      { name: "latency", slot: NOW, total: 2, ok: 0, fail: 0, valueSum: 300, valueCount: 2, last: NOW + 6, lastValue: 200, lastValueTs: NOW + 6 },
+    ]);
+  });
+
   it("marks gauges and keeps the latest reading", () => {
     const buf = new LiveBuffer();
     const g = (ts: number, value: number) =>

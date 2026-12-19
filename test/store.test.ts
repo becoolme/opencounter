@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { DAY, HOUR, Store, TypeConflictError, usageMonth } from "../src/store";
+import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
@@ -64,8 +64,10 @@ describe("Store", () => {
     db.exec(`DELETE FROM ingest_keys`);
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 10));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 14));
     db.exec(`DROP TABLE ingest_keys`);
+    db.exec(`ALTER TABLE stats DROP COLUMN metric`);
+    db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
     const reopened = new Store(sql, transaction);
     expect(reopened.isReady()).toBe(true);
@@ -116,6 +118,45 @@ describe("Store", () => {
 
     const all = store.series({ name: null, from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
     expect(all.summary.total).toBe(4);
+  });
+
+  it("uses an explicit counter's value as its increment across batches and time boundaries", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("jobs", T0 + 1, { type: "counter", value: 738, ok: true }),
+        ev("jobs", T0 + 2, { type: "counter", value: 0, ok: false }),
+        ev("jobs", T0 + 3, { type: "counter" }),
+        ev("latency", T0 + 4, { value: 100 }),
+        ev("latency", T0 + HOUR + 2, { value: 200 }),
+      ],
+      T0,
+      false,
+    );
+    // A second batch adds its increment to the same hourly and daily totals, in another hour.
+    store.insert([ev("jobs", T0 + HOUR + 1, { type: "counter", value: 616, ok: true })], T0 + HOUR, false);
+
+    const q = { name: "jobs", from: T0, to: T0 + 2 * HOUR, offsetMinutes: 0 };
+    const five = store.series({ ...q, interval: "5m" });
+    expect(five.points[0]!.total).toBe(739);
+    expect(five.points[12]!.total).toBe(616);
+    const hourly = store.series({ ...q, interval: "1h" });
+    expect(hourly.points.map((p) => p.total)).toEqual([739, 616]);
+    expect(hourly.summary).toMatchObject({ total: 1355, ok: 2, fail: 1, successRate: 2 / 3, valueSum: 1354, valueCount: 3 });
+    expect(store.series({ name: "jobs", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(1355);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 }).find((n) => n.name === "jobs")!.total).toBe(1355);
+
+    // Without an explicit type, value remains a measurement and each event still counts once.
+    const duration = store.series({ name: "latency", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0 });
+    expect(duration.summary).toMatchObject({ total: 2, valueSum: 300, valueCount: 2, valueAvg: 150 });
+    expect(store.usage(usageMonth(T0))).toBe(6);
+  });
+
+  it("keeps fractional counter increments", () => {
+    const store = readyStore();
+    store.insert([ev("usage_units", T0, { type: "counter", value: 1.5 })], T0, false);
+    store.insert([ev("usage_units", T0 + 1, { type: "counter", value: 0.25 })], T0, false);
+    expect(store.series({ name: "usage_units", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.total).toBe(1.75);
   });
 
   it("answers 5, 15 and 30 minute intervals from the same counts", () => {
@@ -444,8 +485,103 @@ describe("Store", () => {
       });
     }
     expect(store.names({ from, to, limit: 10 })).toMatchObject([{ name: "a", total: expected(from, to) }]);
-    const [stat] = store.countStats([{ name: "a", where: [], status: "all" }], from, to);
+    const [stat] = store.countStats([{ name: "a", where: [], status: "all", metric: "total" }], from, to);
     expect(stat!.value).toBe(expected(from, to));
+  });
+
+  it("aggregates each stat metric with combined ratios and null for missing data", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    store.insert(
+      [
+        ev("job", T0 + MIN, { value: 738 }),
+        ev("job", T0 + 2 * MIN, { value: 616 }),
+        ev("mix", T0 + 1 * MIN, { ok: true, value: 2 }),
+        ev("mix", T0 + 2 * MIN, { ok: true, value: 4 }),
+        ev("mix", T0 + 3 * MIN, { ok: true, value: 6 }),
+        ev("mix", T0 + 4 * MIN, { ok: true }),
+        ev("mix", T0 + 6 * MIN, { ok: false, value: 10 }),
+      ],
+      T0,
+      true,
+    );
+    const stat = (name: string, metric: "total" | "valueSum" | "valueAvg" | "lastValue" | "successRate" | "ok" | "fail", status: "all" | "ok" | "fail" = "all") => {
+      const [r] = store.countStats([{ name, where: [], status, metric }], T0, T0 + HOUR);
+      return r!;
+    };
+
+    // Ordinary values 738 and 616: count 2, sum 1354, average 677.
+    expect(stat("job", "total")).toMatchObject({ value: 2 });
+    expect(stat("job", "valueSum")).toMatchObject({ value: 1354 });
+    expect(stat("job", "valueAvg")).toMatchObject({ value: 677 });
+
+    // Ratios combine numerators and denominators across unequal sample counts.
+    expect(stat("mix", "total")).toMatchObject({ value: 5 });
+    expect(stat("mix", "ok")).toMatchObject({ value: 4 });
+    expect(stat("mix", "fail")).toMatchObject({ value: 1 });
+    expect(stat("mix", "successRate")).toMatchObject({ value: 4 / 5, trend: [1, 0, null, ...Array(9).fill(null)] });
+    expect(stat("mix", "valueAvg")).toMatchObject({ value: 22 / 4, trend: [4, 10, ...Array(10).fill(null)] });
+    expect(stat("mix", "valueSum")).toMatchObject({ value: 22, trend: [12, 10, ...Array(10).fill(0)] });
+    expect(stat("mix", "total", "ok")).toMatchObject({ value: 4 });
+    expect(stat("mix", "total", "fail")).toMatchObject({ value: 1 });
+
+    // Empty denominators are null, distinct from zero counts and sums.
+    store.insert([ev("empty", T0 + 1)], T0, true);
+    expect(stat("empty", "total")).toMatchObject({ value: 1 });
+    expect(stat("empty", "valueSum")).toMatchObject({ value: 0, trend: Array(12).fill(0) });
+    expect(stat("empty", "valueAvg")).toMatchObject({ value: null, trend: Array(12).fill(null) });
+    expect(stat("empty", "successRate")).toMatchObject({ value: null, trend: Array(12).fill(null) });
+    expect(stat("empty", "ok")).toMatchObject({ value: 0 });
+    expect(stat("empty", "fail")).toMatchObject({ value: 0 });
+  });
+
+  it("reads a gauge's latest stat value, including zero and filtered raw readings", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const g = (ts: number, value: number, props: Record<string, string> | null = null) => ev("queue", ts, { type: "gauge", value, props });
+    store.insert([g(T0 + MIN, 12, { region: "us" }), g(T0 + 10 * MIN, 0, { region: "us" }), g(T0 + 9 * MIN, 5, { region: "eu" })], T0, true);
+    const [last] = store.countStats([{ name: "queue", where: [], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
+    expect(last!.value).toBe(0);
+    expect(last!.trend).toHaveLength(12);
+    expect(last!.trend[0]).toBe(12);
+    expect(last!.trend.slice(2).every((v) => v === 0)).toBe(true);
+    // A later range carries the last reading forward.
+    const [carried] = store.countStats([{ name: "queue", where: [], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR);
+    expect(carried!.value).toBe(0);
+    expect(carried!.trend.every((v) => v === 0)).toBe(true);
+    // A raw, property-filtered gauge stat uses only matching readings; an empty one is null.
+    const [filtered] = store.countStats([{ name: "queue", where: [{ key: "region", value: "us" }], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
+    expect(filtered!.value).toBe(0);
+    expect(filtered!.trend[0]).toBe(12);
+    expect(filtered!.trend[2]).toBe(0);
+    const [none] = store.countStats([{ name: "queue", where: [{ key: "region", value: "eu" }], status: "all", metric: "valueAvg" }], T0, T0 + HOUR);
+    expect(none!.value).toBe(5);
+    const [missing] = store.countStats([{ name: "queue", where: [{ key: "region", value: "nowhere" }], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
+    expect(missing!.value).toBeNull();
+  });
+
+  it("computes filtered raw stat metrics with the same semantics", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    store.insert(
+      [
+        ev("api", T0 + MIN, { ok: true, value: 738, props: { region: "us" } }),
+        ev("api", T0 + 2 * MIN, { ok: false, value: 616, props: { region: "eu" } }),
+        ev("api", T0 + 3 * MIN, { ok: true, props: { region: "us" } }),
+      ],
+      T0,
+      true,
+    );
+    const where = [{ key: "region", value: "us" }];
+    const at = (metric: "total" | "valueSum" | "valueAvg" | "lastValue" | "successRate" | "ok" | "fail") =>
+      store.countStats([{ name: "api", where, status: "all", metric }], T0, T0 + HOUR)[0]!;
+    expect(at("total").value).toBe(2);
+    expect(at("ok").value).toBe(2);
+    expect(at("fail").value).toBe(0);
+    expect(at("successRate").value).toBe(1);
+    expect(at("valueSum").value).toBe(738);
+    expect(at("valueAvg").value).toBe(738);
+    expect(at("lastValue").value).toBeNull();
   });
 
   it("carries a gauge reading forward from a coarser tier", () => {
@@ -919,7 +1055,9 @@ describe("Store usage", () => {
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
-    db.exec(`UPDATE meta SET v = '${schema - 11}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 15}' WHERE k = 'schema'`);
+    db.exec(`ALTER TABLE stats DROP COLUMN metric`);
+    db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
     const before = Date.now();
     const upgraded = new Store(memorySql(db), (fn) => fn());
@@ -941,4 +1079,198 @@ describe("Store usage", () => {
     expect(store.usage("2026-12")).toBe(2);
     expect(store.usageDays("2026-12").days).toEqual([{ day: "2026-12-09", events: 2 }]);
   });
+});
+
+describe("Store idempotency", () => {
+  const charge = (extra: Partial<NormalizedEvent> = {}) =>
+    ev("charge", T0, { value: 618, idempotencyKey: "charge-1", ...extra });
+
+  it("collapses identical retries within and across batches and avoids duplicate side effects", () => {
+    const store = readyStore();
+    const first = store.insertIdempotent([charge(), charge({ ts: T0 })], T0, true, [], {}, { generation: GEN_A });
+    expect(first).toEqual({ ok: true, counted: false, accepted: 1, duplicates: 1, stored: [0] });
+
+    const replay = store.insertIdempotent([charge()], T0 + 60_000, true, [], {}, { generation: GEN_A });
+    expect(replay).toEqual({ ok: true, counted: false, accepted: 0, duplicates: 1, stored: [] });
+
+    const s = store.series({ name: "charge", from: T0, to: T0 + 2 * DAY, interval: "1d", offsetMinutes: 0 });
+    expect(s.summary).toMatchObject({ total: 1, valueSum: 618, valueCount: 1 });
+    expect(store.recent({ name: "charge", before: null, limit: 10 })).toHaveLength(1);
+    expect(store.usage(usageMonth(T0))).toBe(1);
+    expect(store.usageDays(usageMonth(T0)).days).toEqual([{ day: "2026-12-09", events: 1 }]);
+  });
+
+  it("normalizes before comparing and ignores server-assigned timestamps", async () => {
+    const store = readyStore();
+    let r = store.insertIdempotent(
+      [ev("export", T0, { ok: false, reason: "timeout", props: { plan: "pro", seats: 2 }, idempotencyKey: "k1" })],
+      T0,
+      true,
+      [],
+      {},
+      { generation: GEN_A },
+    );
+    expect(r).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+    // The same content with property keys in another order is a duplicate.
+    r = store.insertIdempotent(
+      [ev("export", T0, { ok: false, reason: "timeout", props: { seats: 2, plan: "pro" }, idempotencyKey: "k1" })],
+      T0 + 1,
+      true,
+      [],
+      {},
+      { generation: GEN_A },
+    );
+    expect(r).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+
+    // Events without an explicit ts differ only in the server timestamp, which is ignored.
+    r = store.insertIdempotent(
+      [ev("view", T0, { idempotencyKey: "server-time", serverTs: true })],
+      T0,
+      false,
+      [],
+      {},
+      { generation: GEN_A },
+    );
+    expect(r).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+    r = store.insertIdempotent(
+      [ev("view", T0 + HOUR, { idempotencyKey: "server-time", serverTs: true })],
+      T0 + 1,
+      false,
+      [],
+      {},
+      { generation: GEN_A },
+    );
+    expect(r).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+
+    // Use the same digest as the Worker before crossing the storage boundary.
+    const {eventFingerprints}=await import("../src/validate");
+    const submitView=async (ip:string)=>{
+      const events=[ev("$pv",T0,{idempotencyKey:"pv-ip",idempotencyIp:ip})];
+      return store.insertIdempotent(events,T0,false,[],{},{
+        generation:GEN_A, fingerprints:await eventFingerprints(events)
+      });
+    };
+    expect(await submitView("203.0.113.7")).toMatchObject({ok:true,accepted:1});
+    expect(await submitView("203.0.113.8")).toMatchObject({ok:false});
+  });
+
+  it("rejects a key reused with different content with indexed errors and writes nothing", () => {
+    const store = readyStore();
+    store.insertIdempotent([charge()], T0, true, [], {}, { generation: GEN_A });
+
+    const across = store.insertIdempotent(
+      [ev("fresh", T0, { idempotencyKey: "fresh-1" }), charge({ value: 999 })],
+      T0 + 1,
+      true,
+      [],
+      {},
+      { generation: GEN_A },
+    );
+    expect(across).toMatchObject({
+      ok: false,
+      errors: [{ index: 1, message: expect.stringContaining("idempotencyKey") }],
+    });
+    expect(store.series({ name: "fresh", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(0);
+
+    const within = store.insertIdempotent(
+      [ev("batch", T0, { value: 1, idempotencyKey: "batch-1" }), ev("batch", T0, { value: 2, idempotencyKey: "batch-1" })],
+      T0 + 2,
+      true,
+      [],
+      {},
+      { generation: GEN_A },
+    );
+    expect(within).toMatchObject({ ok: false, errors: [{ index: 1, message: expect.stringContaining("idempotencyKey") }] });
+    expect(store.series({ name: "batch", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(0);
+    expect(() => store.insert([charge({ value: 999 })], T0 + 3, true, [], {}, { generation: GEN_A })).toThrow(IdempotencyConflictError);
+  });
+
+  it("accepts a key again after the 24-hour window and forgets expired rows in bounded alarms", () => {
+    const store = readyStore();
+    expect(store.insertIdempotent([ev("a", T0, { value: 1, idempotencyKey: "expiring" })], T0, false)).toMatchObject({ ok: true, accepted: 1 });
+    expect(
+      store.insertIdempotent([ev("a", T0, { value: 1, idempotencyKey: "expiring" })], T0 + IDEMPOTENCY_WINDOW_MS - 1, false),
+    ).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    // At the window boundary the old acceptance is gone, so different content is accepted as new.
+    expect(
+      store.insertIdempotent([ev("a", T0, { value: 2, idempotencyKey: "expiring" })], T0 + IDEMPOTENCY_WINDOW_MS, false),
+    ).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+    expect(store.series({ name: "a", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary).toMatchObject({
+      total: 2,
+      valueSum: 3,
+    });
+    // The refreshed acceptance now conflicts with the old content.
+    expect(
+      store.insertIdempotent([ev("a", T0, { value: 1, idempotencyKey: "expiring" })], T0 + IDEMPOTENCY_WINDOW_MS + 1, false),
+    ).toMatchObject({ ok: false });
+
+    const purgeStore = readyStore();
+    purgeStore.insertIdempotent(
+      [ev("a", T0, { idempotencyKey: "one" }), ev("a", T0, { idempotencyKey: "two" })],
+      T0,
+      false,
+    );
+    const none = { raw: null, "5m": null, "1h": null, "1d": null };
+    expect(purgeStore.purge(none, T0 + 1, 100)).toEqual({ more: false, nextExpiry: T0 + IDEMPOTENCY_WINDOW_MS });
+    expect(purgeStore.purge(none, T0 + IDEMPOTENCY_WINDOW_MS, 1)).toMatchObject({ more: true });
+    expect(purgeStore.purge(none, T0 + IDEMPOTENCY_WINDOW_MS, 100)).toEqual({ more: false, nextExpiry: null });
+  });
+
+  it("rolls back acceptance records with failed writes and survives a restart", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => {
+      db.exec("BEGIN");
+      try {
+        const result = fn();
+        db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    };
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+
+    const failUsage = vi.spyOn(first, "addUsage").mockImplementation(() => {
+      throw new Error("usage write failed");
+    });
+    expect(() =>
+      first.insertIdempotent([ev("charge", T0, { value: 618, idempotencyKey: "rollback" })], T0, true, [], {}, { generation: GEN_A }),
+    ).toThrow("usage write failed");
+    failUsage.mockRestore();
+    expect(first.series({ name: "charge", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(0);
+    expect(
+      first.insertIdempotent([ev("charge", T0, { value: 618, idempotencyKey: "rollback" })], T0, true, [], {}, { generation: GEN_A }),
+    ).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+
+    const restarted = new Store(sql, transaction);
+    expect(restarted.isReady()).toBe(true);
+    expect(
+      restarted.insertIdempotent([ev("charge", T0, { value: 618, idempotencyKey: "rollback" })], T0 + 5000, true, [], {}, { generation: GEN_A }),
+    ).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(restarted.series({ name: "charge", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(1);
+  });
+
+  it("scopes acceptance to the bucket generation and key", () => {
+    const store = readyStore();
+    expect(
+      store.insertIdempotent([ev("tick", T0, { idempotencyKey: "same" })], T0, false, [], {}, { generation: GEN_A }),
+    ).toMatchObject({ ok: true, accepted: 1 });
+    expect(
+      store.insertIdempotent([ev("tick", T0, { idempotencyKey: "same" })], T0 + 1, false, [], {}, { generation: GEN_A }),
+    ).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(
+      store.insertIdempotent([ev("tick", T0, { idempotencyKey: "same" })], T0 + 2, false, [], {}, { generation: GEN_B }),
+    ).toMatchObject({ ok: true, accepted: 1, duplicates: 0 });
+    expect(store.series({ name: "tick", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(2);
+  });
+});
+it("keeps filtered counter totals aligned with rollups", () => {
+  const s = readyStore();
+  s.insert([738, 616, 0].map(value => ev("jobs", T0, { type: "counter", value, props: { source: "ct" } })), T0, true);
+  for (const where of [[], [{key:"source", value:"ct"}]]) {
+    expect(s.countStats([{ name:"jobs", where, status:"all" }], T0, T0+HOUR)[0]?.value).toBe(1354);
+  }
 });

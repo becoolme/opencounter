@@ -67,7 +67,7 @@ import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
+import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -871,6 +871,7 @@ async function bucketAction(
       return (await stub.deleteStat(id)) ? json(200, { deleted: id }) : error(404, "stat_not_found", "No such stat");
     }
     const updated = await stub.updateStat(id, (await statBody(req, true)) as Partial<StatInput>);
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
 
@@ -1025,7 +1026,11 @@ async function bucketAction(
       const body = await readImportBody(req);
       const batch = parseBatch(body, now, "import");
       if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
-      const result = await stub.importEvents(batch.events, batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)));
+      const result = await stub.importEvents(
+        batch.events,
+        batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)),
+        await eventFingerprints(batch.events),
+      );
       if (!result) return missing();
       if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
       if ("errors" in result) {
@@ -1034,13 +1039,19 @@ async function bucketAction(
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
       }
+      if ("conflicts" in result) {
+        return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", {
+          details: result.conflicts,
+        });
+      }
       return json(200, { bucket, ...result });
     }
     case "POST /marks": {
       const added = await stub.addMark(`mk_${randomHex(8)}`, await markBody(req, now));
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_marks", `A bucket can have at most ${MAX_MARKS} marks`);
-      return json(201, { bucket, ...added });
+      if (added === "conflict") return error(409, "mark_conflict", "A mark with this idempotencyKey already exists with different fields");
+      return json(added.duplicate ? 200 : 201, { bucket, ...added.mark });
     }
     case "GET /marks": {
       // The bucket's own marks, then those pinned to a project that holds it: a project mark is
@@ -1072,6 +1083,7 @@ async function bucketAction(
       const added = await stub.addStat(`st_${randomHex(8)}`, (await statBody(req, false)) as StatInput);
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_stats", `A bucket can have at most ${MAX_STATS} stats`);
+      if ("error" in added) throw new HttpError(400, "invalid_stat", added.error);
       return json(201, { bucket, ...added });
     }
     case "PUT /stats/order": {
@@ -1360,7 +1372,8 @@ async function projectAction(
       const added = await registry.addProjectMark(project, `mk_${randomHex(8)}`, await markBody(req, Date.now()));
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_marks", `A project can have at most ${MAX_MARKS} marks`);
-      return json(201, { project, bucket: null, ...added });
+      if (added === "conflict") return error(409, "mark_conflict", "A mark with this idempotencyKey already exists with different fields");
+      return json(added.duplicate ? 200 : 201, { project, bucket: null, ...added.mark });
     }
     case "GET /names":
     case "GET /series":
@@ -1756,13 +1769,14 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
-  if (typeof result === "object") {
-    return error(400, "invalid_events", "Some events conflict with this bucket's event types; nothing was stored", { details: result.errors }, INGEST_CORS);
+  if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if ("errors" in result) return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
+  if ("conflicts" in result) {
+    return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
   }
-  if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  return json(202, { accepted: batch.events.length }, INGEST_CORS);
+  return json(202, { accepted: result.accepted, duplicates: result.duplicates }, INGEST_CORS);
 }
 
 function tooLarge(): Response {

@@ -28,6 +28,8 @@ export interface TrackOptions {
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
+  /** Opaque key (1-200 characters) that collapses identical retries for 24 hours. */
+  idempotencyKey?: string;
 }
 
 /** Where events go unless `endpoint` names your own deployment. */
@@ -66,6 +68,7 @@ interface WireEvent {
   distinctId?: string;
   ip?: string;
   props?: Record<string, PropValue>;
+  idempotencyKey?: string;
 }
 
 interface Queued {
@@ -133,7 +136,7 @@ export class OpenCounter {
    * Reports a reading, such as total users or queue depth. Charts show the latest reading
    * instead of adding readings up.
    */
-  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts"> = {}): void {
+  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts" | "idempotencyKey"> = {}): void {
     this.push({ ...options, name, type: "gauge", value });
   }
 
