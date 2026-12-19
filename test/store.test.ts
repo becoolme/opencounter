@@ -2132,9 +2132,9 @@ describe("Store idempotency", () => {
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
     const chrome =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-    const parse = (country: string, region: string, userAgent: string, now: number) => {
+    const parse = (country: string, region: string, userAgent: string, now: number, key = "upgrade") => {
       const parsed = parseBatch(
-        { name: "$pv", idempotencyKey: "upgrade", web: { url: "https://shop.example/pricing" } },
+        { name: "$pv", idempotencyKey: key, web: { url: "https://shop.example/pricing" } },
         now,
         "live",
         { browser: true, userAgent, country, region },
@@ -2152,13 +2152,9 @@ describe("Store idempotency", () => {
     expect(firstPrints[0]?.legacy).toBe(preChangeFingerprint);
     db.exec(`ALTER TABLE idempotency_keys DROP COLUMN fingerprint_v2`);
     db.exec(`ALTER TABLE idempotency_keys DROP COLUMN fingerprint_v2_legacy`);
-    db.prepare(`INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)`).run(
-      GEN_A,
-      "upgrade",
-      preChangeFingerprint,
-      T0 + IDEMPOTENCY_WINDOW_MS,
-      "$pv",
-    );
+    const insertPreChangeRow = db.prepare(`INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)`);
+    insertPreChangeRow.run(GEN_A, "upgrade", preChangeFingerprint, T0 + IDEMPOTENCY_WINDOW_MS, "$pv");
+    insertPreChangeRow.run(GEN_A, "upgrade-roaming", preChangeFingerprint, T0 + IDEMPOTENCY_WINDOW_MS, "$pv");
     const store = new Store(memorySql(db), memoryTransaction(db));
     expect(store.isReady()).toBe(true);
 
@@ -2183,6 +2179,17 @@ describe("Store idempotency", () => {
     // Once upgraded, the same body is a duplicate even when the request-derived context changes.
     const roaming = parse("FR", "IDF", chrome, T0 + 2);
     expect(await insert(roaming, T0 + 2)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+
+    // Before that proof, a retry already arriving with other request-derived context cannot be
+    // told from different sender content and still conflicts without upgrading the row.
+    const unproven = parse("FR", "IDF", chrome, T0 + 3, "upgrade-roaming");
+    expect(await insert(unproven, T0 + 3)).toMatchObject({
+      ok: false,
+      errors: [{ index: 0, message: expect.stringContaining("idempotencyKey") }],
+    });
+    expect(
+      db.prepare(`SELECT fingerprint_v2, fingerprint_v2_legacy FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "upgrade-roaming"),
+    ).toEqual({ fingerprint_v2: null, fingerprint_v2_legacy: null });
   });
 
   it("ignores the current fingerprint when a rollback rewrote only the legacy one", async () => {

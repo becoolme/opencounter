@@ -1,4 +1,5 @@
 import { durationField } from "./monitor";
+import { sha256Hex } from "./keys";
 import { normalizeWeb, type WebContext, type WebNormalizeOptions } from "./web";
 
 export type { WebContext } from "./web";
@@ -413,11 +414,6 @@ export function eventFingerprintSet(event: NormalizedEvent): EventFingerprintSet
   if (!event.serverWebFields?.length) return { current };
   const legacy = legacyEventFingerprint(event);
   return legacy === current ? { current } : { current, legacy };
-}
-
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Digest fingerprints for a whole batch, preserving metadata that RPC arguments would otherwise drop. */
