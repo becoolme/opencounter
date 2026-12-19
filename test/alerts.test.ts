@@ -142,6 +142,10 @@ describe("AlertStore evaluation", () => {
       alerts.create("al_missing", { label: "Missing ready", name: "missing_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" }, T0);
       const result = tick(alerts, T0 + MIN);
       expect(result.deliveries.map((d) => d.rule.id)).toEqual(["al_zero"]);
+      expect(result.deliveries[0]).toMatchObject({
+        windowFrom: new Date(T0 + MIN - 5 * MIN).toISOString(),
+        windowTo: new Date(T0 + MIN).toISOString(),
+      });
       expect(alerts.get("al_zero")).toMatchObject({ state: "firing", lastObservedValue: 0 });
       expect(alerts.get("al_missing")).toMatchObject({ state: "healthy", lastError: "no_value" });
 

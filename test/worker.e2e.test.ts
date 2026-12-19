@@ -325,6 +325,7 @@ describe("worker", () => {
 
     // Destinations are manager-only, even for their redacted status. Secrets never come back.
     expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Denied", url: "https://hooks.example.com/denied", secret: "denied-secret" }).then((r) => r.status)).toBe(403);
     const blocked = await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Local", url: "https://127.0.0.1/hook", secret: "12345678" });
     expect([blocked.status, (await blocked.json()).error.code]).toEqual([400, "invalid_destination"]);
     const destinationRes = await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Operations", url: "https://hooks.example.com/opencounter?tenant=a", secret: "webhook-secret" });

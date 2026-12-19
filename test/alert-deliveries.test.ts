@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { AlertStore, type AlertDeliveryEvent, type AlertRuleSnapshot } from "../src/alerts";
 import {
   ALERT_DELIVERY_MAX_ATTEMPTS,
+  MAX_ALERT_DELIVERIES,
   AlertDeliveryStore,
   blockedHostname,
   deliveryBackoffMs,
@@ -128,6 +129,8 @@ describe("alert destination configuration", () => {
       "[::1]",
       "[fd00::1]",
       "[fe80::1]",
+      "[::ffff:127.0.0.1]",
+      "[2001:db8::1]",
     ]) {
       expect(blockedHostname(host), host).toBe(true);
       expect(parseWebhookTarget(`https://${host}/hook`)).toHaveProperty("error");
@@ -155,12 +158,32 @@ describe("alert destination configuration", () => {
     const expected = createHmac("sha256", "replacement-secret").update(`${timestamp}.${body}`).digest("hex");
     expect(headers["x-opencounter-signature"]).toBe(`t=${timestamp},v1=${expected}`);
     expect(headers["x-opencounter-event"]).toBe("alert.test");
-    expect(JSON.parse(body)).toMatchObject({ type: "opencounter.alert.test", transition: "test", bucket: "test", project: "shop" });
+    expect(JSON.parse(body)).toMatchObject({
+      type: "opencounter.alert.test",
+      transition: "test",
+      bucket: "test",
+      project: "shop",
+      dashboardLink: "https://dash.example.com/dashboard#b/test/alerts",
+    });
     expect(deliveries.getDestination("ad_hook")).toMatchObject({ status: "ok", lastDeliveryId: probe!.deliveryId });
 
     // New secrets are sealed with the first configured key; the fallback cannot open them by itself.
     const newOnly = new AlertDeliveryStore(sql, transaction, () => ["fallback"]);
     expect(await newOnly.testDestination("ad_hook", context(fetcher), T0 + 4000)).toMatchObject({ ok: false, error: "secret_unavailable" });
+  });
+
+  it("merges concurrent partial destination updates instead of losing one field", async () => {
+    const { deliveries } = setup();
+    await createWebhook(deliveries);
+    const rotatedPromise = deliveries.updateDestination(
+      "ad_hook",
+      { url: "https://hooks.example.com/rotated", secret: "rotated-secret" },
+      T0 + 1,
+    );
+    const relabeled = await deliveries.updateDestination("ad_hook", { label: "Operations relabeled" }, T0 + 2);
+    const rotated = await rotatedPromise;
+    expect(relabeled).toMatchObject({ label: "Operations relabeled" });
+    expect(rotated).toMatchObject({ label: "Operations relabeled", target: "https://hooks.example.com/…" });
   });
 
   it("validates per-rule destination selection and deleting a destination removes it", async () => {
@@ -291,6 +314,19 @@ describe("alert delivery transport", () => {
     expect(deliveries.getDestination("ad_hook")).toMatchObject({ status: "failing", lastFailure: "timeout" });
   });
 
+  it("blocks a stored private destination before using the transport", async () => {
+    const { deliveries, sql } = setup();
+    await createWebhook(deliveries);
+    // Simulates a row written before validation tightened; delivery validates again every time.
+    sql.exec(`UPDATE alert_destinations SET target = 'https://127.0.0.1/hook' WHERE id = 'ad_hook'`);
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+    deliveries.enqueue([deliveryEvent("firing")], T0);
+    await deliveries.processDue(T0, 10, context(fetcher));
+    expect(calls).toEqual([]);
+    expect(deliveries.listDeliveries()[0]).toMatchObject({ status: "failed", error: "blocked_destination", responseStatus: null });
+    expect(deliveries.getDestination("ad_hook")).toMatchObject({ status: "failing", lastFailure: "blocked_destination" });
+  });
+
   it("does not retry redirects or invalid credentials and records only sanitized reason codes", async () => {
     for (const [status, error] of [
       [302, "redirect_blocked"],
@@ -336,6 +372,43 @@ describe("alert delivery transport", () => {
     expect(deliveries.enqueue([firing, recovery], T0 + 3000)).toBe(0);
   });
 
+  it("does not start a firing request when recovery commits during asynchronous send preparation", async () => {
+    const { deliveries } = setup();
+    await createWebhook(deliveries);
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+    deliveries.enqueue([deliveryEvent("firing", ["ad_hook"], "inc_race")], T0);
+    const processing = deliveries.processDue(T0, 10, context(fetcher));
+    // Decryption/signing yields before the network request. A recovery committed in that window
+    // must win; only a request already on the network is allowed to finish as an obsolete firing.
+    deliveries.enqueue([deliveryEvent("recovered", ["ad_hook"], "inc_race")], T0 + 1);
+    await processing;
+    expect(calls).toEqual([]);
+    expect(deliveries.listDeliveries().find((r) => r.kind === "firing")).toMatchObject({ status: "cancelled", attempts: 0, error: "superseded_by_recovery" });
+    expect(deliveries.listDeliveries().find((r) => r.kind === "recovered")).toMatchObject({ status: "pending", attempts: 0 });
+  });
+
+  it("never revives a firing row cancelled while its network request is in flight", async () => {
+    const { deliveries } = setup();
+    await createWebhook(deliveries);
+    let release!: (response: Response) => void;
+    const { calls, fetcher } = transport(() => {
+      // The request has already started, so this byte stream may still reach the receiver; the
+      // durable logical row must nevertheless stay cancelled when the response returns.
+      deliveries.enqueue([deliveryEvent("recovered", ["ad_hook"], "inc_inflight")], T0 + 1);
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    });
+    deliveries.enqueue([deliveryEvent("firing", ["ad_hook"], "inc_inflight")], T0);
+    const processing = deliveries.processDue(T0, 10, context(fetcher));
+    for (let i = 0; i < 50 && !calls.length; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(calls).toHaveLength(1);
+    release(new Response(null, { status: 200 }));
+    await processing;
+    expect(deliveries.listDeliveries().find((r) => r.kind === "firing")).toMatchObject({ status: "cancelled", attempts: 0, error: "superseded_by_recovery" });
+    expect(deliveries.listDeliveries().find((r) => r.kind === "recovered")).toMatchObject({ status: "pending", attempts: 0 });
+  });
+
   it("retries when the sealing key is temporarily unavailable instead of dropping the notification", async () => {
     const first = setup();
     await createWebhook(first.deliveries);
@@ -372,6 +445,16 @@ describe("alert delivery transport", () => {
     rotated.enqueue([deliveryEvent("firing")], T0);
     const result = await rotated.processDue(T0, 10, context(fetcher));
     expect(result.succeeded).toBe(1);
+  });
+
+  it("bounds the persisted retry queue per bucket", async () => {
+    const { deliveries } = setup();
+    await createWebhook(deliveries);
+    for (let i = 0; i < MAX_ALERT_DELIVERIES + 3; i++) deliveries.enqueue([deliveryEvent("firing", ["ad_hook"], `inc_${i}`)], T0 + i);
+    const rows = deliveries.listDeliveries();
+    expect(rows).toHaveLength(MAX_ALERT_DELIVERIES);
+    expect(rows.some((row) => row.incidentId === "inc_0")).toBe(false);
+    expect(rows.some((row) => row.incidentId === `inc_${MAX_ALERT_DELIVERIES + 2}`)).toBe(true);
   });
 
   it("gives up after the bounded attempt count", async () => {

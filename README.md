@@ -912,6 +912,9 @@ otherwise `ADMIN_TOKEN`. Introducing `ALERTS_SECRET_KEY` later can still read se
 changing the active sealing key makes older secrets unreadable until re-entered. Read-only keys cannot list
 destinations or send tests.
 
+Keep Workers Traces disabled for alert delivery, as this repository's default configuration does: automatic fetch
+spans can record outbound URLs, including webhook query strings and Telegram's required bot-token path.
+
 Webhook payloads contain `project`, `bucket`, the sanitized `rule` snapshot, `observedValue`, `threshold`,
 `sampleCount`, UTC `window`, `incidentId`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
 Webhook requests carry `x-opencounter-timestamp` and `x-opencounter-signature` as

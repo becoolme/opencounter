@@ -3,7 +3,9 @@
   "name": "opencounter",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Logs are enabled, but traces stay off: automatic fetch spans can include outbound webhook
+  // query strings and Telegram's required bot-token URL path.
+  "observability": { "enabled": true, "traces": { "enabled": false } },
   // Custom domain; DNS lives in Cloudflare (CNAME to opencounter.website.run, TXT _openflare).
   "routes": [{ "pattern": "opencounter.app", "custom_domain": true }],
   "durable_objects": {

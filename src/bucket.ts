@@ -655,7 +655,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async deleteAlertDestination(id: string): Promise<boolean> {
-    return this.store.isReady() && this.deliveries.deleteDestination(id);
+    return this.store.isReady() && this.deliveries.deleteDestination(id, Date.now());
   }
 
   async testAlertDestination(id: string, origin?: string) {

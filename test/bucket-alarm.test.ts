@@ -311,6 +311,40 @@ describe("bucket alarm with alerts", () => {
     }
   });
 
+  it("finishes alert evaluation without waiting for a slow notification transport", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, tasks, db } = await bucketHarness();
+      await bucket.createAlertDestination("ad_slow", {
+        kind: "webhook",
+        label: "Slow operations",
+        url: "https://hooks.example.com/slow",
+        secret: "webhook-secret",
+      });
+      await bucket.createAlert("al_slow", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m", destinationIds: ["ad_slow"] });
+      let release!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      vi.stubGlobal("fetch", () => pending);
+
+      vi.setSystemTime(T0 + 15 * MIN);
+      await bucket.alarm();
+      // The alarm is done and the delivery is only a background task while the transport is still open.
+      expect(tasks).toHaveLength(1);
+      expect(db.prepare(`SELECT status, attempts FROM alert_deliveries`).all()[0]).toMatchObject({ status: "pending", attempts: 0 });
+
+      release(new Response(null, { status: 200 }));
+      await Promise.all(tasks.splice(0));
+      expect(db.prepare(`SELECT status, attempts FROM alert_deliveries`).all()[0]).toMatchObject({ status: "succeeded", attempts: 1 });
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+      vi.useRealTimers();
+    }
+  });
+
   it("persists alert history and recovers after the Durable Object restarts", async () => {
     vi.useFakeTimers();
     try {

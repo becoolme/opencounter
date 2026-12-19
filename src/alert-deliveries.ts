@@ -435,6 +435,9 @@ function transitionWire(row: AlertDeliveryRow, context: AlertDeliveryContext): R
   const timestamp = Date.parse(event.timestamp);
   const windowTo = event.windowTo ?? event.timestamp;
   const windowFrom = event.windowFrom ?? iso((Number.isFinite(timestamp) ? timestamp : Date.now()) - event.rule.windowMs);
+  const fromMs = Date.parse(windowFrom);
+  const toMs = Date.parse(windowTo);
+  const windowMs = Number.isFinite(fromMs) && Number.isFinite(toMs) ? Math.max(0, toMs - fromMs) : event.rule.windowMs;
   return {
     type: "opencounter.alert.transition",
     id: row.deliveryId,
@@ -449,7 +452,7 @@ function transitionWire(row: AlertDeliveryRow, context: AlertDeliveryContext): R
     observedValue: event.observedValue,
     threshold: event.threshold,
     sampleCount: event.sampleCount,
-    window: { from: windowFrom, to: windowTo, ms: event.rule.windowMs },
+    window: { from: windowFrom, to: windowTo, ms: windowMs },
     dashboardLink: context.dashboardLink(event.dashboardLink),
   };
 }
@@ -470,7 +473,7 @@ function testWire(deliveryId: string, context: AlertDeliveryContext, now: number
     threshold: null,
     sampleCount: null,
     window: null,
-    dashboardLink: context.dashboardLink("/dashboard#alerts"),
+    dashboardLink: context.dashboardLink(`/dashboard#b/${encodeURIComponent(context.bucket)}/alerts`),
   };
 }
 
@@ -564,17 +567,20 @@ export class AlertDeliveryStore {
     for (const key of Object.keys(body)) if (!DESTINATION_FIELDS.has(key)) return { error: `Unknown field "${key}"` };
     const kind: AlertDestinationKind = row.kind === "telegram" ? "telegram" : "webhook";
     if (body.kind !== undefined && body.kind !== kind) return { error: "kind cannot be changed" };
-    const label = body.label === undefined ? row.label : parseLabel(body.label);
-    if (!label) return { error: "label must be 1 to 80 characters" };
-    let target = row.target;
-    let sealed = row.secret_enc;
+
+    let suppliedLabel: string | null = null;
+    if (body.label !== undefined) {
+      suppliedLabel = parseLabel(body.label);
+      if (!suppliedLabel) return { error: "label must be 1 to 80 characters" };
+    }
+    let suppliedTarget: string | null = null;
     let plaintext: string | null = null;
     if (kind === "webhook") {
       if (body.botToken !== undefined || body.chatId !== undefined) return { error: "botToken and chatId are for telegram destinations" };
       if (body.url !== undefined) {
         const parsed = parseWebhookTarget(body.url);
         if (typeof parsed !== "string") return parsed;
-        target = parsed;
+        suppliedTarget = parsed;
       }
       if (body.secret !== undefined) {
         plaintext = validWebhookSecret(body.secret);
@@ -585,28 +591,38 @@ export class AlertDeliveryStore {
       if (body.chatId !== undefined) {
         const parsed = validChatId(body.chatId);
         if (!parsed) return { error: "chatId must be a Telegram chat id or @channel username" };
-        target = parsed;
+        suppliedTarget = parsed;
       }
       if (body.botToken !== undefined) {
         plaintext = validBotToken(body.botToken);
         if (!plaintext) return { error: "botToken must look like a Telegram bot token" };
       }
     }
+    let suppliedSeal: string | null = null;
     if (plaintext !== null) {
       const keys = this.secretKeys();
       if (!keys.length) return "not_configured";
-      sealed = await encryptSecret(keys[0]!, plaintext);
+      suppliedSeal = await encryptSecret(keys[0]!, plaintext);
     }
     return this.transaction(() => {
-      // The secret encryption above can yield; a concurrent delete must not become a phantom update.
-      if (!this.destinationRow(id)) return null;
-      this.sql.exec(`UPDATE alert_destinations SET label = ?, target = ?, secret_enc = ?, updated_at = ? WHERE id = ?`, label, target, sealed, now, id);
+      // Secret encryption can yield. Re-read and merge inside the synchronous transaction so a
+      // concurrent partial update or delete is neither overwritten nor turned into a phantom row.
+      const current = this.destinationRow(id);
+      if (!current) return null;
+      this.sql.exec(
+        `UPDATE alert_destinations SET label = ?, target = ?, secret_enc = ?, updated_at = ? WHERE id = ?`,
+        suppliedLabel ?? current.label,
+        suppliedTarget ?? current.target,
+        suppliedSeal ?? current.secret_enc,
+        now,
+        id,
+      );
       return this.getDestination(id)!;
     });
   }
 
   /** Deletes a destination, its queued deliveries and its selection on every rule. */
-  deleteDestination(id: string): boolean {
+  deleteDestination(id: string, now = Date.now()): boolean {
     if (!this.destinationRow(id)) return false;
     this.transaction(() => {
       const rules = this.sql.exec<{ id: string; destination_ids: string | null }>(`SELECT id, destination_ids FROM alerts`).toArray();
@@ -618,7 +634,7 @@ export class AlertDeliveryStore {
           ids = [];
         }
         if (!Array.isArray(ids) || !ids.includes(id)) continue;
-        this.sql.exec(`UPDATE alerts SET destination_ids = ? WHERE id = ?`, JSON.stringify(ids.filter((x) => x !== id)), rule.id);
+        this.sql.exec(`UPDATE alerts SET destination_ids = ?, updated_at = ? WHERE id = ?`, JSON.stringify(ids.filter((x) => x !== id)), now, rule.id);
       }
       this.sql.exec(`DELETE FROM alert_deliveries WHERE destination_id = ?`, id);
       this.sql.exec(`DELETE FROM alert_destinations WHERE id = ?`, id);
@@ -744,7 +760,14 @@ export class AlertDeliveryStore {
     }
   }
 
-  private async send(destination: DestinationRow, secret: string, wire: Record<string, unknown>, timeoutMs: number, fetcher: AlertFetch): Promise<DeliveryAttemptOutcome> {
+  private async send(
+    destination: DestinationRow,
+    secret: string,
+    wire: Record<string, unknown>,
+    timeoutMs: number,
+    fetcher: AlertFetch,
+    stillPending?: () => boolean,
+  ): Promise<DeliveryAttemptOutcome> {
     const kind: AlertDestinationKind = destination.kind === "telegram" ? "telegram" : "webhook";
     let url: string;
     let body: string;
@@ -770,6 +793,9 @@ export class AlertDeliveryStore {
         disable_web_page_preview: true,
       });
     }
+    // Secret decryption and webhook signing are asynchronous. A recovery or deletion can commit
+    // during those yields; check once more in the same synchronous stretch that starts the request.
+    if (stillPending && !stillPending()) return { ok: false, responseStatus: null, error: "cancelled_before_send", retryable: false, retryAfterMs: null };
     let response: Response;
     try {
       response = await fetchWithTimeout(fetcher, url, { method: "POST", headers, body, redirect: "manual" }, timeoutMs);
@@ -790,7 +816,7 @@ export class AlertDeliveryStore {
       // The body is never read; cancellation failure has no bearing on delivery.
     }
     if (status >= 200 && status < 300) return { ok: true, responseStatus: status, error: null, retryable: false, retryAfterMs: null };
-    if (status >= 300 && status < 400) return { ok: false, responseStatus: status, error: "redirect_blocked", retryable: false, retryAfterMs: null };
+    if ((response as { type: string }).type === "opaqueredirect" || (status >= 300 && status < 400)) return { ok: false, responseStatus: status, error: "redirect_blocked", retryable: false, retryAfterMs: null };
     if (status === 401 || status === 403) return { ok: false, responseStatus: status, error: "invalid_credentials", retryable: false, retryAfterMs: null };
     if (status === 429) {
       return {
@@ -854,11 +880,21 @@ export class AlertDeliveryStore {
         const secret = await this.plaintext(destination);
         outcome = secret === null
           ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
-          : await this.send(destination, secret, transitionWire(current, context), context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS, fetcher);
+          : await this.send(
+              destination,
+              secret,
+              transitionWire(current, context),
+              context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS,
+              fetcher,
+              () => this.queueRow(current.deliveryId)?.status === "pending",
+            );
       }
       const completedAt = Date.now();
       const attempts = current.attempts + 1;
-      if (destination) this.noteDestination(destination.id, outcome, current.deliveryId, completedAt);
+      // `cancelled_before_send` means the preflight check stopped the request before it started.
+      // Otherwise a real transport outcome still counts for destination status even when a recovery
+      // cancelled the logical row while that request was in flight.
+      if (destination && outcome.error !== "cancelled_before_send") this.noteDestination(destination.id, outcome, current.deliveryId, completedAt);
       // A recovery enqueued while this attempt was in flight may have cancelled the row. Never revive it.
       const latest = this.queueRow(current.deliveryId);
       if (!latest || latest.status !== "pending") continue;

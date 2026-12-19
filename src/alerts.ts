@@ -522,7 +522,10 @@ function whereFilters(where: Record<string, PropValue>): PropFilter[] {
 export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: number): AlertEvaluation {
   const windowMs = rule.windowMs;
   const from = now - windowMs;
-  const to = now + 1;
+  // Event timestamps are whole milliseconds. Querying [from, now + 1) is the trailing window
+  // through `now`; the public window itself ends at `now`, not at that exclusive query bound.
+  const queryTo = now + 1;
+  const to = now;
 
   if (rule.condition === "noData") {
     const monitor = source.monitoring(rule.name, now);
@@ -566,7 +569,7 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
   }
 
   const query: StatQuery = { name: rule.name, where: whereFilters(rule.where), status: rule.status, metric: rule.metric as StatMetric };
-  const metrics = source.countStats([query], from, to);
+  const metrics = source.countStats([query], from, queryTo);
   const current = metrics[0];
   const sampleCount = current?.samples ?? 0;
   if (!current || current.value === null) {
