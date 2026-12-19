@@ -509,17 +509,28 @@ const TOOLS: Tool[] = [
     async run(args, ctx) {
       const limit = Number(int(args, "limit") ?? 50);
       if (limit < 1 || limit > 200) throw new ToolError("limit must be from 1 to 200");
-      let offset = 0;
+      // A worker can recover between pages. Resume after the last sort key so
+      // removing a row from an earlier page cannot skip an unrelated monitor.
+      type Position = { lastSeenAt: string | null; name: string; bucket: string };
+      const compare = (a: Position, b: Position) =>
+        ((a.lastSeenAt === null ? Infinity : Date.parse(a.lastSeenAt)) - (b.lastSeenAt === null ? Infinity : Date.parse(b.lastSeenAt))) ||
+        a.name.localeCompare(b.name) || a.bucket.localeCompare(b.bucket);
+      const name = eventName(args, "name", false);
       const cursor = str(args, "cursor");
+      let after: Position | null = null;
       if (cursor !== undefined) {
         try {
-          offset = Number(atob(cursor));
+          if (cursor.length > 512) throw new Error();
+          const parsed = JSON.parse(atob(cursor));
+          if (!Array.isArray(parsed) || parsed.length !== 3) throw new Error();
+          const [lastSeenAt, event, bucket] = parsed;
+          if (lastSeenAt !== null && (typeof lastSeenAt !== "string" || !Number.isFinite(Date.parse(lastSeenAt)))) throw new Error();
+          if (typeof event !== "string" || !EVENT_NAME_RE.test(event) || typeof bucket !== "string" || !bucket) throw new Error();
+          after = { lastSeenAt, name: event, bucket };
         } catch {
-          offset = NaN;
+          throw new ToolError("cursor is not a cursor this tool returned");
         }
-        if (!Number.isInteger(offset) || offset < 0) throw new ToolError("cursor is not a cursor this tool returned");
       }
-      const name = str(args, "name");
       const body = await ok(ctx, "monitoring", {});
       const now = Date.now();
       const rows = (body.monitors as any[])
@@ -527,15 +538,14 @@ const TOOLS: Tool[] = [
         .filter((m) => m.state === "stale" || m.state === "never_seen")
         .filter((m) => name === undefined || m.name === name);
       const ageMs = (m: any) => (m.lastSeenAt === null ? null : now - Date.parse(m.lastSeenAt));
-      rows.sort((a, b) => {
-        if (a.state !== b.state) return a.state === "stale" ? -1 : 1;
-        if (a.state === "stale") return (ageMs(b) ?? 0) - (ageMs(a) ?? 0) || a.name.localeCompare(b.name) || a.bucket.localeCompare(b.bucket);
-        return a.name.localeCompare(b.name) || a.bucket.localeCompare(b.bucket);
-      });
+      rows.sort(compare);
+      const offset = after ? rows.findIndex((m) => compare(m, after!) > 0) : 0;
+      const start = offset < 0 ? rows.length : offset;
       const totals = { stale: rows.filter((m) => m.state === "stale").length, neverSeen: rows.filter((m) => m.state === "never_seen").length };
-      const end = offset + limit;
+      const end = start + limit;
+      const last = rows[end - 1];
       return {
-        metrics: rows.slice(offset, end).map((m) => ({
+        metrics: rows.slice(start, end).map((m) => ({
           name: m.name,
           bucket: m.bucket,
           type: m.type,
@@ -547,7 +557,7 @@ const TOOLS: Tool[] = [
           staleAt: m.staleAt,
         })),
         totals,
-        nextCursor: end < rows.length ? btoa(String(end)) : null,
+        nextCursor: end < rows.length ? btoa(JSON.stringify([last.lastSeenAt, last.name, last.bucket])) : null,
       };
     },
   },

@@ -2709,7 +2709,7 @@ export class Store {
         if (b.lastValue !== null) carried = b.lastValue;
         return carried;
       });
-      const gauge = this.typeOf(q.name) === "gauge";
+      const gauge = q.metric === "lastValue" && needLast.has(keyOf(q));
       const parts: StatMetricParts = { total, ok, fail, valueSum, valueCount, lastValue: gauge ? carried : null };
       // What "minimum samples" counts: outcomes for a success rate, values for value metrics,
       // and the stored event/reading count for everything else.

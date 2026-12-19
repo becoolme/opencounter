@@ -1767,6 +1767,13 @@ describe("worker", () => {
     expect((await call(readKeyA, "compare_periods", { bucket: "stale-b", name: "signup" })).isError).toBe(true);
     expect((await call(readKeyA, "find_stale_metrics", { bucket: "stale-b" })).isError).toBe(true);
     expect((await call(readKeyB, "compare_periods", { name: "signup", range: "1h" })).structuredContent.current.value).toBe(1);
+
+    // Recover a worker on page one. Page two must still start with the same monitor.
+    expect((await post(ingestA, [{ name: "stale_worker" }])).status).toBe(202);
+    const resumed = await call(readKeyA, "find_stale_metrics", { limit: 2, cursor: page1.structuredContent.nextCursor });
+    expect(resumed.structuredContent.metrics).toEqual(page2.structuredContent.metrics);
+    expect((await call(readKeyA, "find_stale_metrics", { cursor: btoa("0") })).isError).toBe(true);
+    expect((await call(readKeyA, "find_stale_metrics", { name: "invalid name" })).isError).toBe(true);
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {
