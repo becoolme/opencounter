@@ -221,9 +221,11 @@ export interface SeriesPoint extends SeriesCounts {
   timing: TimingStats | null;
 }
 
-export interface SeriesLastValueContributor extends Freshness {
+export interface SeriesLastValueContributor {
   bucket: string;
   lastValue: number;
+  state: MonitorState;
+  lastSeenAt: string | null;
 }
 
 export interface SeriesResult extends Freshness {

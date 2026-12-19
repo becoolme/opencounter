@@ -814,8 +814,8 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 `series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
 buckets. Optional series metrics merge across buckets: submission counts add up, `valueMin`/`valueMax` take the
 smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. A merged gauge
-series also carries `lastValueContributors`: each bucket whose latest reading is part of `summary.lastValue`, with that reading
-and its freshness; a bucket that never recorded the gauge is absent. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
+series also carries `lastValueContributors`: each bucket whose latest reading is part of `summary.lastValue`, with `bucket`,
+`lastValue`, freshness `state` and `lastSeenAt`; a bucket that never recorded the gauge is absent. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
 (made if missing; without `project` the bucket gets a project of its own name). Every bucket must exist when the project
 is saved, a bucket listed in a project moves out of its old one, and a project that still has buckets cannot be
 deleted. The dashboard picks a project, shows all its buckets or the ones you pick, and creates projects and buckets. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that

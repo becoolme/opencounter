@@ -2256,11 +2256,8 @@ async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seri
               {
                 bucket: buckets[i]!,
                 lastValue,
-                expectedIntervalMs: r.expectedIntervalMs,
-                graceMs: r.graceMs,
-                lastSeenAt: r.lastSeenAt,
-                staleAt: r.staleAt,
                 state: r.state,
+                lastSeenAt: r.lastSeenAt,
               },
             ];
           }),
