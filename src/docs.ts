@@ -529,7 +529,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <table>
 <tr><th>Parameter</th><th>Default</th><th></th></tr>
 <tr><td><code>name</code></td><td>all events</td><td>Event name</td></tr>
-<tr><td><code>metric</code></td><td><code>submissionCount</code> for all events, <code>total</code> for one counter or timing, <code>lastValue</code> for a gauge</td><td>${metrics}</td></tr>
+<tr><td><code>metric</code></td><td><code>submissionCount</code> for all events, <code>lastValue</code> for a gauge, <code>total</code> otherwise</td><td>${metrics}</td></tr>
 <tr><td><code>range</code></td><td><code>24h</code></td><td>Or <code>from</code> / <code>to</code></td></tr>
 <tr><td><code>interval</code></td><td>from the range</td><td>The smallest giving at most 200 points</td></tr>
 <tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for labels and boundaries</td></tr>
@@ -748,7 +748,7 @@ curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>title</code></td><td>string</td><td>Required, 1 to 80 characters</td></tr>
-<tr><td><code>kind</code></td><td>string</td><td><code>line</code> (the default) or <code>bar</code>. Bars stack per axis, so the series on one axis must share a unit: <code>total</code> for increment totals, <code>events</code> for <code>ok</code> and <code>fail</code>, <code>rate</code> for <code>successRate</code>, or the metric's own unit</td></tr>
+<tr><td><code>kind</code></td><td>string</td><td><code>line</code> (the default) or <code>bar</code>. Bars stack per axis, so the series on one axis must share a unit: <code>events</code> for <code>total</code>, <code>ok</code> and <code>fail</code>, <code>rate</code> for <code>successRate</code>, or the metric's own unit</td></tr>
 <tr><td><code>series</code></td><td>list</td><td>Required, 1 to ${MAX_CHART_SERIES} series (below)</td></tr>
 </table>
 <table>

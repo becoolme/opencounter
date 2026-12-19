@@ -828,7 +828,7 @@ key per site so you can revoke one without the others.
 | Parameter | Default | |
 | --- | --- | --- |
 | `name` | all events | Event name |
-| `metric` | `submissionCount` for all events, `total` for one counter or timing, `lastValue` for a gauge | `total`, `submissionCount`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
+| `metric` | `submissionCount` for all events, `lastValue` for a gauge, `total` otherwise | `total`, `submissionCount`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
 | `range` | `24h` | Or `from` / `to` |
 | `interval` | from the range | `5m` … `1d`; by default the smallest that gives at most 200 points |
 | `tz` | `+00:00` | UTC offset for labels and boundaries |
@@ -1148,8 +1148,7 @@ a left and right axis of their own units, filtered by properties and outcome, op
 as lines or stacked bars. **Add chart** opens the editor on a bucket's view; each series is an event, a metric
 (`total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` or `lastValue` for gauges), optional property filters
 and outcome, a label, color and axis, and an optional `groupBy` property that breaks the series into its top values,
-leaving smaller ones out and marked as truncated. Bars stack per axis, so the series on one axis must share a unit;
-`total` is the increment total, while `ok` and `fail` are event counts. All
+leaving smaller ones out and marked as truncated. Bars stack per axis, so the series on one axis must share a unit. All
 series share the range, timezone and resolution on screen, gaps in a reading stay gaps, and the charts refresh as live
 counts arrive. Readers can inspect a chart, toggle its series and change the range; saving, editing and deleting need
 a manage key. Up to 8 charts of up to 8 series per bucket.

@@ -3210,7 +3210,7 @@ async function load(main, quiet, keepLive, preserveForms) {
         if (typeof current !== "number" || !Number.isFinite(current)) return "count unavailable in this range";
         if (typeof previous !== "number" || !Number.isFinite(previous)) return "previous count unavailable";
         const text = pct(current, previous, vs) || "none in previous " + prefs.range;
-        return (sum.coverage === "partial" || p.coverage === "partial" ? "partial history; " : "") + text;
+        return (allEvents && (sum.coverage === "partial" || p.coverage === "partial") ? "partial history; " : "") + text;
       };
       const cf = p ? change(sum.fail, p.fail) : null;
       const rated = sum.ok + sum.fail > 0;
