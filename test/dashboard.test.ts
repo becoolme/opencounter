@@ -376,6 +376,8 @@ describe("dashboard", () => {
       "/alerts/preview",
       "/alerts/transitions",
       "History · ",
+      "Slack webhook URL",
+      "Email recipient",
     ]) {
       expect(script).toContain(text);
     }

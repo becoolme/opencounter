@@ -271,13 +271,13 @@ describe("AlertStore evaluation", () => {
       const put = (at: number, value: number) => store.insert([ev("pool", at, { type: "gauge", value })], at, true);
       put(T0, 20);
       const first = tick(alerts, T0 + MIN);
-      expect(first.deliveries).toMatchObject([{ kind: "firing" }]);
+      expect(first.deliveries).toMatchObject([{ kind: "firing", incidentStartedAt: new Date(T0 + MIN).toISOString() }]);
       const inc1 = alerts.get("al_flap")!.incidentId!;
       // Repeated violating evaluations while firing emit nothing new.
       expect(tick(alerts, T0 + 2 * MIN).deliveries).toEqual([]);
       put(T0 + 2 * MIN, 5);
       const recover1 = tick(alerts, T0 + 3 * MIN);
-      expect(recover1.deliveries).toMatchObject([{ kind: "recovered", incidentId: inc1 }]);
+      expect(recover1.deliveries).toMatchObject([{ kind: "recovered", incidentId: inc1, incidentStartedAt: new Date(T0 + MIN).toISOString() }]);
       expect(alerts.get("al_flap")!.state).toBe("recovered");
       // Another healthy evaluation moves quietly back to healthy without another transition.
       expect(tick(alerts, T0 + 4 * MIN).deliveries).toEqual([]);
@@ -290,11 +290,18 @@ describe("AlertStore evaluation", () => {
       put(T0 + 5 * MIN, 0);
       const recover2 = tick(alerts, T0 + 6 * MIN);
       expect(recover2.deliveries).toMatchObject([{ kind: "recovered", incidentId: inc2 }]);
-      expect(alerts.transitions({ ruleId: "al_flap", limit: 20 }).map((t) => [t.kind, t.incidentId])).toEqual([
+      const flapTransitions = alerts.transitions({ ruleId: "al_flap", limit: 20 });
+      expect(flapTransitions.map((t) => [t.kind, t.incidentId])).toEqual([
         ["recovered", inc2],
         ["firing", inc2],
         ["recovered", inc1],
         ["firing", inc1],
+      ]);
+      expect(flapTransitions.map((t) => t.incidentStartedAt)).toEqual([
+        new Date(T0 + 5 * MIN).toISOString(),
+        new Date(T0 + 5 * MIN).toISOString(),
+        new Date(T0 + MIN).toISOString(),
+        new Date(T0 + MIN).toISOString(),
       ]);
       expect(alerts.incidents({ ruleId: "al_flap", limit: 20 }).map((i) => [i.id, i.status])).toEqual([
         [inc2, "recovered"],
@@ -577,7 +584,7 @@ describe("AlertStore evaluation", () => {
     expect(alerts.create("al_up", { label: "Up", name: "old", condition: "noData", window: "5m" }, T0)).toMatchObject({ id: "al_up" });
   });
 
-  it("upgrades the first alert schema with empty destination selections and nullable windows", () => {
+  it("upgrades the first alert schema with empty destinations and nullable incident start and window fields", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
     const tx = memoryTransaction(db);
@@ -616,7 +623,7 @@ describe("AlertStore evaluation", () => {
     expect(reopened.isReady()).toBe(true);
     const alerts = new AlertStore(sql, tx, reopened);
     expect(alerts.get("al_old")).toMatchObject({ id: "al_old", destinationIds: [] });
-    expect(alerts.transitions({ limit: 10 })[0]).toMatchObject({ eventId: "ale_old", windowFrom: null, windowTo: null, rule: { destinationIds: [] } });
+    expect(alerts.transitions({ limit: 10 })[0]).toMatchObject({ eventId: "ale_old", incidentStartedAt: null, windowFrom: null, windowTo: null, rule: { destinationIds: [] } });
     expect(alerts.create("al_new", { label: "New", name: "old", condition: "noData", window: "5m" }, T0)).toMatchObject({ id: "al_new" });
     const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('alert_destinations', 'alert_deliveries') ORDER BY name`).all().map((row) => row.name);
     expect(tables).toEqual(["alert_deliveries", "alert_destinations"]);

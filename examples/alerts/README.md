@@ -31,7 +31,7 @@ curl -X POST "$ORIGIN/v1/buckets/myapp/alerts" -H "authorization: Bearer $ADMIN_
 ## Destinations
 
 Alert destinations are manager-only. A webhook must be public HTTPS without credentials in the URL; private,
-loopback, link-local, local and single-label internal hostnames are rejected, and redirects are not followed. Create
+loopback, link-local, local and single-label internal hostnames are rejected, and redirects are not followed. Slack accepts only exact incoming-webhook URLs on `hooks.slack.com` or `hooks.slack-gov.com`, and email recipients are validated as single addresses. Create
 one, then send a synthetic test notification:
 
 ```bash
@@ -51,7 +51,21 @@ curl -X POST "$ORIGIN/v1/buckets/myapp/alerts/destinations" -H "authorization: B
   -d '{"kind":"telegram","label":"Operations Telegram","botToken":"123456:…","chatId":"-1001234567890"}'
 ```
 
-Responses never return the webhook secret, webhook path/query or bot token. Select up to ten existing destinations
+For Slack, paste the complete incoming-webhook URL. It is the credential: it is write-only, is sealed with the alert destination key, and responses show only `https://hooks.slack.com/`:
+
+```bash
+curl -X POST "$ORIGIN/v1/buckets/myapp/alerts/destinations" -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"kind":"slack","label":"Operations Slack","url":"https://hooks.slack.com/services/T…/B…/…"}'
+```
+
+For email, first enable the optional Cloudflare Email Service `EMAIL` binding and set `ALERTS_EMAIL_FROM` on the deployment as described in the root README. Then create one destination per recipient:
+
+```bash
+curl -X POST "$ORIGIN/v1/buckets/myapp/alerts/destinations" -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"kind":"email","label":"Operations email","email":"ops@example.com"}'
+```
+
+Without the optional email binding or sender, the rest of the deployment still works and email tests/deliveries report the sanitized `email_not_configured` failure. Responses never return the webhook secret, webhook path/query, Slack webhook URL, bot token or complete email address. Select up to ten existing destinations
 on a rule when creating it, or patch the rule later:
 
 ```bash
@@ -70,6 +84,7 @@ A webhook receives JSON like this (test deliveries use `"type":"opencounter.aler
   "timestamp": "2026-12-10T12:00:00.000Z",
   "transition": "firing",
   "incidentId": "inc_…",
+  "incidentStartedAt": "2026-12-10T11:58:00.000Z",
   "project": "shop",
   "bucket": "myapp",
   "rule": {"id":"al_…","label":"Low checkout success","name":"checkout"},
@@ -98,9 +113,9 @@ function validSignature(secret, rawBody, header) {
 }
 ```
 
-Retries happen for 429, 5xx, 408 and network failures, honor `Retry-After` on any of those responses and keep the same `deliveryId`; redirects
-and invalid credentials stop immediately. A recovery cancels pending firing retries for that incident, so stale
-firing notifications do not arrive after it.
+Retries happen for 429, 5xx, 408, network failures and transient email-provider failures, honor `Retry-After` on retryable HTTP responses and keep the same `deliveryId`; redirects,
+invalid credentials and permanent email rejections stop immediately. A recovery cancels pending firing retries for that incident, so stale
+firing notifications do not arrive after it. Slack and email messages are compact and include the firing/recovery state, observed value, expected range, incident duration, UTC window and dashboard link. Slack text is mention-safe; email includes escaped HTML and plain-text bodies.
 
 Preview a draft with the same evaluator alarms use, without saving it:
 
@@ -110,7 +125,7 @@ curl -X POST "$ORIGIN/v1/buckets/myapp/alerts/preview" -H "authorization: Bearer
 ```
 
 List rules and inspect history with a read key. Transitions carry event ID, timestamp, rule snapshot, observed value,
-threshold and dashboard link; incidents keep a stable incident ID across firing and recovery:
+threshold, incident start, evaluation window and dashboard link; incidents keep a stable incident ID across firing and recovery:
 
 ```bash
 curl "$ORIGIN/v1/buckets/myapp/alerts" -H "authorization: Bearer $READ_KEY"
@@ -132,5 +147,5 @@ curl -X DELETE "$ORIGIN/v1/buckets/myapp/alerts/$ALERT_ID" -H "authorization: Be
 Rules evaluate through the bucket alarm even on idle buckets, while archive and retention work still runs; the alarm
 wakes at the earliest alert, delivery or retention deadline. The dashboard **Alerts** tab provides destination setup,
 per-rule selection, the same editor and the history view. Opening an existing bucket creates or upgrades the alert
-tables automatically; existing rules start with no destinations and there are no client changes. For reproducible
+tables automatically; existing rules start with no destinations, transitions written before incident-start tracking have `incidentStartedAt: null`, and there are no client changes. For reproducible
 absolute dashboard links in notifications, set the Worker's `PUBLIC_BASE_URL` var to its public origin.

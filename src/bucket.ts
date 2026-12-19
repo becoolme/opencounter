@@ -609,7 +609,13 @@ export class Bucket extends DurableObject<Env> {
     } catch (err) {
       console.error("alert project lookup failed");
     }
-    return { bucket, project, dashboardLink: (path: string) => this.absoluteDashboardLink(path) };
+    return {
+      bucket,
+      project,
+      dashboardLink: (path: string) => this.absoluteDashboardLink(path),
+      emailProvider: this.env.EMAIL,
+      emailFrom: this.env.ALERTS_EMAIL_FROM,
+    };
   }
 
   /**
