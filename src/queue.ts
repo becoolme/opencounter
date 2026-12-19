@@ -48,6 +48,7 @@ export interface QueueSeries {
   staleAt?: unknown;
   expectedIntervalMs?: unknown;
   graceMs?: unknown;
+  lastValueContributors?: unknown;
   points?: QueueSeriesPoint[];
   summary?: Record<string, unknown>;
 }
@@ -259,6 +260,37 @@ function coarsestResolution(series: QueueSeries[]): string | null {
   return best >= 0 ? RESOLUTIONS[best]! : null;
 }
 
+interface QueueLastValueContributor {
+  bucket: string | null;
+  lastValue: number;
+  state: string | null;
+  lastSeenAt: number | null;
+}
+
+function queueLastValueContributors(series: QueueSeries): QueueLastValueContributor[] | null {
+  if (!Array.isArray(series.lastValueContributors)) return null;
+  return series.lastValueContributors.flatMap((raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    const row = raw as Record<string, unknown>;
+    const lastValue = numberOrNull(row.lastValue);
+    if (lastValue === null) return [];
+    return [
+      {
+        bucket: typeof row.bucket === "string" ? row.bucket : null,
+        lastValue,
+        state: typeof row.state === "string" ? row.state : null,
+        lastSeenAt: timeOf(row.lastSeenAt),
+      },
+    ];
+  });
+}
+
+function staleKind(state: string | null, lastSeenAt: number | null, from: number): "stale" | "old" | null {
+  if (state === "stale") return "stale";
+  if (state === "unmonitored" && lastSeenAt !== null && lastSeenAt < from) return "old";
+  return null;
+}
+
 function unavailable(
   base: Omit<QueueForecast, "status" | "available" | "draining" | "reason" | "reasonCode" | "backlog" | "completionRate" | "arrivalRate" | "netDrainRate" | "estimatedRemainingSeconds" | "completionAt" | "assumptions">,
   reasonCode: string,
@@ -365,16 +397,30 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   if (backlogType === null && lastValue === null) {
     return unavailable(base, "backlog_missing", `No backlog reading is available for "${backlogName}".`);
   }
-  const backlogState = typeof backlog.state === "string" ? backlog.state : null;
-  if (backlogState === "stale") {
-    return unavailable(base, "stale_backlog", `The backlog reading for "${backlogName}" is stale.`);
-  }
-  if (backlogState === "never_seen") {
-    return unavailable(base, "backlog_missing", `No backlog reading has been recorded for "${backlogName}".`);
-  }
-  if (backlogState === "unmonitored") {
-    const seen = timeOf(backlog.lastSeenAt);
-    if (seen !== null && seen < from) {
+  const contributors = queueLastValueContributors(backlog);
+  if (contributors) {
+    if (!contributors.length) {
+      return unavailable(base, "backlog_missing", `No backlog reading has been recorded for "${backlogName}".`);
+    }
+    const stale = contributors
+      .map((contributor) => ({ contributor, kind: staleKind(contributor.state, contributor.lastSeenAt, from) }))
+      .find((row) => row.kind !== null);
+    if (stale) {
+      const where = stale.contributor.bucket ? ` in bucket "${stale.contributor.bucket}"` : " in a contributing bucket";
+      const ending = stale.kind === "stale" ? "is stale" : "is older than the lookback window";
+      return unavailable(base, "stale_backlog", `The backlog reading for "${backlogName}"${where} ${ending}.`);
+    }
+  } else {
+    const backlogState = typeof backlog.state === "string" ? backlog.state : null;
+    const backlogSeen = timeOf(backlog.lastSeenAt);
+    const kind = staleKind(backlogState, backlogSeen, from);
+    if (kind === "stale") {
+      return unavailable(base, "stale_backlog", `The backlog reading for "${backlogName}" is stale.`);
+    }
+    if (backlogState === "never_seen") {
+      return unavailable(base, "backlog_missing", `No backlog reading has been recorded for "${backlogName}".`);
+    }
+    if (kind === "old") {
       return unavailable(base, "stale_backlog", `The backlog reading for "${backlogName}" is older than the lookback window.`);
     }
   }

@@ -1992,7 +1992,7 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
       const by = q.get("by");
       if (by !== null && by !== "bucket") throw bad('by must be "bucket" or left out');
       const params = seriesParams(q, now, false);
-      const { results, series } = await projectSeries(stubs, params);
+      const { results, series } = await projectSeries(stubs, params, buckets);
       if (by !== "bucket") return json(200, { ...series, buckets });
       const perBucket = buckets.flatMap((bucket, i) => {
         const r = results[i];
@@ -2233,18 +2233,36 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
  * One series over several buckets. A bucket whose finer counts are gone answers at a coarser
  * interval; then every bucket is asked again at that interval so the points line up.
  */
-async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seriesParams>) {
+async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seriesParams>, buckets: string[]) {
   let results = await Promise.all(stubs.map((s) => s.series(params)));
   const coarsest = results.reduce<Interval>(
     (acc, r) => (r && INTERVALS[r.interval] > INTERVALS[acc] ? r.interval : acc),
     params.interval,
   );
   if (coarsest !== params.interval) results = await Promise.all(stubs.map((s) => s.series({ ...params, interval: coarsest })));
-  const series = mergeSeries(
+  const merged = mergeSeries(
     results.filter((r): r is SeriesResult => r !== null),
     { interval: coarsest, from: iso(params.from), to: iso(params.to) },
     params.include,
   );
+  const series: SeriesResult =
+    merged.type === "gauge"
+      ? {
+          ...merged,
+          lastValueContributors: results.flatMap((r, i) => {
+            const lastValue = r?.type === "gauge" ? r.summary.lastValue : null;
+            if (r === null || lastValue === null) return [];
+            return [
+              {
+                bucket: buckets[i]!,
+                lastValue,
+                state: r.state,
+                lastSeenAt: r.lastSeenAt,
+              },
+            ];
+          }),
+        }
+      : merged;
   return { results, series };
 }
 
@@ -2742,7 +2760,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
       const p = await registry.getProject(target.project);
       if (!p) return fail(404, "This project does not exist.");
       if (!p.buckets.every(reaches)) return fail(403, "This key does not reach every bucket of this project.");
-      load = async (params) => (await projectSeries(p.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;
+      load = async (params) => (await projectSeries(p.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params, p.buckets)).series;
     }
   } else if ("bucket" in target) {
     const parsed = parseApiKey(key);
@@ -2762,7 +2780,7 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     if (use.key.access !== "read") return fail(403, "Embeds take a read-only key; this key can also manage the project.");
     origins = use.key.origins;
     load = async (params) =>
-      (await projectSeries(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params)).series;
+      (await projectSeries(use.buckets.map((b) => env.BUCKET.get(env.BUCKET.idFromName(b))), params, use.buckets)).series;
   }
 
   let opts: Omit<EmbedOptions, "series">;
