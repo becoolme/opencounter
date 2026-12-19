@@ -1731,6 +1731,17 @@ describe("worker", () => {
     expect(projectCmp.structuredContent.comparison).toMatchObject({ baseline: 5, difference: 1 });
     expect(projectCmp.structuredContent.buckets).toEqual(["stale-a", "stale-b"]);
 
+    // A subset of the project's buckets compares and lists monitors over that subset only.
+    const asProject = (path: string) => fetch(`${base}${path}`, { headers: { authorization: `Bearer ${projectKey}` } });
+    const subsetCmp = (await (await asProject("/v1/projects/stale-p/compare?name=signup&range=1h&compare=previous&buckets=stale-a")).json()) as any;
+    expect(subsetCmp.buckets).toEqual(["stale-a"]);
+    expect(subsetCmp.current.value).toBe(5);
+    expect(subsetCmp.comparison.baseline).toBe(4);
+    const subsetMonitors = (await (await asProject("/v1/projects/stale-p/monitoring?buckets=stale-b")).json()) as any;
+    expect(subsetMonitors.buckets).toEqual(["stale-b"]);
+    expect(new Set(subsetMonitors.monitors.map((m: any) => m.bucket))).toEqual(new Set(["stale-b"]));
+    expect((await asProject("/v1/projects/stale-p/compare?name=signup&compare=previous&buckets=other")).status).toBe(400);
+
     // A zero baseline is a real comparison, but has no relative change.
     const zero = await call(readKeyA, "compare_periods", { name: "only_now", range: "1h" });
     expect(zero.structuredContent.comparison).toMatchObject({ baseline: 0, difference: 2, relative: null, incomplete: false });
