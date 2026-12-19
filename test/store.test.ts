@@ -656,11 +656,18 @@ describe("Store", () => {
     expect(store.countStats([{ name: "amount", where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value).toBe(0);
 
     const positiveCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: max })), T0);
-    const negativeCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max })), T0 + 1);
+    // Live ingest rejects negative counters; imports keep them so historical data can be restored.
+    const rejectedCounter = parseBatch({ name: "weighted", type: "counter", value: -max }, T0);
+    expect(rejectedCounter).toMatchObject({ ok: false, errors: [{ index: 0, message: expect.stringContaining("gauge") }] });
+    const negativeCounters = parseBatch(
+      Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max, ts: T0 + 1 })),
+      T0 + 1,
+      "import",
+    );
     expect(positiveCounters.ok && negativeCounters.ok).toBe(true);
     if (!positiveCounters.ok || !negativeCounters.ok) return;
     store.insert(positiveCounters.events, T0, false);
-    store.insert(negativeCounters.events, T0, false);
+    store.insert(negativeCounters.events, T0 + 1, false);
     const weighted = store.series({ ...q, name: "weighted" });
     expect(weighted.summary).toMatchObject({ total: 0, valueSum: 0 });
     expect(JSON.parse(JSON.stringify(weighted.summary))).toMatchObject({ total: 0, valueSum: 0 });

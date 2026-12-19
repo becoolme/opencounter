@@ -111,7 +111,9 @@ describe("parseBatch", () => {
         for (const value of [LIMITS.maxValue, -LIMITS.maxValue]) {
           if (type === "timing" && value < 0) continue;
           const body = { name: "a", value, ts: NOW, ...(type === undefined ? {} : { type }) };
-          expect(parseBatch(body, NOW, mode).ok, `${mode} ${type} ${value}`).toBe(true);
+          const ok = parseBatch(body, NOW, mode).ok;
+          if (mode === "live" && type === "counter" && value < 0) expect(ok, `${mode} ${type} ${value}`).toBe(false);
+          else expect(ok, `${mode} ${type} ${value}`).toBe(true);
         }
       }
     }
