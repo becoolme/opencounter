@@ -54,7 +54,14 @@ curl http://localhost:8787/            # includes the deferred tracker snippet
 curl http://localhost:8787/orders/123  # sends a server-side $pv with the visitor context
 ```
 
-Then read the report or dashboard:
+Then open the worker's signed-in dashboard, choose the `shop` project or the `shop-web` bucket chip, and open the
+**Web** tab. It shows active visitors (a separate rolling five-minute scope that does not apply the view's dimension filters), range visitors and page
+views, a traffic chart and ranked Pages/Sources/Campaigns/Locations/Devices tables. Click table rows such as a source,
+`/orders/:id` and a device class to filter the whole view; the removable filter chips, range and drilldown choices are
+in the URL hash for sharing and back/forward navigation. **Export CSV** downloads the filtered aggregate report with
+its timezone and coverage metadata.
+
+The same data is available directly:
 
 ```bash
 curl "https://<worker>/v1/buckets/shop-web/web/report?range=24h&interval=1h&metrics=pageviews,visitors&by=source,pathname&limit=20" \
