@@ -1,0 +1,103 @@
+/**
+ * Page-view analytics example: a small Cloudflare Worker that serves a page with the copyable
+ * deferred browser tracker snippet, and a server-rendered page that sends a `$pv` with the
+ * original visitor's IP and web context instead.
+ *
+ * `OPENCOUNTER_KEY` is a bucket's public, write-only ingest key (`oc_<bucket>_…`). Configure the
+ * key's `origins` to this site's origin. Never use the admin token or a read key in a page.
+ */
+
+export interface PageviewsEnv {
+  /** OpenCounter origin, for example https://opencounter.app or your self-hosted Worker. */
+  OPENCOUNTER_ENDPOINT?: string;
+  /** Bucket ingest key. When set, the browser page renders the deferred tracker snippet. */
+  OPENCOUNTER_KEY?: string;
+  /** Public origin of this example site, used for the tracker's origins and canonical URLs. */
+  OPENCOUNTER_SITE_ORIGIN?: string;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+function endpoint(env: PageviewsEnv): string {
+  return (env.OPENCOUNTER_ENDPOINT?.trim() || "https://opencounter.app").replace(/\/+$/, "");
+}
+
+function page(title: string, body: string, script = ""): Response {
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${script}</head><body>${body}</body></html>`,
+    {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-content-type-options": "nosniff",
+      },
+    },
+  );
+}
+
+/** Sends one server-side $pv with the original visitor's context, never the Worker's own. */
+async function sendServerPageview(req: Request, env: PageviewsEnv, url: URL): Promise<void> {
+  if (!env.OPENCOUNTER_KEY) return;
+  const site = (env.OPENCOUNTER_SITE_ORIGIN?.trim() || url.origin).replace(/\/+$/, "");
+  // Send only the canonical URL: strip arbitrary queries, tracked query secrets and fragments.
+  const safe = new URL(url.pathname || "/", site);
+  for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"]) {
+    const value = url.searchParams.get(key);
+    if (value) safe.searchParams.set(key, value.trim().slice(0, 100));
+  }
+  const body = {
+    name: "$pv",
+    ip: req.headers.get("cf-connecting-ip") ?? undefined,
+    web: {
+      url: safe.toString(),
+      referrer: req.headers.get("referer"),
+      language: req.headers.get("accept-language"),
+      viewportWidth: 1280, // a coarse width bucket; pass a real width if the server knows one
+      route: "/orders/:id",
+      userAgent: req.headers.get("user-agent"),
+      country: req.headers.get("cf-ipcountry"),
+      region: req.headers.get("cf-region-code"),
+    },
+    props: { surface: "server-rendered" },
+  };
+  try {
+    await fetch(`${endpoint(env)}/v1/events`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.OPENCOUNTER_KEY}` },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    // Analytics failures must never break the page.
+  }
+}
+
+export default {
+  async fetch(req: Request, env: PageviewsEnv, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(req.url);
+    const site = (env.OPENCOUNTER_SITE_ORIGIN?.trim() || url.origin).replace(/\/+$/, "");
+    const key = env.OPENCOUNTER_KEY?.trim() ?? "";
+    const snippet =
+      req.method === "GET" && key
+        ? `<script defer src="${escapeHtml(endpoint(env))}/tracker.js" data-key="${escapeHtml(key)}" data-origins="${escapeHtml(site)}"></script>`
+        : "";
+
+    if (req.method === "GET" && url.pathname === "/") {
+      return page(
+        "Shop home",
+        `<h1>Shop home</h1><p><a href="/orders/123?utm_source=email&amp;token=secret#private">Order 123</a></p>`,
+        snippet,
+      );
+    }
+
+    const order = /^\/orders\/([a-z0-9-]+)$/i.exec(url.pathname);
+    if (req.method === "GET" && order) {
+      // Server-rendered page: count the view here instead of adding the browser snippet.
+      ctx.waitUntil(sendServerPageview(req, env, url));
+      return page("Order " + escapeHtml(order[1]!), `<h1>Order ${escapeHtml(order[1]!)}</h1><p>Server page view sent.</p>`);
+    }
+
+    return page("Not found", "<h1>Not found</h1>");
+  },
+} satisfies ExportedHandler<PageviewsEnv>;

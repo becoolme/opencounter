@@ -4,6 +4,9 @@ import { join } from "node:path";
 import { unstable_startWorker } from "wrangler";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createClient } from "../sdk/index";
+import { createPageviewTracker } from "../sdk/tracker";
+import { TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { browserFixture } from "./fixtures/browser";
 
 /** Runs the real worker and Durable Objects in workerd through wrangler. */
 const ADMIN = "test-admin-token";
@@ -74,7 +77,27 @@ describe("worker", () => {
     const html = await docs.text();
     expect(html).toContain(`${base}/v1/events`);
     expect(html).toContain("/embed/:bucket");
+    expect(html).toContain(`/tracker.js?v=${TRACKER_VERSION}`);
+    expect(html).toContain("props.page");
+    expect(html).toContain("bytes minified");
     expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, service: "opencounter" });
+  });
+
+  it("serves the standalone browser tracker with versioned caching", async () => {
+    const plain = await fetch(`${base}/tracker.js`);
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get("content-type")).toContain("text/javascript");
+    expect(plain.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(plain.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await plain.text()).toBe(TRACKER_JS);
+
+    const versioned = await fetch(`${base}/tracker.js?v=${encodeURIComponent(TRACKER_VERSION)}`);
+    expect(versioned.status).toBe(200);
+    expect(versioned.headers.get("cache-control")).toContain("immutable");
+
+    const head = await fetch(`${base}/tracker.js`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
   });
 
   it("imports past events with a manage key, and refuses read and ingest keys", async () => {
@@ -551,6 +574,96 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/second", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/buckets/second")).status).toBe(404);
     expect((await post(again.ingestKey, { name: "ok" })).status).toBe(401);
+  });
+
+  it("restricts browser ingest keys to configured origins and stores sanitized tracker payloads", async () => {
+    const { ingestKey: firstKey } = (await (await admin("/v1/buckets/tracked", { method: "PUT" })).json()) as { ingestKey: string };
+    const makeKey = (body: unknown) => admin("/v1/buckets/tracked/ingest-keys", { method: "POST", body: JSON.stringify(body) });
+    expect((await makeKey({ origins: ["javascript:alert(1)"] })).status).toBe(400);
+    const made = await makeKey({ label: "site", origins: ["https://Shop.Example/", "https://*.shop.example"] });
+    expect(made.status).toBe(201);
+    const key = (await made.json()) as { id: string; origins: string[]; ingestKey: string };
+    expect(key.origins).toEqual(["https://shop.example", "https://*.shop.example"]);
+
+    const listed = (await (await admin("/v1/buckets/tracked/ingest-keys")).json()) as { keys: { origins: string[] | null }[] };
+    expect(listed.keys.map((k) => k.origins)).toEqual([null, ["https://shop.example", "https://*.shop.example"]]);
+    expect(JSON.stringify(listed)).not.toContain(key.ingestKey);
+
+    const fixture = browserFixture({
+      url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email&token=query-secret#private-link-fragment",
+      referrer: "https://news.example/article?token=ref-secret",
+      language: "en-CA",
+      innerWidth: 1366,
+    });
+    createPageviewTracker({ key: key.ingestKey, endpoint: base }, fixture.env);
+    expect(fixture.outgoing).toHaveLength(1);
+    const outgoing = fixture.outgoing[0]!;
+    expect(JSON.stringify(outgoing)).not.toContain("private-link-fragment");
+
+    const send = (origin: string | null, body: unknown, token = key.ingestKey) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+          ...(origin ? { origin } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    expect((await send("https://evil.example", outgoing.body)).status).toBe(403);
+    expect((await send("https://www.shop.example", outgoing.body)).status).toBe(202);
+    expect((await send("https://shop.example", outgoing.body)).status).toBe(202);
+    // Server-to-server calls (no Origin) and keys without origins keep working.
+    expect((await send(null, { name: "ping" }, key.ingestKey)).status).toBe(202);
+    expect((await send(null, { name: "ping" }, firstKey)).status).toBe(202);
+
+    const raw = (await (await admin("/v1/buckets/tracked/events?name=$pv&limit=10")).json()) as {
+      events: { name: string; web: Record<string, unknown> }[];
+    };
+    expect(raw.events).toHaveLength(2);
+    expect(raw.events[0]!.web).toMatchObject({
+      host: "shop.example",
+      path: "/pricing",
+      route: "/pricing",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      language: "en-CA",
+      viewport: "lg",
+    });
+    const serialized = JSON.stringify(raw);
+    for (const forbidden of ["private-link-fragment", "query-secret", "ref-secret", "token"]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    const rotated = await admin("/v1/buckets/tracked/rotate-key", {
+      method: "POST",
+      body: JSON.stringify({ label: "site2", origins: ["https://shop.example"] }),
+    });
+    expect(rotated.status).toBe(200);
+    const next = (await rotated.json()) as { origins: string[]; ingestKey: string };
+    expect(next.origins).toEqual(["https://shop.example"]);
+    expect((await send("https://shop.example", { name: "ping" }, key.ingestKey)).status).toBe(401);
+    expect((await send("https://evil.example", { name: "ping" }, next.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", { name: "ping" }, next.ingestKey)).status).toBe(202);
+  });
+
+  it("rate limits ingest requests per key and visitor address", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/limited", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = () =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ingestKey}` },
+        body: JSON.stringify({ name: "ping" }),
+      });
+    for (let i = 0; i < 120; i++) expect((await send()).status).toBe(202);
+    const limited = await send();
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expect(await limited.json()).toMatchObject({ error: { code: "rate_limited" } });
   });
 
   it("counts unique visitors from browsers and distinct ids", async () => {

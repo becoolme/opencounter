@@ -1,0 +1,1125 @@
+/**
+ * OpenCounter's lightweight browser page-view tracker for the built-in `$pv` event.
+ *
+ * It has no dependencies, does not use cookies, localStorage or any persistent visitor id, and
+ * never reads form fields. Only the current location, the document referrer's origin, the
+ * browser language, a coarse viewport width bucket and explicitly supplied props are sent.
+ * Queries other than the five allowed UTMs, fragments, credentials and secrets are stripped
+ * before transmission.
+ *
+ * The standalone script served at `/tracker.js` uses `autoInitTracker()`; npm users can import
+ * `createPageviewTracker` from `opencounter/tracker`.
+ */
+
+export type PropValue = string | number | boolean | null;
+
+export type PageviewProps = Record<string, PropValue>;
+
+/** Safe page-view context sent to the server for normalization. */
+export interface PageviewWeb {
+  url?: string;
+  referrer?: string;
+  language?: string;
+  viewportWidth?: number;
+  route?: string;
+}
+
+export interface PageviewInput {
+  path?: string;
+  url?: string;
+  route?: string;
+  props?: PageviewProps;
+  /** Send even when the canonical path matches the previous page view. */
+  force?: boolean;
+}
+
+export interface PageviewInfo {
+  /** Canonical path used for deduplication: pathname, or the hash route when hash mode is on. */
+  path: string;
+  /** Initial route (same as path), before a template is applied. */
+  route: string;
+  /** Safe URL without fragments, credentials or non-UTM queries. */
+  url: string | null;
+  referrer: string | null;
+  language: string | null;
+  viewportWidth: number | null;
+  props: PageviewProps;
+}
+
+export type BeforeSendResult = string | { route?: string; props?: PageviewProps } | false | null | void;
+
+export type BeforeSend = (page: PageviewInfo) => BeforeSendResult;
+
+export interface TrackerOptions {
+  /** A bucket's revocable, write-only ingest key (`oc_<bucket>_<secret>`). Never an admin or read key. */
+  key: string;
+  /** Base URL of the OpenCounter deployment. Defaults to https://opencounter.app in npm and the script origin in the snippet. */
+  endpoint?: string;
+  /** Props added to every page view; explicit per-call props override them. */
+  props?: PageviewProps;
+  /** Path globs (for example `/account/*`) that are not counted. */
+  exclude?: string | string[];
+  /** Opt in to hash routing: `#/path` and `#!/path` become the canonical page path. */
+  hash?: boolean;
+  /** When true, only explicit `pageview()` calls are sent; automatic page and SPA tracking is off. */
+  manual?: boolean;
+  /** Start without collecting until `enable()` is called, for consent flows. */
+  disabled?: boolean;
+  /** Site origins allowed to send with this key, for example `https://shop.example`. */
+  origins?: string[];
+  /** Called before sending; return a path template string, `{ route, props }`, or false to drop. */
+  beforeSend?: BeforeSend;
+  /** Log diagnostics to the console. */
+  debug?: boolean;
+  /** Maximum page views sent in any rolling minute. Default 60. */
+  maxEventsPerMinute?: number;
+}
+
+/** Narrow browser surface used by the tracker; tests can supply a fake one. */
+export interface TrackerLocation {
+  protocol: string;
+  host: string;
+  hostname?: string;
+  origin?: string;
+  pathname: string;
+  search: string;
+  hash: string;
+  href?: string;
+}
+
+export interface TrackerScript {
+  src?: string;
+  getAttribute?(name: string): string | null;
+  dataset?: Record<string, string | undefined>;
+}
+
+export interface TrackerHistory {
+  pushState(...args: any[]): any;
+  replaceState(...args: any[]): any;
+}
+
+export interface TrackerDocument {
+  referrer?: string;
+  visibilityState?: string;
+  prerendering?: boolean;
+  currentScript?: TrackerScript | null;
+  querySelector?(selector: string): TrackerScript | null;
+  querySelectorAll?(selector: string): ArrayLike<TrackerScript>;
+  getElementsByTagName?(name: string): ArrayLike<TrackerScript>;
+  addEventListener?(type: string, listener: (event: any) => void): void;
+  removeEventListener?(type: string, listener: (event: any) => void): void;
+}
+
+export interface TrackerNavigator {
+  language?: string;
+  languages?: readonly string[];
+  sendBeacon?(url: string, data?: unknown): boolean;
+  userAgent?: string;
+}
+
+export interface TrackerWindow {
+  location: TrackerLocation;
+  history?: TrackerHistory;
+  document?: TrackerDocument;
+  navigator?: TrackerNavigator;
+  innerWidth?: number;
+  fetch?: typeof fetch;
+  console?: Pick<Console, "debug" | "warn" | "log">;
+  addEventListener?(type: string, listener: (event: any) => void): void;
+  removeEventListener?(type: string, listener: (event: any) => void): void;
+  opencounter?: unknown;
+  [key: string]: unknown;
+}
+
+export interface TrackerEnvironment {
+  window?: TrackerWindow;
+  fetch?: typeof fetch;
+}
+
+export interface Tracker {
+  readonly key: string;
+  readonly endpoint: string;
+  readonly enabled: boolean;
+  readonly started: boolean;
+  pageview(options?: PageviewInput): void;
+  enable(): void;
+  disable(): void;
+  setProps(props: PageviewProps): void;
+  setBeforeSend(beforeSend: BeforeSend | null): void;
+  destroy(): void;
+}
+
+const DEFAULT_ENDPOINT = "https://opencounter.app";
+const GLOBAL_STATE = "__opencounterTracker";
+const MAX_PROPS = 25;
+const MAX_PROP_STRING = 500;
+const MAX_PATH = 300;
+const MAX_URL = 2048;
+const MAX_ROUTE = 300;
+const MAX_LANGUAGE = 35;
+const MAX_EXCLUDE = 100;
+const MAX_ORIGINS = 20;
+const MAX_EVENTS_PER_MINUTE = 60;
+const RATE_WINDOW_MS = 60_000;
+const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"] as const;
+const PROP_KEY_RE = /^[A-Za-z0-9_-]{1,50}$/;
+const LANGUAGE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/;
+const INGEST_KEY_RE = /^oc_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{1,200}$/;
+const ROUTE_RE = /^\/[^\s?#\\\u0000-\u001f\u007f]*$/;
+
+function globalWindow(env?: TrackerEnvironment): TrackerWindow | undefined {
+  if (env?.window) return env.window;
+  const g = globalThis as unknown as { window?: TrackerWindow; document?: TrackerDocument };
+  if (g.window) return g.window;
+  if (g.document) {
+    return {
+      location: (globalThis as unknown as { location?: TrackerLocation }).location as TrackerLocation,
+      document: g.document,
+      history: (globalThis as unknown as { history?: TrackerHistory }).history,
+      navigator: (globalThis as unknown as { navigator?: TrackerNavigator }).navigator,
+      innerWidth: (globalThis as unknown as { innerWidth?: number }).innerWidth,
+      fetch: (globalThis as unknown as { fetch?: typeof fetch }).fetch,
+      addEventListener: (globalThis as unknown as { addEventListener?: TrackerWindow["addEventListener"] }).addEventListener,
+      removeEventListener: (globalThis as unknown as { removeEventListener?: TrackerWindow["removeEventListener"] }).removeEventListener,
+      console: typeof console === "undefined" ? undefined : console,
+    };
+  }
+  return undefined;
+}
+
+interface NormalizedConfig {
+  key: string;
+  endpoint: string;
+  props: PageviewProps;
+  exclude: string[];
+  hash: boolean;
+  manual: boolean;
+  disabled: boolean;
+  origins: string[];
+  beforeSend: BeforeSend | null;
+  debug: boolean;
+  maxEventsPerMinute: number;
+}
+
+function cleanText(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function normalizeEndpoint(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.username || url.password || url.search || url.hash) return null;
+    const path = url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${path === "/" ? "" : path}`;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeOriginPattern(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim().toLowerCase().replace(/\/+$/, "");
+  if (!/^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/.test(value)) return null;
+  return value;
+}
+
+function normalizeOriginList(raw: unknown): string[] {
+  const list = typeof raw === "string" ? raw.split(/[\s,]+/) : Array.isArray(raw) ? raw : [];
+  const out: string[] = [];
+  for (const item of list.slice(0, MAX_ORIGINS)) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    const origin = normalizeOriginPattern(item);
+    // Keep an invalid configured entry as a non-matching value so a typo denies collection
+    // instead of turning the allowlist into "allow every origin".
+    if (origin) {
+      if (!out.includes(origin)) out.push(origin);
+    } else {
+      const cleaned = item.trim().toLowerCase();
+      if (!out.includes(cleaned)) out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function normalizeExclude(raw: unknown): string[] {
+  const list = typeof raw === "string" ? raw.split(/[\s,]+/) : Array.isArray(raw) ? raw : [];
+  return list
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim())
+    .filter((x) => x.length > 0)
+    .slice(0, MAX_EXCLUDE);
+}
+
+function sanitizeProps(raw: unknown, base?: PageviewProps): PageviewProps {
+  const out: PageviewProps = {};
+  const add = (input: unknown) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return;
+    for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+      if (Object.keys(out).length >= MAX_PROPS) break;
+      if (!PROP_KEY_RE.test(key)) continue;
+      if (typeof value === "string") out[key] = value.slice(0, MAX_PROP_STRING);
+      else if (typeof value === "number") {
+        if (Number.isFinite(value)) out[key] = value;
+      } else if (typeof value === "boolean" || value === null) out[key] = value;
+    }
+  };
+  add(base);
+  add(raw);
+  return out;
+}
+
+function normalizeLanguage(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const first = raw.split(",")[0]!.split(";")[0]!.trim().replace(/_/g, "-");
+  if (!first || first.length > MAX_LANGUAGE || !LANGUAGE_RE.test(first)) return null;
+  return first;
+}
+
+/** Coarse viewport bucket widths understood by the server's sm/md/lg/xl buckets. */
+export function coarseViewportWidth(width: unknown): number | null {
+  if (typeof width !== "number" || !Number.isFinite(width)) return null;
+  const n = Math.round(width);
+  if (n < 1 || n > 100_000) return null;
+  if (n < 640) return 480;
+  if (n < 1024) return 800;
+  if (n < 1440) return 1280;
+  return 1600;
+}
+
+function validPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || value.length > MAX_PATH || !ROUTE_RE.test(value)) return null;
+  return value;
+}
+
+function validRoute(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || value.length > MAX_ROUTE || !ROUTE_RE.test(value)) return null;
+  return value;
+}
+
+function globMatch(pattern: string, value: string): boolean {
+  let re = "^";
+  for (const ch of pattern) {
+    if (ch === "*") re += ".*";
+    else if (ch === "?") re += ".";
+    else re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  re += "$";
+  try {
+    return new RegExp(re).test(value);
+  } catch {
+    return false;
+  }
+}
+
+function originAllowed(origins: string[], pageOrigin: string): boolean {
+  if (origins.length === 0) return true;
+  const normalized = pageOrigin.trim().toLowerCase().replace(/\/+$/, "");
+  let page: URL;
+  try {
+    page = new URL(normalized);
+    if (page.protocol !== "http:" && page.protocol !== "https:") return false;
+  } catch {
+    return false;
+  }
+  const pageHost = page.hostname.toLowerCase();
+  const pagePort = page.port || (page.protocol === "https:" ? "443" : "80");
+  for (const pattern of origins) {
+    if (pattern === normalized) return true;
+    const match = /^(https?):\/\/\*\.([^/:]+)(?::(\d{1,5}))?$/.exec(pattern);
+    if (!match) continue;
+    const protocol = `${match[1]}:`;
+    if (page.protocol !== protocol) continue;
+    const patternPort = match[3] ?? (protocol === "https:" ? "443" : "80");
+    if (pagePort !== patternPort) continue;
+    const base = match[2]!.toLowerCase();
+    if (pageHost.endsWith(`.${base}`)) return true;
+  }
+  return false;
+}
+
+function hashRoute(hash: string): { path: string; query: string } | null {
+  if (!hash || !(hash.startsWith("#/") || hash.startsWith("#!/"))) return null;
+  let content = hash.slice(1);
+  if (content.startsWith("!")) content = content.slice(1);
+  const fragmentAt = content.indexOf("#");
+  if (fragmentAt >= 0) content = content.slice(0, fragmentAt);
+  const queryAt = content.indexOf("?");
+  const pathRaw = queryAt >= 0 ? content.slice(0, queryAt) : content;
+  const query = queryAt >= 0 ? content.slice(queryAt + 1) : "";
+  const path = pathRaw.startsWith("/") ? pathRaw : `/${pathRaw}`;
+  return { path: path || "/", query };
+}
+
+function allowedUtmPairs(search: string, hashQuery: string): [string, string][] {
+  const found = new Map<string, string>();
+  const read = (raw: string) => {
+    if (!raw) return;
+    const params = new URLSearchParams(raw.startsWith("?") ? raw.slice(1) : raw);
+    for (const key of UTM_PARAMS) {
+      const values = params.getAll(key);
+      for (const value of values) {
+        const cleaned = cleanText(value).slice(0, 100);
+        if (cleaned) found.set(key, cleaned);
+      }
+    }
+  };
+  read(search);
+  read(hashQuery);
+  const out: [string, string][] = [];
+  for (const key of UTM_PARAMS) {
+    const value = found.get(key);
+    if (value) out.push([key, value]);
+  }
+  return out;
+}
+
+function queryString(pairs: [string, string][]): string {
+  return pairs.length ? "?" + pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&") : "";
+}
+
+function safeReferrer(raw: unknown, pageHost: string | null): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!url.hostname) return null;
+    if (pageHost && url.hostname.toLowerCase() === pageHost.toLowerCase()) return null;
+    return `${url.protocol}//${url.host}/`;
+  } catch {
+    return null;
+  }
+}
+
+function browsersOrigin(loc: TrackerLocation | undefined): string | null {
+  if (!loc) return null;
+  if (typeof loc.origin === "string" && loc.origin && loc.origin !== "null") return loc.origin;
+  if (typeof loc.protocol === "string" && typeof loc.host === "string" && loc.host) return `${loc.protocol}//${loc.host}`;
+  if (typeof loc.href === "string" && loc.href) {
+    try {
+      return new URL(loc.href).origin;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function locationSnapshot(loc: TrackerLocation | undefined): {
+  protocol: string;
+  host: string;
+  hostname: string | null;
+  origin: string | null;
+  pathname: string;
+  search: string;
+  hash: string;
+} | null {
+  if (!loc) return null;
+  let parsed: URL | null = null;
+  try {
+    const origin = browsersOrigin(loc);
+    parsed = origin ? new URL(origin) : loc.href ? new URL(loc.href) : null;
+  } catch {
+    parsed = null;
+  }
+  let href: URL | null = null;
+  try {
+    href = typeof loc.href === "string" && loc.href ? new URL(loc.href) : null;
+  } catch {
+    href = null;
+  }
+  const protocol = (typeof loc.protocol === "string" && loc.protocol) || parsed?.protocol || href?.protocol || "";
+  const host = (typeof loc.host === "string" && loc.host) || parsed?.host || href?.host || "";
+  let origin: string | null = null;
+  if (typeof loc.origin === "string" && loc.origin && loc.origin !== "null") origin = loc.origin;
+  else if (protocol && host) origin = `${protocol}//${host}`;
+  else if (href) origin = href.origin;
+  return {
+    protocol,
+    host,
+    hostname:
+      (typeof loc.hostname === "string" && loc.hostname) ||
+      parsed?.hostname ||
+      href?.hostname ||
+      null,
+    origin,
+    pathname: typeof loc.pathname === "string" && loc.pathname ? loc.pathname : href?.pathname || "/",
+    search: typeof loc.search === "string" ? loc.search : href?.search || "",
+    hash: typeof loc.hash === "string" ? loc.hash : href?.hash || "",
+  };
+}
+
+function parseBoolean(value: string | null, hasAttribute: boolean): boolean | undefined {
+  if (value === null) return hasAttribute ? true : undefined;
+  const v = value.trim().toLowerCase();
+  if (v === "" || v === "true" || v === "1" || v === "yes") return true;
+  if (v === "false" || v === "0" || v === "no") return false;
+  return undefined;
+}
+
+function scriptAttr(script: TrackerScript | null | undefined, name: string): string | null {
+  if (!script) return null;
+  if (typeof script.getAttribute === "function") {
+    try {
+      const value = script.getAttribute(name);
+      if (value !== null && value !== undefined) return value;
+    } catch {
+      // fall through to dataset
+    }
+  }
+  const dataset = script.dataset;
+  if (dataset && name.startsWith("data-")) {
+    const key = name.slice(5).replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+    const value = dataset[key];
+    if (value !== undefined && value !== null) return String(value);
+  }
+  return null;
+}
+
+function normalizeOptions(input: TrackerConfigInput): NormalizedConfig {
+  const key = typeof input.key === "string" ? input.key.trim() : "";
+  const endpoint = input.endpoint === undefined ? DEFAULT_ENDPOINT : (normalizeEndpoint(input.endpoint) ?? "");
+  const max = Number(input.maxEventsPerMinute);
+  return {
+    key,
+    endpoint,
+    props: sanitizeProps(input.props),
+    exclude: normalizeExclude(input.exclude),
+    hash: input.hash === true,
+    manual: input.manual === true,
+    disabled: input.disabled === true || input.requireConsent === true,
+    origins: normalizeOriginList(input.origins),
+    beforeSend: typeof input.beforeSend === "function" ? input.beforeSend : null,
+    debug: input.debug === true,
+    maxEventsPerMinute: Number.isInteger(max) && max > 0 && max <= 10_000 ? max : MAX_EVENTS_PER_MINUTE,
+  };
+}
+
+type TrackerConfigInput = Partial<TrackerOptions> & { requireConsent?: boolean };
+
+function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPOINT + "/"): TrackerConfigInput {
+  const out: TrackerConfigInput = {};
+  const key = scriptAttr(script, "data-key");
+  if (key !== null) out.key = key.trim();
+  const endpoint = scriptAttr(script, "data-endpoint");
+  if (endpoint !== null && endpoint.trim()) out.endpoint = endpoint.trim();
+  else if (script && typeof (script.src || scriptAttr(script, "src")) === "string" && (script.src || scriptAttr(script, "src"))) {
+    try {
+      const url = new URL((script.src || scriptAttr(script, "src"))!, baseHref);
+      if (url.protocol === "https:" || url.protocol === "http:") out.endpoint = url.origin;
+    } catch {
+      // leave the default endpoint
+    }
+  }
+  const exclude = scriptAttr(script, "data-exclude");
+  if (exclude !== null) out.exclude = exclude;
+  const hash = scriptAttr(script, "data-hash");
+  if (hash !== null || (script && hasAttr(script, "data-hash"))) {
+    const parsed = parseBoolean(hash, true);
+    if (parsed !== undefined) out.hash = parsed;
+  }
+  const manual = scriptAttr(script, "data-manual");
+  if (manual !== null || (script && hasAttr(script, "data-manual"))) {
+    const parsed = parseBoolean(manual, true);
+    if (parsed !== undefined) out.manual = parsed;
+  }
+  const disabled = scriptAttr(script, "data-disabled");
+  const requireConsent = scriptAttr(script, "data-require-consent");
+  if (disabled !== null || (script && hasAttr(script, "data-disabled"))) {
+    const parsed = parseBoolean(disabled, true);
+    if (parsed !== undefined) out.disabled = parsed;
+  }
+  if (requireConsent !== null || (script && hasAttr(script, "data-require-consent"))) {
+    const parsed = parseBoolean(requireConsent, true);
+    if (parsed !== undefined) out.requireConsent = parsed;
+  }
+  const origins = scriptAttr(script, "data-origins");
+  if (origins !== null) out.origins = normalizeOriginList(origins);
+  const debug = scriptAttr(script, "data-debug");
+  if (debug !== null || (script && hasAttr(script, "data-debug"))) {
+    const parsed = parseBoolean(debug, true);
+    if (parsed !== undefined) out.debug = parsed;
+  }
+  const props = scriptAttr(script, "data-props");
+  if (props !== null && props.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(props);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) out.props = parsed as PageviewProps;
+    } catch {
+      // ignore malformed data-props
+    }
+  }
+  const max = scriptAttr(script, "data-max-events-per-minute");
+  if (max !== null && /^\d+$/.test(max.trim())) out.maxEventsPerMinute = Number(max.trim());
+  return out;
+}
+
+function hasAttr(script: TrackerScript, name: string): boolean {
+  const value = scriptAttr(script, name);
+  return value !== null;
+}
+
+function normalizedOptionsFromQueueEntry(raw: unknown): TrackerConfigInput | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const out: TrackerConfigInput = {};
+  if (typeof o.key === "string") out.key = o.key;
+  if (typeof o.endpoint === "string") out.endpoint = o.endpoint;
+  if (o.props !== undefined) out.props = o.props as PageviewProps;
+  if (o.exclude !== undefined) out.exclude = o.exclude as string | string[];
+  if (typeof o.hash === "boolean") out.hash = o.hash;
+  if (typeof o.manual === "boolean") out.manual = o.manual;
+  if (typeof o.disabled === "boolean") out.disabled = o.disabled;
+  if (typeof o.requireConsent === "boolean") out.requireConsent = o.requireConsent;
+  if (o.origins !== undefined) out.origins = normalizeOriginList(o.origins);
+  if (typeof o.beforeSend === "function") out.beforeSend = o.beforeSend as BeforeSend;
+  if (typeof o.debug === "boolean") out.debug = o.debug;
+  if (typeof o.maxEventsPerMinute === "number") out.maxEventsPerMinute = o.maxEventsPerMinute;
+  return out;
+}
+
+function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironment, win: TrackerWindow | undefined): Tracker {
+  const doc = env.window?.document ?? win?.document;
+  const loc = env.window?.location ?? win?.location;
+  const history = env.window?.history ?? win?.history;
+  const nav = env.window?.navigator ?? win?.navigator;
+  const consoleImpl = win?.console ?? (typeof console === "undefined" ? undefined : console);
+  const keyValid = INGEST_KEY_RE.test(config.key);
+  const endpointValid = /^https?:\/\/[^/]/.test(config.endpoint);
+  let enabled = !config.disabled && keyValid && endpointValid;
+  let started = false;
+  let attached = false;
+  let beforeSend = config.beforeSend;
+  let props = { ...config.props };
+  let lastPath: string | null = null;
+  let sentAny = false;
+  const sentAt: number[] = [];
+
+  const log = (...parts: unknown[]) => {
+    if (!config.debug || !consoleImpl) return;
+    try {
+      consoleImpl.debug("[opencounter]", ...parts);
+    } catch {
+      // logging must never break the page
+    }
+  };
+  const warn = (...parts: unknown[]) => {
+    if (!consoleImpl) return;
+    try {
+      if (config.debug) consoleImpl.warn("[opencounter]", ...parts);
+    } catch {
+      // ignore
+    }
+  };
+  if (!keyValid) {
+    warn("not starting: expected a bucket ingest key");
+    enabled = false;
+  } else if (!endpointValid) {
+    warn("not starting: endpoint must be an http(s) URL");
+    enabled = false;
+  }
+
+  const isVisible = (): boolean => {
+    if (doc?.prerendering === true) return false;
+    return doc?.visibilityState !== "hidden";
+  };
+
+  const send = (payload: Record<string, unknown>): void => {
+    if (!enabled) return;
+    const body = JSON.stringify(payload);
+    // Keep every request bounded; the server caps batches at 256 KB, props keep this far smaller.
+    if (body.length > 32 * 1024) {
+      log("dropping oversized payload");
+      return;
+    }
+    const now = Date.now();
+    while (sentAt.length && now - sentAt[0]! >= RATE_WINDOW_MS) sentAt.shift();
+    if (sentAt.length >= config.maxEventsPerMinute) {
+      log("rate limit reached; dropping page view");
+      return;
+    }
+    sentAt.push(now);
+    sentAny = true;
+    const url = `${config.endpoint}/v1/events`;
+    log("send", payload);
+    const fetchFn = env.fetch ?? win?.fetch ?? (globalThis as unknown as { fetch?: typeof fetch }).fetch;
+    try {
+      if (typeof fetchFn === "function") {
+        // Browser fetch options (Workers' RequestInit type omits some browser-only members).
+        const init = {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${config.key}` },
+          body,
+          credentials: "omit",
+          cache: "no-store",
+          keepalive: true,
+          mode: "cors",
+          referrerPolicy: "no-referrer",
+        } as unknown as RequestInit;
+        const pending = fetchFn(url, init);
+        if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+          (pending as Promise<unknown>).catch((err) => warn("send failed", err));
+        }
+        return;
+      }
+      if (nav && typeof nav.sendBeacon === "function" && typeof Blob === "function") {
+        const beaconUrl = `${url}?key=${encodeURIComponent(config.key)}`;
+        nav.sendBeacon(beaconUrl, new Blob([body], { type: "text/plain;charset=UTF-8" }));
+      }
+    } catch (err) {
+      warn("send failed", err);
+    }
+  };
+
+  const contextFromLocation = ():
+    | { path: string; url: string | null; route: string; host: string | null }
+    | null => {
+    const snap = locationSnapshot(loc);
+    if (!snap) return null;
+    let path = snap.pathname || "/";
+    let hashQuery = "";
+    if (config.hash && snap.hash) {
+      const parsed = hashRoute(snap.hash);
+      if (parsed) {
+        path = parsed.path;
+        hashQuery = parsed.query;
+      }
+    }
+    path = path || "/";
+    let url: string | null = null;
+    if (snap.origin && /^https?:$/.test(snap.protocol) && !/[\s\u0000-\u001f\u007f?#]/.test(path) && path.length <= MAX_PATH) {
+      const qs = queryString(allowedUtmPairs(snap.search, hashQuery));
+      const candidate = `${snap.origin}${path}${qs}`;
+      if (candidate.length <= MAX_URL) url = candidate;
+    }
+    return { path, url, route: path, host: snap.hostname };
+  };
+
+  const hashInputUrl = (raw: string): { path: string; url: string; host: string | null } | null => {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const path = parsed.pathname || "/";
+      if (/[\s?#\\\u0000-\u001f\u007f]/.test(path) || path.length > MAX_PATH) return null;
+      const qs = queryString(allowedUtmPairs(parsed.search, ""));
+      const safeUrl = `${parsed.protocol}//${parsed.host}${path}${qs}`;
+      if (safeUrl.length > MAX_URL) return null;
+      return { path, url: safeUrl, host: parsed.hostname || null };
+    } catch {
+      return null;
+    }
+  };
+
+  const makePageview = (options: PageviewInput, fromLocation: boolean): boolean => {
+    const ctx = contextFromLocation();
+    let path: string;
+    let url: string | null;
+    let host: string | null;
+    if (!fromLocation && typeof options.url === "string" && options.url.trim()) {
+      const parsed = hashInputUrl(options.url);
+      if (!parsed) {
+        log("ignoring invalid page view url");
+        return false;
+      }
+      path = parsed.path;
+      url = parsed.url;
+      host = parsed.host;
+    } else {
+      if (!ctx) return false;
+      path = ctx.path;
+      url = ctx.url;
+      host = ctx.host;
+      if (!fromLocation && typeof options.path === "string") {
+        const custom = validPath(options.path);
+        if (custom) {
+          path = custom;
+          if (ctx.url && host) {
+            const snap = locationSnapshot(loc);
+            const origin = snap?.origin;
+            if (origin) {
+              const candidate = `${origin}${path}${snap ? queryString(allowedUtmPairs(snap.search, "")) : ""}`;
+              url = candidate.length <= MAX_URL ? candidate : null;
+            }
+          }
+        } else {
+          log("ignoring invalid page view path");
+        }
+      }
+    }
+    const pageOrigin = locationSnapshot(loc)?.origin ?? browsersOrigin(loc);
+    if (!config.origins.length || (pageOrigin && originAllowed(config.origins, pageOrigin))) {
+      // allowed by configured site origins
+    } else {
+      log("origin is not configured for this tracker");
+      return false;
+    }
+    const pathname = locationSnapshot(loc)?.pathname;
+    if (config.exclude.some((pattern) => globMatch(pattern, path) || (pathname && globMatch(pattern, pathname)))) {
+      lastPath = path;
+      log("excluded path", path);
+      return false;
+    }
+    if (!options.force && path === lastPath) {
+      log("unchanged route", path);
+      return false;
+    }
+    lastPath = path;
+
+    let referrer = !sentAny && doc ? safeReferrer(doc.referrer, host) : null;
+    if (!fromLocation && options.url && options.url.trim()) {
+      // Manual explicit URL uses the current document referrer only when it is external to that URL.
+      if (doc && sentAny === false) referrer = safeReferrer(doc.referrer, host);
+    }
+    const language = normalizeLanguage(nav?.languages?.[0] ?? nav?.language);
+    const viewportWidth = coarseViewportWidth(env.window?.innerWidth ?? win?.innerWidth);
+    let route = path;
+    const routeOption = !fromLocation ? validRoute(options.route) : null;
+    if (routeOption) route = routeOption;
+
+    const page: PageviewInfo = {
+      path,
+      route,
+      url,
+      referrer,
+      language,
+      viewportWidth,
+      props: sanitizeProps(options.props, props),
+    };
+
+    if (beforeSend) {
+      try {
+        const result = beforeSend({ ...page, props: { ...page.props } });
+        if (result === false || result === null) {
+          log("dropped by beforeSend", path);
+          return false;
+        }
+        if (typeof result === "string") {
+          const template = validRoute(result);
+          if (template) page.route = template;
+          else log("ignoring invalid route template");
+        } else if (result && typeof result === "object") {
+          if (result.route !== undefined) {
+            const template = validRoute(result.route);
+            if (template) page.route = template;
+            else if (result.route !== null) log("ignoring invalid route template");
+          }
+          if (result.props !== undefined) page.props = sanitizeProps(result.props, page.props);
+        }
+      } catch (err) {
+        warn("beforeSend failed", err);
+      }
+    }
+    if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
+      // A path too long for the web contract stays a page-view identity but is not sent as route.
+      page.route = "";
+      page.url = null;
+    }
+    const web: PageviewWeb = {};
+    if (page.url) web.url = page.url;
+    if (page.route) web.route = page.route;
+    if (page.referrer) web.referrer = page.referrer;
+    if (page.language) web.language = page.language;
+    if (page.viewportWidth !== null) web.viewportWidth = page.viewportWidth;
+    const payload: Record<string, unknown> = { name: "$pv", web };
+    const cleanProps = sanitizeProps(page.props);
+    if (Object.keys(cleanProps).length) payload.props = cleanProps;
+    send(payload);
+    return true;
+  };
+
+  const maybeTrackCurrent = (fromLocation = true) => {
+    if (!enabled) return;
+    try {
+      if (fromLocation && !isVisible()) return;
+      makePageview({}, fromLocation);
+    } catch (err) {
+      warn("page view failed", err);
+    }
+  };
+
+  // History wrappers and listeners, installed only while collection is enabled.
+  let origPush: TrackerHistory["pushState"] | null = null;
+  let origReplace: TrackerHistory["replaceState"] | null = null;
+  let wrappedPush: TrackerHistory["pushState"] | null = null;
+  let wrappedReplace: TrackerHistory["replaceState"] | null = null;
+  const onNavigate = () => {
+    if (!enabled) return;
+    try {
+      maybeTrackCurrent(true);
+    } catch {
+      // never let analytics break navigation
+    }
+  };
+  const onVisibility = () => {
+    if (!enabled) return;
+    try {
+      if (isVisible()) maybeTrackCurrent(true);
+    } catch {
+      // ignore
+    }
+  };
+  const onPageShow = (event: { persisted?: boolean } | undefined) => {
+    if (!enabled || !event || !event.persisted) return;
+    try {
+      maybeTrackCurrent(true);
+    } catch {
+      // ignore
+    }
+  };
+  const onHashChange = () => onNavigate();
+
+  const attach = () => {
+    if (attached) return;
+    attached = true;
+    if (history) {
+      try {
+        if (typeof history.pushState === "function") {
+          origPush = history.pushState;
+          wrappedPush = function (this: unknown, ...args: any[]) {
+            const result = origPush!.apply(history, args);
+            onNavigate();
+            return result;
+          };
+          history.pushState = wrappedPush;
+        }
+        if (typeof history.replaceState === "function") {
+          origReplace = history.replaceState;
+          wrappedReplace = function (this: unknown, ...args: any[]) {
+            const result = origReplace!.apply(history, args);
+            onNavigate();
+            return result;
+          };
+          history.replaceState = wrappedReplace;
+        }
+      } catch {
+        // Frozen history is rare; tracking still works for initial views.
+      }
+    }
+    try {
+      win?.addEventListener?.("popstate", onNavigate);
+      if (config.hash) win?.addEventListener?.("hashchange", onHashChange);
+      win?.addEventListener?.("pageshow", onPageShow);
+    } catch {
+      // ignore
+    }
+    try {
+      doc?.addEventListener?.("visibilitychange", onVisibility);
+      doc?.addEventListener?.("prerenderingchange", onVisibility);
+    } catch {
+      // ignore
+    }
+  };
+
+  const detach = () => {
+    if (!attached) return;
+    attached = false;
+    if (history) {
+      try {
+        if (wrappedPush && history.pushState === wrappedPush && origPush) history.pushState = origPush;
+        if (wrappedReplace && history.replaceState === wrappedReplace && origReplace) history.replaceState = origReplace;
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      win?.removeEventListener?.("popstate", onNavigate);
+      if (config.hash) win?.removeEventListener?.("hashchange", onHashChange);
+      win?.removeEventListener?.("pageshow", onPageShow);
+    } catch {
+      // ignore
+    }
+    try {
+      doc?.removeEventListener?.("visibilitychange", onVisibility);
+      doc?.removeEventListener?.("prerenderingchange", onVisibility);
+    } catch {
+      // ignore
+    }
+    wrappedPush = null;
+    wrappedReplace = null;
+    origPush = null;
+    origReplace = null;
+  };
+
+  const startAuto = () => {
+    if (started || config.manual || !enabled) return;
+    started = true;
+    attach();
+    maybeTrackCurrent(true);
+  };
+
+  const tracker: Tracker = {
+    get key() {
+      return config.key;
+    },
+    get endpoint() {
+      return config.endpoint;
+    },
+    get enabled() {
+      return enabled;
+    },
+    get started() {
+      return started;
+    },
+    pageview(options: PageviewInput = {}) {
+      if (!enabled) return;
+      try {
+        makePageview(options ?? {}, false);
+      } catch (err) {
+        warn("page view failed", err);
+      }
+    },
+    enable() {
+      if (!keyValid) return;
+      enabled = true;
+      if (config.manual) return;
+      if (!started) startAuto();
+      else if (!attached) {
+        attach();
+        maybeTrackCurrent(true);
+      }
+    },
+    disable() {
+      enabled = false;
+      detach();
+    },
+    setProps(next: PageviewProps) {
+      props = sanitizeProps(next, props);
+    },
+    setBeforeSend(next: BeforeSend | null) {
+      beforeSend = typeof next === "function" ? next : null;
+    },
+    destroy() {
+      enabled = false;
+      detach();
+    },
+  };
+  return tracker;
+}
+
+/** Creates a page-view tracker. Starts automatically unless `manual` or `disabled` is set. */
+export function createPageviewTracker(options: TrackerOptions, env?: TrackerEnvironment): Tracker {
+  const config = normalizeOptions(options);
+  const win = globalWindow(env);
+  const tracker = createTrackerFromConfig(config, env ?? {}, win);
+  if (!config.manual && config.disabled === false) {
+    // Force the same start path as a queued enable without exposing internals.
+    if (tracker.enabled) tracker.enable();
+  }
+  return tracker;
+}
+
+/** Alias for `createPageviewTracker`. */
+export const createTracker = createPageviewTracker;
+
+function findScript(doc: TrackerDocument | undefined): TrackerScript | null {
+  if (!doc) return null;
+  const current = doc.currentScript ?? null;
+  if (current) return current;
+  try {
+    const withKey = doc.querySelector?.("script[data-key]");
+    if (withKey) return withKey;
+    const list = doc.querySelectorAll?.("script");
+    if (list) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const el = list[i];
+        if (!el) continue;
+        if (scriptAttr(el, "data-key") === null) continue;
+        const src = el.src || scriptAttr(el, "src") || "";
+        if (!src || src.includes("tracker")) return el;
+      }
+    }
+    const frm = doc.querySelector?.("script[src*='tracker']");
+    if (frm) return frm;
+    const all = doc.getElementsByTagName?.("script");
+    if (all) {
+      for (let i = all.length - 1; i >= 0; i--) {
+        const el = all[i];
+        if (el && scriptAttr(el, "data-key") !== null) return el;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readQueue(win: TrackerWindow | undefined): unknown[][] {
+  if (!win) return [];
+  const existing = win.opencounter;
+  const calls: unknown[][] = [];
+  const take = (q: unknown) => {
+    if (!q || typeof (q as ArrayLike<unknown>).length !== "number") return;
+    for (let i = 0; i < (q as ArrayLike<unknown>).length; i++) {
+      const entry = (q as ArrayLike<unknown>)[i];
+      if (Array.isArray(entry)) calls.push(entry);
+      else if (entry && typeof entry === "object" && typeof (entry as ArrayLike<unknown>).length === "number") {
+        calls.push(Array.prototype.slice.call(entry));
+      }
+    }
+  };
+  if (typeof existing === "function" || (existing && typeof existing === "object")) {
+    take((existing as { q?: unknown }).q);
+    if (Array.isArray(existing)) take(existing);
+  }
+  return calls;
+}
+
+/**
+ * Initializes the standalone tracker from its `<script data-key=…>` tag and any queued
+ * `window.opencounter(...)` calls. Calling it again does nothing, so a duplicated script tag
+ * cannot double-count the initial page or attach duplicate listeners.
+ */
+export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
+  const win = globalWindow(env);
+  if (!win) return null;
+  if (win[GLOBAL_STATE]) return win[GLOBAL_STATE] as Tracker;
+  const doc = env?.window?.document ?? win.document;
+  const script = findScript(doc);
+  const queue = readQueue(win);
+
+  const baseHref = win.location?.href || browsersOrigin(win.location) || DEFAULT_ENDPOINT + "/";
+  let options: TrackerConfigInput = {
+    ...configFromScript(script, baseHref),
+  };
+  for (const call of queue) {
+    if (call[0] === "init") {
+      const extra = normalizedOptionsFromQueueEntry(call[1]);
+      if (extra) options = { ...options, ...extra };
+    }
+  }
+  // Apply enable/disable calls queued before the script runs before any initial page view.
+  let disabled = options.disabled === true || options.requireConsent === true;
+  for (const call of queue) {
+    if (call[0] === "enable") disabled = false;
+    else if (call[0] === "disable") disabled = true;
+  }
+  options = { ...options, disabled };
+
+  const envWithWindow: TrackerEnvironment = env ? { ...env, window: env.window ?? win } : { window: win };
+  const config = normalizeOptions(options);
+  const tracker = createTrackerFromConfig(config, envWithWindow, win);
+
+  // Replace any pre-init queue function with the controller before running queued calls.
+  win.opencounter = tracker;
+  win[GLOBAL_STATE] = tracker;
+
+  for (const call of queue) {
+    const command = call[0];
+    try {
+      if (command === "enable") tracker.enable();
+      else if (command === "disable") tracker.disable();
+      else if (command === "pageview") tracker.pageview((call[1] as PageviewInput) ?? {});
+      else if (command === "setProps" || command === "props") tracker.setProps((call[1] as PageviewProps) ?? {});
+      else if (command === "setBeforeSend") tracker.setBeforeSend((call[1] as BeforeSend) ?? null);
+    } catch {
+      // queued calls must not break page startup
+    }
+  }
+  if (!config.manual && tracker.enabled && !tracker.started) tracker.enable();
+  return tracker;
+}

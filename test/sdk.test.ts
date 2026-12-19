@@ -126,6 +126,26 @@ describe("sdk", () => {
   });
 
 
+  it("sends page views through the pageview helper", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.pageview({
+      ip: "203.0.113.7",
+      web: { url: "https://shop.example/pricing?utm_source=newsletter", referrer: "https://news.example/", language: "en-CA" },
+      props: { variant: "B" },
+    });
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        web: { url: "https://shop.example/pricing?utm_source=newsletter", referrer: "https://news.example/", language: "en-CA" },
+        props: { variant: "B" },
+        ts: expect.any(Number),
+      },
+    ]);
+  });
+
   it("sends timings with the versioned millisecond wire format and keeps numeric tracks", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });

@@ -51,17 +51,23 @@ A bucket can have up to 20 ingest keys, so each app, server or script can send w
 without stopping the others. The dashboard's Keys page manages them; over the API, with the admin token or a manage key:
 
 ```bash
-curl -X POST https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "web"}'
-# {"bucket":"myapp","id":"ing_…","label":"web","prefix":"oc_myapp_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_myapp_…"}
+curl -X POST https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "web", "origins": ["https://shop.example"]}'
+# {"bucket":"myapp","id":"ing_…","label":"web","origins":["https://shop.example"],"prefix":"oc_myapp_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_myapp_…"}
 curl https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN"        # list: no secrets
 curl -X DELETE https://<worker>/v1/buckets/myapp/ingest-keys/ing_… -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
-`label` is optional (up to 100 characters). The list shows each key's label, the start of the key, when it was made and
-when it last sent events (updated at most once a minute). A revoked key gets `401` at once. A bucket with no keys left
-keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label`)
-revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you do not know
-which.
+`label` is optional (up to 100 characters). `origins` (optional, up to 10 site origins such as `https://shop.example`
+or `https://*.shop.example`) narrows where a browser may use a public tracker key: a browser request with another
+`Origin` gets `403 forbidden`, while requests without an `Origin` (server-to-server) and older keys with
+`origins: null` are unrestricted. Each ingest key also accepts at most 120 event-ingest requests a minute from one visitor IP and
+6,000 a minute per key; excess requests get `429 rate_limited` with `Retry-After: 60`. The list shows each key's label,
+origins, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
+revoked key gets `401` at once. A bucket with no keys left
+keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label` and
+`origins`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
+do not know which.
 
 ## Send events
 
@@ -460,6 +466,83 @@ addresses and user agents are still only hashed or reduced and never stored, and
 
 When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
 `uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day.
+
+### Browser tracker
+
+The Worker serves a small standalone tracker at `/tracker.js` (about 15 KB minified, about 6 KB gzip). Add the deferred
+snippet to your pages; it sends the built-in `$pv` with the normalized `web` context:
+
+```html
+<script defer src="https://<worker>/tracker.js"
+        data-key="oc_myapp_…"
+        data-origins="https://shop.example,https://*.shop.example"></script>
+```
+
+The key is a bucket's revocable, write-only ingest key. A browser key is public in the page source: give each site
+its own key, configure `origins` on both key and snippet, and revoke or rotate it if it leaks. Never embed the admin
+token or a read key (`ocr_…`, `ocp_…`, `ocg_…`) in a page.
+
+The tracker sends the first visible load and SPA navigations (`pushState`, `replaceState`, `popstate`; `hashchange`
+only when hash routing is opted into with `data-hash`). It deduplicates unchanged canonical routes (query-only changes
+do not count), counts back/forward to a different route, waits for hidden/prerendered pages and deduplicated bfcache
+restores (`pageshow.persisted`), and never counts tab switches. `data-exclude` takes route globs; `data-manual` turns
+automatic page views off; `data-disabled` or `data-require-consent` starts with collection off until
+`window.opencounter.enable()`; `data-props` supplies explicit JSON props; `data-debug` logs locally;
+`data-max-events-per-minute` caps traffic. A duplicated script tag is ignored after its first initialization.
+
+Configure `beforeSend` and consent by queueing calls before the deferred script loads:
+
+```html
+<script>
+window.opencounter = window.opencounter || function () { (window.opencounter.q = window.opencounter.q || []).push(arguments); };
+window.opencounter("init", {
+  key: "oc_myapp_…",
+  disabled: true,
+  beforeSend: function (page) { return page.path.indexOf("/products/") === 0 ? "/products/:id" : undefined; }
+});
+</script>
+<script defer src="https://<worker>/tracker.js"></script>
+<script>/* after consent */ window.opencounter.enable(); /* later: disable(), pageview({ props, path, route, force }) */</script>
+```
+
+It reads only the current location, the external referrer's origin, the browser language, a coarse viewport width
+bucket and the props you supply. It never reads form fields, uses no cookies, localStorage identifiers or
+fingerprinting, and strips non-UTM queries, credentials, secrets and fragments before sending. Requests use
+`fetch` with `keepalive`, `credentials: "omit"` and `referrerPolicy: "no-referrer"`, and failures are isolated from
+navigation. For a self-hosted Worker set `data-endpoint`; allow the script and connection in CSP
+(`script-src <worker>; connect-src <worker>`, plus `'self'` where needed).
+
+The npm package offers the same tracker as `opencounter/tracker` and a server page-view helper:
+
+```ts
+import { createPageviewTracker } from "opencounter/tracker";
+createPageviewTracker({ key: process.env.OPENCOUNTER_KEY!, endpoint: "https://<worker>" });
+
+import { createClient } from "opencounter";
+const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "https://<worker>" });
+counter.pageview({
+  ip: req.ip,
+  web: {
+    url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
+    referrer: req.get("referer"),
+    language: req.get("accept-language"),
+    viewportWidth: 1366,
+    route: "/pricing/:plan",
+    userAgent: req.get("user-agent"),
+    country: req.get("cf-ipcountry"),
+    region: req.get("cf-region-code"),
+  },
+  props: { variant: "B" },
+});
+```
+
+From a server pass the original visitor's `ip` and `web` context; the server's own user agent and geography are never
+attributed. See [examples/pageviews](examples/pageviews/README.md) for a runnable server example.
+
+**Migration from `props.page`.** Existing `$pv` events with `props: {"page": "pricing"}` keep working and remain
+unchanged; no archive or stored event is rewritten. Use `web.url` or `web.route` (or the browser tracker) for the
+normalized page dimensions instead. The tracker writes the existing `$pv`/`web` shape; ingest key `origins` is an
+additive nullable field (`null` for older keys, which keep working from any origin).
 
 **A/B tests.** Send the variant as a property on the exposure and the conversion event, break both down by it, and
 divide conversion visitors by exposure visitors per variant:

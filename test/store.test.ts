@@ -30,11 +30,12 @@ describe("Store", () => {
   it("keeps several ingest keys and revokes them one at a time", () => {
     const store = memoryStore();
     store.initialize("first", T0, GEN_A, "oc_shop_aaaaaa");
-    store.createIngestKey({ id: "ing_web", hash: "web", prefix: "oc_shop_bbbbbb", label: "web", now: T0 + 1 });
-    expect(store.listIngestKeys().map((k) => [k.id, k.label, k.prefix])).toEqual([
-      ["ing_first", null, "oc_shop_aaaaaa"],
-      ["ing_web", "web", "oc_shop_bbbbbb"],
+    store.createIngestKey({ id: "ing_web", hash: "web", prefix: "oc_shop_bbbbbb", label: "web", origins: ["https://shop.example"], now: T0 + 1 });
+    expect(store.listIngestKeys().map((k) => [k.id, k.label, k.prefix, k.origins])).toEqual([
+      ["ing_first", null, "oc_shop_aaaaaa", null],
+      ["ing_web", "web", "oc_shop_bbbbbb", ["https://shop.example"]],
     ]);
+    expect(store.useIngestKeyInfo("web", T0 + 2)).toMatchObject({ id: "ing_web", origins: ["https://shop.example"] });
     expect(store.useIngestKey("first", T0 + 2)).toBe(true);
     expect(store.useIngestKey("web", T0 + 2)).toBe(true);
     expect(store.useIngestKey("nope", T0 + 2)).toBe(false);
@@ -51,8 +52,8 @@ describe("Store", () => {
     store.deleteIngestKey("ing_web");
     expect(store.initialize("again", T0 + 4)).toBe(false);
 
-    store.replaceIngestKeys({ id: "ing_new", hash: "new", prefix: "oc_shop_cccccc", label: null, now: T0 + 5 });
-    expect(store.listIngestKeys().map((k) => k.id)).toEqual(["ing_new"]);
+    store.replaceIngestKeys({ id: "ing_new", hash: "new", prefix: "oc_shop_cccccc", label: null, origins: ["https://*.shop.example"], now: T0 + 5 });
+    expect(store.listIngestKeys().map((k) => [k.id, k.origins])).toEqual([["ing_new", ["https://*.shop.example"]]]);
   });
 
   it("moves the single ingest key of an older bucket into the key list", () => {
@@ -76,7 +77,7 @@ describe("Store", () => {
     expect(reopened.getMeta("key_hash")).toBe(null);
     expect(reopened.useIngestKey("legacy", T0 + 1)).toBe(true);
     expect(reopened.listIngestKeys()).toEqual([
-      { id: "ing_first", label: null, prefix: "oc_", createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
+      { id: "ing_first", label: null, prefix: "oc_", origins: null, createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
     ]);
   });
 

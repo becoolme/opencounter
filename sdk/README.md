@@ -13,10 +13,10 @@ import { createClient } from "opencounter";
 const counter = createClient({ key: process.env.OPENCOUNTER_KEY! });
 
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
-counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // built-in page view; ip is needed from a server
+counter.pageview({ ip: req.ip, props: { page: "/pricing" } }); // built-in $pv page view; ip is needed from a server
 // A server can pass the original visitor's page, referrer and audience context. Its own
 // user agent and address are never used for web dimensions.
-counter.track("$pv", {
+counter.pageview({
   ip: req.ip,
   web: {
     url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
@@ -44,12 +44,47 @@ own, so one can be revoked without stopping the others. Every field and limit is
 
 ## Page views
 
-`$pv` is the built-in page view event. `web` accepts `url`, `referrer`, `language`, `viewportWidth`, `route`,
+`$pv` is the built-in page view event, and `counter.pageview(options)` is its helper. It accepts the same options as
+`track` (without `ok` and `value`). `web` accepts `url`, `referrer`, `language`, `viewportWidth`, `route`,
 `userAgent`, `country` and `region`. Browser pages send their own location, referrer, language and viewport; a server
 sends the original visitor's context in `userAgent`, `country` and `region` (for example from the visitor's incoming
 request), never its own. Only normalized, bounded dimensions are stored: credentials, raw queries, fragments, click
 IDs, raw IP addresses and raw user agents are discarded. See [Page views](https://opencounter.app/docs#pageviews) for
 the attribution rules and field dictionary.
+
+### Browser tracker
+
+`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event (about 6 KB gzip as the
+standalone script served at `/tracker.js`). It tracks the first visible load and SPA navigations, deduplicates
+unchanged routes, supports manual page views, opt-in hash routing, route exclusions and a before-send route template.
+It strips non-UTM queries, fragments, credentials and secrets before sending, reads no form fields, and uses no
+cookies, localStorage identifiers or fingerprinting.
+
+```ts
+import { createPageviewTracker } from "opencounter/tracker";
+
+const tracker = createPageviewTracker({
+  key: "oc_myapp_…", // public write-only ingest key; never the admin token or a read key
+  endpoint: "https://opencounter.app", // or your self-hosted Worker
+  origins: ["https://shop.example"], // only collect on these site origins
+  exclude: ["/account/*"],
+  beforeSend: (page) => (page.path.startsWith("/products/") ? "/products/:id" : undefined),
+  // disabled: true, // start off until tracker.enable() after consent
+  // manual: true,   // only explicit tracker.pageview({ props }) calls
+  // debug: true,
+});
+tracker.pageview({ props: { variant: "B" } }); // manual view; automatic views are deduplicated
+```
+
+Or load the same tracker with a deferred script tag; the snippet and options are in the
+[Browser tracker docs](https://opencounter.app/docs#tracker). For a self-hosted endpoint set `data-endpoint` (or
+`endpoint`), and allow the script and `connect-src` in your CSP.
+
+### Migration from `props.page`
+
+Existing `$pv` events with `props: { page: "/pricing" }` keep working unchanged; nothing stored is rewritten. For the
+normalized page/attribution/audience dimensions use `web.url` or `web.route` (or the browser tracker). The ingest key
+`origins` option is additive: existing keys have `origins: null` and accept any origin.
 
 ## Timings
 

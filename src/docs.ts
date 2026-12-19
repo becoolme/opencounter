@@ -6,6 +6,7 @@ import { MAX_MARKS } from "./marks";
 import { MAX_SHARE_LINKS } from "./projects";
 import { MAX_STATS, MAX_STAT_WHERE } from "./stats";
 import { ANALYTICS, FONTS, SITE_CSS, shareMeta, siteFooter, siteHeader } from "./site";
+import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_VERSION } from "./vendor/tracker";
 
 /** The API reference served at `/docs`. Examples use the origin the page was requested from. */
 export function renderDocs(origin: string): string {
@@ -24,6 +25,7 @@ export function renderDocs(origin: string): string {
     ["series", "Series"],
     ["uniques", "Unique visitors"],
     ["active", "Active visitors"],
+    ["tracker", "Browser tracker"],
     ["keys", "API keys"],
     ["embed", "Embedded charts"],
     ["projects", "Projects"],
@@ -106,15 +108,16 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <h3 id="ingest-keys">Ingest keys</h3>
 <p>A bucket can have up to 20 ingest keys, so each app, server or script sends with its own and one can be revoked without stopping the others. These endpoints also take a manage key of the bucket.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/ingest-keys<span class="who">admin</span></div>
-<p>Makes another ingest key (<code>201</code>), shown once. Body (optional): <code>label</code>, up to 100 characters. A bucket with 20 keys answers <code>409 too_many_keys</code>.</p>
-<pre><code>curl -X POST ${o}/v1/buckets/shop-web/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "web"}'
-{"bucket":"shop-web","id":"ing_…","label":"web","prefix":"oc_shop-web_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_shop-web_…"}</code></pre>
+<p>Makes another ingest key (<code>201</code>), shown once. Body (optional): <code>label</code>, up to 100 characters, and <code>origins</code>, up to 10 site origins allowed to send with this key, like <code>https://example.com</code> or <code>https://*.example.com</code>. A bucket with 20 keys answers <code>409 too_many_keys</code>.</p>
+<pre><code>curl -X POST ${o}/v1/buckets/shop-web/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": "web", "origins": ["https://shop.example"]}'
+{"bucket":"shop-web","id":"ing_…","label":"web","origins":["https://shop.example"],"prefix":"oc_shop-web_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_shop-web_…"}</code></pre>
+<p>When <code>origins</code> is set, a browser request whose <code>Origin</code> header does not match one of them is refused with <code>403 forbidden</code>; requests without an <code>Origin</code> (server-to-server callers) and keys without <code>origins</code> are not restricted by origin. The key is still a public write-only credential: anyone who can read a page that embeds it can send events to this bucket, so give each site its own key, keep <code>origins</code> narrow, and revoke or rotate it if it leaks. Rate controls: each ingest key accepts at most 120 event-ingest requests a minute from one visitor IP and 6,000 a minute per key; excess requests answer <code>429 rate_limited</code> with <code>Retry-After: 60</code>. Never put the admin token or a read key in a browser page. Origin and rate settings are additive: older keys have <code>origins: null</code> and keep working from any origin.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/ingest-keys<span class="who">admin</span></div>
-<p>Lists the keys without their secrets: <code>id</code>, <code>label</code>, <code>prefix</code> (the start of the key), <code>createdAt</code> and <code>lastUsedAt</code> (updated at most once a minute).</p>
+<p>Lists the keys without their secrets: <code>id</code>, <code>label</code>, <code>prefix</code> (the start of the key), <code>origins</code>, <code>createdAt</code> and <code>lastUsedAt</code> (updated at most once a minute).</p>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/ingest-keys/:id<span class="who">admin</span></div>
 <p>Revokes one key; it gets <code>401</code> at once. A bucket with no keys left keeps its data but accepts no events until a key is made.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/rotate-key<span class="who">admin</span></div>
-<p>Revokes <strong>every</strong> ingest key of the bucket and returns one new one (optional <code>label</code>), for when a key may have leaked and you do not know which.</p>
+<p>Revokes <strong>every</strong> ingest key of the bucket and returns one new one (optional <code>label</code> and <code>origins</code>), for when a key may have leaked and you do not know which.</p>
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket<span class="who">admin</span></div>
 <p>Deletes the bucket with all its events, counts and keys. Cannot be undone.</p>
 
@@ -300,7 +303,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 </ul>
 <p>Server-side events without a <code>distinctId</code> or <code>ip</code> are not counted, since their IP address is the server's. Gauges are not counted.</p>
 <h3 id="pageviews">Page views: <code>$pv</code></h3>
-<p><code>$pv</code> is a built-in event for page views. Send it once per page view; from a server it needs <code>ip</code>, the visitor's address, and from a browser the request's address is used (an <code>ip</code> field on a browser event is ignored). It is always a counter, never a gauge, and one <code>$pv</code> always adds one view even when it carries a <code>value</code>. When a bucket has <code>$pv</code> events, the dashboard shows one card with page views (PV, the event count) and visitors (UV, its <code>uniques</code>) side by side, on public pages too. Props such as <code>{"page": "pricing"}</code> work as on any event.</p>
+<p><code>$pv</code> is a built-in event for page views. Send it once per page view; from a server it needs <code>ip</code>, the visitor's address, and from a browser the request's address is used (an <code>ip</code> field on a browser event is ignored). It is always a counter, never a gauge, and one <code>$pv</code> always adds one view even when it carries a <code>value</code>. When a bucket has <code>$pv</code> events, the dashboard shows one card with page views (PV, the event count) and visitors (UV, its <code>uniques</code>) side by side, on public pages too. Props such as <code>{"page": "pricing"}</code> work as on any event; for automatically normalized dimensions use the <a href="#tracker">browser tracker</a> or <code>web</code> below, and see <a href="#tracker-migration">migration from <code>props.page</code></a>.</p>
 <pre><code>curl -X POST ${o}/v1/events -H "authorization: Bearer $INGEST_KEY" \\
   -d '{"name": "$pv", "ip": "203.0.113.7", "props": {"page": "home"}}'</code></pre>
 <p>Add an optional <code>web</code> object to record normalized page, attribution and audience dimensions, separate from user props:</p>
@@ -331,6 +334,62 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>region</code></td><td>edge context or <code>web.region</code></td><td>yes</td><td>Bounded region name or code</td></tr>
 </table>
 <p>The <code>web</code> object is returned on <code>GET /v1/buckets/:bucket/events</code> and in archived NDJSON lines (<code>null</code> for non-<code>$pv</code> events and events stored before it existed; older archive lines may omit it). It lasts as long as the raw event (90 days by default), and is written to the <a href="#archive">archive</a> before removal when configured; count tiers do not keep per-page dimensions. Migration is additive: opening a bucket adds the <code>web</code> column and keeps existing events with <code>web: null</code>.</p>
+<h3 id="tracker">Browser tracker</h3>
+<p>The Worker serves a small standalone tracker at <code>${o}/tracker.js?v=${TRACKER_VERSION}</code> (${TRACKER_BYTES} bytes minified, ${TRACKER_GZIP_BYTES} bytes gzip). It sends the built-in <code>$pv</code> event with the normalized <code>web</code> context, using only the current location, the document referrer's origin, the first browser language, a coarse viewport width bucket and explicit props. It never reads form fields, creates no analytics cookie or <code>localStorage</code> identifier, and does no fingerprinting. Queries other than the five allowed UTMs, credentials, secrets and fragments are stripped before transmission; an <code>ip</code> field is never sent by a browser.</p>
+<p>Copy this deferred snippet into every page, or use the npm helper below:</p>
+<pre><code>&lt;script defer src="${o}/tracker.js?v=${TRACKER_VERSION}"
+        data-key="oc_myapp_…"
+        data-origins="https://shop.example,https://*.shop.example"&gt;&lt;/script&gt;</code></pre>
+<p>The key is a bucket's revocable, write-only ingest key (<code>oc_&lt;bucket&gt;_…</code>). A browser key is public: anyone who can see the page source can read it and send events to that bucket. Give the site its own ingest key, configure <code>origins</code> on the key and in the snippet, and revoke or rotate it if it leaks. Never put the admin token or a read key (<code>ocr_…</code>, <code>ocp_…</code>, <code>ocg_…</code>) in a page.</p>
+<table>
+<tr><th>Attribute / option</th><th>Meaning</th></tr>
+<tr><td><code>data-key</code> / <code>key</code></td><td>Required bucket ingest key (<code>oc_…</code>). Other key kinds are refused and send nothing.</td></tr>
+<tr><td><code>data-endpoint</code> / <code>endpoint</code></td><td>Base URL of a self-hosted deployment. Defaults to <code>https://opencounter.app</code>; the script tag defaults to the origin it was loaded from.</td></tr>
+<tr><td><code>data-origins</code> / <code>origins</code></td><td>Site origins allowed to collect (comma-separated; exact origins or <code>https://*.example.com</code>). Collection is off on any other origin.</td></tr>
+<tr><td><code>data-exclude</code> / <code>exclude</code></td><td>Route globs not counted, such as <code>/account/*,/health</code>.</td></tr>
+<tr><td><code>data-hash</code> / <code>hash</code></td><td>Opt in to hash routing: <code>#/path</code> and <code>#!/path</code> become the canonical page path. Off by default; other fragments never leave the page.</td></tr>
+<tr><td><code>data-manual</code> / <code>manual</code></td><td>Turn off automatic initial and SPA page views; call <code>window.opencounter.pageview()</code> yourself.</td></tr>
+<tr><td><code>data-disabled</code>, <code>data-require-consent</code> / <code>disabled</code></td><td>Start without collecting anything until <code>window.opencounter.enable()</code> is called after consent.</td></tr>
+<tr><td><code>data-props</code> / <code>props</code></td><td>Explicit props (a JSON object in the attribute) added to every page view; explicit per-call props override them. Invalid keys, nested values and oversized values are dropped or bounded.</td></tr>
+<tr><td><code>data-debug</code> / <code>debug</code></td><td>Log page views, skips and send errors to the console.</td></tr>
+<tr><td><code>data-max-events-per-minute</code> / <code>maxEventsPerMinute</code></td><td>Client rate cap per page (default 60 in a rolling minute); unchanged routes are always deduplicated.</td></tr>
+</table>
+<p><strong>What counts.</strong> The tracker sends the first visible page load (waiting when the tab is hidden or the page is prerendered) and SPA navigations through <code>history.pushState</code>, <code>replaceState</code> and <code>popstate</code> (and <code>hashchange</code> when hash routing is on). Canonical routes are the pathname, or the hash path when opted in; query-only changes and repeated unchanged routes are not counted, while back/forward to a different route is. Tab switches are never page loads; a route changed while hidden is sent once when the tab becomes visible. Prerendered pages wait for <code>prerenderingchange</code>; a back-forward cache restore (<code>pageshow</code> with <code>persisted</code>) is deduplicated when the route is unchanged. A duplicated script tag is ignored after its first initialization.</p>
+<p><strong>Manual page views, consent and the before-send template.</strong> Queue configuration before the deferred script loads. The code below disables collection until consent and groups dynamic paths through a <code>beforeSend</code> path template returning a route or <code>{ route, props }</code> (return <code>false</code> to drop a view):</p>
+<pre><code>&lt;script&gt;
+window.opencounter = window.opencounter || function () { (window.opencounter.q = window.opencounter.q || []).push(arguments); };
+window.opencounter("init", {
+  key: "oc_myapp_…",
+  disabled: true,
+  beforeSend: function (page) { return page.path.indexOf("/products/") === 0 ? "/products/:id" : undefined; }
+});
+&lt;/script&gt;
+&lt;script defer src="${o}/tracker.js?v=${TRACKER_VERSION}"&gt;&lt;/script&gt;
+&lt;script&gt;/* after consent */ window.opencounter.enable(); /* later: disable(), pageview({ props, path, route, force }) */&lt;/script&gt;</code></pre>
+<p><strong>Npm helper and server use.</strong> <code>npm install opencounter</code> provides the same tracker without the script tag, and a page-view method on the client for server-rendered views:</p>
+<pre><code>import { createPageviewTracker } from "opencounter/tracker";
+createPageviewTracker({ key: INGEST_KEY, endpoint: "${o}", beforeSend: (page) =&gt; page.path });
+
+import { createClient } from "opencounter";
+const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" ? "" : `, endpoint: "${o}"`} });
+counter.pageview({
+  ip: req.ip,
+  web: {
+    url: "https://shop.example/pricing?utm_source=newsletter&amp;utm_medium=email",
+    referrer: req.get("referer"),
+    language: req.get("accept-language"),
+    viewportWidth: 1366,
+    route: "/pricing/:plan",
+    userAgent: req.get("user-agent"),
+    country: req.get("cf-ipcountry"),
+    region: req.get("cf-region-code"),
+  },
+  props: { variant: "B" },
+});</code></pre>
+<p>From a server, pass the original visitor's <code>ip</code> and visitor context in <code>web</code> (<code>url</code>, <code>referrer</code>, <code>language</code>, <code>viewportWidth</code>, <code>route</code>, <code>userAgent</code>, <code>country</code>, <code>region</code>); the server's own user agent and geography are never attributed. <code>counter.track("$pv", …)</code> keeps working unchanged.</p>
+<p><strong>Self-hosted, CSP and transport.</strong> For a self-hosted Worker use <code>data-endpoint="${o}"</code> or load <code>${o}/tracker.js</code>. Allow the script and its collection request in your CSP, for example <code>script-src 'self' https://counter.example; connect-src 'self' https://counter.example</code>; the data-attribute snippet needs no nonce, while a queued inline script needs a nonce or hash. Requests use <code>fetch</code> with <code>keepalive: true</code>, <code>credentials: "omit"</code> and <code>referrerPolicy: "no-referrer"</code> (falling back to <code>navigator.sendBeacon</code> with <code>?key=</code>). All tracking errors, blocked endpoints and failed sends are caught and never block navigation; set <code>data-debug</code> for local diagnostics.</p>
+<h4 id="tracker-migration">Migration from <code>props.page</code></h4>
+<p>Older page views sent <code>props: {"page": "pricing"}</code>. That still works exactly as before, and existing events and archives need no migration: <code>props.page</code> remains an ordinary user property. For normalized page, attribution and audience dimensions move to <code>web.url</code> or <code>web.route</code>, for example <code>counter.pageview({ ip, web: { url: "https://shop.example/pricing", route: "/pricing" } })</code>, or let the browser tracker collect them. The stored <code>$pv</code>/<code>web</code> format is unchanged by the tracker, and the optional ingest key <code>origins</code> is additive (older keys have <code>origins: null</code>). No stored format is rewritten.</p>
 <p>Where they appear, all as <code>uniques</code>:</p>
 <table>
 <tr><th>Field</th><th>Value</th></tr>

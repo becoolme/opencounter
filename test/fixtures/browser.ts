@@ -1,0 +1,159 @@
+import type {
+  TrackerDocument,
+  TrackerEnvironment,
+  TrackerHistory,
+  TrackerLocation,
+  TrackerNavigator,
+  TrackerScript,
+  TrackerWindow,
+} from "../../sdk/tracker";
+
+export interface OutgoingRequest {
+  url: string;
+  init: Record<string, unknown>;
+  body: any;
+}
+
+export interface FixtureOptions {
+  url?: string;
+  referrer?: string;
+  language?: string;
+  innerWidth?: number;
+  visibilityState?: string;
+  prerendering?: boolean;
+  script?: { src?: string; attrs?: Record<string, string> } | null;
+  fetchBehavior?: "ok" | "reject" | "throw";
+  fetch?: (url: string, init: Record<string, unknown>) => unknown;
+}
+
+export interface BrowserFixture {
+  win: TrackerWindow;
+  env: TrackerEnvironment;
+  location: TrackerLocation;
+  history: TrackerHistory;
+  document: TrackerDocument & Record<string, any>;
+  navigator: TrackerNavigator;
+  outgoing: OutgoingRequest[];
+  logs: unknown[][];
+  setUrl(raw: string): void;
+  dispatch(target: "window" | "document", type: string, event?: unknown): void;
+  pending: Promise<unknown>[];
+}
+
+export function scriptElement(spec: { src?: string; attrs?: Record<string, string> } | null): TrackerScript | null {
+  if (!spec) return null;
+  const attrs = { ...(spec.attrs ?? {}) };
+  return {
+    src: spec.src,
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name]! : null;
+    },
+  };
+}
+
+export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
+  const start = new URL(options.url ?? "https://shop.example/pricing");
+  const location: TrackerLocation = {
+    protocol: start.protocol,
+    host: start.host,
+    hostname: start.hostname,
+    origin: start.origin,
+    pathname: start.pathname,
+    search: start.search,
+    hash: start.hash,
+    href: start.href,
+  };
+  const setUrl = (raw: string) => {
+    const next = new URL(raw, `${location.protocol}//${location.host}`);
+    location.protocol = next.protocol;
+    location.host = next.host;
+    location.hostname = next.hostname;
+    location.origin = next.origin;
+    location.pathname = next.pathname;
+    location.search = next.search;
+    location.hash = next.hash;
+    location.href = next.href;
+  };
+  const history: TrackerHistory = {
+    pushState(_data: unknown, _title: string, url?: string | URL | null) {
+      if (url !== undefined && url !== null) setUrl(String(url));
+    },
+    replaceState(_data: unknown, _title: string, url?: string | URL | null) {
+      if (url !== undefined && url !== null) setUrl(String(url));
+    },
+  };
+  const windowListeners = new Map<string, Set<(event: any) => void>>();
+  const docListeners = new Map<string, Set<(event: any) => void>>();
+  const listen = (map: Map<string, Set<(event: any) => void>>) => ({
+    addEventListener(type: string, listener: (event: any) => void) {
+      let set = map.get(type);
+      if (!set) map.set(type, (set = new Set()));
+      set.add(listener);
+    },
+    removeEventListener(type: string, listener: (event: any) => void) {
+      map.get(type)?.delete(listener);
+    },
+  });
+  const dispatch = (target: "window" | "document", type: string, event: unknown = {}) => {
+    const map = target === "window" ? windowListeners : docListeners;
+    for (const listener of [...(map.get(type) ?? [])]) listener(event);
+  };
+  const outgoing: OutgoingRequest[] = [];
+  const logs: unknown[][] = [];
+  const pending: Promise<unknown>[] = [];
+  const fetchImpl = (url: string, init: Record<string, unknown>) => {
+    outgoing.push({ url, init, body: JSON.parse(String(init.body)) });
+    if (options.fetchBehavior === "throw") throw new Error("blocked");
+    if (options.fetchBehavior === "reject") {
+      const rejected = Promise.reject(new Error("blocked"));
+      pending.push(rejected.catch(() => undefined));
+      return rejected;
+    }
+    const done = Promise.resolve({ ok: true });
+    pending.push(done);
+    return done;
+  };
+  const script = scriptElement(options.script === undefined ? null : options.script);
+  const document = {
+    referrer: options.referrer ?? "",
+    visibilityState: options.visibilityState ?? "visible",
+    prerendering: options.prerendering ?? false,
+    currentScript: script,
+    querySelector: (selector: string) => (script && selector.includes("script") ? script : null),
+    ...listen(docListeners),
+  };
+  const navigator: TrackerNavigator = {
+    language: options.language ?? "en-CA",
+    languages: [options.language ?? "en-CA", "en"],
+  };
+  const win: TrackerWindow = {
+    location,
+    history,
+    document,
+    navigator,
+    innerWidth: options.innerWidth ?? 1366,
+    fetch: ((url: any, init?: any) => {
+      if (options.fetch) return options.fetch(String(url), init as Record<string, unknown>);
+      return fetchImpl(String(url), init as Record<string, unknown>);
+    }) as typeof fetch,
+    console: {
+      debug: (...args: unknown[]) => logs.push(args),
+      warn: (...args: unknown[]) => logs.push(args),
+      log: (...args: unknown[]) => logs.push(args),
+    },
+    ...listen(windowListeners),
+  };
+  return {
+    win,
+    env: { window: win },
+    location,
+    history,
+    document: document as TrackerDocument & Record<string, any>,
+    navigator,
+    outgoing,
+    logs,
+    setUrl,
+    dispatch,
+    pending,
+  };
+}
