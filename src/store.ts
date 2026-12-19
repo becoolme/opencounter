@@ -467,7 +467,7 @@ function coarserTier(tier: "1h" | "1d"): string[] {
     `CREATE INDEX IF NOT EXISTS ${t.reasons}_slot ON ${t.reasons} (slot)`,
     // With MAX(), SQLite takes the bare value_last from the row holding the latest reading.
     `INSERT INTO ${t.rollups} (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
-     SELECT name, slot - slot % ${t.size} AS s, SUM(total), SUM(ok), SUM(fail), SUM(value_sum), SUM(value_count),
+     SELECT name, slot - slot % ${t.size} AS s, SUM(total), SUM(ok), SUM(fail), COALESCE(SUM(value_sum), 0), SUM(value_count),
        value_last, MAX(value_last_ts)
      FROM rollups GROUP BY name, s`,
     `INSERT INTO ${t.reasons} (name, slot, reason, total)
@@ -746,11 +746,20 @@ export class TypeConflictError extends Error {
   }
 }
 
+/** The largest finite double; sums saturate here so stored and returned values stay JSON-safe. */
+const MAX_FINITE = Number.MAX_VALUE;
+
+/** A sum kept in the finite range: infinities saturate and NaN becomes zero. */
+function clampFinite(n: number): number {
+  if (Number.isFinite(n)) return n;
+  return n === Infinity ? MAX_FINITE : n === -Infinity ? -MAX_FINITE : 0;
+}
+
 export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const total = Number(row.total ?? 0);
   const ok = Number(row.ok ?? 0);
   const fail = Number(row.fail ?? 0);
-  const valueSum = Number(row.value_sum ?? 0);
+  const valueSum = clampFinite(Number(row.value_sum ?? 0));
   const valueCount = Number(row.value_count ?? 0);
   return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
 }
@@ -1672,7 +1681,7 @@ export class Store {
           if (e.ok === true) r.ok += 1;
           if (e.ok === false) r.fail += 1;
           if (e.value !== null) {
-            r.value_sum += e.value;
+            r.value_sum = clampFinite(r.value_sum + e.value);
             r.value_count += 1;
             r.min = r.min === null ? e.value : Math.min(r.min, e.value);
             r.max = r.max === null ? e.value : Math.max(r.max, e.value);
@@ -1812,7 +1821,7 @@ export class Store {
                total = total + excluded.total,
                ok = ok + excluded.ok,
                fail = fail + excluded.fail,
-               value_sum = value_sum + excluded.value_sum,
+               value_sum = MAX(?, MIN(?, value_sum + excluded.value_sum)),
                value_count = value_count + excluded.value_count,
                value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
                  THEN excluded.value_last ELSE value_last END,
@@ -1835,6 +1844,8 @@ export class Store {
             r.submissions,
             r.min,
             r.max,
+            -MAX_FINITE,
+            MAX_FINITE,
           );
           for (const [bin, count] of Object.entries(r.bins)) {
             this.sql.exec(
@@ -2108,7 +2119,7 @@ export class Store {
         type === "timing"
           ? timingStats(
               Number(row.value_count ?? 0),
-              row.value_sum === null || row.value_sum === undefined ? null : Number(row.value_sum),
+              row.value_sum === null || row.value_sum === undefined ? null : clampFinite(Number(row.value_sum)),
               binsByName.get(row.name) ?? {},
               { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null },
             )
@@ -2283,9 +2294,14 @@ export class Store {
       const point = raw.get(at);
       if (!point) continue;
       for (const k of countKeys) {
-        const v = Number(row[k] ?? 0);
-        point[k] += v;
-        sum[k] += v;
+        const v = k === "value_sum" ? clampFinite(Number(row[k] ?? 0)) : Number(row[k] ?? 0);
+        if (k === "value_sum") {
+          point[k] = clampFinite(point[k] + v);
+          sum[k] = clampFinite(sum[k] + v);
+        } else {
+          point[k] += v;
+          sum[k] += v;
+        }
       }
       addRow(point, row);
       addRow(sum, row);
@@ -2526,7 +2542,7 @@ export class Store {
             rows: Number(r.rows ?? 0),
             ok: Number(r.ok ?? 0),
             fail: Number(r.fail ?? 0),
-            value_sum: Number(r.value_sum ?? 0),
+            value_sum: clampFinite(Number(r.value_sum ?? 0)),
             value_count: Number(r.value_count ?? 0),
             last: null,
           });
@@ -2549,7 +2565,9 @@ export class Store {
           const beforeRaw = noRows || at + size <= rawFrom;
           const raw = slots.get(at) ?? { total: 0, rows: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null };
           const c = { ...outcome(spec, raw), last: raw.last };
-          for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += c[k];
+          for (const k of Object.keys(sum) as (keyof typeof sum)[]) {
+            sum[k] = k === "value_sum" ? clampFinite(sum[k] + c[k]) : sum[k] + c[k];
+          }
           if (c.last !== null) carried = c.last;
           const value = beforeRaw ? null : metricOf(c, c.last, spec.metric, type);
           return pointOf(at, value, beforeRaw ? null : c.total);
@@ -2738,7 +2756,7 @@ export class Store {
           b.total += Number(r.total ?? 0);
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
-          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueSum = clampFinite(b.valueSum + clampFinite(Number(r.value_sum ?? 0)));
           b.valueCount += Number(r.value_count ?? 0);
         }
         if (wantLast) {
@@ -2802,7 +2820,7 @@ export class Store {
           b.total += total;
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
-          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueSum = clampFinite(b.valueSum + clampFinite(Number(r.value_sum ?? 0)));
           b.valueCount += Number(r.value_count ?? 0);
           if (r.value_last !== null && r.value_last_ts !== null) {
             const ts = Number(r.value_last_ts);
@@ -2832,7 +2850,7 @@ export class Store {
         total += b.total;
         ok += b.ok;
         fail += b.fail;
-        valueSum += b.valueSum;
+        valueSum = clampFinite(valueSum + b.valueSum);
         valueCount += b.valueCount;
         if (b.lastValue !== null) carried = b.lastValue;
         return carried;
@@ -2909,7 +2927,7 @@ export class Store {
         total: Number(row?.total ?? 0),
         ok: Number(row?.ok ?? 0),
         fail: Number(row?.fail ?? 0),
-        valueSum: Number(row?.value_sum ?? 0),
+        valueSum: clampFinite(Number(row?.value_sum ?? 0)),
         valueCount: Number(row?.value_count ?? 0),
       };
     };
@@ -2937,7 +2955,7 @@ export class Store {
         total: Number(row?.total ?? 0),
         ok: Number(row?.ok ?? 0),
         fail: Number(row?.fail ?? 0),
-        valueSum: Number(row?.value_sum ?? 0),
+        valueSum: clampFinite(Number(row?.value_sum ?? 0)),
         valueCount: Number(row?.value_count ?? 0),
       };
     };
@@ -3017,7 +3035,7 @@ export class Store {
         totals.total += part.total;
         totals.ok += part.ok;
         totals.fail += part.fail;
-        totals.valueSum += part.valueSum;
+        totals.valueSum = clampFinite(totals.valueSum + part.valueSum);
         totals.valueCount += part.valueCount;
       }
       const gauge = q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
