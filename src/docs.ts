@@ -360,7 +360,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <pre><code>curl "${o}/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&amp;to=2026-01-15T00:00:00Z&amp;interval=1d&amp;metrics=pageviews,visitors&amp;by=utm_campaign,pathname&amp;filters=%7B%22prop%3Alanding%22%3Atrue%7D&amp;limit=100" \\
   -H "authorization: Bearer $KEY"</code></pre>
 <p>The project form is <code>GET /v1/projects/:project/web/report</code>, with the same contract plus <code>buckets</code> and per-bucket coverage; <code>buckets=a,b</code> narrows the read. Public projects and share links do not expose web reports.</p>
-<p>Compatibility: the report is additive and read-only; no event, rollup or archive stored format changes. <code>$pv</code> rows written before the normalized <code>web</code> field existed, or without it, group its dimensions as <code>Unknown</code>.</p>
+<p>Compatibility: the report is additive and read-only; it does not change event, rollup or archive line formats. <code>$pv</code> rows written before the normalized <code>web</code> field existed, or without it, group its dimensions as <code>Unknown</code>.</p>
 
 <h2 id="uniques">Unique visitors</h2>
 <p>Besides counting events, OpenCounter counts the people who sent them: each person counts once per UTC day, for each event name and for the bucket as a whole. A person is</p>

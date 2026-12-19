@@ -283,7 +283,7 @@ export async function eachArchived(
     for (const line of text.split("\n")) {
       if (!line) continue;
       const e = JSON.parse(line) as ArchivedEvent;
-      if (!matches(e, filter) || seen.seen(e.id)) continue;
+      if (seen.seen(e.id) || !matches(e, filter)) continue;
       if (each(e) === false) return;
     }
   }

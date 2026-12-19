@@ -822,6 +822,7 @@ describe("Store", () => {
     ]);
     const retention = { raw: 1, "5m": null, "1h": null, "1d": null };
     store.markArchived(old.map((e) => e.id));
+    expect(store.getMeta("archived_id")).toBeNull();
     store.purge(retention, T0 + 2 * DAY, 100, true);
     expect(store.recent({ name: null, before: null, limit: 10 }).map((e) => e.id)).toEqual([3]);
     expect(store.archivable(T0 + 10, 10).map((e) => e.id)).toEqual([3]);

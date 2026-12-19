@@ -488,7 +488,7 @@ key; public projects and share links do not expose them. Web reports from read-o
 only: the default `source=auto` acts like `raw`, and explicit `source=archive` returns 403. The admin token and scoped
 manage keys can use the archive. This also applies to the MCP web report tool.
 
-Compatibility: the report is additive and read-only; no event, rollup or archive stored format changes. `$pv` rows
+Compatibility: the report is additive and read-only; it does not change event, rollup or archive line formats. `$pv` rows
 written before the normalized `web` field existed (or without it) group its dimensions as `Unknown`.
 
 Yesterday's paths by campaign use absolute UTC boundaries and the bounded secondary breakdown:

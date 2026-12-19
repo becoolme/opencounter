@@ -2965,7 +2965,10 @@ export class Store {
       }));
   }
 
-  /** Marks exactly these rows as archived, and remembers the highest archived id for legacy metadata. */
+  /**
+   * Marks exactly these rows as archived. The legacy `archived_id` watermark is deliberately not
+   * advanced: per-row marks are not contiguous, and its remaining migration uses would read it as one.
+   */
   markArchived(ids: number[]): void {
     if (!ids.length) return;
     this.transaction(() => {
@@ -2973,8 +2976,6 @@ export class Store {
         const chunk = ids.slice(at, at + 500);
         this.sql.exec(`UPDATE events SET archived = 1 WHERE id IN (${chunk.map(() => "?").join(",")})`, ...chunk);
       }
-      const highest = Math.max(...ids);
-      if (highest > Number(this.getMeta("archived_id") ?? 0)) this.setMeta("archived_id", String(highest));
     });
   }
 

@@ -210,6 +210,7 @@ describe("bucket alarm archiving", () => {
          INSERT INTO events (id, ts, received_at, name)
          SELECT x, CASE x % 3 WHEN 0 THEN ? + x WHEN 1 THEN ? + x ELSE ? + x END, ?, 'bulk' FROM seq`,
       ).run(count, newest, middle, oldest, T0 - DAY);
+      db.prepare(`UPDATE meta SET v = ? WHERE k = 'events_next_id'`).run(String(count + 1));
 
       archive.failPut("before", 1);
       await bucket.alarm();
@@ -249,6 +250,7 @@ describe("bucket alarm archiving", () => {
 
       // Another expired row joins the retry, so its object overlaps the first without replacing it.
       db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'third')`).run(T0 - 2 * DAY + 2, T0 + 11 * DAY);
+      db.prepare(`UPDATE meta SET v = '4' WHERE k = 'events_next_id'`).run();
       await bucket.alarm();
       expect(archive.objects.size).toBe(2);
       expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
@@ -785,9 +787,8 @@ describe("raw coverage for web reports", () => {
     try {
       vi.setSystemTime(T0);
       const archive = fakeArchiveR2();
-      const { db, reopen } = await bucketHarness("10", archive);
-      const first = reopen();
-      await first.importEvents([view(T0 - 2 * DAY), view(T0 - DAY)]);
+      const { db, bucket, reopen } = await bucketHarness("10", archive);
+      await bucket.importEvents([view(T0 - 2 * DAY), view(T0 - DAY)]);
       const purged = T0 - DAY + 1;
       db.prepare(`INSERT INTO meta (k, v) VALUES ('archived_id', '2') ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run();
       db.prepare(`UPDATE meta SET v = ? WHERE k = 'purged_raw'`).run(String(purged));
