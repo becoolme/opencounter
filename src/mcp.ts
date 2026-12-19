@@ -473,7 +473,7 @@ const TOOLS: Tool[] = [
     name: "add_mark",
     manage: true,
     description:
-      "Pins a mark to a point in time, such as a release or a config change, so the charts show when it happened. A project's mark is about every bucket in it.",
+      "Pins a mark to a point in time, such as a release or a config change, so the charts show when it happened. A project's mark is about every bucket in it. An idempotencyKey makes retries return the same mark instead of adding another.",
     inputSchema: {
       type: "object",
       properties: {
@@ -482,6 +482,10 @@ const TOOLS: Tool[] = [
         note: { type: "string", maxLength: 2000 },
         name: { ...NAME, description: "The event it is about. Leave out for everything." },
         url: { type: "string", description: "An http(s) link, such as the release notes." },
+        idempotencyKey: {
+          type: "string",
+          description: "Optional key for retries: the same key with the same fields returns the mark already added, once per bucket or project.",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -493,6 +497,7 @@ const TOOLS: Tool[] = [
         note: str(args, "note"),
         name: str(args, "name"),
         url: str(args, "url"),
+        idempotencyKey: str(args, "idempotencyKey"),
       }),
   },
   {

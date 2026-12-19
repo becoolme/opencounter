@@ -1,5 +1,5 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
-import { MARKS_SCHEMA } from "./marks";
+import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 
@@ -676,11 +676,14 @@ export class Store {
    */
   private migrate(now: number): void {
     const done = Number(this.getMeta("schema") ?? 0);
-    if (done >= MIGRATIONS.length) return;
-    for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
-    // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
-    if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
-    this.setMeta("schema", String(MIGRATIONS.length));
+    if (done < MIGRATIONS.length) {
+      for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
+      // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
+      if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
+      this.setMeta("schema", String(MIGRATIONS.length));
+    }
+    // Optional idempotency key for marks, added after marks first shipped.
+    ensureMarkIdempotency(this.sql);
   }
 
   /** Event names reported as gauges. */

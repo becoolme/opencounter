@@ -1246,6 +1246,80 @@ describe("worker", () => {
     expect(left.marks.map((m) => m.title)).toEqual(["New cache"]);
   });
 
+  it("deduplicates keyed marks per bucket or project and keeps unkeyed manual marks", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/keyed-marks?project=keyed-project", { method: "PUT" })).json()) as { ingestKey: string };
+    const post = (path: string, body: unknown, token = ADMIN) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+    const body = {
+      title: "Deploy keyed",
+      at: "2026-01-02T03:04:05Z",
+      note: "First try",
+      url: "https://example.com/deployments/dep-1",
+      idempotencyKey: "vibeploy:project:keyed-project:dep-1",
+    };
+
+    const first = await post("/v1/projects/keyed-project/marks", body);
+    expect(first.status).toBe(201);
+    const created = (await first.json()) as { id: string; at: string; idempotencyKey: string; createdAt: string };
+    expect(created).toMatchObject({ at: "2026-01-02T03:04:05.000Z", idempotencyKey: body.idempotencyKey });
+
+    const replay = await post("/v1/projects/keyed-project/marks", body);
+    expect(replay.status).toBe(200);
+    const repeated = (await replay.json()) as { id: string; idempotencyKey: string; createdAt: string };
+    expect(repeated).toMatchObject({ id: created.id, idempotencyKey: body.idempotencyKey, createdAt: created.createdAt });
+
+    const conflict = await post("/v1/projects/keyed-project/marks", { ...body, title: "Deploy keyed changed" });
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()) as unknown).toMatchObject({ error: { code: "mark_conflict" } });
+
+    // The same key in another scope (here a bucket in the project) is independent.
+    const bucketBody = { ...body, title: "Bucket deploy", idempotencyKey: "vibeploy:bucket:keyed-marks:dep-1" };
+    const bucketFirst = await post("/v1/buckets/keyed-marks/marks", bucketBody, ingestKey);
+    expect(bucketFirst.status).toBe(201);
+    const bucketMark = (await bucketFirst.json()) as { id: string };
+    expect(bucketMark.id).not.toBe(created.id);
+    const bucketReplay = await post("/v1/buckets/keyed-marks/marks", bucketBody, ingestKey);
+    expect(bucketReplay.status).toBe(200);
+    expect((await bucketReplay.json()) as unknown).toMatchObject({ id: bucketMark.id });
+
+    for (const bad of ["", "has space", "line\nbreak", "x".repeat(201)]) {
+      const res = await post("/v1/projects/keyed-project/marks", { title: "Bad key", idempotencyKey: bad });
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect((await res.json()) as unknown).toMatchObject({ error: { code: "invalid_mark" } });
+    }
+    const badType = await post("/v1/projects/keyed-project/marks", { title: "Bad key", idempotencyKey: 7 });
+    expect(badType.status).toBe(400);
+
+    // Manual marks without a key still each add one, even with the same fields.
+    const manual = await post("/v1/projects/keyed-project/marks", { title: "Manual" });
+    const manualAgain = await post("/v1/projects/keyed-project/marks", { title: "Manual" });
+    expect(manual.status).toBe(201);
+    expect(manualAgain.status).toBe(201);
+    const manualBody = (await manual.json()) as { id: string; idempotencyKey: string | null };
+    const manualAgainBody = (await manualAgain.json()) as { id: string; idempotencyKey: string | null };
+    expect(manualBody.idempotencyKey).toBeNull();
+    expect(manualAgainBody.id).not.toBe(manualBody.id);
+
+    // A retry that omits at (defaulted to now) still replays instead of conflicting on a new time.
+    const noAtBody = { title: "Keyed default time", idempotencyKey: "vibeploy:project:keyed-project:dep-no-at" };
+    const noAtFirst = await post("/v1/projects/keyed-project/marks", noAtBody);
+    expect(noAtFirst.status).toBe(201);
+    const noAtMark = (await noAtFirst.json()) as { id: string };
+    const noAtReplay = await post("/v1/projects/keyed-project/marks", noAtBody);
+    expect(noAtReplay.status).toBe(200);
+    expect((await noAtReplay.json()) as unknown).toMatchObject({ id: noAtMark.id });
+
+    // Deleting a mark frees its key.
+    expect((await admin(`/v1/projects/keyed-project/marks/${created.id}`, { method: "DELETE" })).status).toBe(200);
+    const afterDelete = await post("/v1/projects/keyed-project/marks", body);
+    expect(afterDelete.status).toBe(201);
+    expect(((await afterDelete.json()) as { id: string }).id).not.toBe(created.id);
+  });
+
   it("pins stats that count one event, filtered by properties and outcome", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/stats", { method: "PUT" })).json()) as { ingestKey: string };
     const counter = createClient({ endpoint: base, key: ingestKey, flushIntervalMs: 0 });
