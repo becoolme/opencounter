@@ -574,6 +574,83 @@ describe("worker", () => {
     expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
   });
 
+  it("marks mixed explicit counters and untyped values in API, overview and MCP metadata", async () => {
+    const created = (await (await admin("/v1/buckets/mixed-events", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${created.ingestKey}` },
+        body: JSON.stringify(events),
+      });
+    expect(
+      (
+        await send([
+          { name: "rows", type: "counter", value: 618, ts: now - 60_000 },
+          { name: "plain_rows", type: "counter", value: 5, ts: now - 59_000 },
+          { name: "plain_rows", ts: now - 58_000 },
+        ])
+      ).status,
+    ).toBe(202);
+    expect(
+      (
+        await send([
+          { name: "rows", value: 250, ts: now - 55_000 },
+          { name: "measurements", value: 2, ts: now - 54_000 },
+        ])
+      ).status,
+    ).toBe(202);
+
+    type NameRow = { name: string; type: string; total: number; valueSum: number; mixed: boolean };
+    const names = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
+    expect(names.names.find((n) => n.name === "rows")).toMatchObject({
+      name: "rows",
+      type: "counter",
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+    });
+    expect(names.names.find((n) => n.name === "plain_rows")).toMatchObject({ total: 6, mixed: false });
+    expect(names.names.find((n) => n.name === "measurements")).toMatchObject({ total: 1, mixed: false });
+
+    const series = (await (await admin("/v1/buckets/mixed-events/series?name=rows&range=24h&interval=1h")).json()) as {
+      type: string;
+      mixed: boolean;
+      summary: { total: number; valueSum: number };
+    };
+    expect(series).toMatchObject({ type: "counter", mixed: true, summary: { total: 619, valueSum: 868 } });
+    const plainSeries = (await (await admin("/v1/buckets/mixed-events/series?name=plain_rows&range=24h&interval=1h")).json()) as {
+      mixed: boolean;
+    };
+    expect(plainSeries.mixed).toBe(false);
+
+    const overview = (await (await admin("/v1/buckets/mixed-events/overview?range=24h&interval=1h")).json()) as { names: NameRow[] };
+    expect(overview.names.find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(overview.names.find((n) => n.name === "plain_rows")!.mixed).toBe(false);
+
+    const readKey = ((await (await admin("/v1/buckets/mixed-events/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const mcp = (await (
+      await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "list_events", arguments: { bucket: "mixed-events", range: "24h" } },
+        }),
+      })
+    ).json()) as { result: { structuredContent: { names: NameRow[] } } };
+    expect(mcp.result.structuredContent.names.find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(mcp.result.structuredContent.names.find((n) => n.name === "plain_rows")!.mixed).toBe(false);
+
+    // Deleting the name clears its recorded kinds so a fresh use starts unmixed.
+    expect((await admin("/v1/buckets/mixed-events/events?name=rows", { method: "DELETE" })).status).toBe(200);
+    expect((await send([{ name: "rows", type: "counter", value: 4, ts: now - 50_000 }])).status).toBe(202);
+    const fresh = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
+    expect(fresh.names.find((n) => n.name === "rows")).toMatchObject({ total: 4, valueSum: 4, mixed: false });
+  });
+
   it("exposes optional submission counts and extrema on bucket and project series", async () => {
     const a = (await (await admin("/v1/buckets/inc-a", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
     const b = (await (await admin("/v1/buckets/inc-b", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };

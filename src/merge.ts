@@ -121,6 +121,7 @@ export function mergeSeries(
       ...fallback,
       ...UNMONITORED,
       type: "counter",
+      mixed: false,
       resolution: "5m",
       countsFrom: null,
       points: [],
@@ -140,6 +141,7 @@ export function mergeSeries(
     .reduce((acc, at) => Math.max(acc, at), 0);
   return {
     type,
+    mixed: list.some((s) => s.mixed),
     interval: first.interval,
     // The coarsest any bucket had to use.
     resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
@@ -181,6 +183,7 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
       return {
         name,
         type,
+        mixed: rows.some((r) => r.mixed),
         ...sumCounts(rows),
       lastSeen: rows.map((r) => r.lastSeen).filter((v): v is string => v !== null).sort().at(-1) ?? null,
       ...mergeFreshness(rows),
