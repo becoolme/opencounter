@@ -1,7 +1,7 @@
 import { randomHex } from "./keys";
 import { durationField, type MonitorStatus } from "./monitor";
 import { parseWhere, type StatMetric, type StatQuery, type StatStatus } from "./stats";
-import type { PropFilter, SqlLike, Transaction } from "./store";
+import { RAW_EDGE_MS, type PropFilter, type SqlLike, type Transaction } from "./store";
 import { NAME_RE, type EventType, type PropValue } from "./validate";
 
 /**
@@ -298,6 +298,8 @@ export interface AlertMetricSource {
   monitoring(name: string, now?: number): MonitorStatus | null;
   typeOf(name: string): EventType;
   countStats(queries: StatQuery[], from: number, to: number): { value: number | null; samples?: number }[];
+  /** From when raw events are complete under the current retention and earlier purges; 0 when always kept. */
+  rawCompleteFrom(now: number): number;
 }
 
 const INPUT_FIELDS = new Set([
@@ -566,6 +568,17 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
       from: new Date(from).toISOString(),
       to: new Date(to).toISOString(),
     };
+  }
+
+  // A rule with a property filter counts raw events. Missing history before the window or drop
+  // baseline would otherwise count as zero, so refuse to decide when raw events do not reach back.
+  if (Object.keys(rule.where).length > 0) {
+    const completeFrom = source.rawCompleteFrom(now);
+    const covered = (start: number, end: number) =>
+      completeFrom <= start || (completeFrom < end && completeFrom - start <= RAW_EDGE_MS);
+    if (!covered(from, to) || (rule.condition === "drop" && !covered(from - windowMs, from))) {
+      return unavailable("incomplete_data", from, to, rule.threshold, null);
+    }
   }
 
   const query: StatQuery = { name: rule.name, where: whereFilters(rule.where), status: rule.status, metric: rule.metric as StatMetric };

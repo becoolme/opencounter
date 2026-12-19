@@ -148,6 +148,39 @@ describe("bucket alarm with alerts", () => {
     }
   });
 
+  it("uses the bucket's resolved raw retention when evaluating filtered alerts", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("2");
+      const DAY = 86_400_000;
+      await bucket.importEvents(
+        Array.from({ length: 10 }, (_, day) =>
+          Array.from({ length: 10 }, (_, i) => ev("signup", T0 - day * DAY - (i + 1) * 1000, { props: { plan: "pro" } })),
+        ).flat(),
+      );
+      await bucket.createAlert("al_pro", {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 50,
+        window: "7d",
+        where: { plan: "pro" },
+      });
+      await bucket.alarm();
+      vi.setSystemTime(T0 + MIN);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({
+        state: "healthy",
+        lastError: "incomplete_data",
+      });
+      expect(await bucket.listAlertTransitions({ ruleId: "al_pro", limit: 10 })).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a retention deadline when it is earlier than the next alert check", async () => {
     vi.useFakeTimers();
     try {

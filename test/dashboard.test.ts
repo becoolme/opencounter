@@ -357,6 +357,35 @@ describe("dashboard", () => {
     expect(parts.list.text()).toContain("export_run");
   });
 
+  it("shows the unavailable reason note on an alert rule", async () => {
+    const rule = {
+      id: "al_incomplete",
+      label: "Few pro signups",
+      name: "signup",
+      condition: "below",
+      metric: "total",
+      threshold: 50,
+      windowMs: 7 * 86_400_000,
+      minSamples: 0,
+      consecutiveViolations: 1,
+      cooldownMs: 0,
+      where: { plan: "pro" },
+      status: "all",
+      destinationIds: [],
+      paused: false,
+      state: "healthy",
+      lastEvaluatedAt: null,
+      lastError: "incomplete_data",
+    };
+    const main = makeAlertsPage(async (path) => {
+      if (path.endsWith("/alerts/destinations")) return { destinations: [] };
+      if (path.endsWith("/alerts")) return { alerts: [rule] };
+      return { names: [] };
+    });
+    await flushPromises();
+    expect(main.text()).toContain("last note: incomplete_data");
+  });
+
   it("ships the alerts editor with condition, metric, filter, window and thresholds", () => {
     const html = renderDashboard("n");
     const script = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
