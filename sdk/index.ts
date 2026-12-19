@@ -6,6 +6,7 @@
  *   counter.track("user_signed_up", { props: { plan: "free" } });
  *   counter.failure("export_run", "timeout");
  *   counter.gauge("users_total", 12873);
+ *   counter.timing("request_duration", 350); // ms histogram: count, mean, p50, p95, p99
  *   await counter.flush();
  *
  * In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` per request.
@@ -53,6 +54,8 @@ export interface TrackOptions {
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
+  /** Opaque key (1-200 characters) that collapses identical retries for 24 hours. */
+  idempotencyKey?: string;
 }
 
 /** Where events go unless `endpoint` names your own deployment. */
@@ -80,7 +83,10 @@ export interface ClientOptions {
 
 interface WireEvent {
   name: string;
-  type?: "gauge";
+  type?: "gauge" | "timing";
+  /** Timing histograms are v1 in milliseconds; both fields are optional on the wire and default to these. */
+  histogram?: "v1";
+  unit?: "ms";
   ts: number;
   ok?: boolean;
   reason?: string;
@@ -89,6 +95,7 @@ interface WireEvent {
   ip?: string;
   web?: WebContext;
   props?: Record<string, PropValue>;
+  idempotencyKey?: string;
 }
 
 interface Queued {
@@ -130,7 +137,7 @@ export class OpenCounter {
     this.push({ ...options, name });
   }
 
-  private push(e: TrackOptions & { name: string; type?: "gauge" }): void {
+  private push(e: TrackOptions & { name: string; type?: "gauge" | "timing"; histogram?: "v1"; unit?: "ms" }): void {
     if (this.options.disabled) return;
     if (this.queue.length >= this.maxQueueSize) {
       this.onError(new Error("queue is full"), 1);
@@ -156,8 +163,22 @@ export class OpenCounter {
    * Reports a reading, such as total users or queue depth. Charts show the latest reading
    * instead of adding readings up.
    */
-  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts"> = {}): void {
+  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts" | "idempotencyKey"> = {}): void {
     this.push({ ...options, name, type: "gauge", value });
+  }
+
+  /**
+   * Records one timing sample in milliseconds, for distributions: series and summaries carry its
+   * count, mean, p50, p95 and p99 from a bounded v1 histogram. A name cannot mix timings with
+   * counter, gauge or numeric track events. Throws a RangeError when `milliseconds` is not a
+   * finite nonnegative number.
+   */
+  timing(name: string, milliseconds: number, options: Omit<TrackOptions, "value"> = {}): void {
+    if (this.options.disabled) return;
+    if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) {
+      throw new RangeError("[opencounter] timing milliseconds must be a finite nonnegative number");
+    }
+    this.push({ ...options, name, type: "timing", histogram: "v1", unit: "ms", value: milliseconds });
   }
 
   result(name: string, ok: boolean, options: Omit<TrackOptions, "ok"> = {}): void {

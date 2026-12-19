@@ -17,16 +17,24 @@ export interface Mark {
   /** The event the mark is about, or null for the whole bucket or project. */
   name: string | null;
   url: string | null;
+  /** Optional caller key that makes retries return this mark instead of adding another. */
+  idempotencyKey: string | null;
   createdAt: string;
 }
 
 export interface MarkInput {
   at: number;
+  /** False when `at` was omitted and defaulted to now; an omitted time is not compared on replay. */
+  atExplicit?: boolean;
   title: string;
   note: string | null;
   name: string | null;
   url: string | null;
+  idempotencyKey: string | null;
 }
+
+/** What adding a mark did: a new mark, the one an earlier call with the same key made, or an error. */
+export type MarkAddResult = { mark: Mark; duplicate: boolean } | "full" | "conflict";
 
 /** `scope` is "" in a bucket and the project name in the registry. */
 export const MARKS_SCHEMA = [
@@ -38,10 +46,23 @@ export const MARKS_SCHEMA = [
     note TEXT,
     name TEXT,
     url TEXT,
+    idempotency_key TEXT,
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS marks_scope_ts ON marks (scope, ts)`,
 ];
+
+/**
+ * Brings a marks table created before idempotency keys existed up to date: adds the nullable
+ * column when missing and ensures its partial unique index. Safe to call on every open.
+ */
+export function ensureMarkIdempotency(sql: SqlLike): void {
+  const exists = sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'marks'`).toArray().length > 0;
+  if (!exists) return;
+  const hasColumn = sql.exec<{ name: string }>(`PRAGMA table_info(marks)`).toArray().some((c) => c.name === "idempotency_key");
+  if (!hasColumn) sql.exec(`ALTER TABLE marks ADD COLUMN idempotency_key TEXT`);
+  sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS marks_scope_idempotency ON marks (scope, idempotency_key) WHERE idempotency_key IS NOT NULL`);
+}
 
 interface MarkRow {
   id: string;
@@ -50,6 +71,7 @@ interface MarkRow {
   note: string | null;
   name: string | null;
   url: string | null;
+  idempotency_key: string | null;
   created_at: number;
 }
 
@@ -58,18 +80,50 @@ function iso(t: number): string {
 }
 
 function mark(r: MarkRow): Mark {
-  return { id: r.id, at: iso(Number(r.ts)), title: r.title, note: r.note, name: r.name, url: r.url, createdAt: iso(Number(r.created_at)) };
+  return {
+    id: r.id,
+    at: iso(Number(r.ts)),
+    title: r.title,
+    note: r.note,
+    name: r.name,
+    url: r.url,
+    idempotencyKey: r.idempotency_key,
+    createdAt: iso(Number(r.created_at)),
+  };
+}
+
+function sameMark(existing: MarkRow, m: MarkInput): boolean {
+  if (m.atExplicit !== false && Number(existing.ts) !== m.at) return false;
+  return existing.title === m.title && existing.note === m.note && existing.name === m.name && existing.url === m.url;
 }
 
 export class MarkStore {
   constructor(private readonly sql: SqlLike) {}
 
-  /** Null when the scope already has `MAX_MARKS` marks. */
-  add(scope: string, id: string, m: MarkInput, now: number): Mark | null {
+  /**
+   * Adds a mark, or returns the existing one when `idempotencyKey` was already used in `scope`
+   * with the same fields. "conflict" when the key was used with different fields; "full" when
+   * the scope already has `MAX_MARKS` marks.
+   */
+  add(scope: string, id: string, m: MarkInput, now: number): MarkAddResult {
+    if (m.idempotencyKey !== null) {
+      const existing = this.sql
+        .exec<MarkRow>(
+          `SELECT id, ts, title, note, name, url, idempotency_key, created_at FROM marks
+           WHERE scope = ? AND idempotency_key = ? LIMIT 1`,
+          scope,
+          m.idempotencyKey,
+        )
+        .toArray()[0];
+      if (existing) {
+        if (!sameMark(existing, m)) return "conflict";
+        return { mark: mark(existing), duplicate: true };
+      }
+    }
     const n = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM marks WHERE scope = ?`, scope).toArray()[0]?.n ?? 0);
-    if (n >= MAX_MARKS) return null;
+    if (n >= MAX_MARKS) return "full";
     this.sql.exec(
-      `INSERT INTO marks (id, scope, ts, title, note, name, url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO marks (id, scope, ts, title, note, name, url, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       scope,
       m.at,
@@ -77,9 +131,13 @@ export class MarkStore {
       m.note,
       m.name,
       m.url,
+      m.idempotencyKey,
       now,
     );
-    return { id, at: iso(m.at), title: m.title, note: m.note, name: m.name, url: m.url, createdAt: iso(now) };
+    return {
+      mark: { id, at: iso(m.at), title: m.title, note: m.note, name: m.name, url: m.url, idempotencyKey: m.idempotencyKey, createdAt: iso(now) },
+      duplicate: false,
+    };
   }
 
   /** Marks in [from, to), oldest first. With `name`, only marks about that event or about everything. */
@@ -88,7 +146,7 @@ export class MarkStore {
     const bindings: unknown[] = [scope, q.from, q.to, ...(q.name === null ? [] : [q.name]), q.limit];
     return this.sql
       .exec<MarkRow>(
-        `SELECT id, ts, title, note, name, url, created_at FROM marks
+        `SELECT id, ts, title, note, name, url, idempotency_key, created_at FROM marks
          WHERE scope = ? AND ts >= ? AND ts < ? ${byName} ORDER BY ts DESC, id LIMIT ?`,
         ...bindings,
       )
@@ -109,11 +167,13 @@ export class MarkStore {
 }
 
 const URL_RE = /^https?:\/\/[^\s]{1,490}$/;
+const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,200}$/;
 
 /** A mark from a request body, or an error message. `at` is ms or ISO 8601 and defaults to now. */
 export function parseMark(body: Record<string, unknown>, now: number): MarkInput | string {
   let at = now;
-  if (body.at !== undefined && body.at !== null) {
+  const atExplicit = body.at !== undefined && body.at !== null;
+  if (atExplicit) {
     const raw = body.at;
     at = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN;
     if (!Number.isFinite(at)) return "at must be milliseconds since the epoch or an ISO 8601 time";
@@ -128,5 +188,17 @@ export function parseMark(body: Record<string, unknown>, now: number): MarkInput
   if (name !== null && (typeof name !== "string" || !NAME_RE.test(name))) return "name must be a valid event name";
   const url = body.url ?? null;
   if (url !== null && (typeof url !== "string" || !URL_RE.test(url))) return "url must be an http(s) link of at most 500 characters";
-  return { at, title, note: (note as string | null) || null, name: name as string | null, url: url as string | null };
+  const idempotencyKey = body.idempotencyKey ?? null;
+  if (idempotencyKey !== null && (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY_RE.test(idempotencyKey))) {
+    return "idempotencyKey must be 1 to 200 visible ASCII characters without spaces";
+  }
+  return {
+    at,
+    atExplicit,
+    title,
+    note: (note as string | null) || null,
+    name: name as string | null,
+    url: url as string | null,
+    idempotencyKey: idempotencyKey as string | null,
+  };
 }

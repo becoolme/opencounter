@@ -1,4 +1,5 @@
 import { METRICS, escapeHtml } from "./embed";
+import { HISTOGRAM_BOUNDARIES } from "./histogram";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
@@ -12,6 +13,7 @@ export function renderDocs(origin: string): string {
   const intervals = Object.keys(INTERVALS).map((i) => `<code>${i}</code>`).join(", ");
   const metrics = METRICS.map((m) => `<code>${m}</code>`).join(", ");
   const kb = LIMITS.maxBodyBytes / 1024;
+  const timingBounds = HISTOGRAM_BOUNDARIES.join(", ");
 
   const sections: [id: string, title: string][] = [
     ["overview", "Overview"],
@@ -123,29 +125,33 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
   {"name": "user_signed_up", "distinctId": "u_123", "props": {"plan": "free"}},
   {"name": "export_run", "ok": false, "reason": "timeout", "value": 1240}
 ]'
-{"accepted":2}</code></pre>
+{"accepted":2,"duplicates":0}</code></pre>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
-<tr><td><code>type</code></td><td><code>"gauge"</code> or <code>"counter"</code></td><td><code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave out (or send <code>counter</code>) for counted events</td></tr>
+<tr><td><code>type</code></td><td><code>"gauge"</code>, <code>"timing"</code> or <code>"counter"</code></td><td><code>counter</code>: <code>value</code> is the increment to count; see <a href="#counters">counters and measurements</a>. <code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave <code>type</code> out for an event counted once whose <code>value</code> is a measurement</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, 1 to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
-<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
+<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms, summed and averaged; on an explicit counter, also the increment added to <code>total</code></td></tr>
+<tr><td><code>unit</code></td><td><code>"ms"</code></td><td>Timings only; optional and defaults to <code>"ms"</code>. Any other unit is rejected; see <a href="#timings">timings</a></td></tr>
+<tr><td><code>histogram</code></td><td><code>"v1"</code></td><td>Timings only; optional and defaults to <code>"v1"</code>. Any other version is rejected; see <a href="#timings">timings</a></td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server; ignored on browser requests</td></tr>
 <tr><td><code>web</code></td><td>object</td><td>Optional on <code>$pv</code> only: page, attribution and audience context, normalized and stored separately from <code>props</code>; see <a href="#pageviews">Page views</a></td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
+<tr><td><code>idempotencyKey</code></td><td>string</td><td>Optional opaque key of 1 to ${LIMITS.maxIdempotencyKeyLength} characters. Collapses identical retries for 24 hours from first acceptance, scoped to the bucket and its current generation, and reports them in <code>duplicates</code>. Reusing a key with different normalized content is a <code>400 invalid_events</code> error with an indexed <code>details</code> entry, and nothing in the batch is stored. A server-assigned <code>ts</code> is ignored when comparing. Events without a key are unchanged.</td></tr>
 </table>
-<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n}</code>.</p>
+<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n, "duplicates": m}</code>: <code>accepted</code> counts newly stored events and <code>duplicates</code> counts identical keyed retries collapsed into earlier acceptances. Duplicates add no rollups, raw events, archive entries, live notifications or usage receipts. The deduplication window is 24 hours from first acceptance; after it a key may be used again, and deleting and recreating a bucket starts a new generation and window. Imports use the same key rules; unkeyed imports still count each time. Existing buckets create the deduplication table automatically when opened, with no rewrite or configuration; events without a key behave exactly as before.</p>
 <p>The <a href="https://www.npmjs.com/package/opencounter"><code>opencounter</code></a> package (Node 18+, Workers, Deno, Bun, browsers; no dependencies) batches, retries on network errors, 429 and 5xx, and flushes on shutdown. <code>key</code> is required; <code>endpoint</code> defaults to <code>https://opencounter.app</code>, so set it when you run your own Worker:</p>
 <pre><code>npm install opencounter</code></pre>
 <pre><code>import { createClient } from "opencounter";
 const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" ? "" : `, endpoint: "${o}"`} });
-counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" }, idempotencyKey: "signup-123" });
 counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
 counter.gauge("users_total", 12873);
+counter.timing("request_duration", 350); // ms histogram sample
 await counter.shutdown();</code></pre>
 <table>
 <tr><th>Option</th><th>Default</th><th></th></tr>
@@ -160,6 +166,11 @@ await counter.shutdown();</code></pre>
 <tr><td><code>fetch</code></td><td>global <code>fetch</code></td><td>A custom fetch</td></tr>
 </table>
 <p><code>await counter.flush()</code> sends what is queued now. In a Worker, set <code>flushIntervalMs: 0</code> and call <code>ctx.waitUntil(counter.flush())</code> at the end of each request.</p>
+
+<h3 id="counters">Counters and measurements</h3>
+<p>Without <code>type</code>, every event counts once in <code>total</code>. Its <code>value</code> is then a measurement, such as a duration in ms, and is summed and averaged without changing the count. Send <code>"type": "counter"</code> when <code>value</code> itself is the amount to count: <code>total</code> increases by <code>value</code>, or by 1 when <code>value</code> is omitted. A zero value adds zero. This choice is per event, so one batch can hold counted events, explicit counters and gauges.</p>
+<p><code>ok</code>, <code>fail</code> and <code>successRate</code> still count the events that carried an outcome, averages still use the events that carried a value, and usage accounting still counts received events; none of them uses the weighted <code>total</code> as a sample count.</p>
+<p>Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event counts before the upgrade and increment sums after it. A client that explicitly sends <code>"type": "counter"</code> but uses <code>value</code> as a measurement should omit <code>type</code>; one that wants the amount accumulated can keep sending it.</p>
 
 <h3 id="outcomes">With or without an outcome</h3>
 <p><code>ok</code> is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that simply happen (a page view, a click, a signup). <code>counter.track()</code> sends no <code>ok</code>; <code>success()</code>, <code>failure()</code> and <code>result()</code> do.</p>
@@ -177,6 +188,17 @@ await counter.shutdown();</code></pre>
 <h3 id="gauges">Gauges</h3>
 <p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the latest reading per slot, so gauge history lasts as long as they do.</p>
 
+<h3 id="timings">Timings and percentiles</h3>
+<p>Numeric <code>track(name, {"value": 350})</code> events stay counters: their value is summed and averaged. For a distribution such as latency, send a timing with <code>"type": "timing"</code> and a finite nonnegative millisecond <code>value</code> (the SDK's <code>counter.timing("request_duration", 350)</code> sends this wire format):</p>
+<pre><code>{"name": "request_duration", "type": "timing", "value": 350, "unit": "ms", "histogram": "v1"}</code></pre>
+<ul>
+<li><code>unit</code> and <code>histogram</code> are optional on the wire and default to <code>"ms"</code> and <code>"v1"</code>. Only those values are accepted today; anything else is rejected with <code>400 invalid_events</code>. The bucket remembers them per timing name and rejects a later event asking for a different version or unit instead of mixing bins. Stored timing names with an unknown version or unit stay readable: count, sum and mean remain, while percentiles are null, <code>incompatible: true</code>, and <code>approximate: false</code>.</li>
+<li>Timing events count as events for totals, outcomes, visitors, usage accounting and <code>names</code>, but a name cannot mix types. A stored gauge name refuses timing events, a stored counter name refuses timings, and a stored timing name refuses counters and gauges; the whole batch is rejected with nothing stored.</li>
+<li><strong>Boundaries, version v1 (ms, inclusive lower edges):</strong> <code>${timingBounds}</code>. The last edge starts the overflow bin. A sample equal to an edge goes in the bin starting there; zero and exact edges are exact. P50/P95/P99 are nearest-rank percentiles over merged bins (the 95th percentile of 100 samples is the 95th value) and report the lower edge of the bin holding that rank. They are estimates: within 25% below the sample for samples of 1 ms or more and within 1 ms below for samples under 1 ms; non-empty timing summaries set <code>approximate: true</code>. Samples of 3,600,000 ms (1 hour) and above count in the overflow bin; count, sum and mean stay exact, and a percentile landing in overflow reports 3,600,000 ms as a lower bound.</li>
+<li>No samples are kept for quantiles. Each event updates one sparse bin row in every count tier covering its time (<code>5m</code>, <code>1h</code>, <code>1d</code>), kept and purged with that tier. The v1 histogram has 68 bins (67 finite plus overflow), so a timing name costs at most 68 bin rows per name and slot per tier; empty bins take none. Percentiles over older ranges read the hourly or daily bins. Responses carry sparse <code>bins</code> (bin index -> count) on each point and summary so clients can merge them; merging projects sums bins before recomputing percentiles, never averages percentiles, and with incompatible versions or units returns <code>incompatible: true</code> and null percentiles.</li>
+<li>An empty timing interval returns <code>timing.count: 0</code>, <code>sum: 0</code>, and <code>mean</code>, <code>p50</code>, <code>p95</code>, <code>p99</code> as <code>null</code>; non-timing series return <code>timing: null</code>. Raw timing samples (their <code>value</code> is the sample) are kept only within raw retention for event listing and property breakdowns: property filtering works only while raw events remain, while series percentiles persist in the rollups.</li>
+</ul>
+
 <h3 id="import">Import past events</h3>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/import<span class="who">admin · manage key</span></div>
 <p>Brings in history from another tool, or events a client held longer than 7 days. The body and limits are those of <a href="#ingest">Send events</a>, except that every event needs a <code>ts</code>, which may reach back as far as the bucket keeps daily counts (forever by default, at most 3650 days). An ingest key or a read-only key cannot import.</p>
@@ -184,21 +206,21 @@ await counter.shutdown();</code></pre>
   {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
   {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
 ]'
-{"bucket":"myapp","accepted":2,"raw":0}</code></pre>
+{"bucket":"myapp","accepted":2,"raw":0,"duplicates":0}</code></pre>
 <ul>
 <li>Each event is counted into every tier that still covers its time: 5-minute counts within their retention, hourly within theirs, daily as far back as they reach. Charts of older ranges read the coarser tier, and hourly or daily intervals read the hourly or daily counts, with the partial hours at either end of the range taken from the finer counts.</li>
 <li>It is kept as a raw event, for breakdowns by property, only within raw retention. <code>raw</code> in the response is how many were.</li>
 <li>A <code>distinctId</code> counts as a <a href="#uniques">unique visitor</a> only within the last 7 days; older days get no visitor counts.</li>
 <li>An event older than the bucket's daily counts is refused with its <code>index</code>, and then nothing in the batch is stored.</li>
-<li>Imports add to the counts. Sending the same events twice counts them twice, so import each range once.</li>
+<li>Imports add to the counts. Without <code>idempotencyKey</code>, sending the same events twice counts them twice, so import each range once. Keyed events share the same 24-hour deduplication as live ingest (across both endpoints) and are reported in <code>duplicates</code>; a conflicting key is rejected with an indexed <code>details</code> error and nothing is stored.</li>
 </ul>
-<p>Returns <code>200 {"bucket", "accepted", "raw"}</code>. Send more than ${LIMITS.maxBatch} events in several requests.</p>
+<p>Returns <code>200 {"bucket", "accepted", "raw", "duplicates"}</code>, where <code>accepted</code> and <code>raw</code> count newly stored events and <code>duplicates</code> counts collapsed retries. Send more than ${LIMITS.maxBatch} events in several requests.</p>
 
 <h2 id="query">Query</h2>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/names<span class="who">admin or API key</span></div>
-<p>Event names with total, ok, fail, last seen time and <code>uniques</code> (<a href="#uniques">unique visitors</a>), most frequent first. Default range: last 7 days. <code>limit</code> up to 1000 (default 100).</p>
+<p>Event names with type (<code>counter</code>, <code>gauge</code> or <code>timing</code>), total, ok, fail, last seen time, <code>uniques</code> (<a href="#uniques">unique visitors</a>) and <code>timing</code> (timing statistics for timing events, null otherwise; see <a href="#timings">timings</a>), most frequent first. Default range: last 7 days. <code>limit</code> up to 1000 (default 100).</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/series<span class="who">admin or API key</span></div>
 <p>Counts per interval. See <a href="#series">Series</a>.</p>
@@ -241,7 +263,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>range</code> / <code>from</code> / <code>to</code></td><td>last 24 h</td><td>Last 30 days when <code>interval=1d</code></td></tr>
 <tr><td><code>tz</code></td><td><code>+00:00</code></td><td>UTC offset for interval boundaries, e.g. <code>+08:00</code>, <code>-05:00</code>, <code>+05:30</code> (a multiple of 5 minutes, at most 14 hours); <code>Z</code> and <code>UTC</code> mean <code>+00:00</code></td></tr>
 </table>
-<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>. The response's <code>type</code> is <code>gauge</code> or <code>counter</code>; for a gauge, <code>lastValue</code> is its reading (null for counters). Points and the summary also carry <code>uniques</code>; see <a href="#uniques">Unique visitors</a>.</p>
+<p>At most 2000 points per request. Empty intervals are returned as zeros. Each point and the <code>summary</code> carry <code>total</code>, <code>ok</code>, <code>fail</code>, <code>successRate</code> (ok / (ok + fail), or null), <code>valueSum</code> and <code>valueAvg</code>. The response's <code>type</code> is <code>gauge</code>, <code>counter</code> or <code>timing</code>; for a gauge, <code>lastValue</code> is its reading (null for counters and timings). For a timing, each point and the summary also carry <code>timing</code> with <code>count</code>, <code>sum</code>, <code>mean</code>, <code>p50</code>, <code>p95</code>, <code>p99</code>, <code>unit</code>, <code>histogram</code>, <code>approximate</code>, <code>incompatible</code> and sparse <code>bins</code>; empty timing points have null percentiles and mean, and other types have <code>timing: null</code>. Points and the summary also carry <code>uniques</code>; see <a href="#uniques">Unique visitors</a>.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/series?name=export_run&amp;interval=15m&amp;range=6h&amp;tz=%2B08:00" \\
   -H "authorization: Bearer $KEY"
 {"interval":"15m","from":"…","to":"…","points":[{"start":"…","total":12,"ok":11,"fail":1,"successRate":0.9167,…}, …],
@@ -362,7 +384,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/overview<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/breakdown<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/props<span class="who">admin · project key</span></div>
-<p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. <code>buckets=shop-web,shop-ios</code> reads only those of the project's buckets; a list naming none of them is <code>400</code>. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
+<p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. Timing percentiles are recomputed from merged bin counts across buckets, never averaged; buckets with incompatible histogram versions or units return null percentiles with <code>incompatible: true</code>. <code>buckets=shop-web,shop-ios</code> reads only those of the project's buckets; a list naming none of them is <code>400</code>. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
 <pre><code>curl "${o}/v1/projects/shop/series?name=checkout&amp;range=7d&amp;interval=1d&amp;by=bucket" -H "authorization: Bearer ocp_shop_…"
 {"interval":"1d","points":[…],"summary":{…},"buckets":["shop-web","shop-ios"],
  "byBucket":[{"bucket":"shop-web","points":[…],"summary":{…}}, …]}</code></pre>
@@ -392,8 +414,8 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <h2 id="marks">Marks</h2>
 <p>A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can be traced to what was done. The <a href="/dashboard">dashboard</a> lists them next to the counts, and the <a href="#mcp">MCP</a> tool <code>list_marks</code> gives them to an agent. A bucket or a project keeps up to ${MAX_MARKS} marks, and retention never removes them.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/marks<span class="who">admin · ingest key</span></div>
-<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/marks<span class="who">admin</span></div>
-<p>Adds a mark (<code>201</code>). A bucket's ingest key can add marks to it, so a deploy script needs only that key.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/projects/:project/marks<span class="who">admin · project manage key</span></div>
+<p>Adds a mark (<code>201</code>). A bucket's ingest key can add marks to it, so a deploy script needs only that key. With <code>idempotencyKey</code>, replaying the same fields in the same bucket or project returns the existing mark with <code>200</code> instead of adding another; reusing the key with different fields is <code>409 mark_conflict</code>. A key is scoped to its bucket or project and is freed when its mark is deleted. A complete Vibeploy deployment adapter example lives in <code>examples/vibeploy</code> in the repository.</p>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>title</code></td><td>string</td><td>Required, 1 to 200 characters</td></tr>
@@ -401,6 +423,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td><code>note</code></td><td>string</td><td>Up to 2000 characters</td></tr>
 <tr><td><code>name</code></td><td>string</td><td>The event it is about. Leave out for the whole bucket or project</td></tr>
 <tr><td><code>url</code></td><td>string</td><td>An http(s) link of up to 500 characters, such as the pull request or release</td></tr>
+<tr><td><code>idempotencyKey</code></td><td>string</td><td>Optional 1 to 200 visible ASCII characters without spaces; retries with the same key and fields return the existing mark</td></tr>
 </table>
 <pre><code>curl -X POST ${o}/v1/buckets/myapp/marks -H "authorization: Bearer oc_myapp_…" \\
   -d '{"title": "Shipped v2 onboarding", "name": "signup", "url": "https://github.com/acme/app/pull/42"}'
@@ -413,22 +436,25 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
 
 <h2 id="stats">Stats</h2>
-<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path offers <b>Add to stats</b>, which fills the form in. A project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there; a new stat is added to the bucket picked in the form. Each stat shows a small trend line of its count across the range. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
+<p>A stat is a number pinned above a bucket's chart: an event of one name, optionally only those whose properties match and only those that succeeded or failed, and a <code>metric</code> that turns the matching events into the number, under a label you pick. <code>metric</code> is <code>total</code> (the event count, the default), <code>valueSum</code>, <code>valueAvg</code>, <code>lastValue</code> (for gauge events), <code>successRate</code>, <code>ok</code> or <code>fail</code>; values use the <a href="#series">Series</a> units and semantics, so <code>successRate</code> is from 0 to 1 and a missing value is <code>null</code>, not zero. Metrics other than <code>total</code> need <code>status: "all"</code>, and <code>lastValue</code> is only for gauges; incompatible combinations answer <code>400 invalid_stat</code>. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path offers <b>Add to stats</b>, which fills the form in. A project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there; a new stat is added to the bucket picked in the form. Each stat shows a small trend line of its metric across the range. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats. Stats saved before <code>metric</code> existed load as <code>total</code>, and requests that leave it out still create event counts. Use the order menu to sort by name or value, or choose Custom order to move cards.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/stats<span class="who">admin</span></div>
-<p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>.</p>
+<p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>; an invalid metric or incompatible combination answers <code>400 invalid_stat</code>.</p>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>label</code></td><td>string</td><td>Required, 1 to 60 characters</td></tr>
-<tr><td><code>name</code></td><td>string</td><td>Required. The event to count</td></tr>
+<tr><td><code>name</code></td><td>string</td><td>Required. The event to aggregate</td></tr>
 <tr><td><code>where</code></td><td>object</td><td>Up to ${MAX_STAT_WHERE} property values to match exactly, by JSON value: <code>8080</code> and <code>"8080"</code> differ, and <code>null</code> matches events without that property</td></tr>
-<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code> or <code>fail</code></td></tr>
+<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code> or <code>fail</code>; only <code>total</code> accepts <code>ok</code> or <code>fail</code></td></tr>
+<tr><td><code>metric</code></td><td>string</td><td><code>total</code> (the default), <code>valueSum</code>, <code>valueAvg</code>, <code>lastValue</code> (gauges only), <code>successRate</code>, <code>ok</code> or <code>fail</code></td></tr>
 </table>
 <pre><code>curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \\
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
-{"bucket":"myapp","id":"st_…","label":"Webshare failures","name":"fetch","where":{"provider":"webshare"},"status":"fail","createdAt":"…"}</code></pre>
+{"bucket":"myapp","id":"st_…","label":"Webshare failures","name":"fetch","where":{"provider":"webshare"},"status":"fail","metric":"total","createdAt":"…"}
+curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label": "Average export size", "name": "export", "metric": "valueAvg"}'</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/stats<span class="who">admin · API key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/stats<span class="who">admin · project key</span></div>
-<p>The stats in their order, each with its <code>value</code> over the range and <code>trend</code>, the same count in about 24 equal steps of <code>trendStep</code> milliseconds from <code>from</code> on; the dashboard draws it under the number. For a stat with <code>where</code>, a step that ends before raw events start is <code>null</code>. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 24 hours). A stat without <code>where</code> counts from the stored totals, so it covers any range; one with <code>where</code> counts raw events, so it starts no earlier than raw events are kept, and its <code>since</code> says from when if that is later than <code>from</code>. A project lists the stats of each of its buckets, with <code>bucket</code> on each.</p>
+<p>The stats in their order, each with its <code>metric</code>, its <code>value</code> over the range and <code>trend</code>, the same metric in about 24 equal steps of <code>trendStep</code> milliseconds from <code>from</code> on; the dashboard draws it under the number. Ratios use combined numerators and denominators: <code>successRate</code> is <code>ok / (ok + fail)</code> over the events, and <code>valueAvg</code> is the sum of values divided by the number of events carrying one. A value with no data (an empty success-rate denominator, no values, or no gauge reading yet) is <code>null</code>, distinct from zero; for a stat with <code>where</code>, a step that ends before raw events start is also <code>null</code>. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 24 hours). A stat without <code>where</code> reads from the stored totals, so it covers any range; one with <code>where</code> counts raw events, so it starts no earlier than raw events are kept, and its <code>since</code> says from when if that is later than <code>from</code>. A project lists the stats of each of its buckets, with <code>bucket</code> on each.</p>
 <div class="ep"><span class="m PATCH">PATCH</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
 <p>Changes the fields given and keeps the rest.</p>
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/stats/order<span class="who">admin</span></div>
@@ -462,11 +488,11 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <table>
 <tr><th>Tool</th><th>What it returns</th><th>Chart</th></tr>
 <tr><td><code>list_events</code></td><td>Every event name in the range with totals, ok, fail, success rate and when it was last seen</td><td>bars</td></tr>
-<tr><td><code>query_series</code></td><td>Counts over time for one event or all of them, with a summary</td><td>stacked bars, or a line for a gauge</td></tr>
+<tr><td><code>query_series</code></td><td>Counts over time for one event or all of them, with a summary; timing events include count, mean and approximate P50/P95/P99</td><td>stacked bars, or a line for a gauge</td></tr>
 <tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
 <tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property, with visitors per value; <code>where</code> narrows to property values, to split several levels deep; <code>source: "archive"</code> reads the R2 archive</td><td>bars</td></tr>
 <tr><td><code>list_properties</code></td><td>The property keys sent with one event, most used first</td><td>—</td></tr>
-<tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label and value over the range</td><td>—</td></tr>
+<tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label, metric and value over the range</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
 <tr><td><code>list_buckets</code>, <code>list_projects</code></td><td>Every bucket or project the key reaches (all-scope keys)</td><td>—</td></tr>
@@ -475,7 +501,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>A manage key, or an OAuth grant with the <code>manage</code> scope, also gets these. They are marked as not read-only, and those that remove or replace something as destructive, so a client can ask before calling them. Deleting buckets or projects, rotating ingest keys and managing keys stay in the REST API and the dashboard.</p>
 <table>
 <tr><th>Tool</th><th>What it does</th><th>Scope</th></tr>
-<tr><td><code>create_stat</code>, <code>update_stat</code>, <code>delete_stat</code>, <code>reorder_stats</code></td><td>Edit a bucket's <a href="#stats">stats</a></td><td>a bucket</td></tr>
+<tr><td><code>create_stat</code>, <code>update_stat</code>, <code>delete_stat</code>, <code>reorder_stats</code></td><td>Edit a bucket's <a href="#stats">stats</a>, including each stat's <code>metric</code></td><td>a bucket</td></tr>
 <tr><td><code>add_mark</code>, <code>delete_mark</code></td><td>Add or remove a <a href="#marks">mark</a></td><td>a bucket or project</td></tr>
 <tr><td><code>get_retention</code>, <code>set_retention</code></td><td>Read or replace a level's <a href="#retention">retention</a>; <code>global: true</code> for the global setting</td><td>any; global with an all-scope key</td></tr>
 <tr><td><code>set_public</code></td><td>Open or close a project's public dashboard</td><td>a project</td></tr>
@@ -484,7 +510,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 </table>
 
 <h2 id="retention">Data retention</h2>
-<p>Each bucket keeps four tiers, each for a number of days or forever. Every batch is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than a finer one; a shorter value is raised to match. Old data is removed every few hours.</p>
+<p>Each bucket keeps four tiers, each for a number of days or forever. Every batch is counted into all three count tiers as it arrives; timing histogram bins are kept and purged with the same tiers as the counts. A coarser tier is never kept shorter than a finer one; a shorter value is raised to match. Old data is removed every few hours. Raw timing samples are kept only within <code>raw</code> retention: property filtering cannot use timings older than that, while series percentiles read the rollups.</p>
 <table>
 <tr><th>Tier</th><th>Default</th><th>Used for</th></tr>
 <tr><td><code>raw</code></td><td><code>RAW_RETENTION_DAYS</code> (90)</td><td>Listing events and property breakdowns; <code>0</code> keeps none. With an <a href="#archive">archive</a>, written to R2 before removal</td></tr>
@@ -550,7 +576,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <pre><code>curl -X POST ${o}/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
 {"ticket":"olt_…","expiresAt":"…"}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/live?ticket=olt_…<span class="who">ticket</span></div>
-<p>A WebSocket; a plain request answers <code>426 upgrade_required</code>, and a bucket with too many sockets <code>503 too_many_sockets</code>. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code>, <code>last</code> (newest event time), <code>lastValue</code> and <code>lastValueTs</code> (the newest <code>value</code> and its time), and <code>type: "gauge"</code> for gauges. Send <code>ping</code> to get <code>pong</code>, or <code>hello</code> to get <code>{"type":"hello","openedAt",…,"sockets"}</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets, at most 30 of them opened through share links.</p>
+<p>A WebSocket; a plain request answers <code>426 upgrade_required</code>, and a bucket with too many sockets <code>503 too_many_sockets</code>. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code>, <code>last</code> (newest event time), <code>lastValue</code> and <code>lastValueTs</code> (the newest <code>value</code> and its time), and <code>type: "gauge"</code> for gauges; timing items carry <code>type: "timing"</code> and <code>timing</code> with the same fields as a point, including sparse <code>bins</code>. Send <code>ping</code> to get <code>pong</code>, or <code>hello</code> to get <code>{"type":"hello","openedAt",…,"sockets"}</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets, at most 30 of them opened through share links.</p>
 
 <h2 id="errors">Errors</h2>
 <p>Errors are JSON with a stable code:</p>
@@ -563,7 +589,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
 <tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 <tr><td>426</td><td><code>upgrade_required</code>: a <a href="#live">live</a> URL opened without a WebSocket</td></tr>
 <tr><td>500</td><td><code>internal_error</code></td></tr>
