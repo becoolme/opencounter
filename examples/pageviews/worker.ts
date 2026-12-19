@@ -37,35 +37,42 @@ function page(title: string, body: string, script = ""): Response {
   );
 }
 
+/** Only a bucket's write-only ingest key may be embedded in a page or used for ingest. */
+function ingestKey(env: PageviewsEnv): string {
+  const key = env.OPENCOUNTER_KEY?.trim() ?? "";
+  return /^oc_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]+$/.test(key) ? key : "";
+}
+
 /** Sends one server-side $pv with the original visitor's context, never the Worker's own. */
 async function sendServerPageview(req: Request, env: PageviewsEnv, url: URL): Promise<void> {
-  if (!env.OPENCOUNTER_KEY) return;
-  const site = (env.OPENCOUNTER_SITE_ORIGIN?.trim() || url.origin).replace(/\/+$/, "");
-  // Send only the canonical URL: strip arbitrary queries, tracked query secrets and fragments.
-  const safe = new URL(url.pathname || "/", site);
-  for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"]) {
-    const value = url.searchParams.get(key);
-    if (value) safe.searchParams.set(key, value.trim().slice(0, 100));
-  }
-  const body = {
-    name: "$pv",
-    ip: req.headers.get("cf-connecting-ip") ?? undefined,
-    web: {
-      url: safe.toString(),
-      referrer: req.headers.get("referer"),
-      language: req.headers.get("accept-language"),
-      viewportWidth: 1280, // a coarse width bucket; pass a real width if the server knows one
-      route: "/orders/:id",
-      userAgent: req.headers.get("user-agent"),
-      country: req.headers.get("cf-ipcountry"),
-      region: req.headers.get("cf-region-code"),
-    },
-    props: { surface: "server-rendered" },
-  };
+  const key = ingestKey(env);
+  if (!key) return;
   try {
+    const site = (env.OPENCOUNTER_SITE_ORIGIN?.trim() || url.origin).replace(/\/+$/, "");
+    // Send only the canonical URL: strip arbitrary queries, tracked query secrets and fragments.
+    const safe = new URL(url.pathname || "/", site);
+    for (const param of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"]) {
+      const value = url.searchParams.get(param);
+      if (value) safe.searchParams.set(param, value.trim().slice(0, 100));
+    }
+    const body = {
+      name: "$pv",
+      ip: req.headers.get("cf-connecting-ip") ?? undefined,
+      web: {
+        url: safe.toString(),
+        referrer: req.headers.get("referer"),
+        language: req.headers.get("accept-language"),
+        viewportWidth: 1280, // a coarse width bucket; pass a real width if the server knows one
+        route: "/orders/:id",
+        userAgent: req.headers.get("user-agent"),
+        country: req.headers.get("cf-ipcountry"),
+        region: req.headers.get("cf-region-code"),
+      },
+      props: { surface: "server-rendered" },
+    };
     await fetch(`${endpoint(env)}/v1/events`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${env.OPENCOUNTER_KEY}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify(body),
     });
   } catch {
@@ -77,7 +84,7 @@ export default {
   async fetch(req: Request, env: PageviewsEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const site = (env.OPENCOUNTER_SITE_ORIGIN?.trim() || url.origin).replace(/\/+$/, "");
-    const key = env.OPENCOUNTER_KEY?.trim() ?? "";
+    const key = ingestKey(env);
     const snippet =
       req.method === "GET" && key
         ? `<script defer src="${escapeHtml(endpoint(env))}/tracker.js" data-key="${escapeHtml(key)}" data-origins="${escapeHtml(site)}"></script>`
