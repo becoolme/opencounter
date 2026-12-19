@@ -74,6 +74,8 @@ export interface ChartData {
 
 export interface ExecutedChart extends ChartConfig {
   id?: string;
+  createdAt?: string;
+  updatedAt?: string;
   data: ChartData;
 }
 

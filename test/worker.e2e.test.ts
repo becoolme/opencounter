@@ -540,6 +540,23 @@ describe("worker", () => {
     expect(series.some((s) => s.group === 403 && s.truncated)).toBe(true);
     expect(series.some((s) => s.type === "counter" && s.axis === "right")).toBe(true);
 
+    // An unsaved chart in the same shape previews in the same request, and a bad one is rejected.
+    const adhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Preview", series: [{ name: "fetch", metric: "total" }] }] }),
+    });
+    expect(adhoc.status).toBe(200);
+    const preview = (await adhoc.json()) as { charts: { id?: string; title: string; data: { series: unknown[] } }[] };
+    expect(preview.charts[0]).toMatchObject({ title: "Preview" });
+    expect(preview.charts[0]!.id).toBeUndefined();
+    expect(preview.charts[0]!.data.series).toHaveLength(1);
+    const badAdhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Bad", series: [{ name: "fetch", metric: "total", axis: "up" }] }] }),
+    });
+    expect(badAdhoc.status).toBe(400);
+    expect(((await badAdhoc.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
     const replaced = await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify({ ...chart, title: "Webshare operations" }) });
     expect(replaced.status).toBe(200);
     expect(((await replaced.json()) as { title: string }).title).toBe("Webshare operations");

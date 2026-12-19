@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
-import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart } from "./charts";
+import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
@@ -507,7 +507,11 @@ export class Bucket extends DurableObject<Env> {
       charts: chosen.map((c) => {
         const data: ChartData = this.store.chartData(c.series, q, rawFrom);
         const out: ExecutedChart = { title: c.title, kind: c.kind, series: c.series, data };
-        if ("id" in c) out.id = c.id;
+        if ("id" in c) {
+          out.id = c.id;
+          out.createdAt = (c as SavedChart).createdAt;
+          out.updatedAt = (c as SavedChart).updatedAt;
+        }
         return out;
       }),
     };

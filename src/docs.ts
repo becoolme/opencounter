@@ -484,7 +484,7 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
 <tr><th>Series field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string</td><td>Required. The event to draw</td></tr>
 <tr><td><code>metric</code></td><td>string</td><td><code>total</code> (the default), <code>ok</code>, <code>fail</code>, <code>successRate</code>, <code>valueAvg</code>, <code>valueSum</code> or <code>lastValue</code>; <code>lastValue</code> reads gauges</td></tr>
-<tr><td><code>where</code></td><td>object</td><td>Property values to match exactly, as for a <a href="#stats">stat</a>. A series with <code>where</code>, <code>status</code> or <code>groupBy</code> reads raw events, so it starts no earlier than they are kept</td></tr>
+<tr><td><code>where</code></td><td>object</td><td>Property values to match exactly, as for a <a href="#stats">stat</a>. A series reads raw events, so it starts no earlier than they are kept, when it has <code>where</code> or <code>groupBy</code>, when its <code>status</code> is <code>none</code>, or when a value metric is filtered to one outcome; anything else reads the stored counts and covers any range</td></tr>
 <tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code>, <code>fail</code> or <code>none</code> (events without an outcome)</td></tr>
 <tr><td><code>label</code></td><td>string</td><td>1 to 80 characters; the default is the event and metric</td></tr>
 <tr><td><code>color</code></td><td>string</td><td>6 hex digits; the dashboard picks one otherwise</td></tr>

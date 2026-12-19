@@ -589,8 +589,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer 
 `PUT /v1/buckets/:b/charts/:id` replaces a chart whole and `DELETE` removes it. `GET /v1/buckets/:b/charts` lists them
 with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
 `ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
-series with filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so in
-`limitedFrom`; one without reads the stored counts and covers any range.
+series with property filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so
+in `limitedFrom`; one without reads the stored counts and covers any range.
 
 ## Key access
 
