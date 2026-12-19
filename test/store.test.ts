@@ -533,6 +533,12 @@ describe("Store", () => {
       expect(read("jobs", T0 + 10 * MIN, now)).toMatchObject({ value: 80, samples: 80 });
       expect(read("typed", T0, now)).toMatchObject({ value: 100, samples: 1 });
     }
+    // The hourly and daily rows carry the same legacy estimate after finer tiers are purged.
+    store.setMeta("purged_5m", String(T0 + 1));
+    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+    expect(exact("jobs", T0, T0 + HOUR)).toMatchObject({ value: 171, samples: 171 });
+    store.setMeta("purged_1h", String(T0 + 1));
+    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
   });
 
   it("keeps optional metrics in the rollup tiers that cover imported events", () => {
