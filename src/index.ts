@@ -957,7 +957,9 @@ async function bucketAction(
     }
     case "GET /monitoring": {
       const name = q.get("name") ?? undefined;
-      const monitor = await createCore(env).manage.listMonitoring(who!, bucket, name);
+      const monitor = name === undefined
+        ? await createCore(env).manage.listMonitoring(who!, bucket)
+        : await createCore(env).manage.getMonitoring(who!, bucket, name);
       if (!monitor.ok) return coreFailure(monitor.error);
       return Array.isArray(monitor.value) ? json(200, { bucket, monitors: monitor.value }) : json(200, { bucket, ...monitor.value });
     }

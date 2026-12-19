@@ -155,6 +155,11 @@ describe("embedded Core", () => {
       error?: { code: string };
     };
     expect(denied).toMatchObject({ ok: false, error: { code: "bucket_not_found" } });
+    const badInterval = (await (await embedded(host.base, `/core/series/core-owned?name=core_signup&from=${from}&to=${to}&interval=toString`, {}, "tenant-a")).json()) as {
+      ok: boolean;
+      error?: { code: string };
+    };
+    expect(badInterval).toMatchObject({ ok: false, error: { code: "invalid_query" } });
     const projectsForOther = (await (await embedded(host.base, "/core/projects", {}, "tenant-b")).json()) as { ok: true; value: { name: string }[] };
     expect(projectsForOther.value.map((p) => p.name)).not.toContain("core-team");
     await stop(host.worker);

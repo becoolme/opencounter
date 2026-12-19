@@ -321,7 +321,8 @@ export interface OpenCounterCore {
     getBucketRetention(caller: Principal, bucket: string): Promise<CoreResult<CoreBucketRetention>>;
     setBucketRetention(caller: Principal, bucket: string, retention: RetentionOverride): Promise<CoreResult<CoreBucketRetention>>;
     setMonitoring(caller: Principal, input: CoreMonitoringInput): Promise<CoreResult<MonitorStatus>>;
-    listMonitoring(caller: Principal, bucket: string, name?: string): Promise<CoreResult<MonitorStatus[] | MonitorStatus>>;
+    listMonitoring(caller: Principal, bucket: string): Promise<CoreResult<MonitorStatus[]>>;
+    getMonitoring(caller: Principal, bucket: string, name: string): Promise<CoreResult<MonitorStatus>>;
     clearMonitoring(caller: Principal, bucket: string, name: string): Promise<CoreResult<{ cleared: string }>>;
     putProject(caller: Principal, input: CorePutProjectInput): Promise<CoreResult<CoreProjectPut>>;
     listProjects(caller: Principal): Promise<CoreResult<CoreProject[]>>;
@@ -371,8 +372,11 @@ function validEventName(name: string | null | undefined): boolean {
 function validWhere(where: PropFilter[] | undefined): string | null {
   if (where === undefined) return null;
   if (!Array.isArray(where) || where.length > MAX_WHERE) return `where takes at most ${MAX_WHERE} properties`;
+  const seen = new Set<string>();
   for (const w of where) {
     if (!w || typeof w !== "object" || !PROP_KEY_RE.test(w.key)) return "every where key must be 1-50 letters, digits, _ or -";
+    if (seen.has(w.key)) return `where key "${w.key}" is repeated`;
+    seen.add(w.key);
     const value = w.value;
     const valid =
       value === null ||
@@ -606,13 +610,19 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
       return monitor ? ok(monitor) : fail("bucket_not_found", `Bucket "${input.bucket}" does not exist`);
     },
 
-    async listMonitoring(caller, bucket, name) {
+    async listMonitoring(caller, bucket) {
       const denied = await bucketAccess(caller, bucket, "read");
       if (denied) return { ok: false, error: denied };
-      if (name !== undefined && !NAME_RE.test(name)) return fail("invalid_monitoring", "name must be an event name");
+      const monitors = await bucketStub(bucket).listMonitoring();
+      return monitors ? ok(monitors) : fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
+    },
+
+    async getMonitoring(caller, bucket, name) {
+      const denied = await bucketAccess(caller, bucket, "read");
+      if (denied) return { ok: false, error: denied };
+      if (!NAME_RE.test(name)) return fail("invalid_monitoring", "name must be an event name");
       const monitors = await bucketStub(bucket).listMonitoring();
       if (!monitors) return fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
-      if (name === undefined) return ok(monitors);
       const monitor = monitors.find((m) => m.name === name);
       return monitor ? ok(monitor) : fail("monitoring_not_found", `No freshness monitor for "${name}"`);
     },
@@ -778,7 +788,7 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
       if (denied) return { ok: false, error: denied };
       if (!validEventName(q.name)) return fail("invalid_query", "name is not a valid event name");
       if (!validTimeRange(q.from, q.to)) return fail("invalid_query", "from must be before to");
-      if (!(q.interval in INTERVALS)) return fail("invalid_query", `interval must be one of ${Object.keys(INTERVALS).join(", ")}`);
+      if (!Object.hasOwn(INTERVALS, q.interval)) return fail("invalid_query", `interval must be one of ${Object.keys(INTERVALS).join(", ")}`);
       if (q.include?.some((part) => !(SERIES_INCLUDES as readonly string[]).includes(part))) {
         return fail("invalid_query", `include must be a comma-separated list of ${SERIES_INCLUDES.join(", ")}`);
       }

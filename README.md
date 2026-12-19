@@ -1310,14 +1310,23 @@ exports the binding entrypoint shown above and declares the same binding names, 
 }
 ```
 
-`opencounter/core/objects` exists only so the runtime can construct the two classes. Their methods are not the Core API;
-call them through `createCore`. Storage tables, transactions, live sockets and retention alarms stay inside those classes.
-Because the class names, object ids and schemas are unchanged, upgrading the standalone Worker to this implementation does
-not reprovision, copy or move existing data.
+The snippet is for a host that owns the objects. `opencounter/core/objects` exists only so the runtime can construct the
+two classes. Their methods are not the Core API; call them through `createCore`. Storage tables, transactions, live sockets
+and retention alarms stay inside those classes. `RAW_RETENTION_DAYS` remains the optional raw-retention variable, and an
+`ARCHIVE` R2 binding with that exact name keeps archive-before-delete enabled; both are deployment configuration rather
+than Core method inputs. Because the class names, object ids and schemas are unchanged, upgrading the standalone Worker to
+this implementation does not reprovision, copy or move existing data.
 
-A differently named Worker can bind to existing objects with `script_name` pointing at the Worker that exports those
-classes. That is a Durable Object storage binding, not an HTTP service call. A permanent handoff between Workers is a
-Durable Object transfer migration and must be planned as one; do not create fresh classes if existing data must be read.
+A differently named consumer can bind to existing objects with `script_name` pointing at the Worker that exports those
+classes:
+
+```jsonc
+{ "name": "BUCKET", "class_name": "Bucket", "script_name": "opencounter" }
+```
+
+That is a Durable Object storage binding, not an HTTP service call. In this topology the consumer does not export or
+migrate the classes; the Worker named by `script_name` remains their owner. To make the consumer the permanent owner, use
+Cloudflare's Durable Object transfer migration flow. Do not create fresh namespaces when existing data must be read.
 
 #### Caller authorization model
 
@@ -1349,7 +1358,7 @@ the same ISO strings as the standalone API. Ingest uses its own result union bec
 
 | Group | Methods |
 | --- | --- |
-| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
+| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
 | `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
 | `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
 
@@ -1372,8 +1381,8 @@ boundary. Series continue through the 5-minute, hourly and daily rollups accordi
 Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
 pushed to existing buckets when changed.
 
-The standalone service uses this same Core implementation for ingest, bucket and project management, retention,
-monitoring, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
+The standalone service uses this same Core implementation for ingest, bucket and project lifecycle, retention,
+monitoring, project visibility, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
 live sockets, charts, alerts, archive reads and other transport-specific features remain outside the Core contract.
 
 ### Embedding the HTTP handler
