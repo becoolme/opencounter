@@ -157,6 +157,39 @@ describe("worker", () => {
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
   });
 
+  it("rejects negative live counters and keeps historical negative increments on import", async () => {
+    const created = (await (await admin("/v1/buckets/negative-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    const rejected = await send([
+      { name: "rows", type: "counter", value: 10, ts },
+      { name: "rows", type: "counter", value: -30, ts: ts + 1 },
+    ]);
+    expect(rejected.status).toBe(400);
+    const body = (await rejected.json()) as { error: { details: { index: number; message: string }[] } };
+    expect(body.error.details).toHaveLength(1);
+    expect(body.error.details[0]!.index).toBe(1);
+    expect(body.error.details[0]!.message).toMatch(/value.*nonnegative.*gauge/i);
+    const empty = (await (await admin("/v1/buckets/negative-counter/names?range=24h")).json()) as { names: unknown[] };
+    expect(empty.names).toEqual([]);
+
+    // Restoring historical rows keeps negative explicit-counter increments instead of clamping them.
+    const imported = await admin("/v1/buckets/negative-counter/import", {
+      method: "POST",
+      body: JSON.stringify([
+        { name: "rows", type: "counter", value: 10, ts },
+        { name: "rows", type: "counter", value: -30, ts: ts + 1 },
+      ]),
+    });
+    expect(imported.status).toBe(200);
+    const series = (await (await admin("/v1/buckets/negative-counter/series?name=rows&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(series.summary).toMatchObject({ total: -20, valueSum: -20, valueAvg: -10 });
+  });
+
   it("manages freshness monitors and reports their state with event names", async () => {
     const created = (await (await admin("/v1/buckets/monitored", { method: "PUT" })).json()) as { ingestKey: string };
     const readKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;

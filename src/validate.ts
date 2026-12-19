@@ -274,6 +274,11 @@ export function normalizeEvent(
   if (type !== undefined && type !== null && type !== "counter" && type !== "gauge" && type !== "timing") {
     return 'type must be "counter", "gauge" or "timing"';
   }
+  // Imports keep historical explicit counters, including negative increments, so restoring old data
+  // neither fails nor rewrites totals. Live ingest and the SDK require nonnegative increments.
+  if (mode === "live" && type === "counter" && typeof value === "number" && value < 0) {
+    return 'value must be nonnegative when type is "counter"; use a gauge for a number that goes up and down';
+  }
   if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
   if (type === "timing") {
     if (typeof value !== "number") return "a timing needs a value in milliseconds";

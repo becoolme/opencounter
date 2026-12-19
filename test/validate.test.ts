@@ -195,6 +195,55 @@ describe("parseBatch", () => {
     }
   });
 
+  it("rejects negative explicit counter values on live ingest and suggests a gauge", () => {
+    for (const body of [
+      { name: "rows", type: "counter", value: -30 },
+      { name: "rows", type: "counter", value: -0.5 },
+      { name: "$pv", type: "counter", value: -1, ip: "203.0.113.7" },
+    ]) {
+      const r = parseBatch(body, NOW);
+      expect(r.ok, JSON.stringify(body)).toBe(false);
+      if (!r.ok) {
+        expect(r.errors).toHaveLength(1);
+        expect(r.errors[0]!.index).toBe(0);
+        expect(r.errors[0]!.message).toMatch(/value.*nonnegative.*counter/i);
+        expect(r.errors[0]!.message).toMatch(/gauge/i);
+        expect(validationErrorCode(r.errors[0]!.message)).toBe("invalid_value");
+      }
+    }
+    // Zero, fractions and omitted counter values work as before.
+    expect(parseBatch({ name: "rows", type: "counter", value: 0 }, NOW)).toMatchObject({ ok: true, events: [{ type: "counter", value: 0 }] });
+    expect(parseBatch({ name: "rows", type: "counter", value: 12.5 }, NOW)).toMatchObject({ ok: true, events: [{ type: "counter", value: 12.5 }] });
+    expect(parseBatch({ name: "rows", type: "counter" }, NOW)).toMatchObject({ ok: true, events: [{ type: "counter", value: null }] });
+    // Negative measurements on untyped events and negative gauge readings stay valid.
+    expect(parseBatch({ name: "temperature", value: -12.5 }, NOW)).toMatchObject({ ok: true, events: [{ name: "temperature", value: -12.5 }] });
+    expect(parseBatch({ name: "balance", type: "gauge", value: -40 }, NOW)).toMatchObject({ ok: true, events: [{ name: "balance", type: "gauge", value: -40 }] });
+  });
+
+  it("rejects a whole batch when one explicit counter is negative", () => {
+    const r = parseBatch(
+      [
+        { name: "rows", type: "counter", value: 10 },
+        { name: "rows", type: "counter", value: -30 },
+        { name: "other" },
+      ],
+      NOW,
+    );
+    expect(r).toMatchObject({ ok: false, errors: [{ index: 1, message: expect.stringMatching(/value.*nonnegative.*gauge/i) }] });
+    if (!r.ok) expect(r.errors).toHaveLength(1);
+  });
+
+  it("keeps historical negative explicit counter increments on import", () => {
+    const old = NOW - 90 * 86_400_000;
+    expect(parseBatch({ name: "rows", type: "counter", value: -30, ts: old }, NOW, "import")).toMatchObject({
+      ok: true,
+      events: [{ name: "rows", type: "counter", value: -30, ts: old }],
+    });
+    // Other validation still applies to imports.
+    expect(parseBatch({ name: "rows", type: "counter", value: Number.NEGATIVE_INFINITY, ts: old }, NOW, "import").ok).toBe(false);
+    expect(parseBatch({ name: "rows", type: "counter", value: -1 }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is required when importing" }] });
+  });
+
   it("rejects invalid timing samples, units and versions", () => {
     for (const [body, message] of [
       [{ name: "d", type: "timing" }, "a timing needs a value in milliseconds"],

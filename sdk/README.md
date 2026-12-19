@@ -49,7 +49,7 @@ own, so one can be revoked without stopping the others. Every field and limit is
 | Call | What it records | How it is read |
 | --- | --- | --- |
 | `track(name, options)` | An ordinary event once | `total` increases by 1. Its `value` is a **sample value** (for example a duration), summed and averaged without inflating the count |
-| `increment(name, amount?, options)` | An explicit counter increment (`type: "counter"`) | `total` increases by `amount`; omitted `amount` is 1 and `0` is kept, adding zero |
+| `increment(name, amount?, options)` | An explicit counter increment (`type: "counter"`) | `total` increases by `amount`; omitted `amount` is 1, `0` is kept (adding zero), and `amount` must be a finite nonnegative number (negative amounts throw a `TypeError`) |
 | `gauge(name, value, options)` | A **sample value** that is a reading | The latest reading wins; readings are shown, never added up |
 | `heartbeat(name, options)` | A liveness event with a freshness monitor | One counted event per beat; `lastSeenAt` is the latest activity and `state` turns `stale` after `expectedInterval` plus `grace`. The dashboard shows **Last seen** and an overdue state |
 | `result(name, ok, options)` | An outcome (`ok` true or false), with optional `reason` | `ok`/`fail` counts and **success rate** `ok / (ok + fail)`; a failed result with `reason: "timeout"` counts as one failure for that reason |
@@ -62,7 +62,9 @@ summed and averaged as a sample and does not inflate `total`, and events without
 or raise the success rate. A name cannot mix counter, gauge and timing types.
 
 `increment(name, amount, options)` forwards `ts`, `props` and `idempotencyKey`. `amount` must be a
-finite number. `heartbeat(name, options)` accepts `expectedInterval`/`expectedIntervalMs`,
+finite nonnegative number: zero and fractions are allowed, while a negative amount throws a
+`TypeError` before queueing; use `gauge` for a reading that goes up and down. Negative values stay
+valid on `track` measurements and gauge readings. `heartbeat(name, options)` accepts `expectedInterval`/`expectedIntervalMs`,
 `grace`/`graceMs`, `ts`, `props` and `idempotencyKey`; durations normalize to milliseconds. Keep one
 stable heartbeat name per service or worker role, not one per process ID, so all beats stay in one
 series instead of creating a new time series per process. Repeating the same configuration is cheap:
