@@ -35,9 +35,9 @@ export const MAX_LIVE_REJECTIONS = 100;
 const TICKET_RE = /^olt_([A-Za-z0-9_-]+)\.([0-9a-f]{64})$/;
 
 /** `shared` marks a ticket a share link asked for; its sockets count against MAX_SHARED_LIVE_SOCKETS. */
-export async function signTicket(secret: string, buckets: string[], now: number, shared = false): Promise<{ ticket: string; expiresAt: number }> {
+export async function signTicket(secret: string, buckets: string[], now: number, shared = false, inspect = false): Promise<{ ticket: string; expiresAt: number }> {
   const expiresAt = now + TICKET_TTL_MS;
-  const payload = base64url(JSON.stringify(shared ? { b: buckets, e: expiresAt, s: 1 } : { b: buckets, e: expiresAt }));
+  const payload = base64url(JSON.stringify(shared ? { b: buckets, e: expiresAt, s: 1 } : { b: buckets, e: expiresAt, ...(inspect ? { i: 1 } : {}) }));
   return { ticket: `olt_${payload}.${await hmacHex(secret, payload)}`, expiresAt };
 }
 
@@ -47,16 +47,16 @@ export async function verifyTicket(secret: string, ticket: string, now: number):
 }
 
 /** The buckets a ticket opens and whether a share link asked for it; null when it is malformed, forged or expired. */
-export async function readTicket(secret: string, ticket: string, now: number): Promise<{ buckets: string[]; shared: boolean } | null> {
+export async function readTicket(secret: string, ticket: string, now: number): Promise<{ buckets: string[]; shared: boolean; inspect?: boolean } | null> {
   const m = TICKET_RE.exec(ticket);
   if (!m) return null;
   const expected = await hmacHex(secret, m[1]!);
   if (!safeEqual(expected, m[2]!)) return null;
   try {
-    const body = JSON.parse(fromBase64url(m[1]!)) as { b?: unknown; e?: unknown; s?: unknown };
+    const body = JSON.parse(fromBase64url(m[1]!)) as { b?: unknown; e?: unknown; s?: unknown; i?: unknown };
     if (typeof body.e !== "number" || body.e < now) return null;
     if (!Array.isArray(body.b) || !body.b.every((x) => typeof x === "string")) return null;
-    return { buckets: body.b as string[], shared: body.s === 1 };
+    return { buckets: body.b as string[], shared: body.s === 1, ...(body.s !== 1 && body.i === 1 ? { inspect: true } : {}) };
   } catch {
     return null;
   }

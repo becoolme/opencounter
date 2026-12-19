@@ -66,7 +66,7 @@ describe("Store", () => {
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 22));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 23));
     db.exec(`DROP TABLE ingest_keys`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
@@ -93,7 +93,7 @@ describe("Store", () => {
     const schema = Number(first.getMeta("schema"));
     db.exec(`DROP TABLE event_deletions`);
     db.exec(`DELETE FROM meta WHERE k = 'events_next_id'`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 5));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 6));
     db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'old')`).run(T0, T0);
 
     const upgraded = new Store(sql, transaction);
@@ -1474,7 +1474,7 @@ describe("Store", () => {
     db.exec(`DROP TABLE timing_rollups_1d`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 15}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 16}' WHERE k = 'schema'`);
     db.exec(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('old', ${T0}, 2, 1, 1, 30, 2)`);
     db.exec(`INSERT INTO event_types (name, type) VALUES ('users', 'gauge')`);
     const upgraded = new Store(memorySql(db), transaction);
@@ -1614,7 +1614,7 @@ describe("Store usage", () => {
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 23}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 24}' WHERE k = 'schema'`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
@@ -1781,7 +1781,7 @@ describe("Store freshness monitoring", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`DELETE FROM events WHERE name = 'old_jobs'`);
     db.exec(`DROP TABLE event_monitoring`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
     const upgraded = new Store(memorySql(db), tx);
     expect(upgraded.isReady()).toBe(true);
     expect(upgraded.monitoring("jobs")!.lastSeenAt).toBe(new Date(T0 + 61_000).toISOString());
@@ -1862,7 +1862,7 @@ describe("Store web dimensions", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 8}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 9}' WHERE k = 'schema'`);
 
     const upgraded = new Store(memorySql(db), transaction);
     expect(upgraded.isReady()).toBe(true);

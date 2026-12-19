@@ -1,7 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
+import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
+import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
+import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
+import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { DIAGNOSTICS_MAX_ENTRIES, DIAGNOSTICS_TTL_MS, RejectionDiagnostics, inspectStoredEvent, type RejectionInput } from "./inspection";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
@@ -37,6 +40,8 @@ export class Bucket extends DurableObject<Env> {
   private readonly store: Store;
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
+  private readonly alerts: AlertStore;
+  private readonly charts: ChartStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private readonly rejections = new RejectionDiagnostics();
@@ -65,9 +70,13 @@ export class Bucket extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.store = new Store(ctx.storage.sql as unknown as SqlLike, (fn) => ctx.storage.transactionSync(fn));
-    this.marks = new MarkStore(ctx.storage.sql as unknown as SqlLike);
-    this.stats = new StatStore(ctx.storage.sql as unknown as SqlLike);
+    const sql = ctx.storage.sql as unknown as SqlLike;
+    const transaction = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
+    this.store = new Store(sql, transaction);
+    this.marks = new MarkStore(sql);
+    this.stats = new StatStore(sql);
+    this.alerts = new AlertStore(ctx.storage.sql as unknown as SqlLike, transaction, this.store, (ruleId) => this.alertDashboardLink(ruleId));
+    this.charts = new ChartStore(sql);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -85,7 +94,7 @@ export class Bucket extends DurableObject<Env> {
     const { 0: client, 1: server } = new WebSocketPair();
     // Hibernatable: the runtime may evict this object while the socket stays open.
     this.ctx.acceptWebSocket(server, shared ? [LIVE_TAG, SHARED_TAG] : [LIVE_TAG]);
-    server.serializeAttachment({ openedAt: Date.now() });
+    server.serializeAttachment({ openedAt: Date.now(), inspect: !shared && request.headers.get("x-opencounter-inspect-live") === "1" });
     server.send(JSON.stringify({ type: "ready", at: Date.now() }));
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -144,7 +153,7 @@ export class Bucket extends DurableObject<Env> {
       try {
         // A share link is not sent at all when a flush carries only manager-only detail: before
         // detailed rows existed its sockets never saw a push without items.
-        if (sharedSockets.has(ws)) {
+        if (sharedSockets.has(ws) || (ws.deserializeAttachment() as { inspect?: boolean } | null)?.inspect !== true) {
           if (push.items.length) ws.send(sharedMsg);
         } else {
           ws.send(managerMsg);
@@ -489,11 +498,84 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }) {
-    return this.store.isReady() ? this.store.setMonitoring(name, settings) : null;
+    if (!this.store.isReady()) return null;
+    const monitor = this.store.setMonitoring(name, settings);
+    const now = Date.now();
+    this.alerts.refreshMonitored(now);
+    await this.scheduleAlertAlarm(now);
+    return monitor;
   }
 
   async clearMonitoring(name: string) {
-    return this.store.isReady() ? this.store.clearMonitoring(name) : null;
+    if (!this.store.isReady()) return null;
+    const cleared = this.store.clearMonitoring(name);
+    const now = Date.now();
+    this.alerts.refreshMonitored(now);
+    await this.scheduleAlertAlarm(now);
+    return cleared;
+  }
+
+  /** The dashboard page and query that opens an alert rule's state and history. */
+  private alertDashboardLink(ruleId: string): string {
+    const id = this.ctx.id as unknown as { name?: string };
+    const name = this.store.getMeta("name") ?? id.name ?? this.ctx.id.toString();
+    return `/dashboard#b/${encodeURIComponent(name)}/alerts?rule=${encodeURIComponent(ruleId)}`;
+  }
+
+  /** Moves the bucket alarm earlier when a new or changed alert needs evaluating sooner. */
+  private async scheduleAlertAlarm(now: number = Date.now()): Promise<void> {
+    const next = this.alerts.nextCheckAt();
+    if (next === null) return;
+    const at = next <= now ? now + 1_000 : next;
+    const scheduled = await this.ctx.storage.getAlarm();
+    if (scheduled === null || at < scheduled) {
+      await this.ctx.storage.setAlarm(at);
+      if (at <= now + HOUR) this.alarmSet = true;
+    }
+  }
+
+  async listAlerts() {
+    return this.store.isReady() ? this.alerts.list() : null;
+  }
+
+  async createAlert(id: string, body: Record<string, unknown>) {
+    if (!this.store.isReady()) return null;
+    const now = Date.now();
+    const result = this.alerts.create(id, body, now);
+    if (result !== "full" && !("error" in result)) await this.scheduleAlertAlarm(now);
+    return result;
+  }
+
+  async updateAlert(id: string, body: Record<string, unknown>) {
+    if (!this.store.isReady()) return null;
+    const now = Date.now();
+    const result = this.alerts.update(id, body, now);
+    if (result && !("error" in result)) await this.scheduleAlertAlarm(now);
+    return result;
+  }
+
+  async setAlertPaused(id: string, paused: boolean) {
+    if (!this.store.isReady()) return null;
+    const now = Date.now();
+    const result = this.alerts.setPaused(id, paused, now);
+    if (result) await this.scheduleAlertAlarm(now);
+    return result;
+  }
+
+  async deleteAlert(id: string): Promise<boolean> {
+    return this.store.isReady() && this.alerts.remove(id);
+  }
+
+  async previewAlert(body: Record<string, unknown>) {
+    return this.store.isReady() ? this.alerts.preview(body, Date.now()) : null;
+  }
+
+  async listAlertTransitions(q: AlertTransitionQuery) {
+    return this.store.isReady() ? this.alerts.transitions(q) : null;
+  }
+
+  async listAlertIncidents(q: AlertIncidentQuery) {
+    return this.store.isReady() ? this.alerts.incidents(q) : null;
   }
 
   async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] }) {
@@ -557,8 +639,12 @@ export class Bucket extends DurableObject<Env> {
    * Authenticates an ingest key and remembers its rejected entries in the same call. A wrong or
    * revoked key leaves no diagnostic anywhere, and never one in another bucket.
    */
-  async recordIngestRejection(keyHash: string, entries: RejectionInput[]): Promise<boolean> {
-    if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return false;
+  async recordIngestRejection(keyHash: string, entries: RejectionInput[], origin: string | null, ip: string | null): Promise<boolean> {
+    if (!this.store.isReady()) return false;
+    const now = Date.now();
+    const key = this.store.useIngestKeyInfo(keyHash, now);
+    if (!key || !originAllowed(key.origins, origin)) return false;
+    if (key.origins && !this.allowIngest(key.id, ip, now)) return false;
     this.rememberRejections(entries);
     return true;
   }
@@ -619,23 +705,66 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * The bucket's stats with their counts over [from, to). `rawFrom` is from when raw events are
-   * kept, which is where counts of stats with property filters start.
+   * The bucket's stats with their counts over [from, to), optionally compared with a baseline.
+   * `rawFrom` is from when raw events are kept, which is where counts of stats with property filters start.
    */
-  async listStats(q: { from: number; to: number }) {
+  async listStats(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
-  private statCounts(q: { from: number; to: number }) {
+  private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
-    const counts = this.store.countStats(stats.map(statQuery), q.from, q.to);
+    const queries = stats.map(statQuery);
+    const counts = this.store.countStats(queries, q.from, q.to);
     const rawFrom = this.rawFrom(q.from, q.to);
+    const mode = q.comparison?.mode ?? "off";
+    // Every stat in a baseline window is read in one countStats call; the week average reuses the
+    // same batch for each of its seven windows rather than querying one stat at a time.
+    const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
+    // A clock change can collapse or reverse a shifted wall-clock interval.
+    // Do not turn an invalid baseline into a measured zero.
+    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
+    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
         const { value, trend, step } = counts[i]!;
         // A stat with property filters has no count for steps that end before raw events start.
         const raw = Object.keys(s.where).length > 0;
-        return { ...s, value, trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)), trendStep: step };
+        let comparison: StatComparison | null = null;
+        if (mode !== "off") {
+          const values = windows.map((w, j) => ({
+            ...w,
+            value: baseline[j]?.[i]?.value ?? null,
+            complete: w.to > w.from && (raw ? rawStarts[j]! : rollupStart) <= w.from,
+          }));
+          const compared = compareStatMetric({
+            mode,
+            metric: s.metric,
+            direction: s.direction,
+            current: value,
+            windows: values,
+            currentComplete: (raw ? rawFrom : rollupStart) <= q.from,
+          });
+          comparison = {
+            mode,
+            ...compared,
+            windows: values.map((w) => ({
+              from: new Date(w.from).toISOString(),
+              to: new Date(w.to).toISOString(),
+              value: w.value,
+              complete: w.complete,
+            })),
+          };
+        }
+        // Without a comparison the answer is exactly what it was before comparisons existed.
+        return {
+          ...s,
+          value,
+          trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)),
+          trendStep: step,
+          ...(comparison ? { comparison } : {}),
+        };
       }),
       rawFrom,
     };
@@ -669,6 +798,53 @@ export class Bucket extends DurableObject<Env> {
       stats: a.stats ? this.statCounts(a.stats) : null,
       each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
       reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons) } : null,
+    };
+  }
+
+  async listCharts() {
+    return this.store.isReady() ? this.charts.list() : null;
+  }
+
+  async addChart(id: string, c: ChartConfig) {
+    if (!this.store.isReady()) return null;
+    return this.charts.add(id, c, Date.now()) ?? "full";
+  }
+
+  async replaceChart(id: string, c: ChartConfig) {
+    return this.store.isReady() ? this.charts.replace(id, c, Date.now()) : null;
+  }
+
+  async deleteChart(id: string): Promise<boolean> {
+    return this.store.isReady() && this.charts.delete(id);
+  }
+
+  async chartData(
+    ask: { ids: string[]; charts: ChartConfig[] },
+    q: { from: number; to: number; interval: Interval; offsetMinutes: number },
+  ): Promise<{ charts: ExecutedChart[]; missing: string[] } | null> {
+    if (!this.store.isReady()) return null;
+    const saved = this.charts.list();
+    const chosen: (ChartConfig & { id?: string })[] = [];
+    const missing: string[] = [];
+    for (const id of ask.ids) {
+      const found = saved.find((c) => c.id === id);
+      if (found) chosen.push(found);
+      else missing.push(id);
+    }
+    chosen.push(...ask.charts);
+    const rawFrom = this.rawFrom(q.from, q.to);
+    return {
+      missing,
+      charts: chosen.map((c) => {
+        const data: ChartData = this.store.chartData(c.series, q, rawFrom);
+        const out: ExecutedChart = { title: c.title, kind: c.kind, series: c.series, data };
+        if ("id" in c) {
+          out.id = c.id;
+          out.createdAt = (c as SavedChart).createdAt;
+          out.updatedAt = (c as SavedChart).updatedAt;
+        }
+        return out;
+      }),
     };
   }
 
@@ -801,11 +977,30 @@ export class Bucket extends DurableObject<Env> {
     let archived: { more: boolean; throughId: number | null } = { more: false, throughId: null };
     if (this.env.ARCHIVE && retention.raw !== null) archived = await this.archive(this.env.ARCHIVE, rawCutoff(retention.raw, now));
     const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
+    // Alerts run beside retention/archive work on the same bounded alarm. A failure in one rule
+    // is recorded on that rule and never stops retention or the other rules; a failure of the
+    // alert store itself must still leave the retention alarm scheduled.
+    try {
+      this.alerts.evaluateDue(now, ALERT_EVALUATION_BATCH);
+    } catch (err) {
+      console.error("alert evaluation failed", err);
+    }
     const more = purged.more || archived.more;
     const nextExpiry = purged.nextExpiry;
     const regular = nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
     // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
-    const next = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
+    const retentionNext = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
+    // Wake for the earliest alert check too, even on an idle bucket.
+    let alertNext: number | null = null;
+    try {
+      alertNext = this.alerts.nextCheckAt();
+    } catch (err) {
+      console.error("alert schedule read failed", err);
+      alertNext = now + 60_000;
+    }
+    const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
+    const next =
+      retentionNext === null ? alertWake : alertWake === null ? retentionNext : Math.min(retentionNext, alertWake);
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);
       this.alarmSet = next <= now + HOUR;

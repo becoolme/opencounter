@@ -1,5 +1,6 @@
 import type { Interval, NameSummary, SeriesInclude } from "./store";
 import type { ActiveAsk } from "./active";
+import type { StatComparisonMode } from "./stats";
 
 /**
  * A dashboard page in one request: everything the overview of a bucket or project shows, read
@@ -31,7 +32,7 @@ export interface OverviewAsk {
   uvRange?: { from: number; to: number };
   marks?: { from: number; to: number; name: string | null; limit: number };
   recent?: { name: string | null; before: number | null; limit: number };
-  stats?: { from: number; to: number };
+  stats?: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } };
   /** A series per name, each like `base` but for that name. */
   each?: { base: SeriesAsk; names: string[] };
   reasons?: ReasonsAsk;
