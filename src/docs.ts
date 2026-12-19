@@ -23,6 +23,7 @@ export function renderDocs(origin: string): string {
     ["query", "Query"],
     ["series", "Series"],
     ["uniques", "Unique visitors"],
+    ["active", "Active visitors"],
     ["keys", "API keys"],
     ["embed", "Embedded charts"],
     ["projects", "Projects"],
@@ -241,7 +242,7 @@ await counter.shutdown();</code></pre>
 <p>Counts per interval. See <a href="#series">Series</a>.</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/overview<span class="who">admin or API key</span></div>
-<p>Everything the dashboard shows for a range, in one request: <code>series</code> (for <code>name</code>, or every event), <code>prev</code> (the summary of the same span just before), <code>names</code>, <code>perEvent</code> (the series of the 12 most frequent events), <code>reasons</code> (failure reasons of the event in <code>name</code>, or else of the event that failed most), <code>marks</code>, <code>uv</code> and <code>uvNames</code> (daily <a href="#uniques">unique visitors</a>), <code>pv</code> (the built-in <code>$pv</code> event per UTC day with its visitors, over at least the last 7 days; null on a public or share page of a day or less), <code>uvRange</code> (for a range of a day or less, its visitors counted from raw events: <code>total</code> and per-name <code>names</code>; null where raw events do not cover it), <code>stats</code> and <code>recent</code> (the 8 newest raw events). Takes <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code>, <code>tz</code> and <code>name</code> as <a href="#series">Series</a> does. An API key gets <code>recent: null</code>. The response also carries <code>from</code>, <code>to</code>, <code>rawFrom</code> (how far back raw events reach) and <code>uvFrom</code> (from when visitors are known).</p>
+<p>Everything the dashboard shows for a range, in one request: <code>series</code> (for <code>name</code>, or every event), <code>prev</code> (the summary of the same span just before), <code>names</code>, <code>active</code> (the compact rolling active-visitor field: <code>asOf</code>, <code>windowSeconds</code>, <code>activeVisitors</code>, <code>pageviews</code> and <code>coverage</code>, independent of the historical range), <code>perEvent</code> (the series of the 12 most frequent events), <code>reasons</code> (failure reasons of the event in <code>name</code>, or else of the event that failed most), <code>marks</code>, <code>uv</code> and <code>uvNames</code> (daily <a href="#uniques">unique visitors</a>), <code>pv</code> (the built-in <code>$pv</code> event per UTC day with its visitors, over at least the last 7 days; null on a public or share page of a day or less), <code>uvRange</code> (for a range of a day or less, its visitors counted from raw events: <code>total</code> and per-name <code>names</code>; null where raw events do not cover it), <code>stats</code> and <code>recent</code> (the 8 newest raw events). Takes <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code>, <code>tz</code> and <code>name</code> as <a href="#series">Series</a> does. An API key gets <code>recent: null</code>. The response also carries <code>from</code>, <code>to</code>, <code>rawFrom</code> (how far back raw events reach) and <code>uvFrom</code> (from when visitors are known).</p>
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/breakdown<span class="who">admin or API key</span></div>
 <p><code>name</code> plus <code>by</code>:</p>
@@ -340,6 +341,28 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <p>A project adds up its buckets, so a person seen by two buckets counts in both. Days before the first counted visitor, and days whose daily counts were removed by retention, are null rather than 0. Events arriving up to 7 days late are still counted once.</p>
 <pre><code>curl "${o}/v1/buckets/myapp/series?interval=1d&amp;range=7d" -H "authorization: Bearer $KEY"
 {"interval":"1d","points":[{"start":"…","total":1840,…,"uniques":312}, …],"summary":{"total":12040,…,"uniques":2105}}</code></pre>
+
+<h2 id="active">Active visitors</h2>
+<p>Besides historical counts, the dashboard shows a live <b>Active now</b> card: distinct visitors with at least one accepted <code>$pv</code> in the rolling window <code>(asOf - window, asOf]</code>, five minutes by default. It counts recent visits, not open sockets or tabs: a visitor opening several tabs or viewing pages twice counts once as a visitor and every event counts as a page view. The card refreshes every 20 seconds while its tab is visible and is independent of the historical range on screen.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/active?window=5m<span class="who">admin or API key</span></div>
+<table>
+<tr><th>Parameter</th><th>Default</th><th></th></tr>
+<tr><td><code>window</code></td><td><code>5m</code></td><td>Rolling window: <code>30s</code>, <code>5m</code>, <code>1h</code> and so on, from 1 second to 1 hour</td></tr>
+<tr><td><code>name</code></td><td><code>$pv</code></td><td>An explicit event to count recent product activity instead; must be a valid event name</td></tr>
+<tr><td><code>identified</code></td><td><code>0</code></td><td><code>1</code> counts only visitors whose events carried a <code>distinctId</code> (identified-only mode)</td></tr>
+</table>
+<p>Returns <code>asOf</code>, <code>windowSeconds</code>, <code>activeVisitors</code> (distinct visitors), <code>pageviews</code> (matching events in the window), <code>coverage</code> and <code>pages</code>:</p>
+<pre><code>curl "${o}/v1/buckets/myapp/active?window=5m" -H "authorization: Bearer $KEY"
+{"asOf":"2026-12-18T12:05:30.000Z","windowSeconds":300,"activeVisitors":2,"pageviews":3,
+ "coverage":{"from":"2026-12-18T12:00:30.000Z","to":"2026-12-18T12:05:30.000Z","complete":true},
+ "pages":{"rows":[{"path":"/b","visitors":2}],"otherVisitors":0,"unknownVisitors":0}}</code></pre>
+<ul>
+<li><code>pages</code> groups each active visitor's latest matching event by its normalized route or, when absent, <code>props.page</code>. At most 8 paths are listed; visitors on other paths are summed in <code>otherVisitors</code> and those without either path in <code>unknownVisitors</code>, so the dashboard shows one bounded Other/Unknown row. No visitor hashes, IP addresses, <code>distinctId</code>s or individual visitors are returned.</li>
+<li><code>coverage</code> says which part of the window active state covers: <code>from</code>, <code>to</code> and whether it is <code>complete</code>. Active state starts when a bucket is first opened on a version that tracks it; earlier events are not backfilled, so the first window after creating or upgrading a bucket can be partial.</li>
+<li>Only accepted live ingest events are tracked. Imports are historical and never enter active state; gauges/readings are excluded; other event names never enter the default <code>$pv</code> count (use <code>name</code> to pick one explicitly rather than sending background jobs, heartbeats or engagement as <code>$pv</code>). Late events cannot move a visitor's latest page or last-seen time backwards, and observations with a future <code>ts</code> stay out until <code>asOf</code> reaches them. Idle visitors expire on reads, without needing a new event.</li>
+<li>Anonymous visitors use the same bucket-scoped daily salted hash as <a href="#uniques">unique visitors</a>; raw IP addresses and identifiers are never stored in active state. Around UTC midnight the previous day's hash is bridged only for this short rolling window (bounded, then removed) so a visitor active across midnight counts once. Anonymous counts are estimates: a shared IP or device counts as one visitor, and a server event with neither <code>distinctId</code> nor <code>ip</code> cannot be attributed to a visitor (it still counts in <code>pageviews</code>). <code>identified=1</code> counts only <code>distinctId</code> visitors.</li>
+<li>Read keys may call it for their bucket; project, limited and all-scope keys follow the same reach as other reads. Deleting a bucket removes its active state, and a recreated bucket starts with none. A project's <code>overview</code> adds up its buckets' active counts, so one person seen in two buckets counts twice as with historical visitors.</li>
+</ul>
 
 <h2 id="keys">API keys</h2>
 <p>Keys for one bucket, for dashboards, scripts in the browser, embedded charts and agents. A read key cannot read raw events or bucket info, or change anything; a <a href="#access">manage key</a> can. Up to 100 per bucket. The dashboard's <b>Keys</b> tab makes and revokes them too.</p>

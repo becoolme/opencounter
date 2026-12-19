@@ -2407,6 +2407,134 @@ describe("worker", () => {
     const made2 = (await (await rpc("tools/call", { name: "create_bucket", arguments: { name: "oauth-new" } }, full.access_token)).json()) as any;
     expect(made2.result.structuredContent.ingestKey).toMatch(/^oc_oauth-new_/);
   });
+
+  it("counts rolling active visitors, latest pages and scoped access", async () => {
+    const a = (await (await admin("/v1/buckets/active-a", { method: "PUT" })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/active-b", { method: "PUT" })).json()) as { ingestKey: string };
+    const other = (await (await admin("/v1/buckets/active-other", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const ts = (agoSec: number) => new Date(now - agoSec * 1000).toISOString();
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify(events),
+      });
+    // A: /a then /b; B: /c; C: /b, plus signups (one identified twice, one anonymous) and a gauge.
+    expect(
+      (
+        await send(a.ingestKey, [
+          { name: "$pv", ts: ts(180), ip: "203.0.113.1", props: { page: "/a" } },
+          { name: "$pv", ts: ts(30), ip: "203.0.113.1", props: { page: "/b" } },
+          { name: "$pv", ts: ts(200), ip: "203.0.113.2", props: { page: "/c" } },
+          { name: "$pv", ts: ts(90), ip: "203.0.113.3", props: { page: "/b" } },
+          { name: "signup", ts: ts(20), distinctId: "u1", props: { page: "/b" } },
+          { name: "signup", ts: ts(10), distinctId: "u1", props: { page: "/b" } },
+          { name: "signup", ts: ts(15), ip: "203.0.113.4", props: { page: "/signup" } },
+          { name: "mem", type: "gauge", value: 5, ts: ts(5) },
+        ])
+      ).status,
+    ).toBe(202);
+    expect((await send(b.ingestKey, [{ name: "$pv", ts: ts(5), ip: "203.0.113.5", props: { page: "/z" } }])).status).toBe(202);
+    expect((await send(other.ingestKey, [{ name: "$pv", ts: ts(5), ip: "203.0.113.6" }])).status).toBe(202);
+
+    const raw = await admin("/v1/buckets/active-a/active?window=5m");
+    expect(raw.status).toBe(200);
+    const text = await raw.text();
+    const active = JSON.parse(text) as {
+      asOf: string;
+      windowSeconds: number;
+      activeVisitors: number;
+      pageviews: number;
+      coverage: { from: string; to: string; complete: boolean };
+      pages: { rows: { path: string; visitors: number }[]; otherVisitors: number; unknownVisitors: number };
+    };
+    expect(active).toMatchObject({
+      windowSeconds: 300,
+      activeVisitors: 3,
+      pageviews: 4,
+      pages: { rows: [{ path: "/b", visitors: 2 }, { path: "/c", visitors: 1 }], otherVisitors: 0, unknownVisitors: 0 },
+    });
+    expect(Date.parse(active.asOf)).toBeGreaterThanOrEqual(now);
+    expect(active.coverage).toMatchObject({ complete: false });
+    expect(Date.parse(active.coverage.from)).toBeLessThanOrEqual(Date.parse(active.coverage.to));
+    expect(Date.parse(active.coverage.to)).toBe(Date.parse(active.asOf));
+    // No raw IPs, visitor hashes or individual visitor fields appear in the response.
+    expect(text).not.toContain("203.0.113");
+    expect(text).not.toMatch(/"visitor":/);
+    expect(Object.keys(active).sort()).toEqual(["activeVisitors", "asOf", "coverage", "pages", "pageviews", "windowSeconds"]);
+
+    // Explicit event selection, identified-only mode and gauges.
+    expect(
+      await (await admin("/v1/buckets/active-a/active?window=5m&name=signup")).json(),
+    ).toMatchObject({
+      activeVisitors: 2,
+      pageviews: 3,
+      pages: { rows: [{ path: "/b", visitors: 1 }, { path: "/signup", visitors: 1 }] },
+    });
+    expect(
+      await (await admin("/v1/buckets/active-a/active?window=5m&name=signup&identified=1")).json(),
+    ).toMatchObject({ activeVisitors: 1, pageviews: 2, pages: { rows: [{ path: "/b", visitors: 1 }] } });
+    expect(await (await admin("/v1/buckets/active-a/active?window=1m&name=mem")).json()).toMatchObject({
+      windowSeconds: 60,
+      activeVisitors: 0,
+      pageviews: 0,
+      pages: { rows: [] },
+    });
+    expect((await admin("/v1/buckets/active-a/active?window=2h")).status).toBe(400);
+    expect((await admin("/v1/buckets/active-a/active?window=nope")).status).toBe(400);
+    expect((await admin("/v1/buckets/active-a/active?identified=maybe")).status).toBe(400);
+    expect((await admin("/v1/buckets/nope/active")).status).toBe(404);
+
+    // Imports never enter active state, even with a current timestamp.
+    const manage = ((await (await admin("/v1/buckets/active-a/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const imported = await fetch(`${base}/v1/buckets/active-a/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${manage}` },
+      body: JSON.stringify([{ name: "$pv", ts: new Date(now).toISOString(), ip: "203.0.113.9", props: { page: "/import" } }]),
+    });
+    expect(imported.status).toBe(200);
+    expect(await (await admin("/v1/buckets/active-a/active?window=5m")).json()).toMatchObject({ activeVisitors: 3, pageviews: 4 });
+
+    // Read permissions: a read key for the bucket works; other buckets and anonymous calls do not.
+    const read = ((await (await admin("/v1/buckets/active-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const withRead = await fetch(`${base}/v1/buckets/active-a/active?window=5m`, { headers: { authorization: `Bearer ${read}` } });
+    expect(withRead.status).toBe(200);
+    expect(withRead.headers.get("access-control-allow-origin")).toBe("*");
+    const otherKey = ((await (await admin("/v1/buckets/active-other/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await fetch(`${base}/v1/buckets/active-a/active`, { headers: { authorization: `Bearer ${otherKey}` } })).status).toBe(401);
+    expect((await fetch(`${base}/v1/buckets/active-a/active`)).status).toBe(401);
+
+    // A project key reads active for its buckets only; the compact overview field stays range-independent.
+    expect((await admin("/v1/projects/active-proj", { method: "PUT", body: JSON.stringify({ buckets: ["active-a", "active-b"] }) })).status).toBe(201);
+    const projectKey = ((await (await admin("/v1/projects/active-proj/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await fetch(`${base}/v1/buckets/active-a/active`, { headers: { authorization: `Bearer ${projectKey}` } })).status).toBe(200);
+    expect((await fetch(`${base}/v1/buckets/active-other/active`, { headers: { authorization: `Bearer ${projectKey}` } })).status).toBe(403);
+    const one = (await (await admin("/v1/buckets/active-a/overview?range=7d")).json()) as { active: Record<string, unknown> };
+    const short = (await (await admin("/v1/buckets/active-a/overview?range=1h")).json()) as { active: Record<string, unknown> };
+    expect(one.active).toMatchObject({ windowSeconds: 300, activeVisitors: 3, pageviews: 4 });
+    expect(one.active).not.toHaveProperty("pages");
+    expect(short.active).toMatchObject({ activeVisitors: 3, pageviews: 4 });
+    const project = (await (await admin("/v1/projects/active-proj/overview?range=24h")).json()) as { active: Record<string, unknown> };
+    expect(project.active).toMatchObject({ windowSeconds: 300, activeVisitors: 4, pageviews: 5 });
+    expect(project.active).not.toHaveProperty("pages");
+
+    // Deleting a bucket removes its active state; recreating the name starts another generation clean.
+    const gen = (await (await admin("/v1/buckets/active-gen", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await send(gen.ingestKey, [{ name: "$pv", ip: "203.0.113.8", props: { page: "/old" } }])).status).toBe(202);
+    expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({ activeVisitors: 1, pageviews: 1 });
+    expect((await admin("/v1/buckets/active-gen", { method: "DELETE" })).status).toBe(200);
+    expect((await admin("/v1/buckets/active-gen/active")).status).toBe(404);
+    expect((await admin("/v1/buckets/active-gen", { method: "PUT" })).status).toBe(201);
+    expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({
+      activeVisitors: 0,
+      pageviews: 0,
+      pages: { rows: [], otherVisitors: 0, unknownVisitors: 0 },
+    });
+
+    const docs = await (await fetch(`${base}/docs`)).text();
+    expect(docs).toContain("/active?window=5m");
+  });
 });
 
 describe("usage", () => {

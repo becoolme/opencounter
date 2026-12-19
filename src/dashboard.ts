@@ -374,6 +374,14 @@ button.ev:hover{background:var(--sel)}
 .statp .phead .acts2{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
 .statp .phead .acts2 .ssort{min-width:150px}
 .statp .phead .acts2 .ssort .dd-btn{height:26px;font-size:12.5px}
+.active-pages{border-top:1px solid var(--line);padding:12px 18px 14px;background:var(--sel)}
+.active-pages[hidden]{display:none}
+.active-pages .ah{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:12px;padding-bottom:6px;font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted)}
+.active-pages .ar{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:12px;align-items:center;padding:6px 0;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.active-pages .ar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.active-pages .ar .c{text-align:right;font-variant-numeric:tabular-nums}
+.active-pages .ar.ou{color:var(--muted)}
+.active-pages .msg{padding:6px 0}
 .msg{font-size:12.5px;color:var(--muted)}
 .msg.bad{color:var(--fail-ink)}
 .brow{display:grid;grid-template-columns:minmax(0,1fr) 72px 56px 80px;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12.5px}
@@ -503,6 +511,9 @@ const PUBLIC_POLL_MS = 30000;
 const GAUGE_MS = 5000;
 const STATS_MS = 30000;
 const RECENT_MS = 5000;
+/** How often an open dashboard refreshes rolling active visitors, only while the tab is visible. */
+const ACTIVE_POLL_MS = 20000;
+let activeTimer = 0;
 let pollTimer = 0;
 /** How long a hidden tab keeps its live sockets, so a quick switch away and back costs nothing. */
 const HIDDEN_CLOSE_MS = 60000;
@@ -1096,7 +1107,7 @@ function showLogin(message) {
 }
 
 function fail(x) {
-  if (PUB && x instanceof Unauthorized) { clearTimeout(pollTimer); clearInterval(clockTimer); notPublic(); return true; }
+  if (PUB && x instanceof Unauthorized) { clearTimeout(pollTimer); clearInterval(clockTimer); clearInterval(activeTimer); notPublic(); return true; }
   if (x instanceof Unauthorized && SESSION) { location.assign(SESSION.signIn); return true; }
   if (x instanceof Unauthorized) { write(STORE, null); token = null; showLogin("The saved token is no longer accepted."); return true; }
   return false;
@@ -1380,12 +1391,14 @@ function route() {
   app.replaceChildren(mainEl);
   if (!view || view.kind === "new") {
     stopLive();
+    clearInterval(activeTimer);
     loadSeq++;
     mainEl.append(createPanel(view ? view.name : ""));
     return;
   }
   if (view.tab !== "overview") {
     stopLive();
+    clearInterval(activeTimer);
     loadSeq++;
     const page = el("div", {});
     if (view.kind === "project") mainEl.append(el("div", { class: "meta" }, bucketChips(view)));
@@ -2096,6 +2109,40 @@ async function fetchRecent(buckets, name) {
   return lists.flatMap((l) => l || []).sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8);
 }
 
+/** Adds up buckets' rolling active summaries; coverage is complete only when every bucket is. */
+function mergeActive(list) {
+  if (!list.length) return null;
+  const first = list[0];
+  return {
+    asOf: first.asOf,
+    windowSeconds: first.windowSeconds,
+    activeVisitors: list.reduce((n, a) => n + a.activeVisitors, 0),
+    pageviews: list.reduce((n, a) => n + a.pageviews, 0),
+    coverage: {
+      from: list.map((a) => a.coverage.from).sort().at(-1),
+      to: first.coverage.to,
+      complete: list.every((a) => a.coverage.complete),
+    },
+  };
+}
+
+/** Adds up buckets' latest-page rows, keeping the top 8 paths and folding the rest into Other. */
+function mergeActivePages(list) {
+  if (!list.length) return null;
+  const paths = new Map();
+  let other = 0, unknown = 0;
+  for (const a of list) {
+    const p = a.pages || { rows: [], otherVisitors: 0, unknownVisitors: 0 };
+    other += p.otherVisitors;
+    unknown += p.unknownVisitors;
+    for (const r of p.rows) paths.set(r.path, (paths.get(r.path) || 0) + r.visitors);
+  }
+  const sorted = [...paths].map(([path, visitors]) => ({ path, visitors }))
+    .sort((a, b) => b.visitors - a.visitors || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (const r of sorted.slice(8)) other += r.visitors;
+  return { rows: sorted.slice(0, 8), otherVisitors: other, unknownVisitors: unknown };
+}
+
 function change(a, b) { return b ? (a - b) / b : null; }
 function signed(v, digits, unit) { return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits) + unit; }
 /** A change against the previous period; past ten times it says the old number instead. */
@@ -2110,6 +2157,8 @@ function pct(a, b, vs) {
  * the open sockets, for a refresh that live events asked for.
  */
 async function load(main, quiet, keepLive) {
+  clearInterval(activeTimer);
+  clearInterval(clockTimer);
   const seq = ++loadSeq;
   const v = view;
   const meta = side.projects.find((p) => p.name === v.name) || null;
@@ -2138,6 +2187,36 @@ async function load(main, quiet, keepLive) {
   const { series, prev, perEvent, reasons, marks, stats } = o;
   const names = { names: o.names };
   const recent = o.recent || [];
+  // Rolling active visitors: global to the view, independent of the chart range, refreshed while visible.
+  let activeData = o.active || null;
+  let activePages = null;
+  let activeOpen = false;
+  let activeSeq = 0;
+  let statsUi = null;
+  const refreshActive = async () => {
+    if (PUB || document.hidden || !buckets.length) return;
+    const my = ++activeSeq;
+    try {
+      const parts = await Promise.all(buckets.map((b) => api("/v1/buckets/" + encodeURIComponent(b) + "/active?window=5m")));
+      if (my !== activeSeq || seq !== loadSeq) return;
+      activeData = mergeActive(parts);
+      activePages = mergeActivePages(parts);
+      if (statsUi) statsUi.draw();
+    } catch (x) {
+      if (seq === loadSeq) fail(x);
+    }
+  };
+  const activeControl = {
+    get data() { return activeData; },
+    get pages() { return activePages; },
+    get open() { return activeOpen; },
+    toggle() {
+      if (PUB || !activeData) return;
+      activeOpen = !activeOpen;
+      if (activeOpen && !activePages) refreshActive();
+      if (statsUi) statsUi.draw();
+    },
+  };
   // A range of a day or less comes with its own visitors, counted from its raw events, since the
   // daily counts would cover the whole UTC day instead.
   const exact = o.uvRange || null;
@@ -2173,8 +2252,8 @@ async function load(main, quiet, keepLive) {
     return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, days, charted: v.event === "$pv" };
   };
   const readOnly = PUB || !stats;
-  const statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard()
-    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard) : null;
+  statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
+    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard, activeControl) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
@@ -2574,6 +2653,20 @@ async function load(main, quiet, keepLive) {
   }, CLOCK_MS);
   const onStatus = () => drawPulse();
   const onResync = () => load(main, true);
+  // Refresh the rolling active card every 20 s while the tab is visible. Public pages with polling
+  // refresh through their overview; a live share reloads its overview quietly to age the window.
+  clearInterval(activeTimer);
+  if (!PUB) {
+    activeTimer = setInterval(() => {
+      if (seq !== loadSeq) { clearInterval(activeTimer); return; }
+      if (!document.hidden) refreshActive();
+    }, ACTIVE_POLL_MS);
+  } else if (!POLLS) {
+    activeTimer = setInterval(() => {
+      if (seq !== loadSeq) { clearInterval(activeTimer); return; }
+      if (!document.hidden) load(main, true, true);
+    }, ACTIVE_POLL_MS);
+  }
   if (LIVE_SHARE && !d.recent.length) refreshRecent();
   if (POLLS) {
     // No live sockets on a public page: fetch again now and then.
@@ -2733,7 +2826,7 @@ function whereText(name, where) { return [name].concat(where.map((w) => w.key + 
  * delete it. With several buckets on screen (multi lists them) each tile names its bucket, and a
  * new stat is added to the bucket picked in the form.
  */
-function statsSection(root, data, eventNames, current, multi, readOnly, gauges, chart, pageViews) {
+function statsSection(root, data, eventNames, current, multi, readOnly, gauges, chart, pageViews, active) {
   const project = !!multi;
   let list = data.stats;
   /** Where a stat lives: its own bucket. */
@@ -2750,6 +2843,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     { value: "lastValue", text: "Latest value (gauge)" },
   ];
   const grid = el("div", { class: "stats" });
+  const activeDetails = el("div", { class: "active-pages", hidden: true });
   const sub = el("span", { class: "s" });
   let editing = null;
   const orderKey = statsSortStorageKey(view.name);
@@ -2774,8 +2868,36 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       // Names the two numbers, and the line colors where both lines are drawn.
       el("span", { class: "q" }, two ? el("i", { class: "key pv" }) : null, "pv", " / ", two ? el("i", { class: "key uv" }) : null, "uv")) };
   };
+  const activeTile = () => {
+    const a = active && active.data;
+    if (!a) return [];
+    const secs = a.windowSeconds;
+    const label = secs >= 3600 && secs % 3600 === 0 ? secs / 3600 + " h" : secs >= 60 && secs % 60 === 0 ? secs / 60 + " min" : secs + " s";
+    const open = !PUB && active.open;
+    return [el("button", { type: "button", class: "st", "aria-pressed": PUB ? null : String(open),
+      title: "Distinct active visitors in the last " + label + (a.coverage.complete ? "" : " (coverage partial)") + (PUB ? "" : " · click to " + (open ? "hide" : "show") + " each visitor's latest page"),
+      onclick: PUB ? null : () => active.toggle() },
+      el("span", { class: "l", text: "Active now · last " + label }),
+      el("span", { class: "v pvuv" }, el("span", {}, num("active:visitors", a.activeVisitors, "total")), el("span", {}, el("span", { class: "sep", text: "/" }), num("active:views", a.pageviews, "total"))),
+      el("span", { class: "q", text: "active visitors / views" + (a.coverage.complete ? "" : " · coverage partial") }))];
+  };
+  const drawActiveDetails = () => {
+    const a = active && active.data;
+    const show = !!(a && !PUB && active.open);
+    activeDetails.hidden = !show;
+    if (!show) { activeDetails.replaceChildren(); return; }
+    const head = el("div", { class: "ah", "aria-hidden": "true" }, el("span", { text: "Latest page" }), el("span", { class: "c", style: "text-align:right", text: "Visitors" }));
+    const p = active.pages;
+    if (!p) { activeDetails.replaceChildren(head, el("p", { class: "msg", text: "Loading latest pages…" })); return; }
+    const rows = p.rows.map((r) => el("div", { class: "ar" }, el("span", { text: r.path }), el("span", { class: "c", text: String(r.visitors) })));
+    const rest = p.otherVisitors + p.unknownVisitors;
+    if (rest) rows.push(el("div", { class: "ar ou" }, el("span", { text: "Other / Unknown" }), el("span", { class: "c", text: String(rest) })));
+    if (!rows.length) rows.push(el("p", { class: "msg", text: "No active visitors in this window." }));
+    else rows.push(el("p", { class: "msg", text: "Each active visitor's latest matching event, grouped by props.page. Anonymous visitors are a salted estimate; shared devices count as one." }));
+    activeDetails.replaceChildren(head, ...rows);
+  };
   const draw = () => {
-    const tiles = [];
+    const tiles = activeTile().map(node => ({label:"Active now", value:active.data.activeVisitors, node}));
     const pv = pvTile();
     if (pv) tiles.push(pv);
     for (const st of list) {
@@ -2804,6 +2926,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     grid.hidden = !shown;
     sub.textContent = shown ? RANGE_NAMES[prefs.range] : "";
     hint.hidden = !!shown || !form.hidden;
+    drawActiveDetails();
     if (panel.isConnected) flushNums();
   };
   let busy = false, again = false;
@@ -3020,7 +3143,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, sortPick, addBtn)),
-    hint, grid, form);
+    hint, grid, activeDetails, form);
   draw();
 
   // Live: a stat without property filters and with an additive metric adds the pushed counts up

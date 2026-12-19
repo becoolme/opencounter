@@ -1650,3 +1650,16 @@ it("keeps manual freshness settings and last seen time on a retry", () => {
   store.deleteEvent("lat", T0 + 6000);
   expect(store.monitoring("lat")).toBeNull();
 });
+
+it("counts a keyed web visit once, uses the normalized route and forgets deleted pages", () => {
+  const store = readyStore();
+  const parsed = parseBatch({name:"$pv", ip:"203.0.113.3", web:{url:"https://site.example/post?private=yes"}, idempotencyKey:"x"}, T0);
+  if (!parsed.ok) throw new Error("page rejected");
+  const q = {name:"$pv", windowMs:300000, identifiedOnly:false, asOf:T0 + 200};
+  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:["same"]});
+  expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
+  store.deleteEvent("$pv", T0+100);
+  expect(store.active(q).pageviews).toBe(0);
+  store.purge({raw:null,"5m":null,"1h":null,"1d":null}, T0+DAY, 100);
+  expect(store.hasActiveState()).toBe(false);
+});

@@ -1,4 +1,15 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
+import {
+  ACTIVE_KEEP_MS,
+  ACTIVE_PRUNE_BATCH,
+  MAX_ACTIVE_PAGES,
+  MAX_ACTIVE_WINDOW_MS,
+  activePage,
+  type ActiveAsk,
+  type ActivePageRow,
+  type ActiveResult,
+  type ActiveSummary,
+} from "./active";
 import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
@@ -553,6 +564,31 @@ const SCHEMA = [
 
 const ROLLUP_COLUMNS = "name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts";
 
+/**
+ * Short-lived rolling active-visitor tables, added when the bucket is opened for the first time
+ * after upgrading (tracked by `meta.active_since`, so existing buckets start fresh).
+ */
+const ACTIVE_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS active_events (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    visitor TEXT,
+    page TEXT,
+    identified INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS active_events_name_ts ON active_events (name, ts)`,
+  `CREATE INDEX IF NOT EXISTS active_events_ts ON active_events (ts)`,
+  // Near UTC midnight, adjacent-day salted hashes of one visitor map to one canonical active
+  // hash for the short overlap. They expire with the rolling window and are never exposed.
+  `CREATE TABLE IF NOT EXISTS active_aliases (
+    hash TEXT PRIMARY KEY,
+    visitor TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS active_aliases_expires ON active_aliases (expires_at)`,
+];
+
 /** Rollup rows of one tier in [lo, hi). */
 type Span = { t: (typeof TIER_TABLES)[RollupTier]; lo: number; hi: number };
 
@@ -565,6 +601,11 @@ export function floorTo(t: number, size: number): number {
 
 function iso(t: number): string {
   return new Date(t).toISOString();
+}
+
+/** Extra active-state inputs for a batch: the neighbouring-day hashes of events near UTC midnight. */
+export interface ActiveInsertOptions {
+  aliases?: (string[] | null | undefined)[];
 }
 
 export interface ApiKeyRow {
@@ -650,7 +691,8 @@ export type InsertResult =
     }
   | { ok: false; typeConflict?: boolean; errors: ValidationError[] };
 
-export interface InsertOptions {
+export interface InsertOptions extends ActiveInsertOptions {
+  active?: boolean;
   /** Bucket generation that scopes idempotency keys; defaults to the bucket's stored generation. */
   generation?: string;
   /** Precomputed event fingerprints (see eventFingerprints), for events crossing a Durable Object RPC. */
@@ -804,6 +846,11 @@ export class Store {
       // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
       if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
       this.setMeta("schema", String(MIGRATIONS.length));
+    }
+    // Active visitors are recorded only from now on; earlier events are never backfilled.
+    if (this.getMeta("active_since") === null) {
+      for (const statement of ACTIVE_SCHEMA) this.sql.exec(statement);
+      this.setMeta("active_since", String(now));
     }
     // Optional idempotency key for marks, added after marks first shipped.
     ensureMarkIdempotency(this.sql);
@@ -975,6 +1022,7 @@ export class Store {
       }
       this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM active_events WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM event_monitoring WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM timing_meta WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
@@ -1540,6 +1588,11 @@ export class Store {
           );
         }
       }
+      if (options.active !== false) {
+        this.insertActive(storedEvents, receivedAt, storedVisitors, {
+          aliases: options.aliases && stored.map((i) => options.aliases![i]),
+        });
+      }
       const expiresAt = receivedAt + IDEMPOTENCY_WINDOW_MS;
       for (const [key, { fingerprint, name }] of newKeys) {
         this.sql.exec(
@@ -1555,6 +1608,113 @@ export class Store {
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
       return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored };
     });
+  }
+
+  /**
+   * Records recent live events for rolling active-visitor reads. Gauges and events outside the
+   * longest window are left out. Adjacent-day hashes near UTC midnight resolve to one canonical
+   * visitor through short-lived aliases, so a rolling window across midnight counts a visitor once.
+   */
+  private insertActive(events: NormalizedEvent[], now: number, visitors: (string | null)[], opts: ActiveInsertOptions): void {
+    const horizon = now - MAX_ACTIVE_WINDOW_MS;
+    const keepUntil = now + ACTIVE_KEEP_MS;
+    // Old rows and aliases never become readable again; prune a bounded batch on each write.
+    this.sql.exec(`DELETE FROM active_events WHERE id IN (SELECT id FROM active_events WHERE ts <= ? LIMIT ?)`, horizon, ACTIVE_PRUNE_BATCH);
+    this.sql.exec(`DELETE FROM active_aliases WHERE hash IN (SELECT hash FROM active_aliases WHERE expires_at < ? LIMIT ?)`, now, ACTIVE_PRUNE_BATCH);
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]!;
+      if (e.type === "gauge" || e.ts <= horizon || e.ts > now + ACTIVE_KEEP_MS) continue;
+      const dayHash = visitors[i] ?? null;
+      let visitor: string | null = null;
+      if (dayHash !== null) {
+        const hashes = [dayHash, ...(opts.aliases?.[i] ?? []).filter((h) => h !== dayHash)];
+        const placeholders = hashes.map(() => "?").join(",");
+        const found = this.sql
+          .exec<{ visitor: string }>(`SELECT DISTINCT visitor FROM active_aliases WHERE hash IN (${placeholders}) AND expires_at >= ?`, ...hashes, now)
+          .toArray()
+          .map((r) => r.visitor);
+        const canonical = found[0] ?? dayHash;
+        // Two existing aliases only differ when a rotating day aliases the same person twice;
+        // fold the other canonical rows into the chosen one.
+        for (const other of found.slice(1)) {
+          if (other === canonical) continue;
+          this.sql.exec(`UPDATE active_events SET visitor = ? WHERE visitor = ?`, canonical, other);
+          this.sql.exec(`UPDATE active_aliases SET visitor = ? WHERE visitor = ?`, canonical, other);
+        }
+        visitor = canonical;
+        for (const hash of hashes) {
+          this.sql.exec(
+            `INSERT INTO active_aliases (hash, visitor, expires_at) VALUES (?, ?, ?)
+             ON CONFLICT (hash) DO UPDATE SET visitor = excluded.visitor, expires_at = MAX(expires_at, excluded.expires_at)`,
+            hash,
+            canonical,
+            keepUntil,
+          );
+        }
+      }
+      this.sql.exec(
+        `INSERT INTO active_events (ts, name, visitor, page, identified) VALUES (?, ?, ?, ?, ?)`,
+        e.ts,
+        e.name,
+        visitor,
+        e.web?.route ?? activePage(e.props),
+        e.distinctId !== null ? 1 : 0,
+      );
+    }
+  }
+
+  /** Counts and coverage for a rolling window, without the latest-page breakdown. */
+  activeSummary(q: ActiveAsk & { asOf: number }): ActiveSummary {
+    const { name, windowMs, identifiedOnly, asOf } = q;
+    const lower = asOf - windowMs;
+    const filter = `name = ? AND ts > ? AND ts <= ?${identifiedOnly ? " AND identified = 1" : ""}`;
+    const bindings = [name, lower, asOf];
+    const activeVisitors = Number(
+      this.sql
+        .exec<{ n: number }>(`SELECT COUNT(DISTINCT visitor) AS n FROM active_events WHERE ${filter} AND visitor IS NOT NULL`, ...bindings)
+        .toArray()[0]?.n ?? 0,
+    );
+    const pageviews = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM active_events WHERE ${filter}`, ...bindings).toArray()[0]?.n ?? 0);
+    const since = Number(this.getMeta("active_since") ?? 0);
+    const windowStart = lower;
+    const complete = since <= windowStart;
+    const from = Math.min(asOf, Math.max(windowStart, since));
+    return {
+      asOf: iso(asOf),
+      windowSeconds: windowMs / 1000,
+      activeVisitors,
+      pageviews,
+      coverage: { from: iso(from), to: iso(asOf), complete },
+    };
+  }
+
+  /** A rolling-window read: counts, coverage, and each active visitor's latest page by path. */
+  active(q: ActiveAsk & { asOf: number }): ActiveResult {
+    const summary = this.activeSummary(q);
+    const lower = q.asOf - q.windowMs;
+    const filter = `name = ? AND ts > ? AND ts <= ?${q.identifiedOnly ? " AND identified = 1" : ""}`;
+    const groups = this.sql
+      .exec<{ page: string | null; visitors: number }>(
+        `SELECT page, COUNT(*) AS visitors FROM (
+           SELECT visitor, page, ROW_NUMBER() OVER (PARTITION BY visitor ORDER BY ts DESC, id DESC) AS rn
+           FROM active_events WHERE ${filter} AND visitor IS NOT NULL
+         ) WHERE rn = 1 GROUP BY page`,
+        q.name,
+        lower,
+        q.asOf,
+      )
+      .toArray();
+    const paths: ActivePageRow[] = [];
+    let unknownVisitors = 0;
+    for (const row of groups) {
+      const visitors = Number(row.visitors);
+      if (row.page === null) unknownVisitors += visitors;
+      else paths.push({ path: row.page, visitors });
+    }
+    paths.sort((a, b) => b.visitors - a.visitors || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const rows = paths.slice(0, MAX_ACTIVE_PAGES);
+    const otherVisitors = paths.slice(MAX_ACTIVE_PAGES).reduce((n, r) => n + r.visitors, 0);
+    return { ...summary, pages: { rows, otherVisitors, unknownVisitors } };
   }
 
   /**
@@ -2232,6 +2392,9 @@ export class Store {
       this.sql.exec(`DELETE FROM meta WHERE k LIKE 'uv_salt:%' AND CAST(substr(k, 9) AS INTEGER) < ?`, dayCutoff);
       const firstSeen = oldest("uniques_seen", "day");
       if (firstSeen !== null) soonest(firstSeen + UNIQUE_DAYS * DAY);
+      // Active state only serves rolling windows, never chart ranges.
+      deleteSome("active_events", "id", "ts", now - MAX_ACTIVE_WINDOW_MS + 1);
+      deleteSome("active_aliases", "hash", "expires_at", now);
       // Expired idempotency keys are forgotten, in bounded batches, once their window ends.
       const expiredKeys = Number(
         this.sql
@@ -2252,6 +2415,11 @@ export class Store {
       if (firstKeyExpiry !== null) soonest(firstKeyExpiry);
     });
     return { more, nextExpiry };
+  }
+
+  hasActiveState(): boolean {
+    return this.sql.exec("SELECT 1 AS x FROM active_events LIMIT 1").toArray().length > 0 ||
+      this.sql.exec("SELECT 1 AS x FROM active_aliases LIMIT 1").toArray().length > 0;
   }
 
   hasRawEvents(): boolean {

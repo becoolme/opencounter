@@ -1,4 +1,5 @@
 import type { Interval, NameSummary } from "./store";
+import type { ActiveAsk } from "./active";
 
 /**
  * A dashboard page in one request: everything the overview of a bucket or project shows, read
@@ -20,6 +21,8 @@ export interface OverviewAsk {
   series?: SeriesAsk;
   prev?: SeriesAsk;
   names?: NamesAsk;
+  /** Compact rolling active-visitor summary, independent of the chart range. */
+  active?: ActiveAsk & { asOf: number };
   uv?: SeriesAsk;
   uvNames?: NamesAsk;
   /** The built-in `$pv` event per UTC day, with its unique visitors, for its card. */

@@ -6,6 +6,7 @@ import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, S
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
+import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
@@ -221,11 +222,12 @@ export class Bucket extends DurableObject<Env> {
     const retention = this.retention();
     const now = Date.now();
     const visitors = await this.visitors(events, anons, now);
+    const aliases = await this.activeAliases(events, anons, now);
     // Check again after the async hashing: an ingest that started before deletion was prepared
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
-    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints });
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints, aliases });
     if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
@@ -234,11 +236,42 @@ export class Bucket extends DurableObject<Env> {
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
     }
     const keyed = stored.some((e) => e.idempotencyKey !== undefined);
-    if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+    if ((hasLimit(retention) || outcome.counted || keyed || stored.some((e) => e.type !== "gauge")) && !this.alarmSet) {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
     return { accepted: outcome.accepted, duplicates: outcome.duplicates };
+  }
+
+  /**
+   * Neighbouring-day salted hashes for recent live events near UTC midnight, so the bounded
+   * active overlap counts a visitor crossing midnight once. Null elsewhere and for old events.
+   */
+  private async activeAliases(events: NormalizedEvent[], anons: (string | null)[], now: number): Promise<(string[] | null)[]> {
+    const cache = new Map<string, Promise<string>>();
+    const hashFor = (day: number, id: string) => {
+      const k = `${day}\n${id}`;
+      let h = cache.get(k);
+      if (!h) {
+        h = visitorHash(this.store.uniqueSalt(day), id);
+        cache.set(k, h);
+      }
+      return h;
+    };
+    return Promise.all(
+      events.map((e, i) => {
+        if (e.type === "gauge" || e.ts <= now - MAX_ACTIVE_WINDOW_MS || e.ts > now + ACTIVE_KEEP_MS) return null;
+        const anon = anons[i] ?? null;
+        const id = e.distinctId !== null ? `d:${e.distinctId}` : anon !== null ? `a:${anon}` : null;
+        if (id === null) return null;
+        const day = Math.floor(e.ts / DAY) * DAY;
+        const days: number[] = [];
+        if (e.ts - day < ACTIVE_OVERLAP_MS) days.push(day - DAY);
+        if (day + DAY - e.ts < ACTIVE_OVERLAP_MS) days.push(day + DAY);
+        return days.length ? Promise.all(days.map((d) => hashFor(d, id))) : null;
+      }),
+    );
   }
 
   /**
@@ -269,13 +302,14 @@ export class Bucket extends DurableObject<Env> {
     // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
-    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints });
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints, active: false });
     if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
     const keyed = stored.some((e) => e.idempotencyKey !== undefined);
     if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
     return { accepted: outcome.accepted, raw: stored.filter((e) => e.ts >= from.raw).length, duplicates: outcome.duplicates };
@@ -357,6 +391,11 @@ export class Bucket extends DurableObject<Env> {
 
   async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }) {
     return this.store.isReady() ? this.store.series(q) : null;
+  }
+
+  /** Rolling active visitors with their latest pages; null when the bucket does not exist. */
+  async active(q: ActiveAsk & { asOf: number }) {
+    return this.store.isReady() ? this.store.active(q) : null;
   }
 
   async reasons(q: { name: string; from: number; to: number; limit: number }) {
@@ -456,6 +495,7 @@ export class Bucket extends DurableObject<Env> {
     const s = this.store;
     const names = a.names ? s.names(a.names) : null;
     const series = a.series ? s.series(a.series) : null;
+    const active = a.active ? s.activeSummary(a.active) : null;
     let each = a.each ?? null;
     let reasons = a.reasons ?? null;
     if (a.top && names && a.series) {
@@ -467,6 +507,7 @@ export class Bucket extends DurableObject<Env> {
       series,
       prev: a.prev ? s.series(a.prev) : null,
       names,
+      active,
       uv: a.uv ? s.series(a.uv) : null,
       uvNames: a.uvNames ? s.names(a.uvNames) : null,
       pv: a.pv ? s.series(a.pv) : null,
@@ -610,10 +651,12 @@ export class Bucket extends DurableObject<Env> {
     const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
     const more = purged.more || archived.more;
     const nextExpiry = purged.nextExpiry;
-    const next = more ? now + 1000 : nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    const regular = nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
+    const next = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);
-      this.alarmSet = true;
+      this.alarmSet = next <= now + HOUR;
     }
   }
 }
