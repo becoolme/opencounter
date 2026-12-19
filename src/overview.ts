@@ -1,4 +1,4 @@
-import type { Interval, NameSummary } from "./store";
+import type { Interval, NameSummary, SeriesInclude } from "./store";
 import type { ActiveAsk } from "./active";
 
 /**
@@ -12,7 +12,7 @@ export const OVERVIEW_REASONS = 6;
 export const OVERVIEW_RECENT = 8;
 export const OVERVIEW_MARKS = 500;
 
-export type SeriesAsk = { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number };
+export type SeriesAsk = { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] };
 type NamesAsk = { from: number; to: number; limit: number };
 type ReasonsAsk = { name: string; from: number; to: number; limit: number };
 
