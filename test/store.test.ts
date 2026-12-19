@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
+import { compareStatMetric, comparisonWindows } from "../src/merge";
 import { parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
@@ -1117,6 +1118,79 @@ describe("Store", () => {
     expect(store.names({ from, to, limit: 10 })).toMatchObject([{ name: "a", total: expected(from, to) }]);
     const [stat] = store.countStats([{ name: "a", where: [], status: "all", metric: "total" }], from, to);
     expect(stat!.value).toBe(expected(from, to));
+  });
+
+  it("counts comparison windows exactly across slot offsets and without overlap", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const slotStart = T0 + 12 * HOUR;
+    const events: NormalizedEvent[] = [];
+    for (let t = slotStart - 8 * DAY + 15_000; t <= slotStart + 5 * MIN; t += MIN) events.push(ev("hit", t));
+    store.insert(events, slotStart, true);
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    for (const offset of [0, 75_000, 150_000, 225_000, 290_000]) {
+      const to = slotStart + offset;
+      const from = to - HOUR;
+      const current = store.countStatsExact([query], from, to, 0)[0]!;
+      expect(current).toMatchObject({ complete: true, value: 60, samples: 60 });
+      for (const mode of ["previous", "yesterday", "lastWeek", "weekAverage"] as const) {
+        const windows = comparisonWindows(mode, from, to, "UTC").map((w) => {
+          const counted = store.countStatsExact([query], w.from, w.to, 0)[0]!;
+          return { ...w, value: counted.value, complete: counted.complete };
+        });
+        for (const w of windows) expect(w).toMatchObject({ complete: true, value: 60 });
+        expect(
+          compareStatMetric({ mode, metric: "total", direction: "higher", current: current.value, windows }),
+        ).toMatchObject({ baseline: 60, difference: 0, relative: 0, incomplete: false, favorable: null });
+      }
+    }
+    // Adjacent previous windows meeting at the boundary share no events.
+    const boundary = slotStart + 2 * MIN + 17_123;
+    const before = store.countStatsExact([query], boundary - 2 * HOUR, boundary - HOUR, 0)[0]!;
+    const after = store.countStatsExact([query], boundary - HOUR, boundary, 0)[0]!;
+    const together = store.countStatsExact([query], boundary - 2 * HOUR, boundary, 0)[0]!;
+    expect(before.value).toBe(60);
+    expect(after.value).toBe(60);
+    expect(before.value! + after.value!).toBe(together.value);
+  });
+
+  it("marks exact windows incomplete when only a coarser tier covers their edges", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const oldHour = T0 + 3 * DAY;
+    const events: NormalizedEvent[] = [];
+    for (let t = oldHour - 2 * HOUR + 15_000; t <= oldHour + 20 * MIN; t += MIN) events.push(ev("hit", t));
+    store.insert(events, T0, false);
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    const now = T0 + 10 * DAY;
+
+    // Five-minute counts are gone: an hour-long window aligned to the hour reads the hourly tier,
+    // while one offset inside the hour cannot be represented by whole hourly slots.
+    store.purge({ raw: 2, "5m": 2, "1h": 400, "1d": null }, now, 1_000_000);
+    const anchor = oldHour + 2 * MIN + 30_000;
+    expect(store.countStatsExact([query], anchor - HOUR, anchor)[0]).toMatchObject({ complete: false });
+    expect(store.countStatsExact([query], oldHour - HOUR, oldHour)[0]).toMatchObject({ complete: true, value: 60 });
+
+    // Hourly counts are gone too: only a day-aligned day-long window can be represented exactly.
+    store.purge({ raw: 2, "5m": 2, "1h": 2, "1d": null }, now, 1_000_000);
+    expect(store.countStatsExact([query], anchor - DAY, anchor)[0]).toMatchObject({ complete: false });
+    expect(store.countStatsExact([query], oldHour - DAY, oldHour)[0]).toMatchObject({ complete: true, value: 120 });
+  });
+
+  it("marks exact windows incomplete when raw or rollup coverage is missing", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const ts = T0 + 3 * DAY;
+    store.insert([ev("hit", ts + 15_000, { props: { plan: "pro" } }), ev("hit", ts + MIN + 15_000, { props: { plan: "pro" } })], T0, true);
+    const whereQuery = { name: "hit", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([whereQuery], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: true, value: 2 });
+    expect(store.countStatsExact([whereQuery], ts, ts + HOUR, ts + HOUR)[0]).toMatchObject({ complete: false });
+
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([query], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: true, value: 2 });
+    const late = T0 + 500 * DAY;
+    store.purge({ raw: 0, "5m": 400, "1h": 400, "1d": 400 }, late, 1_000_000);
+    expect(store.countStatsExact([query], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: false });
   });
 
   it("aggregates each stat metric with combined ratios and null for missing data", () => {
