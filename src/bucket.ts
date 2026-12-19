@@ -349,7 +349,7 @@ export class Bucket extends DurableObject<Env> {
     if (!key) return "unauthorized";
     if (!originAllowed(key.origins, origin)) return "forbidden";
     if (key.origins) {
-      const pageviewOnly = (e: NormalizedEvent) => e.name !== "$pv" && !(key.interactions && (e.type === undefined || e.type === "counter") && e.expectedIntervalMs === undefined);
+      const pageviewOnly = (e: NormalizedEvent) => e.name !== "$pv" && !(key.interactions && e.type === undefined && e.expectedIntervalMs === undefined);
       if (events.some((e) => pageviewOnly(e) || e.expectedIntervalMs !== undefined)) return "forbidden";
       if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
     }

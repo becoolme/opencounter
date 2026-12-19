@@ -235,6 +235,11 @@ const DOWNLOAD_FILE_RE = /\.(?:pdf|zip|gz|tgz|rar|7z|dmg|pkg|exe|msi|deb|rpm|iso
 const MAX_LABEL = 100;
 const ROUTE_RE = /^\/[^\s?#\\\u0000-\u001f\u007f]*$/;
 
+// The standalone baseline is built with this constant false so interaction code is tree-shaken out.
+// NPM builds leave it undefined and include the helper; tracker-interactions.js defines it true.
+declare const OC_TRACKER_INTERACTIONS: boolean | undefined;
+const TRACKER_INTERACTIONS = typeof OC_TRACKER_INTERACTIONS === "undefined" || OC_TRACKER_INTERACTIONS;
+
 function globalWindow(env?: TrackerEnvironment): TrackerWindow | undefined {
   if (env?.window) return env.window;
   const g = globalThis as unknown as { window?: TrackerWindow; document?: TrackerDocument };
@@ -268,7 +273,7 @@ interface NormalizedConfig {
   debug: boolean;
   maxEventsPerMinute: number;
   engagement: { enabled: boolean; sampleRate: number; intervalMs: number };
-  autocapture: Required<AutocaptureOptions>;
+  autocapture?: Required<AutocaptureOptions>;
 }
 
 function cleanText(raw: string): string {
@@ -614,7 +619,7 @@ function normalizeOptions(input: TrackerConfigInput): NormalizedConfig {
     debug: input.debug === true,
     maxEventsPerMinute: Number.isInteger(max) && max > 0 && max <= 10_000 ? max : MAX_EVENTS_PER_MINUTE,
     engagement: normalizeEngagement(input.engagement),
-    autocapture: normalizeAutocapture(input.autocapture),
+    ...(TRACKER_INTERACTIONS ? { autocapture: normalizeAutocapture(input.autocapture) } : {}),
   };
 }
 
@@ -687,6 +692,7 @@ function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPO
     if (interval !== null && /^\d+$/.test(interval.trim())) options.intervalMs = Number(interval.trim());
     out.engagement = { ...(typeof out.engagement === "object" ? out.engagement : {}), ...options };
   }
+  if (TRACKER_INTERACTIONS) {
   const capture = scriptAttr(script, "data-autocapture");
   if (capture !== null || (script && hasAttr(script, "data-autocapture"))) {
     const parsed = parseBoolean(capture, true);
@@ -712,6 +718,7 @@ function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPO
     }
   }
   if (captureParts) out.autocapture = captureOptions;
+  }
   return out;
 }
 
@@ -739,7 +746,7 @@ function normalizedOptionsFromQueueEntry(raw: unknown): TrackerConfigInput | nul
   if (typeof o.engagement === "boolean" || (o.engagement && typeof o.engagement === "object")) {
     out.engagement = o.engagement as boolean | EngagementOptions;
   }
-  if (typeof o.autocapture === "boolean" || (o.autocapture && typeof o.autocapture === "object")) {
+  if (TRACKER_INTERACTIONS && (typeof o.autocapture === "boolean" || (o.autocapture && typeof o.autocapture === "object"))) {
     out.autocapture = o.autocapture as boolean | AutocaptureOptions;
   }
   return out;
@@ -1202,6 +1209,14 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     return true;
   };
 
+  let interactions: {
+    attach(): void;
+    detach(): void;
+    track(name: string, rawProps?: PageviewProps, context?: boolean): boolean;
+  } | null = null;
+  if (TRACKER_INTERACTIONS) {
+    const capture = config.autocapture ?? { outboundLinks: false, downloads: false, taggedElements: false, formSubmissions: false };
+    const createInteractions = () => {
   const interactionContext = (): { web: PageviewWeb; path: string } | null => {
     const ctx = contextFromLocation();
     if (!ctx) return null;
@@ -1333,13 +1348,13 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   };
 
   const onClick = (event: { target?: unknown }) => {
-    if (!enabled || (!config.autocapture.outboundLinks && !config.autocapture.downloads && !config.autocapture.taggedElements)) return;
+    if (!enabled || (!capture.outboundLinks && !capture.downloads && !capture.taggedElements)) return;
     try {
       const tagged = closestElement(event.target, "[data-oc-event]");
-      if (tagged && config.autocapture.taggedElements) {
+      if (tagged && capture.taggedElements) {
         // A tagged submit control inside a form is represented by the validated form submission,
         // not by a second click event for the same action.
-        if (!(config.autocapture.formSubmissions && closestElement(tagged, "form"))) {
+        if (!(capture.formSubmissions && closestElement(tagged, "form"))) {
           const name = attribute(tagged, "data-oc-event");
           if (name && EVENT_NAME_RE.test(name)) sendInteraction(name, addLabel({}, tagged));
         }
@@ -1351,11 +1366,11 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       const url = resolvedUrl(href);
       if (!url) return;
       const download = attribute(anchor, "download");
-      if (config.autocapture.downloads && (download !== null || DOWNLOAD_FILE_RE.test(url.pathname))) {
+      if (capture.downloads && (download !== null || DOWNLOAD_FILE_RE.test(url.pathname))) {
         sendInteraction("file_download", addLabel(destinationProps(href) ?? {}, anchor));
         return;
       }
-      if (!config.autocapture.outboundLinks) return;
+      if (!capture.outboundLinks) return;
       const snap = locationSnapshot(loc);
       const pageOrigin = snap?.origin ?? browsersOrigin(loc);
       if (!pageOrigin) return;
@@ -1372,10 +1387,12 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   };
 
   const onSubmit = (event: { target?: unknown }) => {
-    if (!enabled || !config.autocapture.formSubmissions) return;
+    if (!enabled || !capture.formSubmissions) return;
     try {
       const form = closestElement(event.target, "form") ?? elementLike(event.target);
       if (!form) return;
+      const validity = form as { checkValidity?: () => boolean };
+      if (typeof validity.checkValidity === "function" && !validity.checkValidity()) return;
       const action = attribute(form, "action");
       const props = action !== null ? (destinationProps(action) ?? {}) : {};
       // The browser fires submit only after native constraint validation succeeds. The handler is
@@ -1391,10 +1408,10 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     if (interactionsAttached) return;
     interactionsAttached = true;
     try {
-      if (config.autocapture.outboundLinks || config.autocapture.downloads || config.autocapture.taggedElements) {
+      if (capture.outboundLinks || capture.downloads || capture.taggedElements) {
         doc?.addEventListener?.("click", onClick);
       }
-      if (config.autocapture.formSubmissions) doc?.addEventListener?.("submit", onSubmit);
+      if (capture.formSubmissions) doc?.addEventListener?.("submit", onSubmit);
     } catch {
       // ignore
     }
@@ -1410,6 +1427,12 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       // ignore
     }
   };
+
+
+      return { attach: attachInteractions, detach: detachInteractions, track: sendInteraction };
+    };
+    interactions = createInteractions();
+  }
 
   const maybeTrackCurrent = (fromLocation = true) => {
     if (!enabled) return;
@@ -1581,12 +1604,12 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       // ignore
     }
     attachVisibility();
-    attachInteractions();
+    interactions?.attach();
   };
 
   const detach = () => {
     if (!attached) {
-      detachInteractions();
+      interactions?.detach();
       detachMeasurement();
       detachVisibility();
       return;
@@ -1616,7 +1639,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     } catch {
       // ignore
     }
-    detachInteractions();
+    interactions?.detach();
     detachMeasurement();
     detachVisibility();
   };
@@ -1652,7 +1675,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     track(name: string, options: TrackEventOptions = {}) {
       if (!enabled) return;
       try {
-        sendInteraction(name, options.props, options.context !== false);
+        interactions?.track(name, options.props, options.context !== false);
       } catch (err) {
         warn("event failed", err);
       }
@@ -1660,7 +1683,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     enable() {
       if (!keyValid || !endpointValid) return;
       enabled = true;
-      attachInteractions();
+      interactions?.attach();
       if (config.manual) return;
       if (!started) startAuto();
       else if (!attached) {
@@ -1686,7 +1709,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       detach();
     },
   };
-  if (enabled) attachInteractions();
+  if (enabled) interactions?.attach();
   return tracker;
 }
 

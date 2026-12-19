@@ -1228,6 +1228,160 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "list_conversion_goals",
+    target: "bucket",
+    description:
+      "Lists a bucket's conversion goals. A goal matches either one ordinary custom event name or one canonical route, with optional exact scalar event-property filters. Use the returned id with conversion_report.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    run(_args, ctx) {
+      return ok(ctx, "web/goals", {});
+    },
+  },
+  {
+    name: "conversion_report",
+    chart: true,
+    target: "bucket",
+    description:
+      "Reports one conversion goal over raw events: conversion events, distinct converted visitors, converted finalized visits, finalized-visit conversion rate with numerator and denominator, plus orphan, cross-boundary and unfinalized counts in a summary, aligned series and breakdown rows. Attribution uses the visit's first page acquisition and entry/exit; device, geography and audience dimensions use first-page context where available. Conversion events count at their own time, visits at their start time. Events without a visit, events in visits that began before the window and events in still-open visits are explicit rather than silently folded into the rate. The report is raw-event only and is bucket-scoped because goals belong to buckets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Conversion goal id from list_conversion_goals or create_conversion_goal, such as gl_1a2b3c4d." },
+        range: { ...RANGE, default: "24h" },
+        from: { type: "string", description: "Absolute start as an ISO 8601 time or epoch milliseconds. Overrides the range start." },
+        to: { type: "string", description: "Absolute end as an ISO 8601 time or epoch milliseconds. Defaults to now." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
+        tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
+        timezone: { type: "string", description: "Alias of tz; pass one, not both." },
+        metrics: {
+          type: "array",
+          items: { type: "string", enum: ["conversions", "converted_visitors", "converted_visits", "visit_conversion_rate", "orphaned_conversions", "cross_boundary_conversions", "unfinalized_visit_conversions"] },
+          minItems: 1,
+          maxItems: 7,
+          default: ["conversions", "converted_visitors", "converted_visits", "visit_conversion_rate"],
+        },
+        by: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 2,
+          description: "Breakdown dimensions such as source, utm_campaign, entry_path, device or pathname; pass up to two for a bounded secondary breakdown.",
+        },
+        filters: {
+          type: "object",
+          description: 'Exact dimension values, such as {"source":"google","entry_path":"/pricing"}; null matches missing values through Unknown. Up to 5 entries.',
+          additionalProperties: { type: ["string", "number", "boolean", "null"] },
+          maxProperties: 5,
+        },
+        limit: { ...LIMIT(100), default: 20 },
+        cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const filters = args.filters;
+      if (filters !== undefined && filters !== null && (typeof filters !== "object" || Array.isArray(filters))) throw new ToolError("filters must be an object of dimension values");
+      if (Array.isArray(args.metrics) && args.metrics.length === 0) throw new ToolError("metrics must not be empty");
+      return ok(
+        ctx,
+        "web/goals/report",
+        params({
+          id: id(args),
+          range: str(args, "range", "24h"),
+          from: str(args, "from"),
+          to: str(args, "to"),
+          interval: str(args, "interval"),
+          tz: str(args, "tz"),
+          timezone: str(args, "timezone"),
+          metrics: list(args, "metrics", 7),
+          by: list(args, "by", 2),
+          filters: filters && typeof filters === "object" && !Array.isArray(filters) && Object.keys(filters).length ? JSON.stringify(filters) : undefined,
+          limit: int(args, "limit"),
+          cursor: str(args, "cursor"),
+        }),
+      );
+    },
+  },
+  {
+    name: "create_conversion_goal",
+    target: "bucket",
+    manage: true,
+    description:
+      "Creates a conversion goal in a bucket. Exactly one matcher is required: event for an ordinary custom-event name, or route for a canonical route such as /signup. props are optional exact scalar event-property filters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Printable unique goal name, up to 100 characters." },
+        event: { type: "string", description: "Ordinary custom-event name to count, not $pv. Mutually exclusive with route." },
+        route: { type: "string", description: "Canonical route to count, such as /checkout/complete. Mutually exclusive with event." },
+        props: {
+          type: "object",
+          description: "Exact scalar event-property filters. Null matches a missing or null property. Up to 5 entries.",
+          additionalProperties: { type: ["string", "number", "boolean", "null"] },
+          maxProperties: 5,
+        },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      return send(ctx, "POST", `${ctx.at}/web/goals`, undefined, {
+        name: str(args, "name"),
+        ...(args.event !== undefined ? { event: str(args, "event") } : {}),
+        ...(args.route !== undefined ? { route: str(args, "route") } : {}),
+        ...(args.props !== undefined ? { props: args.props } : {}),
+      });
+    },
+  },
+  {
+    name: "update_conversion_goal",
+    target: "bucket",
+    manage: true,
+    description: "Updates a conversion goal's name, matcher or exact property filters. At least one field must change.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Goal id, such as gl_1a2b3c4d." },
+        name: { type: "string" },
+        event: { type: "string", description: "Switch to this ordinary custom-event matcher; mutually exclusive with route." },
+        route: { type: "string", description: "Switch to this canonical-route matcher; mutually exclusive with event." },
+        props: {
+          type: "object",
+          description: "Replace all exact property filters; an empty object clears them.",
+          additionalProperties: { type: ["string", "number", "boolean", "null"] },
+          maxProperties: 5,
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const goalId = id(args);
+      return send(ctx, "PATCH", `${ctx.at}/web/goals/${goalId}`, undefined, {
+        ...(args.name !== undefined ? { name: str(args, "name") } : {}),
+        ...(args.event !== undefined ? { event: str(args, "event") } : {}),
+        ...(args.route !== undefined ? { route: str(args, "route") } : {}),
+        ...(args.props !== undefined ? { props: args.props } : {}),
+      });
+    },
+  },
+  {
+    name: "delete_conversion_goal",
+    target: "bucket",
+    manage: true,
+    destructive: true,
+    description: "Deletes a conversion goal definition. Stored events and visits are unaffected, but the goal's reports can no longer be read by that id.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string", description: "Goal id, such as gl_1a2b3c4d." } },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      return send(ctx, "DELETE", `${ctx.at}/web/goals/${id(args)}`);
+    },
+  },
+  {
     name: "web_engagement",
     chart: true,
     description:

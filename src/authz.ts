@@ -262,5 +262,5 @@ const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names
 
 /** Whether a caller's access allows an endpoint action: everything but a read-only key does, scope aside. */
 export function accessAllowsAction(who: Principal, action: string): boolean {
-  return who.kind === "admin" || who.access !== "read" || API_KEY_ACTIONS.has(action);
+  return who.kind === "admin" || who.access !== "read" || API_KEY_ACTIONS.has(action) || /^GET \/web\/goals\/gl_[a-z0-9]+$/.test(action);
 }

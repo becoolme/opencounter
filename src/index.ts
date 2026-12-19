@@ -21,7 +21,7 @@ import {
 } from "./authz";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
-import { TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
+import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
 import { ORIGIN_RE, normalizeOrigin } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
@@ -315,9 +315,10 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   }
 
   // The browser page-view tracker: served deferred by the copyable snippet, with or without ?v=.
-  if (path === "/tracker.js" && (req.method === "GET" || req.method === "HEAD")) {
-    const versioned = url.searchParams.get("v") === TRACKER_VERSION;
-    return new Response(req.method === "HEAD" ? null : TRACKER_JS, {
+  if ((path === "/tracker.js" || path === "/tracker-interactions.js") && (req.method === "GET" || req.method === "HEAD")) {
+    const interactions = path === "/tracker-interactions.js";
+    const versioned = url.searchParams.get("v") === (interactions ? TRACKER_INTERACTIONS_VERSION : TRACKER_VERSION);
+    return new Response(req.method === "HEAD" ? null : interactions ? TRACKER_INTERACTIONS_JS : TRACKER_JS, {
       headers: {
         "content-type": "text/javascript; charset=utf-8",
         "x-content-type-options": "nosniff",
@@ -1619,9 +1620,13 @@ async function bucketAction(
     return replaced ? json(200, { bucket, ...replaced }) : error(404, "chart_not_found", "No such chart");
   }
 
-  const goalMatch = /^(PATCH|DELETE) \/web\/goals\/([a-z0-9_]+)$/.exec(action);
+  const goalMatch = /^(GET|PATCH|DELETE) \/web\/goals\/(gl_[a-z0-9]+)$/.exec(action);
   if (goalMatch) {
     const id = goalMatch[2]!;
+    if (goalMatch[1] === "GET") {
+      const goal = await stub.getGoal(id);
+      return goal ? json(200, { bucket, goal: goalJson(goal) }) : error(404, "goal_not_found", "No such conversion goal");
+    }
     if (goalMatch[1] === "DELETE") {
       return (await stub.deleteGoal(id)) ? json(200, { deleted: id }) : error(404, "goal_not_found", "No such conversion goal");
     }

@@ -1,6 +1,6 @@
 import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
-import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_INTERACTIONS_BYTES, TRACKER_INTERACTIONS_GZIP_BYTES, TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
 import { parseBatch } from "../src/validate";
 import { createPageviewTracker, type TrackerOptions } from "../sdk/tracker";
 import { browserFixture } from "./fixtures/browser";
@@ -1038,6 +1038,7 @@ describe("browser tracker", () => {
     parent: FakeElement | null;
     getAttribute(name: string): string | null;
     closest(selector: string): FakeElement | null;
+    checkValidity?(): boolean;
   }
 
   function fakeElement(tag: string, attrs: Record<string, string> = {}, parent: FakeElement | null = null): FakeElement {
@@ -1221,6 +1222,19 @@ describe("browser tracker", () => {
     expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission"]);
   });
 
+  it("does not autocapture a form whose native validation reports failure", () => {
+    const f = browserFixture({ url: "https://shop.example/signup" });
+    tracker(f, { autocapture: { formSubmissions: true } });
+    const invalid = fakeElement("form", { action: "/signup" });
+    invalid.checkValidity = () => false;
+    const valid = fakeElement("form", { action: "/signup" });
+    valid.checkValidity = () => true;
+    f.dispatch("document", "submit", { target: invalid });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
+    f.dispatch("document", "submit", { target: valid });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission"]);
+  });
+
   it("autocaptures interactions in manual pageview mode and detaches listeners with consent", () => {
     const f = browserFixture({ url: "https://shop.example/start" });
     const t = tracker(f, { manual: true, autocapture: { outboundLinks: true, formSubmissions: true } });
@@ -1244,12 +1258,69 @@ describe("browser tracker", () => {
     expect(f.listenerCount("document", "click")).toBe(0);
   });
 
+  it("keeps autocapture and queued custom events out of the baseline standalone script", () => {
+    const f = browserFixture({
+      url: "https://shop.example/start",
+      script: {
+        src: "https://counter.example/tracker.js",
+        attrs: { "data-key": KEY, "data-endpoint": ENDPOINT, "data-autocapture": "" },
+      },
+    });
+    const q: unknown[][] = [];
+    const queue = (...args: unknown[]) => q.push(args);
+    (queue as unknown as { q: unknown[][] }).q = q;
+    f.win.opencounter = queue as unknown;
+    queue("track", "signup_completed", { props: { plan: "free" } });
+    vm.runInNewContext(TRACKER_JS, { window: f.win, URL, URLSearchParams, Blob, console: f.win.console });
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.listenerCount("document", "click")).toBe(0);
+    expect(f.listenerCount("document", "submit")).toBe(0);
+    const anchor = fakeElement("a", { href: "https://external.example/" });
+    f.dispatch("document", "click", { target: anchor });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
+  });
+
+  it("reads interaction opt-ins and queued custom events in the interaction standalone script", () => {
+    const f = browserFixture({
+      url: "https://shop.example/start",
+      script: {
+        src: "https://counter.example/tracker-interactions.js",
+        attrs: {
+          "data-key": KEY,
+          "data-endpoint": ENDPOINT,
+          "data-autocapture-outbound-links": "",
+          "data-autocapture-form-submissions": "true",
+        },
+      },
+    });
+    const q: unknown[][] = [];
+    const queue = (...args: unknown[]) => q.push(args);
+    (queue as unknown as { q: unknown[][] }).q = q;
+    f.win.opencounter = queue as unknown;
+    queue("track", "signup_completed", { props: { plan: "free" } });
+    vm.runInNewContext(TRACKER_INTERACTIONS_JS, { window: f.win, URL, URLSearchParams, Blob, console: f.win.console });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["signup_completed", "$pv"]);
+    expect(f.outgoing[0]!.body.props).toEqual({ plan: "free" });
+    expect(f.outgoing[0]!.body.web.route).toBe("/start");
+    expect(f.listenerCount("document", "click")).toBe(1);
+    expect(f.listenerCount("document", "submit")).toBe(1);
+    const anchor = fakeElement("a", { href: "https://external.example/out?token=secret#frag" });
+    f.dispatch("document", "click", { target: anchor });
+    expect(f.outgoing[2]!.body).toMatchObject({ name: "outbound_link_click", props: { destination_host: "external.example", destination_path: "/out" } });
+    expect(JSON.stringify(f.outgoing[2]!.body)).not.toContain("secret");
+  });
+
   it("ships a small standalone script with version metadata", () => {
     expect(TRACKER_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
     expect(TRACKER_BYTES).toBe(Buffer.byteLength(TRACKER_JS));
     expect(TRACKER_BYTES).toBeLessThan(20_000);
     expect(TRACKER_GZIP_BYTES).toBeLessThan(8_000);
-    expect(TRACKER_JS).not.toContain("localStorage");
-    expect(TRACKER_JS).not.toContain("document.cookie");
+    expect(TRACKER_INTERACTIONS_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
+    expect(TRACKER_INTERACTIONS_BYTES).toBe(Buffer.byteLength(TRACKER_INTERACTIONS_JS));
+    expect(TRACKER_INTERACTIONS_GZIP_BYTES).toBeLessThan(10_000);
+    for (const js of [TRACKER_JS, TRACKER_INTERACTIONS_JS]) {
+      expect(js).not.toContain("localStorage");
+      expect(js).not.toContain("document.cookie");
+    }
   });
 });

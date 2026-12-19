@@ -5,7 +5,7 @@ import { unstable_startWorker } from "wrangler";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createClient } from "../sdk/index";
 import { createPageviewTracker } from "../sdk/tracker";
-import { TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
 import { browserFixture } from "./fixtures/browser";
 
 /** Runs the real worker and Durable Objects in workerd through wrangler. */
@@ -94,6 +94,13 @@ describe("worker", () => {
     const versioned = await fetch(`${base}/tracker.js?v=${encodeURIComponent(TRACKER_VERSION)}`);
     expect(versioned.status).toBe(200);
     expect(versioned.headers.get("cache-control")).toContain("immutable");
+
+    const interaction = await fetch(`${base}/tracker-interactions.js`);
+    expect(interaction.status).toBe(200);
+    expect(interaction.headers.get("content-type")).toContain("text/javascript");
+    expect(await interaction.text()).toBe(TRACKER_INTERACTIONS_JS);
+    const interactionVersioned = await fetch(`${base}/tracker-interactions.js?v=${encodeURIComponent(TRACKER_INTERACTIONS_VERSION)}`);
+    expect(interactionVersioned.headers.get("cache-control")).toContain("immutable");
 
     const head = await fetch(`${base}/tracker.js`, { method: "HEAD" });
     expect(head.status).toBe(200);
@@ -1297,6 +1304,8 @@ describe("worker", () => {
     expect((await send("https://shop.example", interactionEvent, interactionKey.ingestKey)).status).toBe(202);
     expect((await send("https://shop.example", { ...interactionEvent, type: "gauge", value: 1 }, interactionKey.ingestKey)).status).toBe(400);
     expect((await send("https://shop.example", { name: "signup", type: "gauge", value: 1 }, interactionKey.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", { name: "signup", type: "counter", value: 2 }, interactionKey.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", { name: "signup", type: "timing", value: 10 }, interactionKey.ingestKey)).status).toBe(403);
     expect((await send("https://shop.example", { name: "signup", expectedInterval: "5m" }, interactionKey.ingestKey)).status).toBe(403);
     expect((await send(null, {name:"$pv",ip:"203.0.113.8"})).status).toBe(403);
     expect((await fetch(base + "/v1/buckets/tracked/marks", {
@@ -1655,6 +1664,8 @@ describe("worker", () => {
       "success_rate",
       "breakdown",
       "web_report",
+      "list_conversion_goals",
+      "conversion_report",
       "web_engagement",
       "list_properties",
       "list_marks",
@@ -4454,6 +4465,8 @@ describe("worker", () => {
     const list = (await (await asKey(readKey, "/v1/buckets/conversions/web/goals")).json()) as any;
     expect(list.goals).toHaveLength(1);
     expect(list.goals[0].id).toBe(created.id);
+    expect((await (await asKey(readKey, `/v1/buckets/conversions/web/goals/${created.id}`)).json()) as any).toMatchObject({ goal: { id: created.id, name: "Signup" } });
+    expect((await asKey(readKey, "/v1/buckets/conversions/web/goals/gl_missing")).status).toBe(404);
 
     const now = Date.now();
     const start = now - 50 * 60_000;
@@ -4523,6 +4536,24 @@ describe("worker", () => {
     expect(JSON.stringify(report)).not.toContain("query-secret");
     expect(JSON.stringify(report)).not.toContain("fragment-secret");
 
+    let rpcId = 0;
+    const rpc = async (token: string, name: string, args: Record<string, unknown>) =>
+      ((await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }),
+        })
+      ).json()) as any).result;
+    expect((await rpc(readKey, "list_conversion_goals", {})).structuredContent.goals[0].id).toBe(created.id);
+    const mcpReport = await rpc(readKey, "conversion_report", { id: created.id, range: "1h", interval: "1h", metrics: ["conversions", "converted_visits", "visit_conversion_rate"] });
+    expect(mcpReport.structuredContent.summary).toMatchObject({ conversions: 2, converted_visits: 1, visit_conversion_rate: 0.5 });
+    const mcpGoal = await rpc(manageKey, "create_conversion_goal", { name: "MCP signup", event: "signup" });
+    expect(mcpGoal.isError).toBeFalsy();
+    const mcpGoalId = mcpGoal.structuredContent.goal.id as string;
+    expect((await rpc(manageKey, "update_conversion_goal", { id: mcpGoalId, props: { plan: "pro" } })).structuredContent.goal.props).toEqual({ plan: "pro" });
+    expect((await rpc(manageKey, "delete_conversion_goal", { id: mcpGoalId })).isError).toBeFalsy();
+
     const filtered = (await (await asKey(readKey, reportUrl(`&filters=${encodeURIComponent(JSON.stringify({ source: "newsletter", entry_path: "/offer" }))}`))).json()) as any;
     expect(filtered.summary.visit_conversion_rate).toBe(0.5);
     const noMatch = (await (await asKey(readKey, reportUrl(`&filters=${encodeURIComponent(JSON.stringify({ device: "tablet" }))}`))).json()) as any;
@@ -4533,7 +4564,7 @@ describe("worker", () => {
       body: JSON.stringify([
         {
           name: "$pv",
-          ts: start + 30 * 60_000,
+          ts: start + 10 * 60_000,
           distinctId: "user-d",
           ip: "203.0.113.53",
           web: { url: "https://shop.example/direct", userAgent: chrome },
@@ -4543,6 +4574,15 @@ describe("worker", () => {
     expect(directImport.status).toBe(200);
     const withDirect = (await (await asKey(readKey, reportUrl("&by=source,device"))).json()) as any;
     expect(withDirect.rows.find((row: any) => row.dimensions.source === "direct")).toMatchObject({ conversions: 0, visits: 1, visit_conversion_rate: 0 });
+
+    const firstPage = (await (await asKey(readKey, reportUrl("&by=source,device&limit=1"))).json()) as any;
+    expect(firstPage.rows).toHaveLength(1);
+    expect(firstPage.paging.totalRows).toBe(3);
+    expect(firstPage.paging.nextCursor).toBeTruthy();
+    const secondPage = (await (await asKey(readKey, reportUrl(`&by=source,device&limit=1&cursor=${encodeURIComponent(firstPage.paging.nextCursor)}`))).json()) as any;
+    expect(secondPage.rows).toHaveLength(1);
+    expect(secondPage.paging.totalRows).toBe(3);
+    expect(secondPage.rows[0].dimensions).not.toEqual(firstPage.rows[0].dimensions);
 
     const orphanImport = await asKey(manageKey, "/v1/buckets/conversions/import", {
       method: "POST",
