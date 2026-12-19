@@ -874,3 +874,155 @@ it("uses accepted entries for minimum samples, including zero increments", () =>
     expect(preview(filter)).toMatchObject({ evaluation: { outcome: "violation", observedValue: 738, sampleCount: 2 } });
   }
 });
+
+describe("exact alert windows", () => {
+  const HOUR = 60 * MIN;
+  const evaluate = (alerts: AlertStore, body: Record<string, unknown>, now: number) => {
+    const preview = alerts.preview(body, now);
+    if ("error" in preview) throw new Error(preview.error);
+    return preview.evaluation;
+  };
+
+  it("counts steady traffic exactly for above, below and drop at every minute offset in a slot", () => {
+    const { store, alerts } = setup(T0);
+    const events: NormalizedEvent[] = [];
+    for (let t = T0 - 2 * HOUR; t < T0 + 25 * MIN; t += 6_000) events.push(ev("hit", t));
+    store.insert(events, T0 + 25 * MIN, true);
+    const slotStart = T0 + 10 * MIN;
+    for (const windowMs of [MIN, 5 * MIN, 15 * MIN, HOUR]) {
+      const window = `${windowMs / MIN}m`;
+      const offsets = Array.from({ length: 5 }, (_, i) => slotStart + i * MIN);
+      const currents = offsets.map((at) => events.filter((e) => e.ts >= at - windowMs && e.ts <= at).length);
+      const previous = offsets.map(
+        (at) => events.filter((e) => e.ts >= at - 2 * windowMs && e.ts < at - windowMs).length,
+      );
+      const maxCurrent = Math.max(...currents);
+      const minCurrent = Math.min(...currents);
+      for (const [i, at] of offsets.entries()) {
+        const high = evaluate(
+          alerts,
+          { label: "High", name: "hit", condition: "above", metric: "total", threshold: maxCurrent, window },
+          at,
+        );
+        expect(high).toMatchObject({
+          outcome: "ok",
+          violated: false,
+          observedValue: currents[i],
+          sampleCount: currents[i],
+          from: new Date(at - windowMs).toISOString(),
+          to: new Date(at).toISOString(),
+        });
+        const low = evaluate(
+          alerts,
+          { label: "Low", name: "hit", condition: "below", metric: "total", threshold: minCurrent, window },
+          at,
+        );
+        expect(low).toMatchObject({
+          outcome: "ok",
+          violated: false,
+          observedValue: currents[i],
+          sampleCount: currents[i],
+        });
+        const expectedDrop = ((previous[i]! - currents[i]!) / previous[i]!) * 100;
+        const drop = evaluate(
+          alerts,
+          { label: "Drop", name: "hit", condition: "drop", metric: "total", threshold: 1, window },
+          at,
+        );
+        expect(drop).toMatchObject({ outcome: "ok", violated: false });
+        expect(drop.observedValue).toBeCloseTo(expectedDrop, 6);
+      }
+    }
+  });
+
+  it("fires below 1 over 1m at the first evaluation after an empty minute", () => {
+    const { store, alerts } = setup(T0);
+    const stopAt = T0 + 6 * MIN;
+    const events: NormalizedEvent[] = [];
+    for (let t = T0 - 10 * MIN; t < stopAt; t += 6_000) events.push(ev("hit", t));
+    store.insert(events, stopAt, true);
+    alerts.create(
+      "al_empty",
+      { label: "Stopped", name: "hit", condition: "below", metric: "total", threshold: 1, window: "1m" },
+      stopAt,
+    );
+    const fired = alerts.evaluateDue(stopAt + MIN, 10);
+    expect(fired.deliveries).toMatchObject([{ kind: "firing", observedValue: 0, sampleCount: 0 }]);
+    expect(fired.deliveries[0]).toMatchObject({
+      windowFrom: new Date(stopAt).toISOString(),
+      windowTo: new Date(stopAt + MIN).toISOString(),
+    });
+  });
+
+  it("keeps lowSuccessRate outcomes from before the trailing window out", () => {
+    const { store, alerts } = setup(T0);
+    const at = T0 + 4 * MIN;
+    store.insert(
+      [
+        ...Array.from({ length: 50 }, (_, i) => ev("job", T0 + i, { ok: false, reason: "x" })),
+        ...Array.from({ length: 10 }, (_, i) => ev("job", at, { ok: true })),
+      ],
+      at + 100,
+      true,
+    );
+    const preview = evaluate(
+      alerts,
+      { label: "Low success", name: "job", condition: "lowSuccessRate", threshold: 0.5, window: "1m" },
+      at,
+    );
+    expect(preview).toMatchObject({
+      outcome: "ok",
+      violated: false,
+      observedValue: 1,
+      sampleCount: 10,
+      from: new Date(T0 + 3 * MIN).toISOString(),
+      to: new Date(at).toISOString(),
+    });
+  });
+
+  it("uses aligned non-overlapping windows and reports their bounds when raw events are not kept", () => {
+    const { store, alerts } = setup(T0);
+    const now = T0 + 3 * MIN;
+    const events: NormalizedEvent[] = [];
+    for (let t = T0 - 10 * MIN; t < now; t += 6_000) events.push(ev("hit", t));
+    store.insert(events, now, false);
+
+    const alignedFrom = T0 - 5 * MIN;
+    const alignedTo = T0;
+    const counted = events.filter((e) => e.ts >= alignedFrom && e.ts < alignedTo).length;
+    const previousFrom = alignedFrom - 5 * MIN;
+    const previousCount = events.filter((e) => e.ts >= previousFrom && e.ts < alignedFrom).length;
+    const high = evaluate(
+      alerts,
+      { label: "High", name: "hit", condition: "above", metric: "total", threshold: counted, window: "5m" },
+      now,
+    );
+    expect(high).toMatchObject({
+      outcome: "ok",
+      violated: false,
+      observedValue: counted,
+      sampleCount: counted,
+      from: new Date(alignedFrom).toISOString(),
+      to: new Date(alignedTo).toISOString(),
+    });
+    const drop = evaluate(
+      alerts,
+      { label: "Drop", name: "hit", condition: "drop", metric: "total", threshold: 1, window: "5m" },
+      now,
+    );
+    expect(drop).toMatchObject({
+      outcome: "ok",
+      violated: false,
+      from: new Date(alignedFrom).toISOString(),
+      to: new Date(alignedTo).toISOString(),
+    });
+    expect(drop.observedValue).toBeCloseTo(((previousCount - counted) / previousCount) * 100, 6);
+
+    const short = evaluate(
+      alerts,
+      { label: "Short", name: "hit", condition: "below", metric: "total", threshold: 1, window: "1m" },
+      now,
+    );
+    expect(short).toMatchObject({ outcome: "unavailable", reason: "window_too_short" });
+  });
+});

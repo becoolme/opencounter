@@ -396,6 +396,14 @@ export interface CountRow {
   value_count: number | null;
 }
 
+/** One stat over an exact [from, to) window; `complete` is false when partial edges lack raw events. */
+export interface StatWindowCount {
+  value: number | null;
+  samples: number;
+  parts: StatMetricParts;
+  complete: boolean;
+}
+
 /** Each tier of counts: its slot length and tables. The 5-minute tables keep their first names. */
 /** About how many steps a stat's trend has over its range. */
 export const STAT_TREND_POINTS = 24;
@@ -2840,6 +2848,168 @@ export class Store {
       // total, with the existing status filter choosing which outcome is counted.
       const trend = bins.map((b) => (q.status === "ok" ? b.ok : q.status === "fail" ? b.fail : b.total));
       return { value, trend, step, samples, parts };
+    });
+  }
+
+  /** The slot length of the finest rollup tier that still covers `from`. */
+  statSlotSize(from: number): number {
+    return TIER_TABLES[this.tierFor(from)].size;
+  }
+
+  /**
+   * Reads one stat over exactly [from, to) when its partial edge slots can be counted from raw
+   * events, with whole slots between them read from rollups. `complete` is false when a partial
+   * edge slot needs raw events that are not kept (or were purged), leaving the caller to fall
+   * back to aligned rollup windows; filtered queries already read raw events and are complete.
+   */
+  countStatsExact(queries: StatQuery[], from: number, to: number, rawCompleteFrom = this.rawCompleteFrom(to)): StatWindowCount[] {
+    type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
+    type Segment = { kind: "raw" | "rollup"; lo: number; hi: number };
+    type Totals = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number };
+    const emptyTotals = (): Totals => ({ submissions: 0, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0 });
+    const addRaw = (name: string, lo: number, hi: number): Totals => {
+      const row = this.sql
+        .exec<{
+          submissions: number;
+          total: number | null;
+          ok: number | null;
+          fail: number | null;
+          value_sum: number | null;
+          value_count: number | null;
+        }>(
+          `SELECT COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+             SUM(value) AS value_sum, COUNT(value) AS value_count
+           FROM events WHERE name = ? AND ts >= ? AND ts < ?`,
+          name,
+          lo,
+          hi,
+        )
+        .toArray()[0];
+      return {
+        submissions: Number(row?.submissions ?? 0),
+        total: Number(row?.total ?? 0),
+        ok: Number(row?.ok ?? 0),
+        fail: Number(row?.fail ?? 0),
+        valueSum: Number(row?.value_sum ?? 0),
+        valueCount: Number(row?.value_count ?? 0),
+      };
+    };
+    const addRollup = (name: string, lo: number, hi: number): Totals => {
+      const src = this.rollupRows(this.spans(lo, hi, DAY, 0), name, "submissions");
+      const row = this.sql
+        .exec<{
+          submissions: number | null;
+          total: number | null;
+          ok: number | null;
+          fail: number | null;
+          value_sum: number | null;
+          value_count: number | null;
+        }>(
+          `SELECT SUM(submissions) AS submissions, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail,
+             SUM(value_sum) AS value_sum, SUM(value_count) AS value_count
+           FROM ${src.sql}`,
+          ...src.bindings,
+        )
+        .toArray()[0];
+      return {
+        submissions: Number(row?.submissions ?? 0),
+        total: Number(row?.total ?? 0),
+        ok: Number(row?.ok ?? 0),
+        fail: Number(row?.fail ?? 0),
+        valueSum: Number(row?.value_sum ?? 0),
+        valueCount: Number(row?.value_count ?? 0),
+      };
+    };
+    const latestReadingBefore = (name: string, before: number): number | null => {
+      let best: { value: number; ts: number } | null = null;
+      const raw = this.sql
+        .exec<{ value: number; ts: number }>(
+          `SELECT value, ts FROM events WHERE name = ? AND ts < ? AND value IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1`,
+          name,
+          before,
+        )
+        .toArray()[0];
+      if (raw) best = { value: Number(raw.value), ts: Number(raw.ts) };
+      for (const tier of ROLLUP_TIERS) {
+        const row = this.sql
+          .exec<{ value_last: number | null; value_last_ts: number }>(
+            `SELECT value_last, value_last_ts FROM ${TIER_TABLES[tier].rollups}
+             WHERE name = ? AND slot < ? AND value_last IS NOT NULL AND value_last_ts IS NOT NULL AND value_last_ts < ?
+             ORDER BY value_last_ts DESC LIMIT 1`,
+            name,
+            before,
+            before,
+          )
+          .toArray()[0];
+        if (row && row.value_last !== null && (best === null || Number(row.value_last_ts) > best.ts)) {
+          best = { value: Number(row.value_last), ts: Number(row.value_last_ts) };
+        }
+      }
+      return best ? best.value : null;
+    };
+    return queries.map((rawQuery) => {
+      if (rawQuery.where.length) {
+        const counted = this.countStats([rawQuery], from, to)[0]!;
+        return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: true };
+      }
+      const q = { ...rawQuery, metric: rawQuery.metric ?? "total" } as Query;
+      const segments: Segment[] = [];
+      if (from < to) {
+        const startSlot = floorTo(from, SLOT);
+        const endSlot = floorTo(to - 1, SLOT);
+        if (startSlot === endSlot) segments.push({ kind: "raw", lo: from, hi: to });
+        else {
+          let firstWhole = from;
+          if (from > startSlot) {
+            segments.push({ kind: "raw", lo: from, hi: startSlot + SLOT });
+            firstWhole = startSlot + SLOT;
+          }
+          const trailing = to < endSlot + SLOT;
+          const lastWholeEnd = trailing ? endSlot : to;
+          if (firstWhole < lastWholeEnd) segments.push({ kind: "rollup", lo: firstWhole, hi: lastWholeEnd });
+          if (trailing) segments.push({ kind: "raw", lo: endSlot, hi: to });
+        }
+      }
+      const incomplete = (): StatWindowCount => ({
+        value: null,
+        samples: 0,
+        parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
+        complete: false,
+      });
+      if (segments.some((s) => {
+        if (s.kind !== "rollup") return false;
+        const size = this.statSlotSize(s.lo);
+        return s.lo % size !== 0 || s.hi % size !== 0;
+      })) return incomplete();
+      if (segments.some((s) => s.kind === "raw" && s.lo < rawCompleteFrom)) return incomplete();
+      const totals = emptyTotals();
+      for (const segment of segments) {
+        const part = segment.kind === "raw" ? addRaw(q.name, segment.lo, segment.hi) : addRollup(q.name, segment.lo, segment.hi);
+        totals.submissions += part.submissions;
+        totals.total += part.total;
+        totals.ok += part.ok;
+        totals.fail += part.fail;
+        totals.valueSum += part.valueSum;
+        totals.valueCount += part.valueCount;
+      }
+      const gauge = q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
+      const lastValue = gauge ? latestReadingBefore(q.name, to) : null;
+      const parts: StatMetricParts = {
+        total: totals.total,
+        ok: totals.ok,
+        fail: totals.fail,
+        valueSum: totals.valueSum,
+        valueCount: totals.valueCount,
+        lastValue,
+      };
+      const samples =
+        q.metric === "successRate"
+          ? totals.ok + totals.fail
+          : q.metric === "valueAvg" || q.metric === "valueSum" || q.metric === "lastValue"
+            ? q.metric === "lastValue" && !gauge ? 0 : totals.valueCount
+            : totals.submissions;
+      const value = q.metric === "lastValue" ? (gauge ? lastValue : null) : statMetricValue(q.metric, q.status, parts);
+      return { value, samples, parts, complete: true };
     });
   }
 
