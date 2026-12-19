@@ -1,10 +1,11 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { HOUR } from "../src/store";
+import { HOUR, Store, type SqlLike } from "../src/store";
 import { aggregateWebReportEvents, mergeWebReportParts, parseWebReportQuery, type WebReportEventRow, type WebReportQuery } from "../src/report";
 import { qualifyingInteraction, reconstructVisits, VISIT_TIMEOUT_MS, type StoredVisitSession, type VisitEventRow } from "../src/sessions";
 import type { NormalizedEvent } from "../src/validate";
 import type { WebContext } from "../src/web";
-import { memoryStore } from "./memory-store";
+import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 2, 8, 0, 0, 0);
 const MIN = 60_000;
@@ -280,6 +281,70 @@ describe("stored visit derivation and report metrics", () => {
     const visits = read();
     expect(visits).toHaveLength(1);
     expect(visits[0]).toMatchObject({ pageviews: 3, entryPath: "/offer", exitPath: "/buy", lastTs: T0 + 31 * MIN });
+  });
+
+  it("reads the evidence of more visits than one statement can name", () => {
+    const store = memoryStore();
+    store.initialize("hash", T0 - HOUR);
+    const count = 120;
+    const visitors = Array.from({ length: count }, (_, i) => `visitor-${i}`);
+    store.insert(visitors.map((_, i) => ev("$pv", T0 + i * 1000, { web: web("/offer") })), T0 + HOUR, true, visitors);
+    const { sessions } = store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 1000, maxBytes: 1024 * 1024 });
+    expect(sessions).toHaveLength(count);
+    expect(sessions.every((session) => session.eventIds.length === 1)).toBe(true);
+    expect(new Set(sessions.flatMap((session) => session.eventIds)).size).toBe(count);
+  });
+
+  /** A store that counts the writes to the visit tables. */
+  function countingStore() {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    let writes = 0;
+    const store = new Store(
+      {
+        exec: (query: string, ...bindings: unknown[]) => {
+          if (/^\s*(INSERT INTO|DELETE FROM|UPDATE) visit_/.test(query)) writes++;
+          return sql.exec(query, ...bindings);
+        },
+      } as SqlLike,
+      memoryTransaction(db),
+    );
+    store.initialize("hash", T0 - HOUR);
+    const visitRows = () =>
+      ["visit_state", "visit_sessions", "visit_links"].map((table) =>
+        db.prepare(`SELECT * FROM ${table}`).all().map((row) => JSON.stringify({ ...row, updated_at: undefined })).sort(),
+      );
+    return { store, visitRows, writesOf: (run: () => void) => { writes = 0; run(); return writes; } };
+  }
+
+  it("writes only what changed when a visitor sends one more page view", () => {
+    const { store, writesOf } = countingStore();
+    const view = (i: number) => store.insert([ev("$pv", T0 + i * MIN, { web: web(`/p${i}`) })], T0 + i * MIN, true, ["visitor"]);
+    view(0);
+    for (let i = 1; i <= 60; i++) expect(writesOf(() => view(i))).toBeLessThanOrEqual(3);
+    const { sessions } = store.webReportVisits({ from: T0 - 1, to: T0 + 2 * HOUR, asOf: T0 + 3 * HOUR, limit: 10, maxBytes: 1024 * 1024 });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({ pageviews: 61, entryPath: "/p0", exitPath: "/p60" });
+    expect(sessions[0]!.eventIds).toHaveLength(61);
+  });
+
+  it("stores the same visits whether events arrive one by one or rebuilt at once", () => {
+    // Splits, a late page view that joins two visits, and one that opens a visit before the others.
+    const batches = [
+      ev("$pv", T0 + 60 * MIN, { web: web("/a") }),
+      ev("$pv", T0 + 100 * MIN, { web: web("/b") }),
+      ev("signup", T0 + 105 * MIN),
+      ev("$pv", T0 + 80 * MIN, { web: web("/c") }),
+      ev("$pv", T0 + 5 * MIN, { web: web("/d") }),
+      ev("$pv", T0 + 170 * MIN, { web: web("/e") }),
+      ev("signup", T0 + 10 * MIN),
+    ];
+    const stepwise = countingStore();
+    batches.forEach((event) => stepwise.store.insert([event], T0 + 3 * HOUR, true, ["visitor"]));
+    const atOnce = countingStore();
+    atOnce.store.insert(batches, T0 + 3 * HOUR, true, batches.map(() => "visitor"));
+    expect(stepwise.visitRows()).toEqual(atOnce.visitRows());
+    expect(atOnce.visitRows()[1]).toHaveLength(3);
   });
 
   it("splits visits when the daily visitor key rotates at UTC midnight", () => {

@@ -93,6 +93,32 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a", props: { s: "x".repeat(LIMITS.maxPropStringLength + 1) } }, NOW).ok).toBe(false);
   });
 
+  it("limits the magnitude of value on ingest, imports and explicit counters", () => {
+    const message = `value must be between -${LIMITS.maxValue} and ${LIMITS.maxValue}`;
+    for (const mode of ["live", "import"] as const) {
+      for (const body of [
+        { name: "a", value: LIMITS.maxValue + 1 },
+        { name: "a", value: -(LIMITS.maxValue + 1) },
+        { name: "a", type: "counter", value: 1e308 },
+        { name: "a", type: "gauge", value: -1e308 },
+        { name: "a", type: "timing", value: 1e308 },
+      ]) {
+        const r = parseBatch({ ...body, ts: NOW }, NOW, mode);
+        expect(r, JSON.stringify(body)).toMatchObject({ ok: false, errors: [{ index: 0, message }] });
+        expect(validationErrorCode(message)).toBe("invalid_value");
+      }
+      for (const type of [undefined, "counter", "gauge", "timing"] as const) {
+        for (const value of [LIMITS.maxValue, -LIMITS.maxValue]) {
+          if (type === "timing" && value < 0) continue;
+          const body = { name: "a", value, ts: NOW, ...(type === undefined ? {} : { type }) };
+          const ok = parseBatch(body, NOW, mode).ok;
+          if (mode === "live" && type === "counter" && value < 0) expect(ok, `${mode} ${type} ${value}`).toBe(false);
+          else expect(ok, `${mode} ${type} ${value}`).toBe(true);
+        }
+      }
+    }
+  });
+
   it("limits the batch size and refuses empty batches", () => {
     expect(parseBatch([], NOW).ok).toBe(false);
     expect(parseBatch(Array.from({ length: LIMITS.maxBatch + 1 }, () => ({ name: "a" })), NOW).ok).toBe(false);
@@ -171,6 +197,55 @@ describe("parseBatch", () => {
     }
   });
 
+  it("rejects negative explicit counter values on live ingest and suggests a gauge", () => {
+    for (const body of [
+      { name: "rows", type: "counter", value: -30 },
+      { name: "rows", type: "counter", value: -0.5 },
+      { name: "$pv", type: "counter", value: -1, ip: "203.0.113.7" },
+    ]) {
+      const r = parseBatch(body, NOW);
+      expect(r.ok, JSON.stringify(body)).toBe(false);
+      if (!r.ok) {
+        expect(r.errors).toHaveLength(1);
+        expect(r.errors[0]!.index).toBe(0);
+        expect(r.errors[0]!.message).toMatch(/value.*nonnegative.*counter/i);
+        expect(r.errors[0]!.message).toMatch(/gauge/i);
+        expect(validationErrorCode(r.errors[0]!.message)).toBe("invalid_value");
+      }
+    }
+    // Zero, fractions and omitted counter values work as before.
+    expect(parseBatch({ name: "rows", type: "counter", value: 0 }, NOW)).toMatchObject({ ok: true, events: [{ type: "counter", value: 0 }] });
+    expect(parseBatch({ name: "rows", type: "counter", value: 12.5 }, NOW)).toMatchObject({ ok: true, events: [{ type: "counter", value: 12.5 }] });
+    expect(parseBatch({ name: "rows", type: "counter" }, NOW)).toMatchObject({ ok: true, events: [{ type: "counter", value: null }] });
+    // Negative measurements on untyped events and negative gauge readings stay valid.
+    expect(parseBatch({ name: "temperature", value: -12.5 }, NOW)).toMatchObject({ ok: true, events: [{ name: "temperature", value: -12.5 }] });
+    expect(parseBatch({ name: "balance", type: "gauge", value: -40 }, NOW)).toMatchObject({ ok: true, events: [{ name: "balance", type: "gauge", value: -40 }] });
+  });
+
+  it("rejects a whole batch when one explicit counter is negative", () => {
+    const r = parseBatch(
+      [
+        { name: "rows", type: "counter", value: 10 },
+        { name: "rows", type: "counter", value: -30 },
+        { name: "other" },
+      ],
+      NOW,
+    );
+    expect(r).toMatchObject({ ok: false, errors: [{ index: 1, message: expect.stringMatching(/value.*nonnegative.*gauge/i) }] });
+    if (!r.ok) expect(r.errors).toHaveLength(1);
+  });
+
+  it("keeps historical negative explicit counter increments on import", () => {
+    const old = NOW - 90 * 86_400_000;
+    expect(parseBatch({ name: "rows", type: "counter", value: -30, ts: old }, NOW, "import")).toMatchObject({
+      ok: true,
+      events: [{ name: "rows", type: "counter", value: -30, ts: old }],
+    });
+    // Other validation still applies to imports.
+    expect(parseBatch({ name: "rows", type: "counter", value: Number.NEGATIVE_INFINITY, ts: old }, NOW, "import").ok).toBe(false);
+    expect(parseBatch({ name: "rows", type: "counter", value: -1 }, NOW, "import")).toMatchObject({ ok: false, errors: [{ message: "ts is required when importing" }] });
+  });
+
   it("rejects invalid timing samples, units and versions", () => {
     for (const [body, message] of [
       [{ name: "d", type: "timing" }, "a timing needs a value in milliseconds"],
@@ -235,6 +310,40 @@ describe("parseBatch", () => {
     const pvOther = parseBatch({ name: "$pv", ip: "203.0.113.8", idempotencyKey: "pv-1" }, NOW);
     expect(pv.ok && pv.events[0]).not.toHaveProperty("ip");
     expect(pv.ok && pvOther.ok && eventFingerprint(pv.events[0]!)).not.toBe(pvOther.ok && eventFingerprint(pvOther.events[0]!));
+  });
+
+  it("leaves request-derived web audience and geography out of keyed browser content", () => {
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const body = {
+      name: "$pv",
+      idempotencyKey: "pv-network",
+      web: { url: "https://shop.example/pricing", userAgent: "Googlebot/2.1", country: "US", region: "TX" },
+    };
+    const first = parseBatch(body, NOW, "live", { browser: true, userAgent: iphone, country: "de", region: "BE" });
+    const retry = parseBatch(body, NOW + 1000, "live", { browser: true, userAgent: chrome, country: "FR", region: "IDF" });
+    expect(first.ok && retry.ok).toBe(true);
+    if (first.ok && retry.ok) {
+      expect(first.events[0]!.web).toMatchObject({ browser: "Safari", os: "iOS", country: "DE", region: "BE" });
+      expect(retry.events[0]!.web).toMatchObject({ browser: "Chrome", os: "Windows", country: "FR", region: "IDF" });
+      expect(eventFingerprint(first.events[0]!)).toBe(eventFingerprint(retry.events[0]!));
+      expect(Object.keys(first.events[0]!)).not.toContain("serverWebFields");
+    }
+
+    const serverFingerprint = (web: { userAgent: string; country: string; region: string }) => {
+      const parsed = parseBatch(
+        { name: "$pv", ip: "203.0.113.7", idempotencyKey: "pv-server", web: { url: "https://shop.example/pricing", ...web } },
+        NOW,
+      );
+      if (!parsed.ok) throw new Error("server page view rejected");
+      return eventFingerprint(parsed.events[0]!);
+    };
+    const base = { userAgent: iphone, country: "DE", region: "BE" };
+    expect(serverFingerprint({ ...base, country: "FR" })).not.toBe(serverFingerprint(base));
+    expect(serverFingerprint({ ...base, region: "IDF" })).not.toBe(serverFingerprint(base));
+    expect(serverFingerprint({ ...base, userAgent: chrome })).not.toBe(serverFingerprint(base));
   });
 
   it("reads IPv4 and IPv6 addresses", () => {
@@ -479,5 +588,5 @@ describe("parseBatch", () => {
 it("passes only digests of keyed payloads to storage",async()=>{
   const {eventFingerprints}=await import("../src/validate");
   const parsed=parseBatch({name:"$pv",ip:"203.0.113.7",idempotencyKey:"pv"},Date.now());
-  expect(parsed.ok && (await eventFingerprints(parsed.events))[0]).toMatch(/^[0-9a-f]{64}$/);
+  expect(parsed.ok && (await eventFingerprints(parsed.events))[0]?.current).toMatch(/^[0-9a-f]{64}$/);
 });

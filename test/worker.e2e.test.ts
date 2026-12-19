@@ -157,6 +157,39 @@ describe("worker", () => {
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
   });
 
+  it("rejects negative live counters and keeps historical negative increments on import", async () => {
+    const created = (await (await admin("/v1/buckets/negative-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    const rejected = await send([
+      { name: "rows", type: "counter", value: 10, ts },
+      { name: "rows", type: "counter", value: -30, ts: ts + 1 },
+    ]);
+    expect(rejected.status).toBe(400);
+    const body = (await rejected.json()) as { error: { details: { index: number; message: string }[] } };
+    expect(body.error.details).toHaveLength(1);
+    expect(body.error.details[0]!.index).toBe(1);
+    expect(body.error.details[0]!.message).toMatch(/value.*nonnegative.*gauge/i);
+    const empty = (await (await admin("/v1/buckets/negative-counter/names?range=24h")).json()) as { names: unknown[] };
+    expect(empty.names).toEqual([]);
+
+    // Restoring historical rows keeps negative explicit-counter increments instead of clamping them.
+    const imported = await admin("/v1/buckets/negative-counter/import", {
+      method: "POST",
+      body: JSON.stringify([
+        { name: "rows", type: "counter", value: 10, ts },
+        { name: "rows", type: "counter", value: -30, ts: ts + 1 },
+      ]),
+    });
+    expect(imported.status).toBe(200);
+    const series = (await (await admin("/v1/buckets/negative-counter/series?name=rows&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(series.summary).toMatchObject({ total: -20, valueSum: -20, valueAvg: -10 });
+  });
+
   it("manages freshness monitors and reports their state with event names", async () => {
     const created = (await (await admin("/v1/buckets/monitored", { method: "PUT" })).json()) as { ingestKey: string };
     const readKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
@@ -545,6 +578,62 @@ describe("worker", () => {
     expect(await summary("history", "idem-import")).toMatchObject({ total: 1 });
   });
 
+  it("deduplicates a browser page view retried from another network without dropping new events", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/idem-pv", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}`, ...headers }, body: JSON.stringify(body) });
+    const summary = async (name: string) =>
+      ((await (await admin(`/v1/buckets/idem-pv/series?name=${name}&interval=1h&range=24h`)).json()) as { summary: { total: number } }).summary;
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const pageview = {
+      name: "$pv",
+      idempotencyKey: "pv-network-retry",
+      web: { url: "https://shop.example/pricing", language: "en-CA", viewportWidth: 1366 },
+    };
+    const firstNetwork = {
+      origin: "https://shop.example",
+      "user-agent": iphone,
+      "cf-ipcountry": "DE",
+      "cf-region-code": "BE",
+    };
+    const otherNetwork = {
+      origin: "https://shop.example",
+      "user-agent": chrome,
+      "cf-ipcountry": "FR",
+      "cf-region-code": "IDF",
+    };
+
+    const first = await send([pageview], firstNetwork);
+    expect([first.status, await first.json()]).toEqual([202, { accepted: 1, duplicates: 0 }]);
+    const retry = await send({ events: [pageview, { name: "after_retry", idempotencyKey: "after-retry" }] }, otherNetwork);
+    expect([retry.status, await retry.json()]).toEqual([202, { accepted: 1, duplicates: 1 }]);
+    expect(await summary("$pv")).toMatchObject({ total: 1 });
+    expect(await summary("after_retry")).toMatchObject({ total: 1 });
+
+    // Audience and geography explicitly sent by a server remain sender content under the key.
+    const serverPage = {
+      name: "$pv",
+      ip: "203.0.113.7",
+      idempotencyKey: "explicit-country",
+      web: { url: "https://shop.example/pricing", userAgent: iphone, country: "DE", region: "BE" },
+    };
+    expect((await send([serverPage])).status).toBe(202);
+    const conflict = await send({
+      events: [
+        { ...serverPage, web: { ...serverPage.web, country: "FR" } },
+        { name: "conflict_companion" },
+      ],
+    });
+    expect(conflict.status).toBe(400);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect(await summary("conflict_companion")).toMatchObject({ total: 0 });
+  });
+
   it("uses value as the increment for explicitly typed counters", async () => {
     const created = (await (await admin("/v1/buckets/explicit-counter", { method: "PUT" })).json()) as { ingestKey: string };
     const ts = Date.now() - 60_000;
@@ -572,6 +661,94 @@ describe("worker", () => {
       summary: { total: number; valueSum: number; valueAvg: number };
     };
     expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
+  });
+
+  it("marks mixed explicit counters and untyped values in API, overview and MCP metadata", async () => {
+    const created = (await (await admin("/v1/buckets/mixed-events", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${created.ingestKey}` },
+        body: JSON.stringify(events),
+      });
+    expect(
+      (
+        await send([
+          { name: "rows", type: "counter", value: 618, ts: now - 60_000 },
+          { name: "plain_rows", type: "counter", value: 5, ts: now - 59_000 },
+          { name: "plain_rows", ts: now - 58_000 },
+        ])
+      ).status,
+    ).toBe(202);
+    expect(
+      (
+        await send([
+          { name: "rows", value: 250, ts: now - 55_000 },
+          { name: "measurements", value: 2, ts: now - 54_000 },
+        ])
+      ).status,
+    ).toBe(202);
+
+    type NameRow = { name: string; type: string; total: number; valueSum: number; mixed: boolean; kinds: string[] };
+    const names = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
+    expect(names.names.find((n) => n.name === "rows")).toMatchObject({
+      name: "rows",
+      type: "counter",
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+    expect(names.names.find((n) => n.name === "plain_rows")).toMatchObject({
+      total: 6,
+      mixed: false,
+      kinds: ["explicit_counter", "untyped"],
+    });
+    expect(names.names.find((n) => n.name === "measurements")).toMatchObject({ total: 1, mixed: false });
+
+    const series = (await (await admin("/v1/buckets/mixed-events/series?name=rows&range=24h&interval=1h")).json()) as {
+      type: string;
+      mixed: boolean;
+      kinds: string[];
+      summary: { total: number; valueSum: number };
+    };
+    expect(series).toMatchObject({
+      type: "counter",
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+      summary: { total: 619, valueSum: 868 },
+    });
+    const plainSeries = (await (await admin("/v1/buckets/mixed-events/series?name=plain_rows&range=24h&interval=1h")).json()) as {
+      mixed: boolean;
+    };
+    expect(plainSeries.mixed).toBe(false);
+
+    const overview = (await (await admin("/v1/buckets/mixed-events/overview?range=24h&interval=1h")).json()) as { names: NameRow[] };
+    expect(overview.names.find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(overview.names.find((n) => n.name === "plain_rows")!.mixed).toBe(false);
+
+    const readKey = ((await (await admin("/v1/buckets/mixed-events/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const mcp = (await (
+      await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "list_events", arguments: { bucket: "mixed-events", range: "24h" } },
+        }),
+      })
+    ).json()) as { result: { structuredContent: { names: NameRow[] } } };
+    expect(mcp.result.structuredContent.names.find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(mcp.result.structuredContent.names.find((n) => n.name === "plain_rows")!.mixed).toBe(false);
+
+    // Deleting the name clears its recorded kinds so a fresh use starts unmixed.
+    expect((await admin("/v1/buckets/mixed-events/events?name=rows", { method: "DELETE" })).status).toBe(200);
+    expect((await send([{ name: "rows", type: "counter", value: 4, ts: now - 50_000 }])).status).toBe(202);
+    const fresh = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
+    expect(fresh.names.find((n) => n.name === "rows")).toMatchObject({ total: 4, valueSum: 4, mixed: false });
   });
 
   it("exposes optional submission counts and extrema on bucket and project series", async () => {
@@ -1376,6 +1553,40 @@ describe("worker", () => {
     expect((await read("/v1/buckets/charts/names")).status).toBe(401);
     expect((await fetch(`${base}/embed/charts?key=${created.key}`)).status).toBe(401);
   });
+  it("embeds all-events counts without explicit counter inflation", async () => {
+    await admin("/v1/buckets/embed-count", { method: "PUT" });
+    const ingest = ((await (await admin("/v1/buckets/embed-count/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingest}` },
+      body: JSON.stringify([
+        { name: "bytes_exported", type: "counter", value: 5_000_000 },
+        { name: "signup" },
+        { name: "signup" },
+      ]),
+    });
+    expect(sent.status).toBe(202);
+    const created = (await (await admin("/v1/buckets/embed-count/keys", { method: "POST" })).json()) as { key: string };
+
+    const embed = async (query = "") => {
+      const page = await fetch(`${base}/embed/embed-count?key=${created.key}${query}`);
+      expect(page.status).toBe(200);
+      return page.text();
+    };
+    const all = await embed();
+    expect(all).toContain('<div class="headline">3</div>');
+    expect(all).toContain("events · last 24h");
+    expect(all).not.toContain('<div class="headline">5M</div>');
+
+    const weighted = await embed("&metric=total");
+    expect(weighted).toContain('<div class="headline">5M</div>');
+    expect(weighted).toContain("total · last 24h");
+
+    const named = await embed("&name=signup");
+    expect(named).toContain('<div class="headline">2</div>');
+    expect(named).toContain("total · last 24h");
+  });
+
   it("answers MCP tool calls with a read-only key", async () => {
     await admin("/v1/buckets/agent", { method: "PUT" });
     const ingest = ((await (await admin("/v1/buckets/agent/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
@@ -1431,6 +1642,7 @@ describe("worker", () => {
       "success_rate",
       "breakdown",
       "web_report",
+      "web_engagement",
       "list_properties",
       "list_marks",
       "list_stats",
@@ -3328,6 +3540,108 @@ describe("worker", () => {
     expect(tool.stats.find((st: { label: string }) => st.label === "Signups").comparison).toMatchObject({ mode: "yesterday" });
   });
 
+  it("counts stat comparisons over exact equal windows at any offset in a slot", async () => {
+    expect((await admin("/v1/buckets/cmpexact", { method: "PUT" })).status).toBe(201);
+    const add = async (body: Record<string, unknown>) => {
+      const res = await admin("/v1/buckets/cmpexact/stats", { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string };
+    };
+    const plain = await add({ label: "Minutes", name: "hit", direction: "higher" });
+    await add({ label: "Minutes x1", formula: `${plain.id} * 1`, direction: "higher" });
+    const MIN = 60_000;
+    const H = 3_600_000;
+    const D = 86_400_000;
+    const slotStart = Math.floor((Date.now() - 8 * D) / (5 * MIN)) * (5 * MIN);
+    const events: { name: string; ts: string }[] = [];
+    const fill = (lo: number, hi: number) => {
+      for (let t = lo; t <= hi; t += MIN) events.push({ name: "hit", ts: new Date(t).toISOString() });
+    };
+    // Steady traffic around the current/previous hours and each matching daily baseline hour.
+    fill(slotStart - 2 * H - 5 * MIN + 15_000, slotStart + 5 * MIN);
+    for (let n = 1; n <= 7; n++) fill(slotStart - n * D - H - 5 * MIN + 15_000, slotStart - n * D + 5 * MIN);
+    const importAll = async (bucket: string, list: { name: string; ts: string }[]) => {
+      for (let i = 0; i < list.length; i += 500) {
+        const res = await admin(`/v1/buckets/${bucket}/import`, { method: "POST", body: JSON.stringify(list.slice(i, i + 500)) });
+        expect(res.status).toBe(200);
+        expect((await res.json()) as { accepted: number }).toMatchObject({ accepted: list.slice(i, i + 500).length });
+      }
+    };
+    await importAll("cmpexact", events);
+
+    type Listed = { stats: { label: string; value: number | null; comparison?: { baseline: number | null; difference: number | null; relative: number | null; favorable: boolean | null; incomplete: boolean; windows: { value: number | null; complete: boolean }[] } }[] };
+    for (const offset of [0, 75_000, 150_000, 225_000, 290_000]) {
+      const to = slotStart + offset;
+      const from = to - H;
+      for (const mode of ["previous", "yesterday", "lastWeek", "weekAverage"]) {
+        const res = await admin(
+          `/v1/buckets/cmpexact/stats?from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(new Date(to).toISOString())}&compare=${mode}&timeZone=UTC`,
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Listed;
+        expect(body.stats.map((st) => st.label)).toEqual(["Minutes", "Minutes x1"]);
+        for (const st of body.stats) {
+          expect(st.value, `${mode} offset ${offset} ${st.label}`).toBe(60);
+          expect(st.comparison, `${mode} offset ${offset} ${st.label}`).toMatchObject({
+            baseline: 60,
+            difference: 0,
+            relative: 0,
+            favorable: null,
+            incomplete: false,
+          });
+          expect(st.comparison!.windows).toHaveLength(mode === "weekAverage" ? 7 : 1);
+          for (const w of st.comparison!.windows) expect(w).toMatchObject({ value: 60, complete: true });
+        }
+      }
+    }
+    const adhocTo = slotStart + 75_000;
+    const adhocRes = await admin(
+      `/v1/buckets/cmpexact/compare?name=hit&from=${encodeURIComponent(new Date(adhocTo - H).toISOString())}&to=${encodeURIComponent(new Date(adhocTo).toISOString())}&compare=lastWeek&timeZone=UTC`,
+    );
+    expect(adhocRes.status).toBe(200);
+    expect(await adhocRes.json()).toMatchObject({
+      current: { value: 60, complete: true },
+      windows: [{ value: 60, complete: true }],
+      comparison: { baseline: 60, difference: 0, relative: 0, incomplete: false },
+    });
+
+    // A baseline past the finer tiers cannot be split at its offset; plain and formula stats mark
+    // it incomplete instead of comparing whole coarser slots.
+    expect((await admin("/v1/buckets/cmpcoarse", { method: "PUT" })).status).toBe(201);
+    const addCoarse = async (body: Record<string, unknown>) => {
+      const res = await admin("/v1/buckets/cmpcoarse/stats", { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string };
+    };
+    const coarsePlain = await addCoarse({ label: "Old hits", name: "hit", direction: "higher" });
+    await addCoarse({ label: "Old hits x1", formula: `${coarsePlain.id} * 1`, direction: "higher" });
+    expect((await admin("/v1/buckets/cmpcoarse/retention", { method: "PUT", body: JSON.stringify({ raw: 2, "5m": 2 }) })).status).toBe(200);
+    const anchor = Math.floor((Date.now() - 3 * H) / (5 * MIN)) * (5 * MIN) + 2 * MIN + 30_000;
+    const coarseEvents: { name: string; ts: string }[] = [];
+    for (let t = anchor - 2 * H + 15_000; t < anchor; t += MIN) coarseEvents.push({ name: "hit", ts: new Date(t).toISOString() });
+    for (let t = anchor - 7 * D - H + 15_000; t < anchor - 7 * D; t += MIN) coarseEvents.push({ name: "hit", ts: new Date(t).toISOString() });
+    await importAll("cmpcoarse", coarseEvents);
+    const coarseRead = await admin(
+      `/v1/buckets/cmpcoarse/stats?from=${encodeURIComponent(new Date(anchor - H).toISOString())}&to=${encodeURIComponent(new Date(anchor).toISOString())}&compare=lastWeek&timeZone=UTC`,
+    );
+    expect(coarseRead.status).toBe(200);
+    const coarse = (await coarseRead.json()) as Listed;
+    for (const st of coarse.stats) {
+      expect(st.value).toBe(60);
+      expect(st.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null, incomplete: true });
+      expect(st.comparison!.windows[0]).toMatchObject({ value: null, complete: false });
+    }
+    const coarseAdhoc = await admin(
+      `/v1/buckets/cmpcoarse/compare?name=hit&from=${encodeURIComponent(new Date(anchor - H).toISOString())}&to=${encodeURIComponent(new Date(anchor).toISOString())}&compare=lastWeek&timeZone=UTC`,
+    );
+    expect(coarseAdhoc.status).toBe(200);
+    expect(await coarseAdhoc.json()).toMatchObject({
+      current: { value: 60, complete: true },
+      windows: [{ value: null, complete: false }],
+      comparison: { baseline: null, difference: null, relative: null, incomplete: true },
+    });
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
@@ -3389,8 +3703,8 @@ describe("worker", () => {
       return res.text();
     };
     expect(await embed("users")).toContain("175 latest value");
-    expect(await embed("users&metric=total")).toContain("3 events");
-    expect(await embed("signup")).toContain("1 events");
+    expect(await embed("users&metric=total")).toContain("3 total");
+    expect(await embed("signup")).toContain("1 total");
   });
 
   it("deletes one event by exact name with a manage key and lets it start fresh", async () => {
@@ -3537,7 +3851,7 @@ describe("worker", () => {
     expect(Object.keys(JSON.parse(await aggregates)).sort()).toEqual(["at", "items", "type"]);
     viewer.close();
     expect(pushed.items).toEqual([
-      { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+      { name: "signup", slot: hour, total: 2, submissionCount: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
 
     // A duplicate keyed event is not pushed again; a new one beside it is.
@@ -3553,7 +3867,7 @@ describe("worker", () => {
     expect(await retried.json()).toEqual({ accepted: 1, duplicates: 1 });
     const pushed2 = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed2.items).toEqual([
-      { name: "signup", slot: hour, total: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
+      { name: "signup", slot: hour, total: 1, submissionCount: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
     ]);
 
     // An explicit counter reaches a live push as a weighted increment, not as one event.
@@ -3565,7 +3879,7 @@ describe("worker", () => {
     expect(counterRes.status).toBe(202);
     const counterPush = JSON.parse(await next((m) => m.includes('"jobs"'))) as { items: unknown[] };
     expect(counterPush.items).toEqual([
-      { name: "jobs", slot: hour, total: 738, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
+      { name: "jobs", slot: hour, total: 738, submissionCount: 1, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.
@@ -4041,13 +4355,194 @@ describe("worker", () => {
     expect(after.summary).toMatchObject({ visits: 2, bounce_rate: 0, bounce_rate_numerator: 0, bounce_rate_denominator: 2 });
   });
 
+  it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
+    const a = (await (await admin("/v1/buckets/engage-a", { method: "PUT" })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/engage-b", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/engage-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const now = Date.now();
+    const token = (letter: string) => `pv_${letter.repeat(32)}`;
+    const view = (ts: number, path: string, tokenValue?: string) => ({
+      name: "$pv",
+      ts,
+      ip: "203.0.113.40",
+      web: {
+        url: `https://shop.example${path}`,
+        language: "en-US",
+        viewportWidth: 1200,
+        userAgent: "Mozilla/5.0 Chrome/120 Safari/537.36",
+        country: "US",
+        ...(tokenValue ? { engagementToken: tokenValue } : {}),
+      },
+    });
+    const postEvents = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await postEvents(a.ingestKey, [
+      view(now - 50_000, "/a", token("a")),
+      view(now - 40_000, "/a", token("b")),
+      view(now - 30_000, "/a"),
+      view(now - 20_000, "/b", token("d")),
+    ])).status).toBe(202);
+    expect((await postEvents(b.ingestKey, [view(now - 10_000, "/b", token("e"))])).status).toBe(202);
+
+    const postEngagement = (key: string, updates: unknown[]) =>
+      fetch(`${base}/v1/engagement`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify({ updates }) });
+    const upd = (ts: number, tokenValue: string, path: string, seq: number, visibleMs: number, maxDepth: number, final = false) => ({
+      token: tokenValue,
+      path,
+      seq,
+      ts,
+      visibleMs,
+      maxDepth,
+      final,
+    });
+    // A final replay is idempotent in the report; B arrives out of order and never sends a final.
+    expect((await postEngagement(a.ingestKey, [
+      upd(now - 35_000, token("a"), "/a", 2, 15_000, 80, true),
+      upd(now - 38_000, token("b"), "/a", 2, 10_000, 20),
+    ])).status).toBe(202);
+    expect((await postEngagement(a.ingestKey, [
+      upd(now - 35_000, token("a"), "/a", 2, 15_000, 80, true),
+      upd(now - 39_000, token("b"), "/a", 1, 5_000, 10),
+    ])).status).toBe(202);
+    expect((await postEngagement(b.ingestKey, [upd(now - 5_000, token("e"), "/b", 1, 30_000, 100, true)])).status).toBe(202);
+
+    const report = (await (await admin("/v1/buckets/engage-a/web/engagement?range=1h&interval=1h")).json()) as any;
+    expect(report.summary).toEqual({
+      pageviews: 4,
+      instrumentedViews: 3,
+      measuredViews: 2,
+      measuredCoverage: 50,
+      missingViews: 1,
+      partialViews: 1,
+      averageVisibleMs: 12_500,
+      averageMaxDepth: 50,
+      reach: { "25": 50, "50": 50, "75": 50, "100": 0 },
+    });
+    expect(report.rows.map((row: any) => [row.path, row.pageviews, row.measuredViews, row.missingViews])).toEqual([
+      ["/a", 3, 2, 0],
+      ["/b", 1, 0, 1],
+    ]);
+    expect(report.measurement.simultaneousTabs).toContain("independent");
+
+    // The internal rows are not user events: names, recent raw reads and series cannot surface them.
+    const names = (await (await admin("/v1/buckets/engage-a/names?range=1h")).json()) as any;
+    expect(names.names.map((row: any) => row.name)).toEqual(["$pv"]);
+    expect(names.names[0].total).toBe(4);
+    const recent = (await (await admin("/v1/buckets/engage-a/events?limit=20")).json()) as any;
+    expect(recent.events).toHaveLength(4);
+    expect(recent.events.every((event: any) => event.name === "$pv")).toBe(true);
+    expect((await admin("/v1/buckets/engage-a/series?name=%24engagement&range=1h")).status).toBe(400);
+
+    // Engagement updates neither add pageviews nor extend the rolling active-visitor window.
+    const webReport = (await (await admin("/v1/buckets/engage-a/web/report?range=1h")).json()) as any;
+    expect(webReport.summary.pageviews).toBe(4);
+    const active = (await (await admin("/v1/buckets/engage-a/active?window=5m")).json()) as any;
+    expect(active).toMatchObject({ activeVisitors: 1, pageviews: 4 });
+
+    // Origin-restricted browser ingest keys use the same rules as /v1/events.
+    const restrictedRes = await admin("/v1/buckets/engage-a/ingest-keys", { method: "POST", body: JSON.stringify({ origins: ["https://shop.example"] }) });
+    const restricted = ((await restrictedRes.json()) as { ingestKey: string }).ingestKey;
+    const scopedUpdate = JSON.stringify(upd(now, token("9"), "/a", 1, 0, 0, true));
+    const scopedPost = (origin: string | null) => fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${restricted}`, ...(origin ? { origin } : {}) },
+      body: scopedUpdate,
+    });
+    expect((await scopedPost("https://evil.example")).status).toBe(403);
+    expect((await scopedPost(null)).status).toBe(403);
+    expect((await scopedPost("https://shop.example")).status).toBe(202);
+
+    // Invalid measurement input is rejected atomically at the endpoint, including attempted extra fields.
+    const invalid = await fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${a.ingestKey}` },
+      body: JSON.stringify({ token: token("8"), path: "/a", seq: 1, visibleMs: 0, maxDepth: 0, text: "element text" }),
+    });
+    expect(invalid.status).toBe(400);
+    expect((await invalid.json()).error.code).toBe("invalid_engagement");
+    expect(((await (await admin("/v1/buckets/engage-a/web/engagement?range=1h")).json()) as any).summary.measuredViews).toBe(2);
+
+    // Read-only keys can read the report; missing buckets and malformed input keep normal semantics.
+    expect((await fetch(`${base}/v1/buckets/engage-a/web/engagement?range=1h`, { headers: { authorization: `Bearer ${readKey}` } })).status).toBe(200);
+    expect((await admin("/v1/buckets/nope/web/engagement?range=1h")).status).toBe(404);
+    expect((await admin("/v1/buckets/engage-a/web/engagement?range=1h&by=path")).status).toBe(400);
+
+    // Projects merge numerator and denominator samples before deriving weighted averages.
+    expect((await admin("/v1/projects/engage-p", { method: "PUT", body: JSON.stringify({ buckets: ["engage-a", "engage-b"] }) })).status).toBe(201);
+    const project = (await (await admin("/v1/projects/engage-p/web/engagement?range=1h&interval=1h")).json()) as any;
+    expect(project.summary).toMatchObject({
+      pageviews: 5,
+      instrumentedViews: 4,
+      measuredViews: 3,
+      measuredCoverage: 60,
+      missingViews: 1,
+      partialViews: 1,
+      averageVisibleMs: 18_333.333333,
+      averageMaxDepth: 66.666667,
+    });
+    expect(project.buckets).toEqual(["engage-a", "engage-b"]);
+
+    // Cursor paging keeps the first window and walks deterministic path rows without repeats.
+    const pageOne = (await (await admin("/v1/buckets/engage-a/web/engagement?range=1h&interval=1h&limit=1")).json()) as any;
+    expect(pageOne.rows.map((row: any) => row.path)).toEqual(["/a"]);
+    expect(pageOne.paging).toMatchObject({ limit: 1, returned: 1, totalRows: 2 });
+    expect(pageOne.paging.nextCursor).toBeTruthy();
+    const pageTwo = (await (await admin(`/v1/buckets/engage-a/web/engagement?range=1h&interval=1h&limit=1&cursor=${encodeURIComponent(pageOne.paging.nextCursor)}`)).json()) as any;
+    expect(pageTwo.rows.map((row: any) => row.path)).toEqual(["/b"]);
+    expect(pageTwo.paging.nextCursor).toBeNull();
+    expect((await admin(`/v1/buckets/engage-a/web/engagement?range=2h&interval=1h&limit=1&cursor=${encodeURIComponent(pageOne.paging.nextCursor)}`)).status).toBe(400);
+
+    const rpc = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "web_engagement", arguments: { range: "1h" } } }),
+    });
+    const tool = ((await rpc.json()) as any).result;
+    expect(tool.isError).not.toBe(true);
+    expect(tool.structuredContent.summary).toMatchObject({ pageviews: 4, measuredViews: 2, averageVisibleMs: 12_500 });
+
+    // sendBeacon cannot set Authorization, so the same ingest key is accepted in `?key=`.
+    const beacon = await fetch(`${base}/v1/engagement?key=${encodeURIComponent(a.ingestKey)}`, {
+      method: "POST",
+      body: JSON.stringify(upd(now, token("0"), "/beacon", 1, 0, 0, true)),
+    });
+    expect(beacon.status).toBe(202);
+
+    // A final can cross the exact ten-minute lookahead through transport delay or tolerated clock skew.
+    const edgeStart = now - 20 * 60_000;
+    const edgeEnd = edgeStart + 60_000;
+    expect((await postEvents(a.ingestKey, [view(edgeEnd - 1_000, "/edge", token("f"))])).status).toBe(202);
+    expect((await postEngagement(a.ingestKey, [
+      {
+        token: token("f"),
+        path: "/edge",
+        seq: 1,
+        ts: edgeEnd + 600_001,
+        visibleMs: 599_000,
+        maxDepth: 60,
+        final: true,
+      },
+    ])).status).toBe(202);
+    const edge = (await (await admin(`/v1/buckets/engage-a/web/engagement?from=${edgeStart}&to=${edgeEnd}`)).json()) as any;
+    expect(edge.summary).toMatchObject({ pageviews: 1, instrumentedViews: 1, measuredViews: 1, averageVisibleMs: 599_000 });
+    expect(edge.rows).toEqual([expect.objectContaining({ path: "/edge", measuredViews: 1 })]);
+  });
+
   it("fills web reports from the archive and makes raw-only retention gaps explicit", async () => {
-    expect((await admin("/v1/buckets/webarch", { method: "PUT" })).status).toBe(201);
+    const created = (await (await admin("/v1/buckets/webarch", { method: "PUT" })).json()) as { ingestKey: string };
+    // Old enough for the visit to be final at the report's read time.
+    const viewed = Date.now() - 50 * 60_000;
     const sent = await admin("/v1/buckets/webarch/import", {
       method: "POST",
-      body: JSON.stringify([{ name: "$pv", ts: Date.now() - 50 * 60_000, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive" } }]),
+      body: JSON.stringify([{ name: "$pv", ts: viewed, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive", engagementToken: `pv_${"f".repeat(32)}` } }]),
     });
     expect(sent.status).toBe(200);
+    const engagementSent = await fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${created.ingestKey}` },
+      body: JSON.stringify({ token: `pv_${"f".repeat(32)}`, path: "/landing", seq: 1, ts: viewed + 5_000, visibleMs: 5_000, maxDepth: 75, final: true }),
+    });
+    expect(engagementSent.status).toBe(202);
     expect((await admin("/v1/buckets/webarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
 
     const objects = async () => ((await (await admin("/v1/buckets/webarch/archive?range=2d")).json()) as { objects: unknown[] }).objects;
@@ -4094,6 +4589,17 @@ describe("worker", () => {
     expect(raw.coverage.complete).toBe(false);
     expect(raw.coverage.rawGap).toMatchObject({ reason: "raw_retention" });
 
+    const archivedEngagement = (await (await admin("/v1/buckets/webarch/web/engagement?range=1h&source=archive")).json()) as any;
+    expect(archivedEngagement.summary).toMatchObject({
+      pageviews: 1,
+      instrumentedViews: 1,
+      measuredViews: 1,
+      averageVisibleMs: 5_000,
+      averageMaxDepth: 75,
+    });
+    const rawEngagement = (await (await admin("/v1/buckets/webarch/web/engagement?range=1h&source=raw")).json()) as any;
+    expect(rawEngagement.summary).toMatchObject({ pageviews: 0, measuredViews: 0 });
+
     const keyFor = async (path: string, access: "read" | "manage") => {
       const res = await admin(`${path}/keys`, { method: "POST", body: JSON.stringify({ access }) });
       expect(res.status).toBe(201);
@@ -4123,6 +4629,17 @@ describe("worker", () => {
     const permitted = await asKey(manageProject, projectPath, "&source=archive");
     expect(permitted.status).toBe(200);
     expect(await permitted.json()).toMatchObject({ summary: { pageviews: 1 } });
+
+    const asEngagementKey = (key: string, path: string, source = "") => fetch(`${base}${path}/web/engagement?range=1h${source}`, {
+      headers: { authorization: `Bearer ${key}` },
+    });
+    for (const [key, path] of [[readBucket, bucketPath], [readProject, projectPath], [readAll, projectPath]] as const) {
+      expect((await asEngagementKey(key, path, "&source=archive")).status).toBe(403);
+      const res = await asEngagementKey(key, path, "&source=auto");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ source: "raw", summary: { pageviews: 0, measuredViews: 0 }, coverage: { archive: { used: false } } });
+    }
+    expect((await asEngagementKey(manageProject, projectPath, "&source=archive")).status).toBe(200);
 
     const rpc = (source: "archive" | "auto") => fetch(`${base}/mcp`, {
       method: "POST",
@@ -4196,7 +4713,7 @@ describe("worker", () => {
     await make("first");
     const firstKeys = await waitForArchive();
     expect(firstKeys).toHaveLength(1);
-    expect(firstKeys[0]).toMatch(/^reused\/gen_[0-9a-f]{32}\/\d{4}-\d{2}-\d{2}\/\d{12}-\d{12}\.ndjson\.gz$/);
+    expect(firstKeys[0]).toMatch(/^reused\/gen_[0-9a-f]{32}\/\d{4}-\d{2}-\d{2}\/\d{12}-\d{12}-[0-9a-f]{32}\.ndjson\.gz$/);
     const firstGeneration = /^(reused\/gen_[0-9a-f]{32})\//.exec(firstKeys[0]!)![1];
 
     expect((await admin("/v1/buckets/reused", { method: "DELETE" })).status).toBe(200);
@@ -4407,6 +4924,8 @@ describe("worker", () => {
     const content = ((await (await rpc("resources/read", { uri }, t1.access_token)).json()) as any).result.contents[0];
     expect(content.mimeType).toBe("text/html;profile=mcp-app");
     expect(content.text).toContain("ui/notifications/tool-result");
+    expect(content.text).toContain("Engagement by path");
+    expect(content.text).toContain('s.measurement && s.dimension === "path"');
     expect(((await (await rpc("resources/read", { uri: "ui://nope" }, t1.access_token)).json()) as any).error.code).toBe(-32002);
 
     // Refresh tokens rotate and work once.

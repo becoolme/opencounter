@@ -569,7 +569,9 @@ button.ev:hover{background:var(--sel)}
 .ev .name .fx{margin-left:8px;font-size:11px;color:var(--green-ink,var(--green))}
 .uvt .ev{grid-template-columns:minmax(0,1.5fr) 72px 96px 80px 160px minmax(0,1fr) 76px}
 .drill .dchart{display:inline-flex;margin-left:12px}
-.ev .name{font-family:"IBM Plex Mono",monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev .name{display:flex;align-items:center;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.ev .name .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev .name .mixed{flex:none;margin-left:8px;padding:1px 5px;border:1px solid var(--warn-line);border-radius:3px;background:var(--warn-bg);color:var(--fail-ink);font-size:11px;font-weight:500;cursor:help}
 .ev .type{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
 .ev .type.g{color:var(--gauge)}
 .ev .type.t{color:var(--uv)}
@@ -927,6 +929,7 @@ let side = null;
 let view = null;
 let mainEl = null;
 let loadSeq = 0;
+let overviewSections = null;
 /** How often an open overview moves its time window and ages its "last seen" times. */
 const CLOCK_MS = 20000;
 let clockTimer = 0;
@@ -961,7 +964,7 @@ document.addEventListener("visibilitychange", () => {
   }
   if (staleSeq === loadSeq && mainEl && mainEl.isConnected) {
     staleSeq = -1;
-    load(mainEl, true, true);
+    load(mainEl, true, true, true);
     if (openDrill && openDrill.el.refresh) openDrill.el.refresh();
   }
 });
@@ -1270,7 +1273,7 @@ function drillPanel(root, event, origTools) {
       return node;
     });
     box.replaceChildren(head,
-      rows.length ? el("div", { class: "drows" + (vis === null ? "" : " v") }, el("div", { class: "drow h" }, el("span", { text: drill.key }), el("span", { class: "c", text: "Events" }),
+      rows.length ? el("div", { class: "drows" + (vis === null ? "" : " v") }, el("div", { class: "drow h" }, el("span", { text: drill.key }), el("span", { class: "c", text: "Total" }),
         vis === null ? null : el("span", { class: "c", text: "Visitors", title: "A distinctId counts once in the range; an anonymous visitor once per UTC day" }),
         el("span", { class: "c", text: "Share" }), el("span", { class: "c", text: "Success" })), rows)
         : el("p", { class: "dnote", text: "No events in this range." }),
@@ -1781,6 +1784,7 @@ function route() {
   if (!view || !target || view.kind !== target.kind || view.name !== target.name || view.sel.join() !== target.sel.join()) view = target ? Object.assign({ event }, target) : null;
   else view.tab = target.tab;
   narrow = null;
+  overviewSections = null;
   renderBar();
   mainEl = el("main", {});
   app.replaceChildren(mainEl);
@@ -2357,10 +2361,37 @@ function refreshTiming(t) {
   t.p99 = usable ? binPercentile(t.bins, t.count, 0.99) : null;
   t.approximate = usable;
 }
+/** Combines the submission-count coverage of the points currently in a series into its summary. */
+function refreshSubmissionSummary(series) {
+  if (!series || !series.summary || !series.points) return;
+  if (!("submissionCount" in series.summary) && !series.points.some((p) => p && "submissionCount" in p)) return;
+  let count = 0, partial = false, unavailable = false, complete = false;
+  for (const p of series.points) {
+    const coverage = p.coverage || "complete";
+    if (coverage === "partial") partial = true;
+    else if (coverage === "unavailable") unavailable = true;
+    else complete = true;
+    if (typeof p.submissionCount === "number" && Number.isFinite(p.submissionCount)) count += p.submissionCount;
+  }
+  const coverage = partial || (unavailable && complete) ? "partial" : unavailable ? "unavailable" : "complete";
+  series.summary.submissionCount = coverage === "unavailable" ? null : count;
+  if (coverage === "complete") delete series.summary.coverage;
+  else series.summary.coverage = coverage;
+}
+
 /** Adds (sign 1) or removes (sign -1) counts and works the rates out again. */
 function mix(p, it, sign) {
   p.total += sign * it.total; p.ok += sign * it.ok; p.fail += sign * it.fail;
   p.valueSum += sign * it.valueSum; p.valueCount += sign * it.valueCount;
+  if ("submissionCount" in p && typeof it.submissionCount === "number" && Number.isFinite(it.submissionCount)) {
+    if (sign > 0 && p.coverage === "unavailable") {
+      // A live write in a legacy slot records only the new submissions: the slot is now partly known.
+      p.submissionCount = it.submissionCount;
+      p.coverage = "partial";
+    } else if (typeof p.submissionCount === "number" && Number.isFinite(p.submissionCount)) {
+      p.submissionCount += sign * it.submissionCount;
+    }
+  }
   p.successRate = p.ok + p.fail ? p.ok / (p.ok + p.fail) : null;
   p.valueAvg = p.valueCount ? p.valueSum / p.valueCount : null;
   if (it.timing && p.timing) {
@@ -2375,8 +2406,9 @@ function mix(p, it, sign) {
     refreshTiming(dst);
   }
 }
-function emptyPoint(t, timing) {
+function emptyPoint(t, timing, trackSubmissions) {
   const p = { start: new Date(t).toISOString(), total: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
+  if (trackSubmissions) p.submissionCount = 0;
   if (timing) p.timing = emptyTiming(timing);
   return p;
 }
@@ -2391,10 +2423,11 @@ function slideTo(series, t, step) {
   let added = 0;
   while (t >= last + step) {
     last += step;
-    pts.push(emptyPoint(last, series.type === "timing" ? series.summary.timing : null));
+    pts.push(emptyPoint(last, series.type === "timing" ? series.summary.timing : null, !!series.summary && "submissionCount" in series.summary));
     mix(series.summary, pts.shift(), -1);
     added++;
   }
+  if (added) refreshSubmissionSummary(series);
   return added;
 }
 /** Puts a pushed 5-minute count into its point, sliding the window forward when time has moved on. Returns how many points were added. */
@@ -2406,6 +2439,7 @@ function addToSeries(series, it, step) {
   if (i < 0 || i >= pts.length) return added;
   mix(pts[i], it, 1);
   mix(series.summary, it, 1);
+  refreshSubmissionSummary(series);
   return added;
 }
 
@@ -2806,10 +2840,11 @@ function pct(a, b, vs) {
  * Loads and draws the current view. A quiet load redraws in place; with keepLive it also keeps
  * the open sockets, for a refresh that live events asked for.
  */
-async function load(main, quiet, keepLive) {
+async function load(main, quiet, keepLive, preserveForms) {
   clearInterval(activeTimer);
   clearInterval(clockTimer);
   const seq = ++loadSeq;
+  if (!preserveForms) overviewSections = null;
   const v = view;
   const meta = side.projects.find((p) => p.name === v.name) || null;
   const known = new Set(side.buckets.map((b) => b.name));
@@ -2818,13 +2853,15 @@ async function load(main, quiet, keepLive) {
   // project, narrowed to the picked buckets when not all of them are.
   const single = buckets.length === 1 && !PUB;
   const root = single ? "/v1/buckets/" + encodeURIComponent(buckets[0]) : "/v1/projects/" + encodeURIComponent(v.name);
+  const sectionKey = JSON.stringify([v.kind, v.name, v.sel, v.event || "", prefs.range, root, buckets]);
   narrow = !single && v.sel.length ? { root, buckets: v.sel.join(",") } : null;
   if (!quiet) { stopLive(); nums = new Map(); main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "Loading…" }))); }
   const interval = RANGES[prefs.range];
   const span = RANGE_DAYS[prefs.range] * 864e5;
   const now = Date.now();
-  // The whole page in one request: see GET …/overview.
-  const q = new URLSearchParams({ range: prefs.range, interval, tz: tz() });
+  // The whole page in one request: see GET …/overview. Submission counts keep the all-events
+  // numbers unweighted when explicit counter increments are mixed in.
+  const q = new URLSearchParams({ range: prefs.range, interval, tz: tz(), include: "submissionCount" });
   if (v.event) q.set("name", v.event);
   // Stats compare in the dashboard's own time zone, so "yesterday" means the viewer's yesterday.
   // Public and share pages read nothing outside their range, and their baselines would.
@@ -2923,12 +2960,41 @@ async function load(main, quiet, keepLive) {
     };
   };
   const readOnly = PUB || !stats;
-  statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
-    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard, activeControl) : null;
+  const statsArgs = {
+    root,
+    data: stats || { stats: [] },
+    eventNames: () => d.names.map((n) => n.name),
+    current: () => seq === loadSeq,
+    multi: single ? null : buckets,
+    readOnly,
+    gauges: gaugeCards,
+    chart: focus,
+    pageViews: pvCard,
+    active: activeControl,
+  };
+  const previousSections = preserveForms && overviewSections && overviewSections.key === sectionKey ? overviewSections : null;
+  const withStats = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData;
+  if (withStats && previousSections && previousSections.statsUi) {
+    statsUi = previousSections.statsUi;
+    statsUi.rebind(statsArgs);
+  } else {
+    statsUi = withStats
+      ? statsSection(statsArgs.root, statsArgs.data, statsArgs.eventNames, statsArgs.current, statsArgs.multi, statsArgs.readOnly, statsArgs.gauges, statsArgs.chart, statsArgs.pageViews, statsArgs.active)
+      : null;
+  }
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
   // Manager-only: public pages and share links keep the small Recent panel instead.
   const inspectorUi = !PUB && Array.isArray(o.recent) && buckets.length ? liveInspector(buckets, seq) : null;
-  const chartsUi = single && !PUB ? chartsSection(root, () => d.names.map((n) => n.name), () => seq === loadSeq, readOnly, d.marks) : null;
+  const chartArgs = { root, eventNames: () => d.names.map((n) => n.name), current: () => seq === loadSeq, initiallyReadOnly: readOnly, marks: d.marks };
+  let chartsUi = null;
+  if (single && !PUB && previousSections && previousSections.chartsUi) {
+    chartsUi = previousSections.chartsUi;
+    chartsUi.rebind(chartArgs);
+    chartsUi.refresh(true);
+  } else {
+    chartsUi = single && !PUB ? chartsSection(chartArgs.root, chartArgs.eventNames, chartArgs.current, chartArgs.initiallyReadOnly, chartArgs.marks) : null;
+  }
+  overviewSections = { key: sectionKey, statsUi, chartsUi };
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -3112,6 +3178,18 @@ async function load(main, quiet, keepLive) {
     const pts = d.series.points;
     // Nothing to draw when every point is empty or zero.
     const line = (key, color, from, relative) => (from || pts).some((x) => x[key]) ? spark(from || pts, key, color || "var(--green)", relative) : null;
+    const allEvents = !v.event;
+    const countKey = allEvents ? "submissionCount" : "total";
+    const countOf = (x) => (x ? x[countKey] : null);
+    const countNode = (key, x) => {
+      const n = num(key, countOf(x), "total");
+      if (!allEvents) return n;
+      if (x.coverage === "partial") {
+        return el("span", { title: "Some historical rows do not record event counts; the true count may be higher." }, "≥ ", n);
+      }
+      if (x.coverage === "unavailable") return el("span", { title: "These historical rows do not record event counts.", text: "—" });
+      return n;
+    };
     let tiles;
     if (gauge) {
       const dv = p && sum.lastValue !== null && p.lastValue !== null ? sum.lastValue - p.lastValue : null;
@@ -3139,13 +3217,21 @@ async function load(main, quiet, keepLive) {
         dist("P99 (" + unit + ")", "p99"),
       ];
     } else {
-      const ct = p ? change(sum.total, p.total) : null;
+      const countDelta = () => {
+        if (!p) return " ";
+        const current = countOf(sum);
+        const previous = countOf(p);
+        if (typeof current !== "number" || !Number.isFinite(current)) return "count unavailable in this range";
+        if (typeof previous !== "number" || !Number.isFinite(previous)) return "previous count unavailable";
+        const text = pct(current, previous, vs) || "none in previous " + prefs.range;
+        return (allEvents && (sum.coverage === "partial" || p.coverage === "partial") ? "partial history; " : "") + text;
+      };
       const cf = p ? change(sum.fail, p.fail) : null;
       const rated = sum.ok + sum.fail > 0;
       const dr = rated && p && p.successRate !== null ? (sum.successRate - p.successRate) * 100 : null;
       const top = d.reasons && d.reasons.rows[0];
       tiles = [
-        k("Events", num("k:total", sum.total, "total"), ct === null ? (p ? "none in previous " + prefs.range : " ") : pct(sum.total, p.total, vs), "", "", line("total")),
+        k(allEvents ? "Events" : "Total", countNode("k:total", sum), countDelta(), "", "", line(countKey)),
         k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad", "", rated ? line("successRate", "", null, true) : null),
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : "", sum.fail || (p && p.fail) ? line("fail", "var(--fail)") : null),
         k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
@@ -3175,7 +3261,9 @@ async function load(main, quiet, keepLive) {
       const row = el("button", { type: "button", class: "ev", "aria-pressed": drillable ? null : String(charted), "aria-expanded": drillable ? String(open) : null,
         title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
-        el("span", { class: "name" }, el("span", { text: n.name }), drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
+        el("span", { class: "name" }, el("span", { class: "nm", text: n.name }),
+          n.mixed ? el("span", { class: "mixed", title: "Mixed kinds: this name receives both explicit counter increments and untyped measurements. Use the counter type for amounts or omit type for measurements, consistently.", text: "mixed" }) : null,
+          drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
         el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),
         el("span", { class: "r", title: g ? "Latest value" : tm && n.timing ? "Samples · P50 " + fmt(n.timing.p50, "valueAvg") + " · P95 " + fmt(n.timing.p95, "valueAvg") + " · P99 " + fmt(n.timing.p99, "valueAvg") + " ms" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
         uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
@@ -3213,20 +3301,33 @@ async function load(main, quiet, keepLive) {
         el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
         d.series.byBucket.map((b) => el("div", { class: "brow" },
           PUB ? el("span", { text: b.bucket }) : el("a", { href: bucketHash(b.bucket), text: b.bucket }),
-          el("span", { class: "r" }, gauge ? num("bk:" + b.bucket, b.summary.lastValue, "lastValue") : num("bk:" + b.bucket, b.summary.total, "total")),
+          el("span", { class: "r" }, gauge ? num("bk:" + b.bucket, b.summary.lastValue, "lastValue") : countNode("bk:" + b.bucket, b.summary)),
           el("span", { class: "r muted", text: gauge || !(b.summary.ok + b.summary.fail) ? "" : fmt(b.summary.successRate, "successRate") }),
-          spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
+          spark(b.points, gauge ? "lastValue" : countKey, gauge ? "var(--gauge)" : "var(--green)")))));
     }
     if (statsUi) statsUi.draw();
     box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
     drawPulse();
     if (box.isConnected) flushNums();
   };
+  const focusBefore = preserveForms && document.activeElement && [statsUi, chartsUi].some((ui) => ui && typeof ui.panel.contains === "function" && ui.panel.contains(document.activeElement))
+    ? document.activeElement
+    : null;
+  let selection = null;
+  try {
+    if (focusBefore && typeof focusBefore.selectionStart === "number" && typeof focusBefore.selectionEnd === "number") selection = [focusBefore.selectionStart, focusBefore.selectionEnd];
+  } catch {}
   const box = el("div", { class: "stack" });
   render();
   main.replaceChildren(...head, box);
   flushNums();
   drawPulse();
+  if (focusBefore && focusBefore.isConnected) {
+    try {
+      focusBefore.focus({ preventScroll: true });
+      if (selection) focusBefore.setSelectionRange(selection[0], selection[1]);
+    } catch {}
+  }
 
   // Live: counts pushed by each bucket go into the data above and the panels redraw.
   let frame = 0;
@@ -3266,7 +3367,7 @@ async function load(main, quiet, keepLive) {
     if (inspectorUi) inspectorUi.saw(bucket, push || {});
     let slid = false;
     for (const it of items) {
-      pulse[PULSE_BINS - 1] += it.total;
+      pulse[PULSE_BINS - 1] += typeof it.submissionCount === "number" ? it.submissionCount : 0;
       if (statsUi) statsUi.saw(it, bucket);
       if (isGauge(it)) {
         const row = d.names.find((n) => n.name === it.name);
@@ -3285,7 +3386,7 @@ async function load(main, quiet, keepLive) {
       if (pe && addToSeries(pe.series, it, step)) slid = true;
       let row = d.names.find((n) => n.name === it.name);
       if (!row) {
-        row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", lastSeen: new Date(it.last).toISOString(), lastSeenAt: new Date(it.last).toISOString(), staleAt: null, state: "unmonitored", expectedIntervalMs: null, graceMs: null }, emptyPoint(0));
+        row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", mixed: false, kinds: [], lastSeen: new Date(it.last).toISOString(), lastSeenAt: new Date(it.last).toISOString(), staleAt: null, state: "unmonitored", expectedIntervalMs: null, graceMs: null }, emptyPoint(0));
         if (it.type === "timing" && it.timing) row.timing = emptyTiming(it.timing);
         delete row.start;
         d.names.push(row);
@@ -3312,11 +3413,11 @@ async function load(main, quiet, keepLive) {
     // A gauge's latest reading is worked out by the server, so it fetches again on a new point.
     if (gauge || d.perEvent.some((e) => e.series && e.series.type === "gauge")) {
       const n = d.series.points.length;
-      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { if (!holdWhileHidden()) load(main, true, true); return; }
+      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { if (!holdWhileHidden()) load(main, true, true, true); return; }
     } else {
       if (document.hidden) { holdWhileHidden(); return; }
       const added = slideTo(d.series, t, step);
-      if (added > 1) { load(main, true, true); return; }
+      if (added > 1) { load(main, true, true, true); return; }
       for (const b of d.series.byBucket || []) slideTo(b, t, step);
       for (const e of d.perEvent) if (e.series) slideTo(e.series, t, step);
       if (added) {
@@ -3342,7 +3443,7 @@ async function load(main, quiet, keepLive) {
       inspectorUi.refresh();
     }
   };
-  const onResync = () => load(main, true);
+  const onResync = () => load(main, true, false, true);
   // Refresh the rolling active card every 20 s while the tab is visible. Public pages with polling
   // refresh through their overview; a live share reloads its overview quietly to age the window.
   clearInterval(activeTimer);
@@ -3354,14 +3455,14 @@ async function load(main, quiet, keepLive) {
   } else if (!POLLS) {
     activeTimer = setInterval(() => {
       if (seq !== loadSeq) { clearInterval(activeTimer); return; }
-      if (!document.hidden) load(main, true, true);
+      if (!document.hidden) load(main, true, true, true);
     }, ACTIVE_POLL_MS);
   }
   if (LIVE_SHARE && !d.recent.length) refreshRecent();
   if (POLLS) {
     // No live sockets on a public page: fetch again now and then.
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => { if (seq === loadSeq && !holdWhileHidden()) load(main, true); }, PUBLIC_POLL_MS);
+    pollTimer = setTimeout(() => { if (seq === loadSeq && !holdWhileHidden()) load(main, true, false, true); }, PUBLIC_POLL_MS);
   } else if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
@@ -3537,7 +3638,7 @@ function alertsPage(v, main) {
   const namesList = el("datalist", { id: "alert-event-names" });
   const conditionSel = el("select", {}, Object.keys(CONDITION_LABELS).map((k) => el("option", { value: k, text: CONDITION_LABELS[k] })));
   const metricSel = el("select", {},
-    el("option", { value: "total", text: "Event count" }),
+    el("option", { value: "total", text: "Total" }),
     el("option", { value: "valueSum", text: "Value sum" }),
     el("option", { value: "valueAvg", text: "Average value" }),
     el("option", { value: "lastValue", text: "Latest value (gauge)" }),
@@ -4041,7 +4142,7 @@ function whereText(name, where) { return [name].concat(where.map((w) => w.key + 
 
 const CHART_COLORS = ["#12A36E", "#E5533D", "#5B7BE0", "#7C5CE0", "#C98E1C", "#168C8C", "#D66AA5", "#6E7873"];
 const CHART_METRICS = [
-  ["total", "Events"],
+  ["total", "Total"],
   ["ok", "Succeeded"],
   ["fail", "Failed"],
   ["successRate", "Success rate"],
@@ -4559,7 +4660,14 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
     for (const draw of redraws) draw();
   });
   resize.observe(panel);
-  return { panel, saw, refresh };
+  const rebind = (next) => {
+    root = next.root;
+    eventNames = next.eventNames;
+    current = next.current;
+    initiallyReadOnly = next.initiallyReadOnly;
+    marks = next.marks;
+  };
+  return { panel, saw, refresh, rebind, formOpen: () => formOpen };
 }
 
 /**
@@ -4574,9 +4682,9 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   /** Where a stat lives: its own bucket. */
   const home = (b) => project ? "/v1/buckets/" + encodeURIComponent(b) : root;
   const same = (a, b) => !!a && !!b && a.id === b.id && (a.bucket || "") === (b.bucket || "");
-  const METRIC_LABELS = { total: "events", ok: "succeeded", fail: "failed", successRate: "success rate", valueSum: "value sum", valueAvg: "average value", lastValue: "latest value" };
+  const METRIC_LABELS = { total: "total", ok: "succeeded", fail: "failed", successRate: "success rate", valueSum: "value sum", valueAvg: "average value", lastValue: "latest value" };
   const METRIC_OPTIONS = [
-    { value: "total", text: "Event count" },
+    { value: "total", text: "Total" },
     { value: "ok", text: "Succeeded count" },
     { value: "fail", text: "Failed count" },
     { value: "successRate", text: "Success rate" },
@@ -5144,7 +5252,22 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     open({ name, where, status: "all" });
     panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
-  return { panel, saw, pin, draw, refresh };
+  const rebind = (next) => {
+    root = next.root;
+    eventNames = next.eventNames;
+    current = next.current;
+    multi = next.multi;
+    readOnly = next.readOnly;
+    gauges = next.gauges;
+    chart = next.chart;
+    pageViews = next.pageViews;
+    active = next.active;
+    list = next.data.stats;
+    propSeq++;
+    syncMove();
+    draw();
+  };
+  return { panel, saw, pin, draw, refresh, rebind, formOpen: () => !form.hidden };
 }
 
 function marksSection(v, root, marks, buckets, reload) {

@@ -1,11 +1,15 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { RegistryStore } from "../src/projects";
-import { Store, type SqlLike, type Transaction } from "../src/store";
+import { MAX_BOUND_PARAMS, Store, type SqlLike, type Transaction } from "../src/store";
 
-/** In-memory node:sqlite behind the slice of Durable Object SQL storage the code uses. */
+/**
+ * In-memory node:sqlite behind the slice of Durable Object SQL storage the code uses. Like a
+ * Durable Object, and unlike node:sqlite itself, it refuses a query with too many bound parameters.
+ */
 export function memorySql(db = new DatabaseSync(":memory:")): SqlLike {
   return {
     exec<T>(query: string, ...bindings: unknown[]) {
+      if (bindings.length > MAX_BOUND_PARAMS) throw new Error(`too many SQL variables: ${bindings.length} bound, at most ${MAX_BOUND_PARAMS}`);
       const rows = db.prepare(query).all(...(bindings as SQLInputValue[]));
       return { toArray: () => rows as T[], [Symbol.iterator]: () => (rows as T[])[Symbol.iterator]() };
     },

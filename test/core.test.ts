@@ -28,6 +28,8 @@ function fake() {
     reasons: () => [],
     byProp: () => ({ rows: [], rawFrom: 0, uniquesFrom: null }),
     propKeys: () => ({ keys: [], rawFrom: 0 }),
+    ingestEngagement: () => ({ accepted: 1, raw: 1 }),
+    recordIngestRejection: () => true,
   };
   const registry = {
     getProject: () => ({ name: "team", buckets: ["web"], generation: 1 }),
@@ -92,6 +94,30 @@ describe("read-only callers", () => {
       expect([path, (await rest(who, path)).status]).toEqual([path, 200]);
       expect([path, (await call()).ok]).toEqual([path, true]);
     }
+  });
+});
+
+describe("engagement ingest", () => {
+  it("is part of the typed embedded ingest surface without becoming a query event", async () => {
+    const core = createCore(fake().env);
+    const accepted: entry.CoreEngagementResult = await core.ingest.recordEngagement(`oc_web_${"a".repeat(64)}`, {
+      token: `pv_${"a".repeat(32)}`,
+      path: "/pricing",
+      seq: 1,
+      visibleMs: 1_000,
+      maxDepth: 50,
+      final: true,
+    });
+    expect(accepted).toEqual({ kind: "accepted", accepted: 1 });
+
+    const invalid = await core.ingest.recordEngagement(`oc_web_${"a".repeat(64)}`, {
+      token: `pv_${"a".repeat(32)}`,
+      path: "/pricing?secret=1",
+      seq: 1,
+      visibleMs: 1_000,
+      maxDepth: 50,
+    });
+    expect(invalid).toMatchObject({ kind: "invalid" });
   });
 });
 

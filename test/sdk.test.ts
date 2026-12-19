@@ -188,12 +188,16 @@ describe("sdk", () => {
       { name: "whois_inserted", type: "counter", value: 0, ts: expect.any(Number) },
       { name: "credits_spent", type: "counter", value: 12.5, ts: expect.any(Number) },
     ]);
-    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "618" as unknown as number]) {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, -0.5, "618" as unknown as number]) {
       expect(() => c.increment("whois_inserted", bad)).toThrow(TypeError);
     }
+    expect(() => c.increment("whois_inserted", -1)).toThrow(/nonnegative.*gauge/i);
+    await c.flush();
+    expect(calls).toHaveLength(1);
     // A disabled client is a true no-op, even for invalid amounts.
     const off = createClient({ ...base, fetch: fn, disabled: true });
     expect(() => off.increment("whois_inserted", Number.NaN)).not.toThrow();
+    expect(() => off.increment("whois_inserted", -1)).not.toThrow();
   });
 
   it("serializes heartbeats as counted events with the freshness fields", async () => {

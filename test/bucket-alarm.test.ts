@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import type { AlertIncident, AlertRule, AlertTransition } from "../src/alerts";
+import { archiveKey, archivedNdjson, gzipLines, listArchive, type ArchiveBucket } from "../src/archive";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction } from "./memory-store";
 
@@ -25,6 +26,74 @@ vi.mock("cloudflare:workers", () => ({
 
 const T0 = Date.UTC(2026, 11, 9, 12, 0, 0);
 const MIN = 60_000;
+const DAY = 86_400_000;
+
+type StoredArchiveObject = { data: Uint8Array; meta: Record<string, string>; uploaded: Date };
+
+/** Enough of an R2 bucket for the archive alarm, with put failure injection. */
+function fakeArchiveR2() {
+  let clock = 1_000;
+  let putAttempts = 0;
+  const failures: ("before" | "after")[] = [];
+  let successesBeforeFailure = 0;
+  const objects = new Map<string, StoredArchiveObject>();
+  const writtenKeys: string[] = [];
+  const r2 = {
+    async put(key: string, data: Uint8Array | ReadableStream, opts?: { customMetadata?: Record<string, string> }) {
+      putAttempts += 1;
+      const failure = successesBeforeFailure > 0 ? null : (failures.shift() ?? null);
+      if (successesBeforeFailure > 0) successesBeforeFailure -= 1;
+      const write = async () => {
+        const bytes = data instanceof ReadableStream ? new Uint8Array(await new Response(data).arrayBuffer()) : data;
+        clock += 1_000;
+        objects.set(key, { data: bytes, meta: opts?.customMetadata ?? {}, uploaded: new Date(clock) });
+        writtenKeys.push(key);
+      };
+      if (failure === "before") throw new Error("injected archive put failure");
+      await write();
+      if (failure === "after") throw new Error("injected ambiguous archive put failure");
+    },
+    async get(key: string) {
+      const o = objects.get(key);
+      return o ? { body: new Blob([o.data as BlobPart]).stream() } : null;
+    },
+    async delete(key: string) {
+      objects.delete(key);
+    },
+    async list(o: { prefix: string; startAfter?: string; cursor?: string }) {
+      const keys = [...objects.keys()].filter((k) => k.startsWith(o.prefix) && (!o.startAfter || k > o.startAfter)).sort();
+      const start = o.cursor ? Number(o.cursor) : 0;
+      const page = keys.slice(start, start + 2);
+      const end = start + page.length;
+      return {
+        truncated: end < keys.length,
+        cursor: String(end),
+        objects: page.map((key) => ({ key, size: objects.get(key)!.data.length, uploaded: objects.get(key)!.uploaded, customMetadata: objects.get(key)!.meta })),
+      };
+    },
+  };
+  return {
+    r2: r2 as unknown as ArchiveBucket,
+    objects,
+    writtenKeys,
+    failPut(mode: "before" | "after" = "before", afterSuccesses = 0) {
+      successesBeforeFailure += afterSuccesses;
+      failures.push(mode);
+    },
+    get putAttempts() {
+      return putAttempts;
+    },
+  };
+}
+
+async function archivedLines(objects: Map<string, StoredArchiveObject>): Promise<{ id: number; name: string; ts: string }[]> {
+  const rows: { id: number; name: string; ts: string }[] = [];
+  for (const o of objects.values()) {
+    const text = await new Response(new Blob([o.data as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+    for (const line of text.split("\n")) if (line) rows.push(JSON.parse(line));
+  }
+  return rows;
+}
 
 function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
@@ -32,6 +101,7 @@ function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): Nor
 
 /** The worker class imports Cloudflare-only globals, which the node test project does not type. */
 const BUCKET_MODULE: string = "../src/bucket";
+const INDEX_MODULE: string = "../src/index";
 type BucketLike = {
   create(keyHash: string, name?: string | null): Promise<boolean>;
   alarm(): Promise<void>;
@@ -48,13 +118,22 @@ type BucketLike = {
   setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
+  overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null } | null>;
+  compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
+  byProp(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
+  propKeys(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
+  chartData(ask: Record<string, unknown>, q: Record<string, unknown>): Promise<{ charts: { data: { rawFrom: string } }[] } | null>;
 };
 async function loadBucket(): Promise<{ Bucket: new (ctx: never, env: never) => BucketLike }> {
   return (await import(BUCKET_MODULE)) as { Bucket: new (ctx: never, env: never) => BucketLike };
 }
 
+async function loadHandleRequest(): Promise<(request: Request, env: unknown, as?: unknown) => Promise<Response>> {
+  return ((await import(INDEX_MODULE)) as { handleRequest: (request: Request, env: unknown, as?: unknown) => Promise<Response> }).handleRequest;
+}
+
 /** Runs the real Bucket class against node:sqlite and an in-memory alarm slot. */
-async function bucketHarness(rawRetention = "90") {
+async function bucketHarness(rawRetention = "90", archive?: ReturnType<typeof fakeArchiveR2>) {
   const { Bucket } = await loadBucket();
   const db = new DatabaseSync(":memory:");
   const sql = memorySql(db);
@@ -82,11 +161,176 @@ async function bucketHarness(rawRetention = "90") {
       tasks.push(task);
     },
   };
-  const env = { RAW_RETENTION_DAYS: rawRetention, ADMIN_TOKEN: "test-admin-token", ALERTS_SECRET_KEY: "test-alert-secret" };
-  const bucket = new Bucket(ctx as never, env as never);
+  const env = {
+    RAW_RETENTION_DAYS: rawRetention,
+    ADMIN_TOKEN: "test-admin-token",
+    ALERTS_SECRET_KEY: "test-alert-secret",
+    ...(archive
+      ? {
+          ARCHIVE: archive.r2,
+          REGISTRY: {
+            idFromName: () => "registry",
+            get: () => ({ ensureArchiveGeneration: async () => true }),
+          },
+        }
+      : {}),
+  };
+  const make = () => new Bucket(ctx as never, env as never);
+  const bucket = make();
   await bucket.create("hash", "test-bucket");
-  return { db, bucket, tasks, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
+  return { db, bucket, tasks, reopen: make, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
 }
+
+describe("bucket alarm archiving", () => {
+  it("archives out-of-order live events and old imports before purging them", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, bucket } = await bucketHarness("10", archive);
+      await bucket.ingest("hash", [ev("live", T0)], [], "test-bucket");
+      await bucket.importEvents([ev("import", T0 - 3 * DAY)]);
+
+      for (let day = 1; day <= 14; day++) {
+        vi.setSystemTime(T0 + day * DAY);
+        await bucket.alarm();
+      }
+
+      const rows = await archivedLines(archive.objects);
+      expect(rows.map((row) => row.id).sort((a, b) => a - b)).toEqual([1, 2]);
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("archives more than one batch of mixed timestamps and retries a failed put without rewriting objects", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, bucket } = await bucketHarness("1", archive);
+      const count = 5_100;
+      const newest = T0 - 2 * DAY;
+      const middle = T0 - 3 * DAY;
+      const oldest = T0 - 4 * DAY;
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (id, ts, received_at, name)
+         SELECT x, CASE x % 3 WHEN 0 THEN ? + x WHEN 1 THEN ? + x ELSE ? + x END, ?, 'bulk' FROM seq`,
+      ).run(count, newest, middle, oldest, T0 - DAY);
+      db.prepare(`UPDATE meta SET v = ? WHERE k = 'events_next_id'`).run(String(count + 1));
+
+      archive.failPut("before", 1);
+      await bucket.alarm();
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBeGreaterThan(0);
+      expect(archive.putAttempts).toBeGreaterThan(1);
+
+      await bucket.alarm();
+      const rows = await archivedLines(archive.objects);
+      const ids = rows.map((row) => row.id);
+      expect(new Set(ids).size).toBe(count);
+      expect(ids).toHaveLength(count);
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
+      // Rows of a day whose object write succeeded are not written again when a later day's put fails.
+      expect(new Set(archive.writtenKeys).size).toBe(archive.writtenKeys.length);
+      expect(archive.writtenKeys.every((key) => /-[0-9a-f]{32}\.ndjson\.gz$/.test(key))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("deduplicates overlapping objects when an ambiguously successful put is retried", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, bucket } = await bucketHarness("10", archive);
+      await bucket.importEvents([ev("first", T0 - 2 * DAY), ev("second", T0 - 2 * DAY + 1)]);
+      vi.setSystemTime(T0 + 11 * DAY);
+
+      // The object reached R2 but the write outcome did not, so neither row may be marked yet.
+      archive.failPut("after");
+      await bucket.alarm();
+      expect(archive.objects.size).toBe(1);
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(2);
+
+      // Another expired row joins the retry, so its object overlaps the first without replacing it.
+      db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'third')`).run(T0 - 2 * DAY + 2, T0 + 11 * DAY);
+      db.prepare(`UPDATE meta SET v = '4' WHERE k = 'events_next_id'`).run();
+      await bucket.alarm();
+      expect(archive.objects.size).toBe(2);
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
+
+      const generation = (db.prepare(`SELECT v FROM meta WHERE k = 'generation'`).get() as { v: string }).v;
+      const from = T0 - 3 * DAY;
+      const to = T0 + 12 * DAY;
+      const objects = await listArchive(archive.r2, "test-bucket", generation, from, to);
+      const text = await new Response(archivedNdjson(archive.r2, objects, { name: null, where: [], from, to })).text();
+      const ids = text
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { id: number }).id);
+      expect(ids).toEqual([1, 2, 3]);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("rescues unarchived rows below a legacy archive watermark instead of deleting them", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, bucket } = await bucketHarness("10", archive);
+      await bucket.ingest("hash", [ev("live", T0)], [], "test-bucket");
+      await bucket.importEvents([ev("import", T0 - 3 * DAY)]);
+      const generation = (db.prepare(`SELECT v FROM meta WHERE k = 'generation'`).get() as { v: string }).v;
+      const oldTs = new Date(T0 - 3 * DAY).toISOString();
+      const alreadyArchived = {
+        id: 2,
+        ts: oldTs,
+        receivedAt: new Date(T0).toISOString(),
+        name: "import",
+        ok: null,
+        reason: null,
+        value: null,
+        distinctId: null,
+        visitor: null,
+        props: null,
+        web: null,
+      };
+      await archive.r2.put(
+        archiveKey("test-bucket", generation, oldTs.slice(0, 10), 2, 2),
+        await gzipLines([JSON.stringify(alreadyArchived)]),
+        { customMetadata: { events: "1", first: oldTs, last: oldTs, generation } },
+      );
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('archived_id', '2') ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run();
+
+      vi.setSystemTime(T0 + 11 * DAY);
+      await bucket.alarm();
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
+
+      const from = T0 - 4 * DAY;
+      const to = T0 + DAY;
+      const objects = await listArchive(archive.r2, "test-bucket", generation, from, to);
+      const text = await new Response(archivedNdjson(archive.r2, objects, { name: null, where: [], from, to })).text();
+      const ids = text
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { id: number }).id);
+      expect(ids.sort((a, b) => a - b)).toEqual([1, 2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("bucket alarm with alerts", () => {
   it("wakes an idle bucket at the earliest alert deadline and fires once", async () => {
@@ -557,7 +801,7 @@ describe("bucket alarm with alerts", () => {
   });
 });
 
-describe("raw coverage for web reports", () => {
+describe("raw coverage at the retention edge", () => {
   const DAY = 86_400_000;
   const from = T0 - 60 * DAY;
   const read = async (bucket: BucketLike, start = from) =>
@@ -586,6 +830,27 @@ describe("raw coverage for web reports", () => {
     }
   });
 
+  it("keeps raw purged under a legacy archive watermark uncertain for report scans", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, bucket, reopen } = await bucketHarness("10", archive);
+      await bucket.importEvents([view(T0 - 2 * DAY), view(T0 - DAY)]);
+      const purged = T0 - DAY + 1;
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('archived_id', '2') ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run();
+      db.prepare(`UPDATE meta SET v = ? WHERE k = 'purged_raw'`).run(String(purged));
+      db.prepare(`UPDATE meta SET v = '0' WHERE k = 'lost_raw'`).run();
+      db.exec(`DROP INDEX events_archived_ts_id`);
+      db.exec(`ALTER TABLE events DROP COLUMN archived`);
+
+      const upgraded = reopen();
+      expect(await read(upgraded)).toMatchObject({ lostBefore: purged });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts events never stored raw as missing", async () => {
     vi.useFakeTimers();
     try {
@@ -602,6 +867,159 @@ describe("raw coverage for web reports", () => {
       await other.importEvents([view(T0 - 20 * DAY)]);
       await other.setRetention({ raw: 90 });
       expect(await read(other)).toMatchObject({ rawFrom: T0 - 20 * DAY + 1, lostBefore: T0 - 20 * DAY + 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a recorded raw gap inside the request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.setRetention({ raw: 0 });
+      vi.setSystemTime(T0 + 4999);
+      await bucket.ingest("hash", [view(T0 + 4999)], [null]);
+      await bucket.setRetention({ raw: 1 });
+      vi.setSystemTime(T0 + DAY + 37);
+      expect(await read(bucket, T0)).toMatchObject({ rawFrom: T0 + 5000, lostBefore: T0 + 5000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("covers a full-retention report within the request clock edge without reading the archive", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      const workerNow = T0 + 200;
+      const to = workerNow + 1;
+      const from = to - 90 * DAY;
+      vi.setSystemTime(workerNow);
+      const readRaw = bucket.webReportEvents.bind(bucket);
+      bucket.webReportEvents = async (q) => {
+        vi.setSystemTime(workerNow + 37);
+        return readRaw(q);
+      };
+      let lists = 0;
+      const r2 = {
+        list: async () => {
+          lists++;
+          return { objects: [], truncated: false };
+        },
+      };
+      const registry = { ensureArchiveGeneration: async () => true };
+      const env = {
+        ADMIN_TOKEN: "unused",
+        BUCKET: { idFromName: (name: string) => name, get: () => bucket },
+        REGISTRY: { idFromName: () => "registry", get: () => registry },
+        ARCHIVE: r2,
+      };
+      const handleRequest = await loadHandleRequest();
+      const res = await handleRequest(new Request("http://test/v1/buckets/test-bucket/web/report?range=90d&interval=1d"), env, {
+        kind: "admin",
+        tenancy: { kind: "system" },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        coverage: { start: new Date(from).toISOString(), complete: true, rawFrom: new Date(from).toISOString(), rawGap: null, archive: { used: false, objects: 0 } },
+      });
+      expect(lists).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still reports a full-retention gap beyond the request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      const workerNow = T0 + 200;
+      const from = workerNow - 90 * DAY;
+      const readRaw = () => bucket.webReportEvents({ from, to: workerNow, limit: 100, maxBytes: 1_000_000, fields: { web: [], props: [], visitors: true }, scan: true });
+      vi.setSystemTime(workerNow + 10_000);
+      expect((await readRaw())!.rawFrom).toBe(from);
+      vi.setSystemTime(workerNow + 10_001);
+      expect((await readRaw())!.rawFrom).toBe(from + 10_001);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts exact range visitors within the same request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("1");
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      await bucket.ingest("hash", [ev("signup", at, { distinctId: "user-1" })], [null], "test-bucket");
+      const workerNow = T0 + 60 * MIN + 200;
+      const from = workerNow - DAY;
+      vi.setSystemTime(workerNow + 37);
+      const out = await bucket.overview({ uvRange: { from, to: workerNow } });
+      expect(out?.uvRange).toMatchObject({ total: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports filtered property and chart coverage within the same request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("1");
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      await bucket.ingest("hash", [ev("signup", at, { props: { plan: "pro" } })], [null], "test-bucket");
+      const workerNow = T0 + 60 * MIN + 200;
+      const from = workerNow - DAY;
+      vi.setSystemTime(workerNow + 37);
+      const q = { name: "signup", key: "plan", from, to: workerNow, limit: 10 };
+      expect((await bucket.byProp(q))?.rawFrom).toBe(from);
+      expect((await bucket.propKeys(q))?.rawFrom).toBe(from);
+      const chart = await bucket.chartData(
+        {
+          ids: [],
+          charts: [
+            {
+              title: "Signups",
+              kind: "line",
+              series: [{ name: "signup", metric: "total", where: { plan: "pro" }, status: "all", label: null, color: null, axis: "left", groupBy: null, topN: 5 }],
+            },
+          ],
+        },
+        { from, to: workerNow, interval: "1h", offsetMinutes: 0 },
+      );
+      expect(chart?.charts[0]?.data.rawFrom).toBe(new Date(from).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a filtered metric comparison complete within the same request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("1");
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      await bucket.ingest("hash", [ev("signup", at, { props: { plan: "pro" } })], [null], "test-bucket");
+      const workerNow = T0 + 60 * MIN + 200;
+      const from = workerNow - DAY;
+      vi.setSystemTime(workerNow + 37);
+      const out = await bucket.compareMetric({
+        name: "signup",
+        where: [{ key: "plan", value: "pro" }],
+        status: "all",
+        metric: "total",
+        from,
+        to: workerNow,
+        comparison: { mode: "previous", timeZone: "UTC" },
+      });
+      expect(out?.current.complete).toBe(true);
     } finally {
       vi.useRealTimers();
     }

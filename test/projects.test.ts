@@ -217,6 +217,18 @@ describe("merge", () => {
     expect(names).toMatchObject([{ name: "users", type: "gauge", lastValue: 17 }]);
   });
 
+  it("marks a name mixed across buckets when one sends explicit counters and another untyped values", () => {
+    const a = bucket([ev("rows", T0 + 1, { type: "counter", value: 10 })]);
+    const b = bucket([ev("rows", T0 + 2, { value: 5 })]);
+    const mergedNames = mergeNames([a, b].map((s) => s.names({ from: T0, to: T0 + DAY, limit: 10 })), 10);
+    expect(mergedNames).toMatchObject([
+      { name: "rows", total: 11, valueSum: 15, mixed: true, kinds: ["explicit_counter", "untyped_value"] },
+    ]);
+    const q = { name: "rows", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const mergedSeries = mergeSeries([a.series(q), b.series(q)], { interval: "1h", from: "", to: "" });
+    expect(mergedSeries).toMatchObject({ mixed: true, kinds: ["explicit_counter", "untyped_value"] });
+  });
+
   it("merges freshness conservatively across buckets", () => {
     vi.useFakeTimers();
     try {

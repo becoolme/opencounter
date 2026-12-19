@@ -290,11 +290,26 @@ function tooManyPoints(from: number, to: number, interval: Interval): boolean {
   return (to - from) / INTERVALS[interval] > REPORT_LIMITS.maxPoints + 2;
 }
 
+/** Time-window fields every bounded web report shares. */
+export interface ReportTimeQuery {
+  from: number;
+  to: number;
+  interval: Interval;
+  /** UTC offset at `from`; for a named zone this is its effective offset there. */
+  offsetMinutes: number;
+  /** Response label: UTC, a fixed UTC offset, or the canonical IANA zone name. */
+  timezone: string;
+  /** Canonical IANA zone when the caller asked for one; null for UTC/fixed offsets. */
+  timeZoneName: string | null;
+  /** Time parameters as the caller supplied them, so a cursor survives an unchanged relative range. */
+  timeInput: { range: string | null; from: string | null; to: string | null };
+}
+
 /**
- * Parses the public web-report query. The return type is deliberately independent of the router so
- * REST and MCP use the same contract; a string is the validation error.
+ * Parses the shared report window, interval and zone. A string is the validation error. This is
+ * deliberately independent of the router so REST and MCP use the same contract.
  */
-export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQuery | string {
+export function parseReportTimeQuery(q: URLSearchParams, now: number): ReportTimeQuery | string {
   let interval: Interval = "1h";
   if (q.has("interval")) {
     const raw = q.get("interval")!;
@@ -321,6 +336,25 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
   if (q.has("tz") && q.has("timezone")) return "pass tz or timezone, not both";
   const zone = timezoneParam(q.get("tz") ?? q.get("timezone"), from);
   if (typeof zone === "string") return zone;
+  return {
+    from,
+    to,
+    interval,
+    offsetMinutes: zone.offsetMinutes,
+    timezone: zone.timezone,
+    timeZoneName: zone.timeZoneName,
+    timeInput: { range: q.get("range"), from: q.get("from"), to: q.get("to") },
+  };
+}
+
+/**
+ * Parses the public web-report query. The return type is deliberately independent of the router so
+ * REST and MCP use the same contract; a string is the validation error.
+ */
+export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQuery | string {
+  const time = parseReportTimeQuery(q, now);
+  if (typeof time === "string") return time;
+  const { from, to, interval } = time;
 
   const metrics: ReportMetric[] = [];
   for (const part of (q.get("metrics") ?? "pageviews,visitors").split(",")) {
@@ -389,13 +423,8 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
   if (source !== "auto" && source !== "raw" && source !== "archive") return 'source must be "auto", "raw" or "archive"';
 
   const built: WebReportQuery = {
-    from,
-    to,
-    interval,
+    ...time,
     asOf: now,
-    offsetMinutes: zone.offsetMinutes,
-    timezone: zone.timezone,
-    timeZoneName: zone.timeZoneName,
     metrics,
     dimensions,
     filters,
@@ -403,7 +432,6 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
     limit,
     cursor: q.get("cursor"),
     source,
-    timeInput: { range: q.get("range"), from: q.get("from"), to: q.get("to") },
   };
   if (reportPointStarts(built).length > REPORT_LIMITS.maxPoints) {
     return `At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`;
@@ -596,7 +624,7 @@ export function reportPointStarts(query: Pick<WebReportQuery, "from" | "to" | "i
 }
 
 /** The aligned point an instant belongs to. Starts are ascending; the first may precede `from`. */
-function reportPointIndex(starts: number[], ts: number): number {
+export function reportPointIndex(starts: number[], ts: number): number {
   let lo = 0;
   let hi = starts.length;
   while (lo + 1 < hi) {
