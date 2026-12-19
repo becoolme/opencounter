@@ -365,7 +365,7 @@ const TOOLS: Tool[] = [
         },
         limit: { ...LIMIT(100), default: 20 },
         cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
-        source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured for data older than raw retention; raw: retained events only; archive: archived events only", default: "auto" },
+        source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured and authorized; read-only keys use raw only. raw: retained events only. archive: archived events only, requires manage access", default: "auto" },
         buckets: {
           type: "array",
           items: { type: "string" },

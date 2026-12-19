@@ -3427,6 +3427,44 @@ describe("worker", () => {
     expect(raw.summary).toEqual({ pageviews: 0, visitors: 0 });
     expect(raw.coverage.complete).toBe(false);
     expect(raw.coverage.rawGap).toMatchObject({ reason: "raw_retention" });
+
+    const keyFor = async (path: string, access: "read" | "manage") => {
+      const res = await admin(`${path}/keys`, { method: "POST", body: JSON.stringify({ access }) });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { key: string }).key;
+    };
+    const bucketPath = "/v1/buckets/webarch";
+    const projectPath = "/v1/projects/webarch";
+    const readBucket = await keyFor(bucketPath, "read");
+    const readProject = await keyFor(projectPath, "read");
+    const manageProject = await keyFor(projectPath, "manage");
+    const readAll = await keyFor("/v1", "read");
+    const asKey = (key: string, path: string, source = "") => fetch(`${base}${path}/web/report?range=1h${source}`, {
+      headers: { authorization: `Bearer ${key}` },
+    });
+    for (const [key, path] of [[readBucket, bucketPath], [readProject, projectPath], [readAll, projectPath]] as const) {
+      expect((await asKey(key, path, "&source=archive")).status).toBe(403);
+      for (const source of ["", "&source=auto"]) {
+        const res = await asKey(key, path, source);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({
+          source: "raw",
+          summary: { pageviews: 0, visitors: 0 },
+          coverage: { sources: ["raw"], archive: { used: false } },
+        });
+      }
+    }
+    const permitted = await asKey(manageProject, projectPath, "&source=archive");
+    expect(permitted.status).toBe(200);
+    expect(await permitted.json()).toMatchObject({ summary: { pageviews: 1 } });
+
+    const rpc = (source: "archive" | "auto") => fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readProject}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_report", arguments: { range: "1h", source } } }),
+    });
+    expect(await (await rpc("archive")).json()).toMatchObject({ result: { isError: true } });
+    expect(await (await rpc("auto")).json()).toMatchObject({ result: { structuredContent: { source: "raw", summary: { pageviews: 0 } } } });
   });
 
   it("archives each generation of a reused bucket name in its own namespace", async () => {

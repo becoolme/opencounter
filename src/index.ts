@@ -997,7 +997,14 @@ async function webReportRead(
   targets: { bucket: string; stub: BucketStub }[],
   inputQuery: WebReportQuery,
   includeBuckets: boolean,
+  allowArchive: boolean,
 ): Promise<Response> {
+  // Enforce the same archive policy for direct REST reads and MCP calls routed through REST.
+  if (!allowArchive) {
+    if (inputQuery.source === "archive") return error(403, "forbidden", "Archived web reports require manage access");
+    inputQuery = { ...inputQuery, source: "raw" };
+    archive = undefined;
+  }
   const scope = JSON.stringify(targets.map((target) => target.bucket));
   const cursor = decodeReportCursor(inputQuery.cursor, inputQuery, scope);
   if (typeof cursor === "string") throw bad(cursor);
@@ -1351,7 +1358,7 @@ async function bucketAction(
       const parsed = parseWebReportQuery(q, now);
       if (typeof parsed === "string") throw bad(parsed);
       if (!(await stub.info())) return missing();
-      return webReportRead(archive, registry, [{ bucket, stub }], parsed, false);
+      return webReportRead(archive, registry, [{ bucket, stub }], parsed, false, who !== null && (who.kind === "admin" || who.access === "manage"));
     }
     case "GET /web/dimensions": {
       return (await stub.info()) ? webReportDimensionsResponse() : missing();
@@ -1727,7 +1734,7 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, ownerForCreation(who));
+  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, ownerForCreation(who), true);
   // Reads through a project key use the buckets it was looked up with.
   if (who.kind === "project") {
     const res = await projectRead(env, who.buckets, action, url, project);
@@ -1748,6 +1755,7 @@ async function projectAction(
   url: URL,
   /** Who a new project belongs to. */
   owner = "",
+  allowReportArchive = false,
 ): Promise<Response> {
   const missing = () => error(404, "project_not_found", `Project "${project}" does not exist`);
 
@@ -1885,7 +1893,7 @@ async function projectAction(
     case "GET /compare":
     case "GET /monitoring": {
       const p = await registry.getProject(project);
-      return p ? projectRead(env, p.buckets, action, url, project) : missing();
+      return p ? projectRead(env, p.buckets, action, url, project, allowReportArchive) : missing();
     }
     default:
       return error(404, "not_found", "No such route");
@@ -1971,7 +1979,7 @@ function pickBuckets(buckets: string[], q: URLSearchParams): string[] {
 }
 
 /** Asks every bucket of a project the same question at once and adds the answers up. */
-async function projectRead(env: Env, inProject: string[], action: string, url: URL, project: string): Promise<Response> {
+async function projectRead(env: Env, inProject: string[], action: string, url: URL, project: string, allowReportArchive = false): Promise<Response> {
   const q = url.searchParams;
   const buckets = pickBuckets(inProject, q);
   const now = Date.now();
@@ -2009,6 +2017,7 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
         buckets.map((bucket, i) => ({ bucket, stub: stubs[i]! })),
         parsed,
         true,
+        allowReportArchive,
       );
     }
     case "GET /web/dimensions": {

@@ -477,7 +477,9 @@ same additive rule applies to identified visitors, so one person seen in two buc
 
 The project form is `GET /v1/projects/:p/web/report` with the same parameters. It adds `buckets` and per-bucket
 coverage, and `buckets=a,b` narrows the read as on the other project reads. Web reports need the admin token or a read
-key; public projects and share links do not expose them.
+key; public projects and share links do not expose them. Web reports from read-only keys use retained raw events
+only: the default `source=auto` acts like `raw`, and explicit `source=archive` returns 403. The admin token and scoped
+manage keys can use the archive. This also applies to the MCP web report tool.
 
 Compatibility: the report is additive and read-only; no event, rollup or archive stored format changes. `$pv` rows
 written before the normalized `web` field existed (or without it) group its dimensions as `Unknown`.
