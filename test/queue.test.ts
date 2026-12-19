@@ -240,3 +240,10 @@ describe("forecastQueue", () => {
     expect(fromTotals.estimatedRemainingSeconds).toBe(270000);
   });
 });
+
+it("rejects negative backlogs and unrepresentable completion dates", () => {
+  expect(forecastQueue(base({ backlog: backlog(-1) })).reasonCode).toBe("invalid_backlog");
+  expect(forecastQueue(base({ backlog: backlog(1e15) }))).toMatchObject({
+    status: "unavailable", reasonCode: "forecast_out_of_range", completionAt: null,
+  });
+});

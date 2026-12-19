@@ -216,7 +216,7 @@ function sumCounterMetric(
       if (start === null) continue;
       if (start + size <= from || start >= to) continue;
       const raw = p?.[metric];
-      const n = typeof raw === "number" ? raw : Number(raw);
+      const n = typeof raw === "number" ? raw : NaN;
       if (!Number.isFinite(n)) return null;
       sum += n;
       matched += 1;
@@ -229,7 +229,7 @@ function sumCounterMetric(
   const reportedTo = timeOf(series.to);
   if ((reportedFrom !== null && reportedFrom !== from) || (reportedTo !== null && reportedTo !== to)) return null;
   const raw = summary[metric];
-  const n = typeof raw === "number" ? raw : Number(raw);
+  const n = typeof raw === "number" ? raw : NaN;
   return Number.isFinite(n) ? n : null;
 }
 
@@ -382,6 +382,7 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
     return unavailable(base, "backlog_missing", `No backlog reading is available for "${backlogName}".`);
   }
 
+  if (lastValue < 0) return unavailable(base, "invalid_backlog", "The backlog cannot be negative.");
   const completionType = typeof completion.type === "string" ? completion.type : null;
   if (completionType !== null && completionType !== "counter") {
     return unavailable(base, "completion_not_counter", `Completion event "${completionName}" is a ${completionType}, not a counter.`, { backlog: lastValue });
@@ -398,6 +399,9 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
 
   const completionSum = sumCounterMetric(completion, completionMetric, rateWindowFrom, rateWindowTo, compWindow);
   const arrivalSum = arrival && arrWindow ? sumCounterMetric(arrival, arrivalMetric, rateWindowFrom, rateWindowTo, arrWindow) : null;
+  if ((completionSum !== null && completionSum < 0) || (arrivalSum !== null && arrivalSum < 0)) {
+    return unavailable(base, "invalid_rate", "Completion and arrival counts must be nonnegative.", { backlog: lastValue });
+  }
   const completionSeen = hasHistory(completion, completionSum);
   const arrivalSeen = arrival ? hasHistory(arrival, arrivalSum) : false;
 
@@ -473,6 +477,9 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   }
 
   const remaining = lastValue / rawNetDrain;
+  if (!Number.isFinite(remaining) || !Number.isFinite(new Date(to + remaining * 1000).getTime())) {
+    return unavailable(base, "forecast_out_of_range", "The estimated date exceeds the supported time range.", { backlog: lastValue });
+  }
   const estimatedRemainingSeconds = round(remaining);
   return {
     ...base,
