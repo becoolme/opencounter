@@ -301,15 +301,17 @@ describe("worker", () => {
     const a = (await (await admin("/v1/buckets/inc-a", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
     const b = (await (await admin("/v1/buckets/inc-b", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
     const now = Date.now();
+    // Both events of each bucket share one past hourly slot, away from any boundary the test could straddle.
+    const slot = Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000;
     const send = (key: string, events: unknown[]) =>
       fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
     expect((await send(a.ingestKey, [
-      { name: "whois_inc", type: "counter", value: 738, ts: now - 120_000 },
-      { name: "whois_inc", type: "counter", value: 616, ts: now - 60_000 },
+      { name: "whois_inc", type: "counter", value: 738, ts: slot + 1000 },
+      { name: "whois_inc", type: "counter", value: 616, ts: slot + 2000 },
     ])).status).toBe(202);
     expect((await send(b.ingestKey, [
-      { name: "whois_inc", type: "counter", value: 0, ts: now - 120_000 },
-      { name: "whois_inc", type: "counter", ts: now - 60_000 },
+      { name: "whois_inc", type: "counter", value: 0, ts: slot + 1000 },
+      { name: "whois_inc", type: "counter", ts: slot + 2000 },
     ])).status).toBe(202);
 
     type Summary = {
@@ -334,14 +336,15 @@ describe("worker", () => {
       valueAvg: 677,
     });
     expect(one.summary).not.toHaveProperty("coverage");
-    expect(one.points.at(-1)).toMatchObject({ total: 1354, submissionCount: 2, valueMin: 616, valueMax: 738 });
+    expect(one.points.find((p) => p.total === 1354)).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738 });
 
     // Default responses stay unchanged; selecting one metric adds only that field.
     const plain = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h")).json()) as Series;
     expect(plain.summary).toMatchObject({ total: 1354, valueSum: 1354, valueCount: 2, valueAvg: 677 });
+    const plainPoint = plain.points.find((p) => p.total === 1354)!;
     for (const key of ["submissionCount", "valueMin", "valueMax", "coverage"] as const) {
       expect(plain.summary).not.toHaveProperty(key);
-      expect(plain.points.at(-1)).not.toHaveProperty(key);
+      expect(plainPoint).not.toHaveProperty(key);
     }
     const minOnly = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&include=valueMin")).json()) as Series;
     expect(minOnly.summary.valueMin).toBe(616);
@@ -365,7 +368,7 @@ describe("worker", () => {
       valueMax: 738,
     });
     expect(project.summary.valueAvg).toBeCloseTo(1354 / 3);
-    expect(project.points.at(-1)).toMatchObject({ total: 1355, submissionCount: 4, valueMin: 0, valueMax: 738 });
+    expect(project.points.find((p) => p.total === 1355)).toMatchObject({ submissionCount: 4, valueMin: 0, valueMax: 738 });
     expect(project.byBucket?.find((x) => x.bucket === "inc-a")?.summary).toMatchObject({
       total: 1354,
       submissionCount: 2,
