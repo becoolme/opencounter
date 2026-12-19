@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
-import { parseBatch, type NormalizedEvent } from "../src/validate";
+import { LIMITS, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
@@ -635,6 +635,67 @@ describe("Store", () => {
       valueMax: 738,
       valueAvg: 677,
     });
+  });
+
+  it("stores and sums the largest allowed value with both signs as a finite number", () => {
+    const store = readyStore();
+    const max = LIMITS.maxValue;
+    const positive = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "amount", value: max })), T0);
+    const negative = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "amount", value: -max })), T0 + 1);
+    expect(positive.ok && negative.ok).toBe(true);
+    if (!positive.ok || !negative.ok) return;
+    store.insert(positive.events, T0, false);
+    store.insert(negative.events, T0, false);
+
+    const q = { name: "amount", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const series = store.series(q);
+    expect(series.summary).toMatchObject({ valueSum: 0, valueCount: 2 * LIMITS.maxBatch, valueAvg: 0 });
+    expect(JSON.parse(JSON.stringify(series.summary))).toMatchObject({ valueSum: 0 });
+    const named = store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "amount")!;
+    expect(named.valueSum).toBe(0);
+    expect(store.countStats([{ name: "amount", where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value).toBe(0);
+  });
+
+  it("keeps stored sums finite when a slot overflows and accepts new events in it", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const store = new Store(sql, memoryTransaction(db));
+    expect(store.initialize("hash", T0)).toBe(true);
+    expect(store.useIngestKey("hash", T0)).toBe(true);
+
+    // Slots left with non-finite sums by an older release.
+    for (const [name, spill, expected] of [
+      ["spilled_pos", Infinity, Number.MAX_VALUE],
+      ["spilled_neg", -Infinity, -Number.MAX_VALUE],
+    ] as const) {
+      store.insert([ev(name, T0 + 1, { value: 5 })], T0, false);
+      for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+        db.prepare(`UPDATE ${table} SET value_sum = ? WHERE name = ?`).run(spill, name);
+      }
+      expect(() => store.insert([ev(name, T0 + 2, { value: -3 }), ev(name, T0 + 3, { value: 1 })], T0, false)).not.toThrow();
+      const series = store.series({ name, from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+      expect(series.summary.valueSum).toBe(expected);
+      expect(JSON.stringify(series.summary)).toContain(String(expected));
+      expect(series.points[0]!.valueSum).toBe(expected);
+      expect(store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === name)!.valueSum).toBe(expected);
+      const stat = store.countStats([{ name, where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value;
+      expect(stat).toBe(expected);
+    }
+  });
+
+  it("keeps direct insert sums finite when events exceed the JSON range", () => {
+    const store = readyStore();
+    store.insert([ev("huge", T0 + 1, { value: 1e308 }), ev("huge", T0 + 2, { value: 1e308 })], T0, false);
+    expect(() => store.insert([ev("huge", T0 + 3, { value: -1e308 }), ev("huge", T0 + 4, { value: -1e308 })], T0, false)).not.toThrow();
+    const summary = store.series({ name: "huge", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary;
+    expect(Number.isFinite(summary.valueSum)).toBe(true);
+    expect(Number.isFinite(summary.valueAvg!)).toBe(true);
+    const chart = store.chartData(
+      [{ name: "huge", metric: "valueSum", where: {}, status: "none", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+      { from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 },
+      T0,
+    );
+    expect(Number.isFinite(chart.series[0]!.summary.value!)).toBe(true);
   });
 
   it("keeps fractional counter increments", () => {

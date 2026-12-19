@@ -176,6 +176,11 @@ batch can hold counted events, explicit counters and gauges.
 carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
 count.
 
+Every `value` — an ordinary measurement, gauge reading, timing sample or explicit counter increment — has a magnitude
+of at most 1,000,000,000,000 (`1e12`), both live and on import. A stored value sum that is not finite (from older data
+written before this limit) saturates to ±`Number.MAX_VALUE` (`1.7976931348623157e308`) when updated and read, so
+responses remain valid JSON and new events can still be stored in that slot.
+
 Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
 counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
@@ -272,6 +277,7 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
+| `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); timing values are also nonnegative; applies to ingest, imports and explicit counter increments |
 | `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |

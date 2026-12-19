@@ -93,6 +93,26 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a", props: { s: "x".repeat(LIMITS.maxPropStringLength + 1) } }, NOW).ok).toBe(false);
   });
 
+  it("limits the magnitude of value on ingest, imports and explicit counters", () => {
+    const message = `value must be between -${LIMITS.maxValue} and ${LIMITS.maxValue}`;
+    for (const mode of ["live", "import"] as const) {
+      for (const body of [
+        { name: "a", value: LIMITS.maxValue + 1 },
+        { name: "a", value: -(LIMITS.maxValue + 1) },
+        { name: "a", type: "counter", value: 1e308 },
+        { name: "a", type: "gauge", value: -1e308 },
+        { name: "a", type: "timing", value: 1e308 },
+      ]) {
+        const r = parseBatch({ ...body, ts: NOW }, NOW, mode);
+        expect(r, JSON.stringify(body)).toMatchObject({ ok: false, errors: [{ index: 0, message }] });
+        expect(validationErrorCode(message)).toBe("invalid_value");
+      }
+      for (const value of [LIMITS.maxValue, -LIMITS.maxValue]) {
+        expect(parseBatch({ name: "a", value, ts: NOW }, NOW, mode).ok, `${mode} ${value}`).toBe(true);
+      }
+    }
+  });
+
   it("limits the batch size and refuses empty batches", () => {
     expect(parseBatch([], NOW).ok).toBe(false);
     expect(parseBatch(Array.from({ length: LIMITS.maxBatch + 1 }, () => ({ name: "a" })), NOW).ok).toBe(false);
