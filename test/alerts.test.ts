@@ -876,7 +876,6 @@ it("uses accepted entries for minimum samples, including zero increments", () =>
 });
 
 describe("exact alert windows", () => {
-  const HOUR = 60 * MIN;
   const evaluate = (alerts: AlertStore, body: Record<string, unknown>, now: number) => {
     const preview = alerts.preview(body, now);
     if ("error" in preview) throw new Error(preview.error);

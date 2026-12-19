@@ -207,6 +207,44 @@ describe("bucket alarm with alerts", () => {
     }
   });
 
+  it("uses aligned exact windows for metric alerts when raw events are not kept", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("0");
+      await bucket.createAlert("al_win", {
+        label: "High",
+        name: "hit",
+        condition: "above",
+        metric: "total",
+        threshold: 49,
+        window: "5m",
+      });
+      const now = T0 + 3 * MIN;
+      vi.setSystemTime(now);
+      const events: NormalizedEvent[] = [];
+      for (let t = T0 - 10 * MIN; t < now; t += 6_000) events.push(ev("hit", t));
+      await bucket.ingest("hash", events, [], "test-bucket");
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({
+        state: "firing",
+        lastObservedValue: 50,
+        lastError: null,
+      });
+      expect(await bucket.listAlertTransitions({ ruleId: "al_win", limit: 10 })).toMatchObject([
+        {
+          kind: "firing",
+          observedValue: 50,
+          sampleCount: 50,
+          windowFrom: new Date(T0 - 5 * MIN).toISOString(),
+          windowTo: new Date(T0).toISOString(),
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a retention deadline when it is earlier than the next alert check", async () => {
     vi.useFakeTimers();
     try {
