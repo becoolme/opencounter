@@ -262,6 +262,25 @@ describe("web report aggregation", () => {
     expect(part.points.map((p) => p.pageviews)).toEqual([1, 2, 1]);
   });
 
+  it("starts the day at the transition when local midnight is skipped", () => {
+    const q = query({ from: "2018-11-04T00:00:00Z", to: "2018-11-04T05:00:00Z", interval: "1d", timezone: "America/Sao_Paulo" });
+    const transition = Date.parse("2018-11-04T03:00:00Z");
+    expect(reportPointStarts(q)).toEqual([Date.parse("2018-11-03T03:00:00Z"), transition]);
+    expect(reportPointStarts({ ...q, to: transition - 30 * 60_000 })).toEqual([Date.parse("2018-11-03T03:00:00Z")]);
+    const part = aggregateWebReportEvents([pv(1, transition - 30 * 60_000, "v"), pv(2, transition + 30 * 60_000, "v")], q);
+    expect(part.points.map((p) => p.pageviews)).toEqual([1, 1]);
+  });
+
+  it("uses the first occurrence of a repeated local midnight", () => {
+    const q = query({ from: "2020-11-01T03:00:00Z", to: "2020-11-01T07:00:00Z", interval: "1d", timezone: "America/Havana" });
+    expect(reportPointStarts(q)).toEqual([Date.parse("2020-10-31T04:00:00Z"), Date.parse("2020-11-01T04:00:00Z")]);
+  });
+
+  it("does not emit a daily point for a skipped civil date", () => {
+    const q = query({ from: "2011-12-30T09:00:00Z", to: "2011-12-30T12:00:00Z", interval: "1d", timezone: "Pacific/Apia" });
+    expect(reportPointStarts(q)).toEqual([Date.parse("2011-12-29T10:00:00Z"), Date.parse("2011-12-30T10:00:00Z")]);
+  });
+
   it("counts daily-salted anonymous visitor hashes as presented and distinctIds once in scope", () => {
     const q = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), interval: "1h" });
     const part = aggregateWebReportEvents(

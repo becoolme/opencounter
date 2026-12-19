@@ -402,11 +402,26 @@ function visitorOf(event: WebReportEventRow): string | null {
   return event.distinctId !== null ? `d:${event.distinctId}` : event.visitor;
 }
 
-function zonedDateStart(timeZone: string, dateUTC: number): number {
-  let at = dateUTC;
-  // Two passes cover offsets that change exactly at local midnight.
-  for (let i = 0; i < 2; i++) at = dateUTC - timeZoneOffsetMs(timeZone, at);
-  return at;
+function zonedDateStart(timeZone: string, dateUTC: number): number | null {
+  const wallTime = (at: number) => at + timeZoneOffsetMs(timeZone, at);
+  // Probe both sides so both offsets are available when midnight is repeated or skipped.
+  const candidates = [...new Set([-DAY, 0, DAY].map((delta) => dateUTC - timeZoneOffsetMs(timeZone, dateUTC + delta)))]
+    .sort((a, b) => a - b);
+  const midnight = candidates.find((at) => wallTime(at) === dateUTC);
+  if (midnight !== undefined) return midnight;
+
+  // In a forward gap, the attempted midnight instants straddle the transition. Find the
+  // first instant with a wall time on or after midnight; a skipped date has no such instant
+  // before the next civil date.
+  let lo = candidates[0]!;
+  let hi = candidates[candidates.length - 1]!;
+  if (wallTime(lo) >= dateUTC || wallTime(hi) < dateUTC) return null;
+  while (hi - lo > 1) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (wallTime(mid) < dateUTC) lo = mid;
+    else hi = mid;
+  }
+  return wallTime(hi) < dateUTC + DAY ? hi : null;
 }
 
 /**
@@ -421,9 +436,10 @@ export function reportPointStarts(query: Pick<WebReportQuery, "from" | "to" | "i
     const starts: number[] = [];
     for (let guard = 0; guard < REPORT_LIMITS.maxPoints + 2; guard++) {
       const start = zonedDateStart(query.timeZoneName, date);
+      date += DAY;
+      if (start === null) continue;
       if (start >= query.to) break;
       starts.push(start);
-      date += DAY;
     }
     return starts;
   }
