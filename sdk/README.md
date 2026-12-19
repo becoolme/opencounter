@@ -86,8 +86,7 @@ the attribution rules and field dictionary.
 
 ### Browser tracker
 
-`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event (about 7 KB gzip as the
-standalone script served at `/tracker.js`). It tracks the first visible load and SPA navigations, deduplicates
+`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event. It tracks the first visible load and SPA navigations, deduplicates
 unchanged routes, supports manual page views, opt-in hash routing, route exclusions and a before-send route template.
 It strips non-UTM queries, fragments, credentials and secrets before sending, reads no form fields, and uses no
 cookies, localStorage identifiers or fingerprinting.
@@ -126,7 +125,7 @@ Autocapture is off unless `autocapture` is set. It is category-based rather than
 records only normalized destination host/path metadata and explicit `data-oc-event`/`data-oc-label` attributes — never
 link or element inner text, form field values, queries, fragments, credentials, cookies, localStorage or arbitrary DOM
 data. Form capture fires only for uncanceled submissions that pass native validation, listeners are passive and removed when
-tracking is disabled, and a tagged submit control does not duplicate its form's submission event.
+tracking is disabled, a tagged click represents that click instead of also emitting generic outbound/download capture, and a tagged submit control does not duplicate its form's submission event.
 
 The standalone baseline served at `/tracker.js` intentionally remains pageview-only and small. Use
 `/tracker-interactions.js` for script-tag custom events or autocapture. In either delivery mode, a public

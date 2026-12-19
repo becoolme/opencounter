@@ -548,8 +548,8 @@ remain attributed to their own event time. The visit's end time is derived when 
 finalizes even when no later write arrives.
 
 Qualifying interactions are ordinary counted custom events, such as an explicit `signup` or `purchase` conversion.
-Gauges, timing samples, monitored heartbeat streams, and ambient event names containing `heartbeat`, `keepalive`,
-`ping`, `visibility` or `timer` never qualify; interactions never start a visit without a page view. In overlapping
+Gauges, timing samples, monitored heartbeat streams, and ambient event names with `heartbeat`, `keepalive`,
+`ping`, `visibility` or `timer` as a separated segment never qualify; interactions never start a visit without a page view. In overlapping
 visits on several hostnames, an interaction is attributed to the visit with the most recent activity, but that choice
 is not persisted as a cross-site identity. Qualifying activity extends duration and the idle deadline; internal page
 navigations update only `exit_path`, while the first external acquisition and `entry_path` stay fixed.
@@ -906,7 +906,7 @@ The npm `opencounter/tracker` build includes the helper; the baseline standalone
 `data-oc-event` and optional `data-oc-label`, and uncanceled native-validation-passing form submissions (`form_submission`).
 Destinations are normalized to host/path without query, fragment or credentials; tagged values use data attributes
 only. Autocapture never reads link or element inner text, form field values, cookies, localStorage or arbitrary DOM
-data, and a tagged submit control does not duplicate the form's own submission event. Public browser ingest keys
+data, a tagged click represents that click instead of also emitting generic outbound/download capture, and a tagged submit control does not duplicate the form's own submission event. Public browser ingest keys
 need `"interactions": true` before these ordinary events are accepted.
 
 A template replaces the path in both the URL and route. If the encoded template path would exceed the URL

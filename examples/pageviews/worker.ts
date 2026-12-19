@@ -101,10 +101,14 @@ export default {
         "Shop home",
         `<h1>Shop home</h1><p><a href="/orders/123?utm_source=email&amp;token=secret#private">Order 123</a></p>` +
         `<p><button type="button" data-oc-event="signup_completed" data-oc-label="start-free">Start free</button></p>` +
-        `<form action="/checkout/complete" method="get"><label>Email <input name="email" type="email" required autocomplete="email"></label> <button type="submit">Complete checkout</button></form>` +
+        `<form action="/checkout/complete" method="post"><label>Email <input name="email" type="email" required autocomplete="email"></label> <button type="submit">Complete checkout</button></form>` +
         `<p><a href="https://external.example/docs?token=secret#private">External docs</a> · <a href="/files/pricing.pdf?token=secret" download>Pricing PDF</a></p>`,
         snippet,
       );
+    }
+
+    if (req.method === "POST" && url.pathname === "/checkout/complete") {
+      return page("Checkout complete", "<h1>Checkout complete</h1><p>The demo form was submitted.</p>");
     }
 
     const order = /^\/orders\/([a-z0-9-]+)$/i.exec(url.pathname);

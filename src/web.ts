@@ -1,7 +1,7 @@
 /**
- * Web analytics attributes carried by the built-in `$pv` event. Everything here is derived
- * before storage: raw URLs, referrers, IP addresses and user agents are never returned or
- * stored. The output is small, flat and bounded so reports can group by it directly.
+ * Web analytics attributes carried by the built-in `$pv` event or an ordinary interaction event.
+ * Everything here is derived before storage: raw URLs, referrers, IP addresses and user agents are
+ * never returned or stored. The output is small, flat and bounded so reports can group by it directly.
  */
 
 export const WEB_LIMITS = {

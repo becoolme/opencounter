@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { handleMcp, type McpCall, type McpScope } from "../src/mcp";
+import { CHART_HTML } from "../src/mcp-app";
 import { parseInterval } from "../src/store";
 import { memoryStore } from "./memory-store";
 
@@ -341,5 +342,17 @@ describe("estimate_queue_completion MCP tool", () => {
     expect(denied.isError).toBe(true);
     expect(denied.content[0].text).toMatch(/does not cover/);
     expect(project.calls.every((c) => c.method === "GET" && c.path.startsWith("buckets/"))).toBe(true);
+  });
+});
+
+describe("MCP chart view", () => {
+  it("recognizes conversion reports before the generic web-report shape", () => {
+    const conversionBranch = 's.goal && s.summary && typeof s.summary.conversions === "number" && Array.isArray(s.rows)';
+    const webBranch = '"Web report" + (s.dimensions';
+    expect(CHART_HTML).toContain("function conversion(s)");
+    expect(CHART_HTML).toContain("Converted visitors");
+    expect(CHART_HTML).toContain("visit conversion");
+    expect(CHART_HTML.indexOf(conversionBranch)).toBeGreaterThan(-1);
+    expect(CHART_HTML.indexOf(conversionBranch)).toBeLessThan(CHART_HTML.indexOf(webBranch));
   });
 });

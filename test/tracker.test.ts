@@ -1109,9 +1109,9 @@ describe("browser tracker", () => {
     t.track("proto_key", { props: JSON.parse('{"__proto__":"safe"}') });
     expect(Object.prototype.hasOwnProperty.call(f.outgoing[3]!.body.props, "__proto__")).toBe(true);
     expect(f.outgoing[3]!.body.props.__proto__).toBe("safe");
-    for (const invalid of ["$pv", "has space", "", "évent"]) {
+    for (const invalid of ["$pv", "has space", "", "évent", 123, null]) {
       const before = f.outgoing.length;
-      t.track(invalid);
+      t.track(invalid as string);
       expect(f.outgoing).toHaveLength(before);
     }
   });
@@ -1190,6 +1190,26 @@ describe("browser tracker", () => {
     expect(parsed.ok).toBe(true);
   });
 
+  it("resolves text-node click targets to their parent element", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    tracker(f, { autocapture: { outboundLinks: true } });
+    const anchor = fakeElement("a", { href: "https://external.example/docs" });
+    const text = { nodeType: 3, parentNode: anchor };
+    f.dispatch("document", "click", { target: text });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "outbound_link_click"]);
+    expect(f.outgoing[1]!.body.props).toEqual({ destination_host: "external.example", destination_path: "/docs" });
+  });
+
+  it("lets an explicitly tagged click represent the action instead of duplicating generic link capture", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    tracker(f, { autocapture: { outboundLinks: true, downloads: true, taggedElements: true } });
+    const taggedOutbound = fakeElement("a", { href: "https://external.example/docs", "data-oc-event": "docs_click" });
+    const taggedDownload = fakeElement("a", { href: "/assets/report.pdf", "data-oc-event": "pricing_download" });
+    f.dispatch("document", "click", { target: taggedOutbound });
+    f.dispatch("document", "click", { target: taggedDownload });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "docs_click", "pricing_download"]);
+  });
+
   it("captures downloads independently, including same-site and download-attribute links", () => {
     const f = browserFixture({ url: "https://shop.example/start" });
     tracker(f, { autocapture: { downloads: true } });
@@ -1253,9 +1273,11 @@ describe("browser tracker", () => {
     const form = fakeElement("form", { action: "/signup" });
     const button = fakeElement("button", { "data-oc-event": "preview_click", type: "button" }, form);
     const input = fakeElement("input", { "data-oc-event": "input_button_click", type: "button" }, form);
+    const text = fakeElement("input", { "data-oc-event": "text_input_click", type: "text" }, form);
     f.dispatch("document", "click", { target: button });
     f.dispatch("document", "click", { target: input });
-    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "preview_click", "input_button_click"]);
+    f.dispatch("document", "click", { target: text });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "preview_click", "input_button_click", "text_input_click"]);
   });
 
   it("does not autocapture a form whose native validation reports failure", () => {
@@ -1265,6 +1287,8 @@ describe("browser tracker", () => {
     invalid.checkValidity = () => false;
     const valid = fakeElement("form", { action: "/signup" });
     valid.checkValidity = () => true;
+    const outsideForm = fakeElement("button", { type: "submit" });
+    f.dispatch("document", "submit", { target: outsideForm });
     f.dispatch("document", "submit", { target: invalid });
     expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
     f.dispatch("document", "submit", { target: valid, defaultPrevented: true });

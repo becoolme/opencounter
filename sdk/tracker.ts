@@ -1281,7 +1281,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       };
 
       const sendInteraction = (name: string, rawProps?: PageviewProps, context = true): boolean => {
-        if (!enabled || !EVENT_NAME_RE.test(name)) return false;
+        if (!enabled || typeof name !== "string" || !EVENT_NAME_RE.test(name)) return false;
         const base = interactionContext();
         if (!base) return false;
         const payload: Record<string, unknown> = { name };
@@ -1303,9 +1303,15 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       };
 
       const closestElement = (value: unknown, selector: string): ElementLike | null => {
-        const element = elementLike(value);
-        if (!element || typeof element.closest !== "function") return null;
-        return elementLike(element.closest(selector));
+        let current = value;
+        for (let depth = 0; current && typeof current === "object" && depth < 50; depth++) {
+          const element = elementLike(current);
+          if (element && typeof element.closest === "function") return elementLike(element.closest(selector));
+          const parent = (current as { parentElement?: unknown; parentNode?: unknown }).parentElement ?? (current as { parentNode?: unknown }).parentNode;
+          if (!parent || parent === current) return null;
+          current = parent;
+        }
+        return null;
       };
 
       const attribute = (element: ElementLike | null, name: string): string | null => {
@@ -1402,7 +1408,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       const onSubmit = (event: { target?: unknown; defaultPrevented?: boolean }) => {
         if (!enabled || !capture.formSubmissions || event.defaultPrevented === true) return;
         try {
-          const form = closestElement(event.target, "form") ?? elementLike(event.target);
+          const form = closestElement(event.target, "form");
           if (!form) return;
           const validity = form as { checkValidity?: () => boolean };
           if (attribute(form, "novalidate") === null && typeof validity.checkValidity === "function" && !validity.checkValidity()) return;
@@ -1863,7 +1869,7 @@ export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
         // The load page view is the visit's first hit. Run it before a queued interaction so
         // that conversion joins the visit instead of becoming an orphan.
         if (!config.manual && tracker.enabled && !tracker.started) tracker.enable();
-        tracker.track(String(call[1] ?? ""), (call[2] as TrackEventOptions) ?? {});
+        tracker.track(typeof call[1] === "string" ? call[1] : "", (call[2] as TrackEventOptions) ?? {});
       }
       else if (command === "setProps" || command === "props") tracker.setProps((call[1] as PageviewProps) ?? {});
       else if (command === "setBeforeSend") tracker.setBeforeSend((call[1] as BeforeSend) ?? null);

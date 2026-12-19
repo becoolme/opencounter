@@ -4805,7 +4805,17 @@ describe("worker", () => {
     const viewed = Date.now() - 50 * 60_000;
     const sent = await admin("/v1/buckets/webarch/import", {
       method: "POST",
-      body: JSON.stringify([{ name: "$pv", ts: viewed, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive", engagementToken: `pv_${"f".repeat(32)}` } }]),
+      body: JSON.stringify([
+        { name: "$pv", ts: viewed, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive", engagementToken: `pv_${"f".repeat(32)}` } },
+        {
+          name: "signup",
+          ts: viewed + 40 * 60_000,
+          ip: "203.0.113.20",
+          distinctId: "archive-user",
+          props: { plan: "free" },
+          web: { url: "https://shop.example/signup?token=query-secret#fragment-secret", userAgent: "Mozilla/5.0 secret-agent-token Chrome/120" },
+        },
+      ]),
     });
     expect(sent.status).toBe(200);
     const engagementSent = await fetch(`${base}/v1/engagement`, {
@@ -4822,6 +4832,9 @@ describe("worker", () => {
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
     expect((await objects()).length).toBeGreaterThan(0);
+    const archivedEvents = await (await admin("/v1/buckets/webarch/archive/events?range=2d")).text();
+    expect(archivedEvents).toContain("signup");
+    for (const forbidden of ["query-secret", "fragment-secret", "secret-agent-token"]) expect(archivedEvents).not.toContain(forbidden);
 
     const auto = (await (await admin("/v1/buckets/webarch/web/report?range=1h&by=utm_campaign&metrics=pageviews,visitors,visits,views_per_visit,bounce_rate")).json()) as any;
     expect(auto.summary).toEqual({

@@ -121,6 +121,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     if (Array.isArray(s.points) && s.summary) series(s);
     else if (s.current && s.previous && s.change) compare(s);
     else if (s.measurement && s.dimension === "path" && Array.isArray(s.series) && Array.isArray(s.rows) && s.summary) engagement(s);
+    else if (s.goal && s.summary && typeof s.summary.conversions === "number" && Array.isArray(s.rows)) conversion(s);
     else if (Array.isArray(s.series) && Array.isArray(s.rows) && s.summary) rows(
       "Web report" + (s.dimensions && s.dimensions.length ? " by " + s.dimensions.join(", ") : ""),
       span(s.from, s.to),
@@ -270,6 +271,33 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
         text: num(r.pageviews) + " PV · " + num(r.measuredViews) + " measured · " + durationMs(r.averageVisibleMs) + " visible · " + pct100(r.averageMaxDepth) + " depth"
       };
     }), "count", true);
+  }
+
+  function conversion(s) {
+    var sum = s.summary, goal = s.goal || {};
+    app.appendChild(head("Conversion goal: " + (goal.name || goal.id || "goal"), span(s.from, s.to)));
+    var k = el("div", { class: "kpis" });
+    k.appendChild(kpi("Conversions", num(sum.conversions)));
+    k.appendChild(kpi("Converted visitors", num(sum.converted_visitors)));
+    k.appendChild(kpi("Converted visits", num(sum.converted_visits)));
+    k.appendChild(kpi("Visit conversion", pct(sum.visit_conversion_rate), num(sum.visit_conversion_rate_numerator) + " / " + num(sum.visit_conversion_rate_denominator) + " finalized visits"));
+    app.appendChild(k);
+    rows("", "", s.rows.map(function (r) {
+      var label = Object.keys(r.dimensions || {}).map(function (key) { return r.dimensions[key]; }).join(" · ") || "All conversions";
+      return {
+        label: label,
+        total: typeof r.conversions === "number" ? r.conversions : 0,
+        ok: 0,
+        fail: 0,
+        rate: null,
+        text: num(r.conversions) + " conversions · " + num(r.converted_visits) + "/" + num(r.visits) + " visits · " + pct(r.visit_conversion_rate) + " visit conversion"
+      };
+    }), "count", true);
+    var boundary = [];
+    if (sum.orphaned_conversions) boundary.push(num(sum.orphaned_conversions) + " without visit evidence");
+    if (sum.cross_boundary_conversions) boundary.push(num(sum.cross_boundary_conversions) + " crossing the start boundary");
+    if (sum.unfinalized_visit_conversions) boundary.push(num(sum.unfinalized_visit_conversions) + " in unfinalized visits");
+    if (boundary.length) app.appendChild(el("div", { class: "foot", text: "Boundary detail: " + boundary.join(" · ") }));
   }
 
   function rows(title, sub, list, mode, skipHead) {
