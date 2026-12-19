@@ -305,6 +305,20 @@ describe("browser tracker", () => {
     expect(f.outgoing[1]!.body.web.route).toBe("/next");
   });
 
+  it("finds its script tag from document.scripts and dataset attributes", () => {
+    const f = browserFixture({ url: "https://shop.example/from-scripts?token=secret#private", script: null });
+    f.document.currentScript = null;
+    f.document.querySelector = () => null;
+    f.document.scripts = [
+      { src: "https://counter.example/tracker.js", dataset: { key: KEY, endpoint: ENDPOINT, hash: "false" } },
+    ];
+    const sandbox: Record<string, unknown> = { window: f.win, URL, URLSearchParams, Blob, console: f.win.console };
+    vm.runInNewContext(TRACKER_JS, sandbox);
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.outgoing[0]!.body.web.url).toBe("https://shop.example/from-scripts");
+    expect(JSON.stringify(f.outgoing[0]!.body)).not.toContain("secret");
+  });
+
   it("supports a pre-load queue for consent and beforeSend configuration", () => {
     const f = browserFixture({
       url: "https://shop.example/products/7#private",

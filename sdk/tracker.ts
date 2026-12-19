@@ -105,6 +105,7 @@ export interface TrackerDocument {
   currentScript?: TrackerScript | null;
   querySelector?(selector: string): TrackerScript | null;
   querySelectorAll?(selector: string): ArrayLike<TrackerScript>;
+  scripts?: ArrayLike<TrackerScript>;
   getElementsByTagName?(name: string): ArrayLike<TrackerScript>;
   addEventListener?(type: string, listener: (event: any) => void): void;
   removeEventListener?(type: string, listener: (event: any) => void): void;
@@ -584,10 +585,18 @@ function normalizedOptionsFromQueueEntry(raw: unknown): TrackerConfigInput | nul
 }
 
 function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironment, win: TrackerWindow | undefined): Tracker {
-  const doc = env.window?.document ?? win?.document;
-  const loc = env.window?.location ?? win?.location;
-  const history = env.window?.history ?? win?.history;
-  const nav = env.window?.navigator ?? win?.navigator;
+  const globals = globalThis as unknown as {
+    document?: TrackerDocument;
+    location?: TrackerLocation;
+    history?: TrackerHistory;
+    navigator?: TrackerNavigator;
+    innerWidth?: number;
+  };
+  const doc = env.window?.document ?? win?.document ?? globals.document;
+  const loc = env.window?.location ?? win?.location ?? globals.location;
+  const history = env.window?.history ?? win?.history ?? globals.history;
+  const nav = env.window?.navigator ?? win?.navigator ?? globals.navigator;
+  const viewportWidthInput = env.window?.innerWidth ?? win?.innerWidth ?? globals.innerWidth;
   const consoleImpl = win?.console ?? (typeof console === "undefined" ? undefined : console);
   const keyValid = INGEST_KEY_RE.test(config.key);
   const endpointValid = /^https?:\/\/[^/]/.test(config.endpoint);
@@ -776,7 +785,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       if (doc && sentAny === false) referrer = safeReferrer(doc.referrer, host);
     }
     const language = normalizeLanguage(nav?.languages?.[0] ?? nav?.language);
-    const viewportWidth = coarseViewportWidth(env.window?.innerWidth ?? win?.innerWidth);
+    const viewportWidth = coarseViewportWidth(viewportWidthInput);
     let route = path;
     const routeOption = !fromLocation ? validRoute(options.route) : null;
     if (routeOption) route = routeOption;
@@ -1035,10 +1044,10 @@ function findScript(doc: TrackerDocument | undefined): TrackerScript | null {
     }
     const frm = doc.querySelector?.("script[src*='tracker']");
     if (frm) return frm;
-    const all = doc.getElementsByTagName?.("script");
-    if (all) {
-      for (let i = all.length - 1; i >= 0; i--) {
-        const el = all[i];
+    const scripts = doc.scripts ?? doc.getElementsByTagName?.("script");
+    if (scripts) {
+      for (let i = scripts.length - 1; i >= 0; i--) {
+        const el = scripts[i];
         if (el && scriptAttr(el, "data-key") !== null) return el;
       }
     }
@@ -1078,7 +1087,8 @@ export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
   const win = globalWindow(env);
   if (!win) return null;
   if (win[GLOBAL_STATE]) return win[GLOBAL_STATE] as Tracker;
-  const doc = env?.window?.document ?? win.document;
+  const globals = globalThis as unknown as { document?: TrackerDocument };
+  const doc = env?.window?.document ?? win.document ?? globals.document;
   const script = findScript(doc);
   const queue = readQueue(win);
 
