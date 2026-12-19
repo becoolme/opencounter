@@ -30,6 +30,7 @@ import {
   forecastQueue,
   parseQueueLookback,
   queueInterval,
+  queueSeriesNeedsActivityLookback,
   type QueueCounterMetric,
   type QueueSeries,
 } from "./queue";
@@ -1315,7 +1316,7 @@ const TOOLS: Tool[] = [
   {
     name: "estimate_queue_completion",
     description:
-      "Estimates when a gauge backlog will reach zero from a completion counter and an optional arrival counter. Reads the latest fresh backlog reading (fresh zero is valid, stale or missing is unavailable), derives average rates in units/second over the covered lookback window, and returns the net drain, remaining seconds and UTC completion timestamp. Without an arrival series the forecast assumes no new work arrives; when arrivals meet or exceed completions it reports non-draining. completionMetric and arrivalMetric select the numeric sum for each counter: \"total\" (default) sums explicit increments (type \"counter\", e.g. counter.increment; ordinary events count 1 each), while \"valueSum\" sums numeric value samples from legacy sample-style events.",
+      "Estimates when a gauge backlog will reach zero from a completion counter and an optional arrival counter. Reads the latest fresh backlog reading (fresh zero is valid, stale or missing is unavailable), derives average rates in units/second over the covered part of the lookback window, and returns the net drain, remaining seconds and UTC completion timestamp. Coverage starts at the later of the requested start, countsFrom and the event's first known activity, so time without data is not averaged as zero and coverage is marked partial when shortened; at least one series interval of covered history (or the whole lookback when shorter) is required. Without an arrival series the forecast assumes no new work arrives; when arrivals meet or exceed completions it reports non-draining. completionMetric and arrivalMetric select the numeric sum for each counter: \"total\" (default) sums explicit increments (type \"counter\", e.g. counter.increment; ordinary events count 1 each), while \"valueSum\" sums numeric value samples from legacy sample-style events.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1367,7 +1368,27 @@ const TOOLS: Tool[] = [
       const results = await Promise.all(
         names.map(async (name) => [name, await ok(ctx, "series", params({ name, from: new Date(from).toISOString(), to: new Date(to).toISOString(), interval }))] as const),
       );
-      const seriesByName = new Map(results);
+      const seriesByName = new Map<string, QueueSeries>(results.map(([name, body]) => [name, body as QueueSeries]));
+      // Quiet slots before a rate event's first activity are missing history, not zero throughput:
+      // check up to 400 earlier days once, as detect_anomalies does, before forecasting.
+      const rateNames = [...new Set([completionName, ...(arrivalName ? [arrivalName] : [])])];
+      await Promise.all(
+        rateNames.map(async (name) => {
+          const body = seriesByName.get(name);
+          if (!body || !queueSeriesNeedsActivityLookback(body)) return;
+          const before = Math.floor(from / DAY_MS) * DAY_MS;
+          const earlier = await ok(
+            ctx,
+            "series",
+            params({ name, from: iso(before - ACTIVITY_LOOKBACK_DAYS * DAY_MS), to: iso(before), interval: "1d" }),
+          );
+          const earlierCoverage = countsFromMs(earlier);
+          const activeBeforeWindow = seriesPoints(earlier).some(
+            (point) => coverageComplete(point.start, earlierCoverage) && activePoint(point),
+          );
+          seriesByName.set(name, { ...body, activeBeforeWindow });
+        }),
+      );
       const series = (name: string): QueueSeries => seriesByName.get(name) as QueueSeries;
       return forecastQueue({
         backlogName,
