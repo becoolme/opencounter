@@ -228,6 +228,31 @@ describe("stored visit derivation and report metrics", () => {
     expect(part.summary).toMatchObject({ pageviews: 1, visits: 1, visitPageviews: 2, views_per_visit: 2, bounce_rate: 0 });
   });
 
+  it("never counts monitored, gauge or timing noise as interactions in stored derivation", () => {
+    const store = memoryStore();
+    store.initialize("hash", T0 - HOUR);
+    store.insert(
+      [
+        ev("$pv", T0, { web: web("/offer") }),
+        ev("jobs", T0 + 10 * MIN, { expectedIntervalMs: 60_000 }),
+        ev("stock", T0 + 15 * MIN, { type: "gauge", value: 3 }),
+        ev("latency", T0 + 20 * MIN, { type: "timing", value: 100 }),
+      ],
+      T0 + 21 * MIN,
+      true,
+      ["visitor-a", "visitor-a", "visitor-a", "visitor-a"],
+    );
+    const before = acceptanceReport(store);
+    expect(before.stored).toHaveLength(1);
+    expect(before.stored[0]).toMatchObject({ interactions: 0, pageviews: 1 });
+    expect(before.part.summary).toMatchObject({ bounce_rate: 1, visit_duration: 0 });
+
+    store.insert([ev("signup", T0 + 25 * MIN)], T0 + 26 * MIN, true, ["visitor-a"]);
+    const after = acceptanceReport(store);
+    expect(after.stored[0]).toMatchObject({ interactions: 1, lastTs: T0 + 25 * MIN });
+    expect(after.part.summary).toMatchObject({ bounce_rate: 0 });
+  });
+
   it("rebuilds after a late conversion so a bounced single-page visit becomes non-bounced", () => {
     const store = seedAcceptance();
     const before = acceptanceReport(store);
