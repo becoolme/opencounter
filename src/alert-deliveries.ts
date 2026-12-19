@@ -535,23 +535,27 @@ export class AlertDeliveryStore {
   async createDestination(id: string, body: Record<string, unknown>, now: number): Promise<DestinationWriteResult> {
     const parsed = parseDestinationCreate(body);
     if ("error" in parsed) return parsed;
-    const count = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM alert_destinations`).toArray()[0]?.n ?? 0);
-    if (count >= MAX_ALERT_DESTINATIONS) return "full";
-    if (this.destinationRow(id)) return { error: "An alert destination with this id already exists" };
     const keys = this.secretKeys();
     if (!keys.length) return "not_configured";
     const sealed = await encryptSecret(keys[0]!, parsed.secret);
-    this.sql.exec(
-      `INSERT INTO alert_destinations (id, kind, label, target, secret_enc, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      parsed.kind,
-      parsed.label,
-      parsed.target,
-      sealed,
-      now,
-      now,
-    );
-    return this.getDestination(id)!;
+    // Encryption is asynchronous, so the cap and id checks happen only after it: concurrent
+    // management calls can interleave at that await, but not inside this synchronous transaction.
+    return this.transaction(() => {
+      const count = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM alert_destinations`).toArray()[0]?.n ?? 0);
+      if (count >= MAX_ALERT_DESTINATIONS) return "full" as const;
+      if (this.destinationRow(id)) return { error: "An alert destination with this id already exists" };
+      this.sql.exec(
+        `INSERT INTO alert_destinations (id, kind, label, target, secret_enc, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        parsed.kind,
+        parsed.label,
+        parsed.target,
+        sealed,
+        now,
+        now,
+      );
+      return this.getDestination(id)!;
+    });
   }
 
   async updateDestination(id: string, body: Record<string, unknown>, now: number): Promise<DestinationUpdateResult> {
@@ -593,8 +597,12 @@ export class AlertDeliveryStore {
       if (!keys.length) return "not_configured";
       sealed = await encryptSecret(keys[0]!, plaintext);
     }
-    this.sql.exec(`UPDATE alert_destinations SET label = ?, target = ?, secret_enc = ?, updated_at = ? WHERE id = ?`, label, target, sealed, now, id);
-    return this.getDestination(id)!;
+    return this.transaction(() => {
+      // The secret encryption above can yield; a concurrent delete must not become a phantom update.
+      if (!this.destinationRow(id)) return null;
+      this.sql.exec(`UPDATE alert_destinations SET label = ?, target = ?, secret_enc = ?, updated_at = ? WHERE id = ?`, label, target, sealed, now, id);
+      return this.getDestination(id)!;
+    });
   }
 
   /** Deletes a destination, its queued deliveries and its selection on every rule. */
@@ -748,7 +756,7 @@ export class AlertDeliveryStore {
       body = JSON.stringify(wire);
       const timestamp = Math.floor(Date.now() / 1000);
       const signature = await hmacHex(secret, `${timestamp}.${body}`);
-      headers["x-opencounter-event"] = "alert.transition";
+      headers["x-opencounter-event"] = wire.type === "opencounter.alert.test" ? "alert.test" : "alert.transition";
       headers["x-opencounter-delivery-id"] = String(wire.deliveryId);
       headers["x-opencounter-event-id"] = String(wire.eventId);
       headers["x-opencounter-timestamp"] = String(timestamp);
@@ -766,7 +774,7 @@ export class AlertDeliveryStore {
     try {
       response = await fetchWithTimeout(fetcher, url, { method: "POST", headers, body, redirect: "manual" }, timeoutMs);
     } catch (err) {
-      const timeout = typeof err === "object" && err !== null && "name" in err && /abort/i.test(String((err as { name?: unknown }).name));
+      const timeout = typeof err === "object" && err !== null && "name" in err && /(abort|timeout)/i.test(String((err as { name?: unknown }).name));
       return {
         ok: false,
         responseStatus: null,
@@ -810,7 +818,7 @@ export class AlertDeliveryStore {
     const secret = await this.plaintext(destination);
     const deliveryId = `adt_${randomHex(8)}`;
     const outcome = secret === null
-      ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: false, retryAfterMs: null }
+      ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
       : await this.send(
           destination,
           secret,
@@ -845,7 +853,7 @@ export class AlertDeliveryStore {
       } else {
         const secret = await this.plaintext(destination);
         outcome = secret === null
-          ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: false, retryAfterMs: null }
+          ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
           : await this.send(destination, secret, transitionWire(current, context), context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS, fetcher);
       }
       const completedAt = Date.now();

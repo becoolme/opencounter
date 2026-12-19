@@ -154,6 +154,7 @@ describe("alert destination configuration", () => {
     const timestamp = headers["x-opencounter-timestamp"]!;
     const expected = createHmac("sha256", "replacement-secret").update(`${timestamp}.${body}`).digest("hex");
     expect(headers["x-opencounter-signature"]).toBe(`t=${timestamp},v1=${expected}`);
+    expect(headers["x-opencounter-event"]).toBe("alert.test");
     expect(JSON.parse(body)).toMatchObject({ type: "opencounter.alert.test", transition: "test", bucket: "test", project: "shop" });
     expect(deliveries.getDestination("ad_hook")).toMatchObject({ status: "ok", lastDeliveryId: probe!.deliveryId });
 
@@ -197,6 +198,7 @@ describe("alert delivery transport", () => {
     const expected = createHmac("sha256", "webhook-secret").update(`${timestamp}.${body}`).digest("hex");
     expect(headers["x-opencounter-signature"]).toBe(`t=${timestamp},v1=${expected}`);
     expect(headers["x-opencounter-delivery-id"]).toBe(deliveries.listDeliveries()[0]!.deliveryId);
+    expect(headers["x-opencounter-event"]).toBe("alert.transition");
 
     const wire = JSON.parse(body) as Record<string, any>;
     expect(wire).toMatchObject({
@@ -332,6 +334,21 @@ describe("alert delivery transport", () => {
       ["recovered", "succeeded"],
     ]);
     expect(deliveries.enqueue([firing, recovery], T0 + 3000)).toBe(0);
+  });
+
+  it("retries when the sealing key is temporarily unavailable instead of dropping the notification", async () => {
+    const first = setup();
+    await createWebhook(first.deliveries);
+    first.deliveries.enqueue([deliveryEvent("firing")], T0);
+    const withoutKeys = new AlertDeliveryStore(first.sql, first.transaction, () => []);
+    await withoutKeys.processDue(T0, 10, context(transport(() => new Response(null, { status: 200 })).fetcher));
+    expect(withoutKeys.listDeliveries()[0]).toMatchObject({ status: "pending", attempts: 1, error: "secret_unavailable" });
+    expect(withoutKeys.listDeliveries()[0]!.nextAttemptAt).not.toBeNull();
+
+    const restored = new AlertDeliveryStore(first.sql, first.transaction, () => ["master-secret"]);
+    const { fetcher } = transport(() => new Response(null, { status: 200 }));
+    await restored.processDue(withoutKeys.listDeliveries()[0]!.nextAttemptAt!, 10, context(fetcher));
+    expect(restored.listDeliveries()[0]).toMatchObject({ status: "succeeded", attempts: 2 });
   });
 
   it("survives a restart because queue rows, event payloads and encrypted secrets are durable", async () => {

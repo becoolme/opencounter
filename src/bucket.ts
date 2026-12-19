@@ -589,7 +589,7 @@ export class Bucket extends DurableObject<Env> {
       const registry = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("registry"));
       project = await registry.projectOf(bucket);
     } catch (err) {
-      console.error("alert project lookup failed", err);
+      console.error("alert project lookup failed");
     }
     return { bucket, project, dashboardLink: (path: string) => this.absoluteDashboardLink(path) };
   }
@@ -609,15 +609,15 @@ export class Bucket extends DurableObject<Env> {
         const context = await this.alertDeliveryContext();
         await this.deliveries.processDue(Date.now(), ALERT_DELIVERY_BATCH, context);
       } catch (err) {
-        console.error("alert delivery failed", err);
+        console.error("alert delivery failed");
       } finally {
         this.alertDeliveriesRunning = false;
         try {
+          // One alarm (or its waitUntil tail) attempts one bounded batch. If more rows are already
+          // due, scheduling moves the next wake close instead of multiplying network work here.
           await this.scheduleAlertAlarm();
-          const next = this.deliveries.nextDeliveryAt();
-          if (next !== null && next <= Date.now()) this.startAlertDeliveries();
         } catch (err) {
-          console.error("alert delivery scheduling failed", err);
+          console.error("alert delivery scheduling failed");
         }
       }
     })();
