@@ -2789,6 +2789,9 @@ async function embed(req: Request, env: Env, url: URL, target: { bucket: string 
     params = seriesParams(q, Date.now(), true);
     const metric = q.get("metric") as Metric | null;
     if (metric !== null && !METRICS.includes(metric)) throw bad(`metric must be one of ${METRICS.join(", ")}`);
+    if ((metric === "submissionCount" || (metric === null && params.name === null)) && !params.include.includes("submissionCount")) {
+      params.include.push("submissionCount");
+    }
     const type = q.get("type") ?? "line";
     if (type !== "line" && type !== "bar") throw bad("type must be line or bar");
     if (!(EMBED_THEMES as readonly string[]).includes(themeRaw)) throw bad("theme must be auto, light or dark");

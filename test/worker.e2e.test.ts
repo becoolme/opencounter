@@ -1497,6 +1497,40 @@ describe("worker", () => {
     expect((await read("/v1/buckets/charts/names")).status).toBe(401);
     expect((await fetch(`${base}/embed/charts?key=${created.key}`)).status).toBe(401);
   });
+  it("embeds all-events counts without explicit counter inflation", async () => {
+    await admin("/v1/buckets/embed-count", { method: "PUT" });
+    const ingest = ((await (await admin("/v1/buckets/embed-count/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingest}` },
+      body: JSON.stringify([
+        { name: "bytes_exported", type: "counter", value: 5_000_000 },
+        { name: "signup" },
+        { name: "signup" },
+      ]),
+    });
+    expect(sent.status).toBe(202);
+    const created = (await (await admin("/v1/buckets/embed-count/keys", { method: "POST" })).json()) as { key: string };
+
+    const embed = async (query = "") => {
+      const page = await fetch(`${base}/embed/embed-count?key=${created.key}${query}`);
+      expect(page.status).toBe(200);
+      return page.text();
+    };
+    const all = await embed();
+    expect(all).toContain('<div class="headline">3</div>');
+    expect(all).toContain("events · last 24h");
+    expect(all).not.toContain('<div class="headline">5M</div>');
+
+    const weighted = await embed("&metric=total");
+    expect(weighted).toContain('<div class="headline">5M</div>');
+    expect(weighted).toContain("total · last 24h");
+
+    const named = await embed("&name=signup");
+    expect(named).toContain('<div class="headline">2</div>');
+    expect(named).toContain("total · last 24h");
+  });
+
   it("answers MCP tool calls with a read-only key", async () => {
     await admin("/v1/buckets/agent", { method: "PUT" });
     const ingest = ((await (await admin("/v1/buckets/agent/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
@@ -3612,8 +3646,8 @@ describe("worker", () => {
       return res.text();
     };
     expect(await embed("users")).toContain("175 latest value");
-    expect(await embed("users&metric=total")).toContain("3 events");
-    expect(await embed("signup")).toContain("1 events");
+    expect(await embed("users&metric=total")).toContain("3 total");
+    expect(await embed("signup")).toContain("1 total");
   });
 
   it("deletes one event by exact name with a manage key and lets it start fresh", async () => {
@@ -3760,7 +3794,7 @@ describe("worker", () => {
     expect(Object.keys(JSON.parse(await aggregates)).sort()).toEqual(["at", "items", "type"]);
     viewer.close();
     expect(pushed.items).toEqual([
-      { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+      { name: "signup", slot: hour, total: 2, submissionCount: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
 
     // A duplicate keyed event is not pushed again; a new one beside it is.
@@ -3776,7 +3810,7 @@ describe("worker", () => {
     expect(await retried.json()).toEqual({ accepted: 1, duplicates: 1 });
     const pushed2 = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed2.items).toEqual([
-      { name: "signup", slot: hour, total: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
+      { name: "signup", slot: hour, total: 1, submissionCount: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
     ]);
 
     // An explicit counter reaches a live push as a weighted increment, not as one event.
@@ -3788,7 +3822,7 @@ describe("worker", () => {
     expect(counterRes.status).toBe(202);
     const counterPush = JSON.parse(await next((m) => m.includes('"jobs"'))) as { items: unknown[] };
     expect(counterPush.items).toEqual([
-      { name: "jobs", slot: hour, total: 738, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
+      { name: "jobs", slot: hour, total: 738, submissionCount: 1, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.

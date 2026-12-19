@@ -198,6 +198,12 @@ consistently: send `"type": "counter"` (or `counter.increment`) for amounts adde
 `counter.track`) for measurements; `valueSum` remains the numeric sum of supplied values. Deleting an event name's
 data clears its recorded kinds, so it starts fresh.
 
+`total` is therefore a sum of increments, not a universal event count: one for an ordinary event, but the producer's own
+unit for an explicit counter. Across a whole bucket or project those units can mix, so the bucket-wide `total` is a
+weighted sum rather than the number of events. The series API can return the unweighted accepted-entry count as
+`submissionCount`; the dashboard's all-events **Events** number and the default all-events embedded chart use it. `ok`
+and `fail` remain event counts.
+
 Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
 counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
@@ -397,7 +403,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/alerts/transitions` · `/incidents` | Alert transition and incident history (read keys may inspect) |
 | `DELETE /v1/buckets/:b/alerts/:id` | Delete an alert rule and its history (manage key) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name&include` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
@@ -429,7 +435,8 @@ counts back from `to`.
 - `include=submissionCount,valueMin,valueMax,valueAvg` adds the selected optional metrics to every point and the
   `summary` (one token or several; an unknown token is a `400 invalid_query`). `submissionCount` counts accepted event
   entries after validation, filtering and deduplication, including zero and missing values (two entries in one batch
-  count twice), apart from the weighted `total` and from billing usage. `valueMin`, `valueMax` and `valueAvg` cover
+  count twice), apart from the weighted `total` and from billing usage. Use it when a bucket- or project-wide number of
+  events is needed; `total` adds explicit counter increments in their own units. `valueMin`, `valueMax` and `valueAvg` cover
   explicitly supplied numeric values only, including zero; `valueAvg` is always `valueSum / valueCount`, never divided
   by `total` or averaged across slots. An empty range has `submissionCount: 0` and null statistics; submissions with
   no numeric values keep their count and return null statistics. Gauges keep `lastValue`. Extrema and submission
@@ -821,7 +828,7 @@ key per site so you can revoke one without the others.
 | Parameter | Default | |
 | --- | --- | --- |
 | `name` | all events | Event name |
-| `metric` | `total`, or `lastValue` for a gauge | `total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
+| `metric` | `submissionCount` for all events, `lastValue` for a gauge, `total` otherwise | `total`, `submissionCount`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
 | `range` | `24h` | Or `from` / `to` |
 | `interval` | from the range | `5m` … `1d`; by default the smallest that gives at most 200 points |
 | `tz` | `+00:00` | UTC offset for labels and boundaries |
@@ -894,7 +901,7 @@ application-to-target mapping, completion-time placement and retry deduplication
 
 A stat is a number pinned above a bucket's chart. A metric stat aggregates an event of one name in the range on screen,
 optionally only those whose properties match and only those that succeeded or failed, under a label you pick. `metric` is
-`total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
+`total` (the sum of increments, one for an ordinary event; the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
 Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
 (empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
 and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`.
@@ -957,7 +964,7 @@ a formula and clear `unit` with `null`; deleting a referenced stat turns depende
 For a metric stat, `label` (1 to 60 characters) and `name` are required; for a formula stat, `label` and `formula` are.
 `where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
-`metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
+`metric` defaults to `total`; requests from before it existed keep their increment-total semantics, and stats stored without it load as
 `total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
 metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
 it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. Formula
@@ -1534,12 +1541,13 @@ curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_T
 const ws = new WebSocket("wss://<worker>/v1/buckets/myapp/live?ticket=olt_…");
 ws.onmessage = (e) => console.log(e.data);
 // {"type":"ready","at":…}
-// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
+// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"submissionCount":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
 setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 ```
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
-epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
+epoch; `last` is the newest event time in it). `total` sums explicit counter increments, while `submissionCount` is the
+unweighted number of accepted entries. Gauge items carry `type: "gauge"`; timing items carry
 `type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). Admin-ticket sockets also carry a bounded sample of detailed accepted
 rows and rejection diagnostics for the inspector; share-link sockets receive only the aggregate `items`. The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
