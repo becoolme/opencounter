@@ -498,7 +498,7 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.listMonitoring() : null;
   }
 
-  async compareMetric(q: MetricQuery & { from: number; to: number; comparison: { mode: StatComparisonMode; timeZone: string } }): Promise<MetricComparisonRead | null> {
+  async compareMetric(q: MetricQuery & { from: number; to: number; comparison: { mode: Exclude<StatComparisonMode, "off">; timeZone: string } }): Promise<MetricComparisonRead | null> {
     if (!this.store.isReady()) return null;
     const query = { name: q.name, where: q.where, status: q.status, metric: q.metric };
     const raw = q.where.length > 0;

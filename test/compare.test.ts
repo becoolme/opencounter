@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compareStatMetric, comparisonWindows, shiftCalendarDays, type ComparisonWindowValue } from "../src/merge";
+import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "../src/compare";
+import type { StatMetricParts } from "../src/stats";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
 const HOUR = 3_600_000;
@@ -171,9 +173,6 @@ it("does not compare with a reversed wall-clock window after a fall-back", () =>
     windows: [{ ...w!, value: 0, complete: true }],
   })).toMatchObject({ incomplete: true, baseline: null, difference: null, favorable: null });
 });
-
-import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "../src/compare";
-import type { StatMetricParts } from "../src/stats";
 
 const parts = (p: Partial<StatMetricParts>): StatMetricParts => ({ total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null, ...p });
 const read = (current: Partial<StatMetricParts>, baseline: Partial<StatMetricParts>, complete = true): MetricComparisonRead => ({
