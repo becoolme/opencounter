@@ -267,7 +267,7 @@ const TOOLS: Tool[] = [
       properties: {
         name: NAME,
         range: { ...RANGE, default: "24h" },
-        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], description: "Point size. Defaults to 1h." },
         tz: { type: "string", description: "UTC offset for day boundaries, such as +08:00 or -05:00. Defaults to UTC." },
       },
       additionalProperties: false,
@@ -348,7 +348,7 @@ const TOOLS: Tool[] = [
         range: { ...RANGE, default: "24h" },
         from: { type: "string", description: "Absolute start as an ISO 8601 time or epoch milliseconds. Overrides the range start." },
         to: { type: "string", description: "Absolute end as an ISO 8601 time or epoch milliseconds. Defaults to now." },
-        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], description: "Point size. Defaults to 1h." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
         tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
         timezone: { type: "string", description: "Alias of tz; pass one, not both." },
         metrics: { type: "array", items: { type: "string", enum: ["pageviews", "visitors"] }, minItems: 1, maxItems: 2, default: ["pageviews", "visitors"] },

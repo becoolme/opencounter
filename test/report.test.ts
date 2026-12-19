@@ -102,6 +102,13 @@ describe("web report aggregation", () => {
     const prop = aggregateWebReportEvents(rows, query({ ...params, by: "prop:variant", filters: JSON.stringify({ "prop:variant": "blue" }) }));
     expect(prop.summary).toEqual({ pageviews: 1, visitors: 1 });
     expect(prop.rows[0]).toMatchObject({ dimensions: { "prop:variant": "blue" }, pageviews: 1, visitors: 1 });
+
+    const landing = aggregateWebReportEvents(
+      [pv(5, T0 + HOUR, "visitor-d", {}, { landing: true }), pv(6, T0 + HOUR + 1, "visitor-e", {}, { landing: false })],
+      query({ ...params, by: "prop:landing", filters: JSON.stringify({ "prop:landing": true }) }),
+    );
+    expect(landing.summary.pageviews).toBe(1);
+    expect(landing.rows[0]!.dimensions["prop:landing"]).toBe("true");
   });
 
   it("groups missing built-in and property dimensions as Unknown and can filter them", () => {

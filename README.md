@@ -468,9 +468,10 @@ more breakdown rows remain behind `nextCursor`.
 
 Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
 bucket-scoped salt that changes every UTC day, so that person counts once per UTC day represented in the report scope,
-not once over an arbitrary multi-day range. An event with a `distinctId` counts once over the whole report scope. In a
-project report, bucket visitor counts are added because the salts are bucket-scoped; one person seen in two buckets
-counts once in each bucket. `visitorModel` states this in the response.
+not once over an arbitrary multi-day range. Within one bucket, an event with a `distinctId` counts once over the
+whole report scope. In a project report, bucket visitor counts are added: anonymous salts are bucket-scoped, and the
+same additive rule applies to identified visitors, so one person seen in two buckets counts once in each bucket.
+`visitorModel` states this in the response.
 
 The project form is `GET /v1/projects/:p/web/report` with the same parameters. It adds `buckets` and per-bucket
 coverage, and `buckets=a,b` narrows the read as on the other project reads. Web reports need the admin token or a read

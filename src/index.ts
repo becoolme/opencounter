@@ -931,7 +931,7 @@ async function scanWebReportBucket(
   const archiveTo = query.source === "archive" ? query.to : Math.min(query.to, raw.rawFrom);
   const useArchive = archiveTo > query.from && (query.source === "archive" || (query.source === "auto" && r2 !== undefined));
   if (useArchive && r2) {
-    const objects = await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo);
+    const objects = await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo, true);
     if (objects !== null) archiveUsed = true;
     if (objects !== null && objects.length) {
       const firstTimes = objects.map((object) => (object.first ? Date.parse(object.first) : NaN)).filter(Number.isFinite);
@@ -985,8 +985,8 @@ function webReportVisitorModel() {
   return {
     anonymous: "daily-salted",
     detail:
-      "Anonymous visitors use a bucket-scoped salted hash that changes every UTC day, so one anonymous person counts once per UTC day in the report scope; a distinctId counts once over the whole scope.",
-    crossBucket: "additive: visitor counts are summed over buckets because visitor salts are bucket-scoped",
+      "Within one bucket, anonymous visitors use a bucket-scoped salted hash that changes every UTC day, so one anonymous person counts once per UTC day in the report scope; a distinctId counts once over the whole report scope.",
+    crossBucket: "additive: visitor counts are summed over buckets; anonymous salts are bucket-scoped, and the same additive rule applies to distinctId counts",
   };
 }
 
@@ -2411,14 +2411,17 @@ function needArchive(archive: R2Bucket | undefined): R2Bucket {
   return archive;
 }
 
-async function archiveObjects(r2: R2Bucket, stub: BucketStub, registry: RegistryStub, bucket: string, from: number, to: number) {
+async function archiveObjects(r2: R2Bucket, stub: BucketStub, registry: RegistryStub, bucket: string, from: number, to: number, reportCost = false) {
   const generation = await stub.archiveGeneration();
   if (!generation) return null;
   await registry.ensureArchiveGeneration(bucket, generation);
   try {
     return await listArchive(r2, bucket, generation, from, to);
   } catch (err) {
-    if (err instanceof ArchiveTooLarge) throw bad(`${err.message}; pick a shorter range`);
+    if (err instanceof ArchiveTooLarge) {
+      if (reportCost) throw new ReportError("report_cost_exceeded", `${err.message}; narrow the range or read fewer buckets`);
+      throw bad(`${err.message}; pick a shorter range`);
+    }
     throw err;
   }
 }

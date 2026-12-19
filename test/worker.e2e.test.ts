@@ -3246,7 +3246,7 @@ describe("worker", () => {
       headers: { authorization: `Bearer ${manageKey}` },
       body: JSON.stringify({
         events: [
-          view(now - 50 * 60_000, "user-a", "https://shop.example/pricing?utm_source=google&utm_medium=cpc&utm_campaign=launch", "https://google.com/search"),
+          { ...view(now - 50 * 60_000, "user-a", "https://shop.example/pricing?utm_source=google&utm_medium=cpc&utm_campaign=launch", "https://google.com/search"), type: "counter", value: 10 },
           view(now - 49 * 60_000, "user-a", "https://shop.example/docs/getting-started?utm_source=google&utm_medium=cpc&utm_campaign=launch", "https://google.com/search"),
           view(now - 48 * 60_000, "user-b", "https://shop.example/pricing"),
         ],
@@ -3346,6 +3346,8 @@ describe("worker", () => {
     expect((await admin("/v1/projects/webreport-p", { method: "PUT", body: JSON.stringify({ buckets: ["webreport", "webreport-b"] }) })).status).toBe(201);
     const projectKey = ((await (await admin("/v1/projects/webreport-p/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
     expect((await asKey(projectKey, "/v1/projects/webreport-p/web/report?range=1h")).status).toBe(200);
+    expect((await asKey(projectKey, "/v1/buckets/webreport/web/report?range=1h")).status).toBe(200);
+    expect((await asKey(projectKey, "/v1/buckets/webreport-other/web/report?range=1h")).status).toBe(403);
     expect((await asKey(projectKey, "/v1/projects/webreport-p/web/report?range=1h&buckets=outside")).status).toBe(400);
     const project = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&interval=1h&by=source")).json()) as any;
     expect(project.summary).toEqual({ pageviews: 4, visitors: 3 });
