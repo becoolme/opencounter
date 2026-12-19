@@ -13,7 +13,7 @@ import {
 import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { ALERTS_SCHEMA } from "./alerts";
-import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
+import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
   HISTOGRAM_UNIT,
@@ -2571,7 +2571,7 @@ export class Store {
    * reads raw events; one without reads the finest rollups that cover the range. Queries that
    * differ only in status or metric are read once.
    */
-  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number; samples: number }[] {
+  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number; samples: number; parts: StatMetricParts }[] {
     const t = TIER_TABLES[this.tierFor(from)];
     const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
     const n = Math.max(1, Math.ceil((to - from) / step));
@@ -2698,43 +2698,46 @@ export class Store {
       let fail = 0;
       let valueSum = 0;
       let valueCount = 0;
-      for (const b of bins) {
+      let carried = before;
+      const lastTrend = bins.map((b) => {
         submissions += b.submissions;
         total += b.total;
         ok += b.ok;
         fail += b.fail;
         valueSum += b.valueSum;
         valueCount += b.valueCount;
-      }
+        if (b.lastValue !== null) carried = b.lastValue;
+        return carried;
+      });
+      const gauge = q.metric === "lastValue" && needLast.has(keyOf(q));
+      const parts: StatMetricParts = { total, ok, fail, valueSum, valueCount, lastValue: gauge ? carried : null };
       // What "minimum samples" counts: outcomes for a success rate, values for value metrics,
       // and the stored event/reading count for everything else.
       const samples = q.metric === "successRate" ? ok + fail : q.metric === "valueAvg" || q.metric === "valueSum" || q.metric === "lastValue" ? valueCount : submissions;
       if (q.metric === "lastValue") {
-        if (this.typeOf(q.name) !== "gauge") return { value: null, trend: bins.map(() => null), step, samples: 0 };
-        let carried = before;
-        const trend = bins.map((b) => {
-          if (b.lastValue !== null) carried = b.lastValue;
-          return carried;
-        });
-        return { value: carried, trend, step, samples };
+        return gauge
+          ? { value: carried, trend: lastTrend, step, samples, parts }
+          : { value: null, trend: bins.map(() => null), step, samples: 0, parts };
       }
+      const value = statMetricValue(q.metric, q.status, parts);
       if (q.metric === "successRate") {
-        return { value: rate(ok, fail), trend: bins.map((b) => rate(b.ok, b.fail)), step, samples };
+        return { value, trend: bins.map((b) => rate(b.ok, b.fail)), step, samples, parts };
       }
       if (q.metric === "valueAvg") {
         return {
-          value: valueCount ? valueSum / valueCount : null,
+          value,
           trend: bins.map((b) => (b.valueCount ? b.valueSum / b.valueCount : null)),
           step,
           samples,
+          parts,
         };
       }
-      if (q.metric === "valueSum") return { value: valueSum, trend: bins.map((b) => b.valueSum), step, samples };
-      if (q.metric === "ok") return { value: ok, trend: bins.map((b) => b.ok), step, samples };
-      if (q.metric === "fail") return { value: fail, trend: bins.map((b) => b.fail), step, samples };
+      if (q.metric === "valueSum") return { value, trend: bins.map((b) => b.valueSum), step, samples, parts };
+      if (q.metric === "ok") return { value, trend: bins.map((b) => b.ok), step, samples, parts };
+      if (q.metric === "fail") return { value, trend: bins.map((b) => b.fail), step, samples, parts };
       // total, with the existing status filter choosing which outcome is counted.
       const trend = bins.map((b) => (q.status === "ok" ? b.ok : q.status === "fail" ? b.fail : b.total));
-      return { value: q.status === "ok" ? ok : q.status === "fail" ? fail : total, trend, step, samples };
+      return { value, trend, step, samples, parts };
     });
   }
 

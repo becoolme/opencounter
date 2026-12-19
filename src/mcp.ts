@@ -60,6 +60,8 @@ interface Tool {
   scopes?: McpScope["kind"][];
   /** Takes `global: true` for all-scope keys, acting on `/v1/settings` instead of a target. */
   global?: boolean;
+  /** A short human-readable summary as the text content instead of the result JSON. */
+  text?: (result: any) => string;
   run(args: Record<string, unknown>, ctx: Ctx): Promise<unknown>;
 }
 
@@ -487,6 +489,135 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "find_stale_metrics",
+    description:
+      "Monitored events that stopped reporting (stale: nothing since expectedIntervalMs plus graceMs after their last event) or never reported at all (never_seen), with each event's bucket, expected interval, last seen time and age in milliseconds. Healthy and unwatched events are left out. Use it to notice a pipeline or integration that went quiet. Results come one page at a time: pass nextCursor back as cursor for the next page. Reads freshness monitors only; no events are written or changed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { ...NAME, description: "Only this event." },
+        limit: { ...LIMIT(200), default: 50, description: "Page size." },
+        cursor: { type: "string", description: "The nextCursor of the previous page." },
+      },
+      additionalProperties: false,
+    },
+    text: (r) => {
+      const parts = [r.totals.stale ? `${r.totals.stale} stale` : "", r.totals.neverSeen ? `${r.totals.neverSeen} never seen` : ""].filter(Boolean);
+      if (!parts.length) return "No stale or never-seen metrics.";
+      return `${parts.join(", ")}; showing ${r.metrics.length}${r.nextCursor ? ", more with nextCursor" : ""}.`;
+    },
+    async run(args, ctx) {
+      const limit = Number(int(args, "limit") ?? 50);
+      if (limit < 1 || limit > 200) throw new ToolError("limit must be from 1 to 200");
+      // A worker can recover between pages. Resume after the last sort key so
+      // removing a row from an earlier page cannot skip an unrelated monitor.
+      type Position = { lastSeenAt: string | null; name: string; bucket: string };
+      const compare = (a: Position, b: Position) =>
+        ((a.lastSeenAt === null ? Infinity : Date.parse(a.lastSeenAt)) - (b.lastSeenAt === null ? Infinity : Date.parse(b.lastSeenAt))) ||
+        a.name.localeCompare(b.name) || a.bucket.localeCompare(b.bucket);
+      const name = eventName(args, "name", false);
+      const cursor = str(args, "cursor");
+      let after: Position | null = null;
+      if (cursor !== undefined) {
+        try {
+          if (cursor.length > 512) throw new Error();
+          const parsed = JSON.parse(atob(cursor));
+          if (!Array.isArray(parsed) || parsed.length !== 3) throw new Error();
+          const [lastSeenAt, event, bucket] = parsed;
+          if (lastSeenAt !== null && (typeof lastSeenAt !== "string" || !Number.isFinite(Date.parse(lastSeenAt)))) throw new Error();
+          if (typeof event !== "string" || !EVENT_NAME_RE.test(event) || typeof bucket !== "string" || !bucket) throw new Error();
+          after = { lastSeenAt, name: event, bucket };
+        } catch {
+          throw new ToolError("cursor is not a cursor this tool returned");
+        }
+      }
+      const body = await ok(ctx, "monitoring", {});
+      const now = Date.now();
+      const rows = (body.monitors as any[])
+        .map((m) => ({ ...m, bucket: m.bucket ?? body.bucket }))
+        .filter((m) => m.state === "stale" || m.state === "never_seen")
+        .filter((m) => name === undefined || m.name === name);
+      const ageMs = (m: any) => (m.lastSeenAt === null ? null : now - Date.parse(m.lastSeenAt));
+      rows.sort(compare);
+      const offset = after ? rows.findIndex((m) => compare(m, after!) > 0) : 0;
+      const start = offset < 0 ? rows.length : offset;
+      const totals = { stale: rows.filter((m) => m.state === "stale").length, neverSeen: rows.filter((m) => m.state === "never_seen").length };
+      const end = start + limit;
+      const last = rows[end - 1];
+      return {
+        metrics: rows.slice(start, end).map((m) => ({
+          name: m.name,
+          bucket: m.bucket,
+          type: m.type,
+          expectedIntervalMs: m.expectedIntervalMs,
+          graceMs: m.graceMs,
+          lastSeenAt: m.lastSeenAt,
+          ageMs: ageMs(m),
+          state: m.state,
+          staleAt: m.staleAt,
+        })),
+        totals,
+        nextCursor: end < rows.length ? btoa(JSON.stringify([last.lastSeenAt, last.name, last.bucket])) : null,
+      };
+    },
+  },
+  {
+    name: "compare_periods",
+    description:
+      "Compares one event's metric over a range with a baseline, the way the dashboard compares pinned stats: total (default), valueSum, valueAvg, lastValue for gauges, successRate, ok or fail, with optional property filters in where and status all, ok or fail. Modes: previous (the equal period just before), yesterday or lastWeek (the same elapsed window a day or a week before, calendar days in timeZone), weekAverage (the average of the seven matching daily windows before). Returns both windows with their values and coverage, the absolute difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction direction calls better (inferred from the metric and outcome when omitted), and caveats. A null baseline means there is nothing sound to compare with: incomplete or missing windows are never treated as zero, so a metric that just started reporting has no baseline until history reaches back far enough.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: NAME,
+        metric: { type: "string", enum: [...STAT_METRICS], default: "total" },
+        status: { type: "string", enum: ["all", "ok", "fail"], default: "all" },
+        where: WHERE,
+        range: { ...RANGE, default: "24h" },
+        compare: { type: "string", enum: ["previous", "yesterday", "lastWeek", "weekAverage"], default: "previous" },
+        timeZone: { type: "string", description: "The IANA time zone yesterday and lastWeek are calendar days in, such as Europe/Berlin; UTC when omitted." },
+        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement is better: higher, lower or neutral. Inferred when omitted." },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    text: (r) => {
+      const fmt = (v: number | null) => (v === null ? "null" : String(Math.round(v * 1e4) / 1e4));
+      const c = r.comparison;
+      let change = "no sound baseline to compare with";
+      if (c.baseline !== null && c.difference !== null) {
+        const signed = (v: number) => `${v >= 0 ? "+" : ""}${fmt(v)}`;
+        const rel =
+          c.unit === "percentage-points"
+            ? `${signed(Math.round(c.difference * 1e6) / 1e4)} points`
+            : c.relative !== null
+              ? `${signed(Math.round(c.relative * 1e4) / 1e2)}%`
+              : "no relative change, baseline is zero";
+        change = `${signed(c.difference)} against baseline ${fmt(c.baseline)} (${rel})`;
+      }
+      const favorable = c.favorable === null ? "" : c.favorable ? "; in the better direction" : "; in the worse direction";
+      const incomplete = c.incomplete ? " Kept history does not cover every window." : "";
+      return `${r.name} ${r.metric}: current ${fmt(r.current.value)}, ${change}${favorable}.${incomplete}`;
+    },
+    run(args, ctx) {
+      const name = str(args, "name");
+      if (!name) throw new ToolError("name is required");
+      return ok(
+        ctx,
+        "compare",
+        params({
+          name,
+          metric: str(args, "metric"),
+          status: str(args, "status"),
+          where: where(args),
+          range: str(args, "range", "24h"),
+          compare: str(args, "compare", "previous"),
+          timeZone: str(args, "timeZone"),
+          direction: str(args, "direction"),
+        }),
+      );
+    },
+  },
+  {
     name: "list_buckets",
     target: "none",
     scopes: ["all", "multi"],
@@ -761,7 +892,7 @@ function instructions(scope: McpScope): string {
     scope.access === "manage"
       ? " To change what is watched, use create_stat, update_stat and reorder_stats; add_mark records a release or change; get_retention and set_retention control how long data is kept."
       : "";
-  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, compare_ranges to check whether a change helped, and estimate_queue_completion to forecast when a gauge backlog will clear.${manage}`;
+  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, compare_ranges or compare_periods to check whether a change helped, find_stale_metrics to see what stopped reporting, and estimate_queue_completion to forecast when a gauge backlog will clear.${manage}`;
 }
 
 async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<object | null> {
@@ -823,7 +954,7 @@ async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<
           at = resolve(args, scope, target);
         }
         const result = await tool.run(args, { scope, call, at });
-        return reply(id, { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+        return reply(id, { content: [{ type: "text", text: tool.text ? tool.text(result) : JSON.stringify(result) }], structuredContent: result });
       } catch (err) {
         if (!(err instanceof ToolError)) throw err;
         return reply(id, { content: [{ type: "text", text: err.message }], isError: true });

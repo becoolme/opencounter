@@ -6,6 +6,7 @@ import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatIn
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { DIAGNOSTICS_MAX_ENTRIES, DIAGNOSTICS_TTL_MS, RejectionDiagnostics, inspectStoredEvent, type RejectionInput } from "./inspection";
+import type { MetricComparisonRead, MetricQuery } from "./compare";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
@@ -495,6 +496,28 @@ export class Bucket extends DurableObject<Env> {
 
   async listMonitoring() {
     return this.store.isReady() ? this.store.listMonitoring() : null;
+  }
+
+  async compareMetric(q: MetricQuery & { from: number; to: number; comparison: { mode: Exclude<StatComparisonMode, "off">; timeZone: string } }): Promise<MetricComparisonRead | null> {
+    if (!this.store.isReady()) return null;
+    const query = { name: q.name, where: q.where, status: q.status, metric: q.metric };
+    const raw = q.where.length > 0;
+    const rollupStart = this.store.rollupCoverageFrom();
+    const read = (from: number, to: number) => {
+      const counted = this.store.countStats([query], from, to)[0]!;
+      return {
+        value: counted.value,
+        parts: counted.parts,
+        complete: (raw ? this.rawFrom(from, to) : rollupStart) <= from,
+      };
+    };
+    const empty = { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null };
+    return {
+      current: read(q.from, q.to),
+      windows: comparisonWindows(q.comparison.mode, q.from, q.to, q.comparison.timeZone).map((w) =>
+        w.to > w.from ? { ...w, ...read(w.from, w.to) } : { ...w, value: null, parts: empty, complete: false },
+      ),
+    };
   }
 
   async setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }) {

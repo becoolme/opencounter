@@ -46,7 +46,21 @@ import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVER
 import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
 import { ALERT_INCIDENT_STATUSES, ALERT_TRANSITIONS, MAX_ALERTS, type AlertIncidentStatus, type AlertTransitionKind } from "./alerts";
-import { MAX_STATS, STAT_COMPARISONS, parseStat, type StatComparisonMode, type StatInput } from "./stats";
+import {
+  MAX_STATS,
+  STAT_COMPARISONS,
+  STAT_DIRECTIONS,
+  STAT_METRICS,
+  defaultStatDirection,
+  parseStat,
+  statStatusProblem,
+  type StatComparisonMode,
+  type StatDirection,
+  type StatInput,
+  type StatMetric,
+  type StatStatus,
+} from "./stats";
+import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "./compare";
 import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
 import {
   authorizationServerMetadata,
@@ -95,7 +109,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
+const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -399,7 +413,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks, stats and alerts only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks, stats, alerts and comparisons only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
@@ -1277,6 +1291,11 @@ async function bucketAction(
         stats: statRows(r, from),
       });
     }
+    case "GET /compare": {
+      const ask = compareAsk(q, now);
+      const read = await stub.compareMetric(ask);
+      return read ? json(200, compareJson(ask, [read], { bucket })) : missing();
+    }
     case "POST /stats": {
       const added = await stub.addStat(`st_${randomHex(8)}`, (await statBody(req, false)) as StatInput);
       if (added === null) return missing();
@@ -1628,7 +1647,9 @@ async function projectAction(
     case "GET /breakdown":
     case "GET /props":
     case "GET /marks":
-    case "GET /stats": {
+    case "GET /stats":
+    case "GET /compare":
+    case "GET /monitoring": {
       const p = await registry.getProject(project);
       return p ? projectRead(env, p.buckets, action, url, project) : missing();
     }
@@ -1780,6 +1801,21 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
       const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to, comparison })));
       const stats = lists.flatMap((r, i) => (r ? statRows(r, from).map((st) => ({ bucket: buckets[i]!, ...st })) : []));
       return json(200, { from: iso(from), to: iso(to), buckets, stats });
+    }
+    case "GET /compare": {
+      // One ad-hoc metric compared across the project: buckets' raw count parts are added up
+      // before the metric is derived, so rates and averages over the project are of all its events.
+      const ask = compareAsk(q, now);
+      const reads = await all((s) => s.compareMetric(ask));
+      if (!reads.length) return error(404, "bucket_not_found", "None of the project's buckets exist");
+      return json(200, compareJson(ask, reads, { buckets }));
+    }
+    case "GET /monitoring": {
+      // Every bucket's freshness monitors with the bucket they belong to, by event name.
+      const lists = await Promise.all(stubs.map((s) => s.listMonitoring()));
+      const monitors = lists.flatMap((rows, i) => (rows ?? []).map((m) => ({ bucket: buckets[i]!, ...m })));
+      monitors.sort((a, b) => a.name.localeCompare(b.name) || a.bucket.localeCompare(b.bucket));
+      return json(200, { buckets, monitors });
     }
     case "GET /marks": {
       // The project's own marks and those of each of its buckets, oldest first.
@@ -2248,6 +2284,62 @@ function comparisonParam(q: URLSearchParams): { mode: StatComparisonMode; timeZo
   } catch {
     throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
   }
+}
+
+interface CompareAsk {
+  name: string;
+  where: PropFilter[];
+  status: StatStatus;
+  metric: StatMetric;
+  direction: StatDirection;
+  from: number;
+  to: number;
+  comparison: { mode: Exclude<StatComparisonMode, "off">; timeZone: string };
+}
+
+/**
+ * The ad-hoc comparison `GET …/compare` answers: one event's metric over a range against the
+ * baseline windows its comparison mode shifts out, with the same rules a pinned stat follows.
+ */
+function compareAsk(q: URLSearchParams, now: number): CompareAsk {
+  const name = nameParam(q, true)!;
+  const where = whereParam(q);
+  const rawMetric = q.get("metric") ?? "total";
+  if (!(STAT_METRICS as readonly string[]).includes(rawMetric)) throw bad(`metric must be one of ${STAT_METRICS.join(", ")}`);
+  const metric = rawMetric as StatMetric;
+  const rawStatus = q.get("status") ?? "all";
+  if (!["all", "ok", "fail"].includes(rawStatus)) throw bad('status must be "all", "ok" or "fail"');
+  const status = rawStatus as StatStatus;
+  const problem = statStatusProblem(metric, status);
+  if (problem) throw bad(problem);
+  const rawDirection = q.get("direction") ?? defaultStatDirection(metric, status);
+  if (!(STAT_DIRECTIONS as readonly string[]).includes(rawDirection)) throw bad(`direction must be one of ${STAT_DIRECTIONS.join(", ")}`);
+  const comparison = comparisonParam(q);
+  if (!comparison) throw bad("compare must be one of previous, yesterday, lastWeek, weekAverage");
+  const { from, to } = range(q, now, 1 * DAY);
+  return { name, where, status, metric, direction: rawDirection as StatDirection, from, to, comparison: comparison as CompareAsk["comparison"] };
+}
+
+/** The comparison as the API returns it: both windows' values, the deltas against the baseline, and what to watch out for. */
+function compareJson(ask: CompareAsk, reads: MetricComparisonRead[], extra: Record<string, unknown> = {}) {
+  const query = { name: ask.name, where: ask.where, status: ask.status, metric: ask.metric };
+  const merged = aggregateMetricComparison(query, ask.comparison.mode, ask.direction, reads);
+  return {
+    name: ask.name,
+    metric: ask.metric,
+    status: ask.status,
+    where: whereJson(ask.where),
+    direction: ask.direction,
+    from: iso(ask.from),
+    to: iso(ask.to),
+    mode: ask.comparison.mode,
+    timeZone: ask.comparison.timeZone,
+    ...extra,
+    current: merged.current,
+    windows: merged.windows.map((w) => ({ from: iso(w.from), to: iso(w.to), value: w.value, complete: w.complete })),
+    comparison: merged.comparison,
+    caveats: comparisonCaveats({ usesRaw: ask.where.length > 0, current: merged.current, windows: merged.windows, comparison: merged.comparison }),
+  };
 }
 
 /** `tz=+08:00`, `tz=-05:00`, `tz=+05:30` or `tz=Z`. A multiple of 5 minutes, because counts are stored per 5 minutes. */
