@@ -774,15 +774,25 @@ export class Bucket extends DurableObject<Env> {
     if (this.env.ARCHIVE && retention.raw !== null) archived = await this.archive(this.env.ARCHIVE, rawCutoff(retention.raw, now));
     const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
     // Alerts run beside retention/archive work on the same bounded alarm. A failure in one rule
-    // is recorded on that rule and never stops retention or the other rules.
-    this.alerts.evaluateDue(now, ALERT_EVALUATION_BATCH);
+    // is recorded on that rule and never stops retention or the other rules; a failure of the
+    // alert store itself must still leave the retention alarm scheduled.
+    try {
+      this.alerts.evaluateDue(now, ALERT_EVALUATION_BATCH);
+    } catch (err) {
+      console.error("alert evaluation failed", err);
+    }
     const more = purged.more || archived.more;
     const nextExpiry = purged.nextExpiry;
     const regular = nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
     // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
     const retentionNext = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     // Wake for the earliest alert check too, even on an idle bucket.
-    const alertNext = this.alerts.nextCheckAt();
+    let alertNext: number | null = null;
+    try {
+      alertNext = this.alerts.nextCheckAt();
+    } catch (err) {
+      console.error("alert schedule read failed", err);
+    }
     const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
     const next =
       retentionNext === null ? alertWake : alertWake === null ? retentionNext : Math.min(retentionNext, alertWake);

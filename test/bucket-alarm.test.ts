@@ -188,6 +188,31 @@ describe("bucket alarm with alerts", () => {
     }
   });
 
+  it("keeps retention alarms running when the alert store itself fails", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.setSystemTime(T0);
+      const { db, bucket, alarmNow } = await bucketHarness("1");
+      await bucket.setRetention({ raw: 1, "5m": 1, "1h": 1, "1d": 1 });
+      await bucket.ingest("hash", [ev("old_event", T0)], [], "test-bucket");
+      const later = T0 + 2 * 86_400_000;
+      // A recent event survives the purge and gives retention a future expiry to schedule.
+      await bucket.ingest("hash", [ev("kept_event", later - 60 * MIN)], [], "test-bucket");
+      db.exec(`DROP TABLE alerts`);
+      vi.setSystemTime(later);
+      await bucket.alarm();
+      expect((await bucket.recent({ name: "old_event", before: null, limit: 10 }))).toEqual([]);
+      expect((await bucket.recent({ name: "kept_event", before: null, limit: 10 }))).toHaveLength(1);
+      // Retention expiry was still scheduled even though alert evaluation and scheduling failed.
+      expect(alarmNow()).not.toBeNull();
+      expect(alarmNow()!).toBeGreaterThan(later);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("persists alert history and recovers after the Durable Object restarts", async () => {
     vi.useFakeTimers();
     try {
