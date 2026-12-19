@@ -163,7 +163,7 @@ describe("evidence MCP tools", () => {
       status: "ok",
       name: "signups",
       metric: "total",
-      unit: "events",
+      unit: "total",
       method: { baseline: "median", scale: "median-absolute-deviation", minHistory: 3 },
       window: { interval: "1h", resolution: "5m" },
     });
@@ -259,7 +259,7 @@ describe("evidence MCP tools", () => {
     });
     const out = result.structuredContent;
     expect(out).toMatchObject({ status: "ok", method: { name: "pearson", coefficientUnit: "unitless", minPairs: 3 } });
-    expect(out.series.map((s: any) => s.unit)).toEqual(["events", "events", "events"]);
+    expect(out.series.map((s: any) => s.unit)).toEqual(["total", "total", "total"]);
     expect(out.correlations.map((c: any) => [c.left.name, c.right.name, c.coefficient])).toEqual([
       ["ready_ips", "proxy_success", 1],
       ["ready_ips", "proxy_403", -1],
@@ -375,7 +375,7 @@ describe("evidence MCP tools", () => {
     });
     expect(result.isError).toBeFalsy();
     const out = result.structuredContent;
-    expect(out).toMatchObject({ status: "ok", causation: "not-established", unit: "events" });
+    expect(out).toMatchObject({ status: "ok", causation: "not-established", unit: "total" });
     expect(out.windows.before.compared).toEqual({ from: new Date(at(18, 5)).toISOString(), to: new Date(at(18, 8)).toISOString() });
     expect(out.windows.after.compared).toEqual({ from: new Date(at(18, 9)).toISOString(), to: new Date(at(18, 12)).toISOString() });
     expect(out.before).toMatchObject({ value: 300, samples: 3, slots: { expected: 3, present: 3, missing: 0 } });

@@ -5,7 +5,8 @@ A runnable Cloudflare Worker showing both ways to send the built-in `$pv` page v
 - `GET /` serves a page with the copyable deferred browser tracker snippet. The tracker
   collects the first visible load and SPA navigations, strips non-UTM queries, credentials,
   secrets and fragments before sending, and uses no cookies, localStorage identifiers or
-  fingerprinting.
+  fingerprinting. The snippet explicitly opts into engagement measurement at a 10% sample rate.
+
 - `GET /orders/:id` serves a server-rendered page and sends `$pv` from the Worker with the
   original visitor's `ip` and `web` context (`url`, `referrer`, `language`,
   `route`, `userAgent`, `country`, `region`). The Worker's own user agent and location are never
@@ -58,6 +59,10 @@ Then read the report or dashboard:
 
 ```bash
 curl "https://<worker>/v1/buckets/shop-web/web/report?range=24h&interval=1h&metrics=pageviews,visitors&by=source,pathname&limit=20" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+
+# Opt-in visible time and scroll-depth reach for the sampled browser views:
+curl "https://<worker>/v1/buckets/shop-web/web/engagement?range=24h&interval=1h&limit=20" \
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 

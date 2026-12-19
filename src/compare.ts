@@ -33,8 +33,10 @@ export interface AggregatedMetricComparison {
 }
 
 function combinedWindow(query: MetricQuery, windows: MetricWindowRead[]): { value: number | null; complete: boolean } {
+  const complete = windows.length > 0 && windows.every((w) => w.complete);
+  if (!complete) return { value: null, complete: false };
   const parts = sumStatMetricParts(windows.map((w) => w.parts));
-  return { value: statMetricValue(query.metric, query.status, parts), complete: windows.every((w) => w.complete) };
+  return { value: statMetricValue(query.metric, query.status, parts), complete: true };
 }
 
 export function aggregateMetricComparison(

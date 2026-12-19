@@ -32,6 +32,7 @@ function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): Nor
 
 /** The worker class imports Cloudflare-only globals, which the node test project does not type. */
 const BUCKET_MODULE: string = "../src/bucket";
+const INDEX_MODULE: string = "../src/index";
 type BucketLike = {
   create(keyHash: string, name?: string | null): Promise<boolean>;
   alarm(): Promise<void>;
@@ -49,9 +50,18 @@ type BucketLike = {
   deleteEvent(name: string): Promise<unknown>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
+  overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null } | null>;
+  compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
+  byProp(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
+  propKeys(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
+  chartData(ask: Record<string, unknown>, q: Record<string, unknown>): Promise<{ charts: { data: { rawFrom: string } }[] } | null>;
 };
 async function loadBucket(): Promise<{ Bucket: new (ctx: never, env: never) => BucketLike }> {
   return (await import(BUCKET_MODULE)) as { Bucket: new (ctx: never, env: never) => BucketLike };
+}
+
+async function loadHandleRequest(): Promise<(request: Request, env: unknown, as?: unknown) => Promise<Response>> {
+  return ((await import(INDEX_MODULE)) as { handleRequest: (request: Request, env: unknown, as?: unknown) => Promise<Response> }).handleRequest;
 }
 
 /** Runs the real Bucket class against node:sqlite and an in-memory alarm slot. */
@@ -630,7 +640,7 @@ describe("bucket alarm with alerts", () => {
   });
 });
 
-describe("raw coverage for web reports", () => {
+describe("raw coverage at the retention edge", () => {
   const DAY = 86_400_000;
   const from = T0 - 60 * DAY;
   const read = async (bucket: BucketLike, start = from) =>
@@ -675,6 +685,159 @@ describe("raw coverage for web reports", () => {
       await other.importEvents([view(T0 - 20 * DAY)]);
       await other.setRetention({ raw: 90 });
       expect(await read(other)).toMatchObject({ rawFrom: T0 - 20 * DAY + 1, lostBefore: T0 - 20 * DAY + 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a recorded raw gap inside the request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.setRetention({ raw: 0 });
+      vi.setSystemTime(T0 + 4999);
+      await bucket.ingest("hash", [view(T0 + 4999)], [null]);
+      await bucket.setRetention({ raw: 1 });
+      vi.setSystemTime(T0 + DAY + 37);
+      expect(await read(bucket, T0)).toMatchObject({ rawFrom: T0 + 5000, lostBefore: T0 + 5000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("covers a full-retention report within the request clock edge without reading the archive", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      const workerNow = T0 + 200;
+      const to = workerNow + 1;
+      const from = to - 90 * DAY;
+      vi.setSystemTime(workerNow);
+      const readRaw = bucket.webReportEvents.bind(bucket);
+      bucket.webReportEvents = async (q) => {
+        vi.setSystemTime(workerNow + 37);
+        return readRaw(q);
+      };
+      let lists = 0;
+      const r2 = {
+        list: async () => {
+          lists++;
+          return { objects: [], truncated: false };
+        },
+      };
+      const registry = { ensureArchiveGeneration: async () => true };
+      const env = {
+        ADMIN_TOKEN: "unused",
+        BUCKET: { idFromName: (name: string) => name, get: () => bucket },
+        REGISTRY: { idFromName: () => "registry", get: () => registry },
+        ARCHIVE: r2,
+      };
+      const handleRequest = await loadHandleRequest();
+      const res = await handleRequest(new Request("http://test/v1/buckets/test-bucket/web/report?range=90d&interval=1d"), env, {
+        kind: "admin",
+        tenancy: { kind: "system" },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        coverage: { start: new Date(from).toISOString(), complete: true, rawFrom: new Date(from).toISOString(), rawGap: null, archive: { used: false, objects: 0 } },
+      });
+      expect(lists).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still reports a full-retention gap beyond the request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      const workerNow = T0 + 200;
+      const from = workerNow - 90 * DAY;
+      const readRaw = () => bucket.webReportEvents({ from, to: workerNow, limit: 100, maxBytes: 1_000_000, fields: { web: [], props: [], visitors: true }, scan: true });
+      vi.setSystemTime(workerNow + 10_000);
+      expect((await readRaw())!.rawFrom).toBe(from);
+      vi.setSystemTime(workerNow + 10_001);
+      expect((await readRaw())!.rawFrom).toBe(from + 10_001);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts exact range visitors within the same request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("1");
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      await bucket.ingest("hash", [ev("signup", at, { distinctId: "user-1" })], [null], "test-bucket");
+      const workerNow = T0 + 60 * MIN + 200;
+      const from = workerNow - DAY;
+      vi.setSystemTime(workerNow + 37);
+      const out = await bucket.overview({ uvRange: { from, to: workerNow } });
+      expect(out?.uvRange).toMatchObject({ total: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports filtered property and chart coverage within the same request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("1");
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      await bucket.ingest("hash", [ev("signup", at, { props: { plan: "pro" } })], [null], "test-bucket");
+      const workerNow = T0 + 60 * MIN + 200;
+      const from = workerNow - DAY;
+      vi.setSystemTime(workerNow + 37);
+      const q = { name: "signup", key: "plan", from, to: workerNow, limit: 10 };
+      expect((await bucket.byProp(q))?.rawFrom).toBe(from);
+      expect((await bucket.propKeys(q))?.rawFrom).toBe(from);
+      const chart = await bucket.chartData(
+        {
+          ids: [],
+          charts: [
+            {
+              title: "Signups",
+              kind: "line",
+              series: [{ name: "signup", metric: "total", where: { plan: "pro" }, status: "all", label: null, color: null, axis: "left", groupBy: null, topN: 5 }],
+            },
+          ],
+        },
+        { from, to: workerNow, interval: "1h", offsetMinutes: 0 },
+      );
+      expect(chart?.charts[0]?.data.rawFrom).toBe(new Date(from).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a filtered metric comparison complete within the same request clock edge", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness("1");
+      const at = T0 + 30 * MIN;
+      vi.setSystemTime(at);
+      await bucket.ingest("hash", [ev("signup", at, { props: { plan: "pro" } })], [null], "test-bucket");
+      const workerNow = T0 + 60 * MIN + 200;
+      const from = workerNow - DAY;
+      vi.setSystemTime(workerNow + 37);
+      const out = await bucket.compareMetric({
+        name: "signup",
+        where: [{ key: "plan", value: "pro" }],
+        status: "all",
+        metric: "total",
+        from,
+        to: workerNow,
+        comparison: { mode: "previous", timeZone: "UTC" },
+      });
+      expect(out?.current.complete).toBe(true);
     } finally {
       vi.useRealTimers();
     }

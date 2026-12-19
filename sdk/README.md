@@ -49,7 +49,7 @@ own, so one can be revoked without stopping the others. Every field and limit is
 | Call | What it records | How it is read |
 | --- | --- | --- |
 | `track(name, options)` | An ordinary event once | `total` increases by 1. Its `value` is a **sample value** (for example a duration), summed and averaged without inflating the count |
-| `increment(name, amount?, options)` | An explicit counter increment (`type: "counter"`) | `total` increases by `amount`; omitted `amount` is 1 and `0` is kept, adding zero |
+| `increment(name, amount?, options)` | An explicit counter increment (`type: "counter"`) | `total` increases by `amount`; omitted `amount` is 1, `0` is kept (adding zero), and `amount` must be a finite nonnegative number (negative amounts throw a `TypeError`) |
 | `gauge(name, value, options)` | A **sample value** that is a reading | The latest reading wins; readings are shown, never added up |
 | `heartbeat(name, options)` | A liveness event with a freshness monitor | One counted event per beat; `lastSeenAt` is the latest activity and `state` turns `stale` after `expectedInterval` plus `grace`. The dashboard shows **Last seen** and an overdue state |
 | `result(name, ok, options)` | An outcome (`ok` true or false), with optional `reason` | `ok`/`fail` counts and **success rate** `ok / (ok + fail)`; a failed result with `reason: "timeout"` counts as one failure for that reason |
@@ -62,8 +62,11 @@ summed and averaged as a sample and does not inflate `total`, and events without
 or raise the success rate. A name cannot mix counter, gauge and timing types.
 
 `increment(name, amount, options)` forwards `ts`, `props` and `idempotencyKey`. `amount` must be a
-finite number. `heartbeat(name, options)` accepts `expectedInterval`/`expectedIntervalMs`,
-`grace`/`graceMs`, `ts`, `props` and `idempotencyKey`; durations normalize to milliseconds. Keep one
+finite nonnegative number: zero and fractions are allowed, while a negative amount throws a
+`TypeError` before queueing; use `gauge` for a reading that goes up and down. Negative values stay
+valid on `track` measurements and gauge readings. `heartbeat(name, options)` accepts
+`expectedInterval`/`expectedIntervalMs`, `grace`/`graceMs`, `ts`, `props` and `idempotencyKey`;
+durations normalize to milliseconds. Keep one
 stable heartbeat name per service or worker role, not one per process ID, so all beats stay in one
 series instead of creating a new time series per process. Repeating the same configuration is cheap:
 the server updates a monitor only when its configuration changes, and a manager's manual setting
@@ -82,7 +85,7 @@ the attribution rules and field dictionary.
 
 ### Browser tracker
 
-`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event (about 6 KB gzip as the
+`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event (about 7 KB gzip as the
 standalone script served at `/tracker.js`). It tracks the first visible load and SPA navigations, deduplicates
 unchanged routes, supports manual page views, opt-in hash routing, route exclusions and a before-send route template.
 It strips non-UTM queries, fragments, credentials and secrets before sending, reads no form fields, and uses no
@@ -99,6 +102,7 @@ const tracker = createPageviewTracker({
   beforeSend: (page) => (page.path.startsWith("/products/") ? "/products/:id" : undefined),
   // disabled: true, // start off until tracker.enable() after consent
   // manual: true,   // only explicit tracker.pageview({ props }) calls
+  // engagement: { sampleRate: 0.1, intervalMs: 30_000 }, // opt-in visible time/scroll depth
   // debug: true,
 });
 tracker.pageview({ props: { variant: "B" } }); // manual view; automatic views are deduplicated
@@ -107,6 +111,13 @@ tracker.pageview({ props: { variant: "B" } }); // manual view; automatic views a
 Or load the same tracker with a deferred script tag; the snippet and options are in the
 [Browser tracker docs](https://opencounter.app/docs#tracker). For a self-hosted endpoint set `data-endpoint` (or
 `endpoint`), and allow the script and `connect-src` in your CSP.
+
+Engagement measurement is off unless `engagement` is set. For sampled views it correlates cumulative visible time
+and maximum scroll depth with a random per-route token whose measurement ends after at most ten minutes; it sends no per-scroll
+requests, element text, form contents, persistent identifier or raw URL secrets. Measurement requests share the
+tracker's rolling `maxEventsPerMinute` budget with page views. Use `sampleRate` deliberately:
+measurement can add one update per interval plus a final update for each sampled view. See
+[engagement reports](https://opencounter.app/docs#engagement-reports) for exact semantics.
 
 ### Migration from `props.page`
 

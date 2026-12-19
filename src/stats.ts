@@ -128,7 +128,7 @@ export const STATS_SCHEMA = [
   )`,
 ];
 
-/** Added after the first stats release; existing rows keep counting events (`total`). */
+/** Added after the first stats release; existing rows keep their increment-total metric (`total`). */
 export const STATS_MIGRATIONS = [`ALTER TABLE stats ADD COLUMN metric TEXT NOT NULL DEFAULT 'total'`];
 
 /**
