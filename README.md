@@ -986,7 +986,7 @@ daily counts.
 The dashboard's **Active now** card shows how many people are on the site right now: distinct visitors with at least
 one accepted `$pv` in the rolling five-minute window `(asOf - 300 seconds, asOf]`. It counts recent visits, not open
 sockets or tabs, and is independent of the historical range picked for the charts. The card refreshes every 20 seconds
-while its tab is visible. Click it to show each active visitor's latest page aggregated by normalized `web.route` (falling back to `props.page`) path, with a
+while its tab is visible, and is left out where there were no `$pv` events in the range or the last seven days. Click it to show each active visitor's latest page aggregated by normalized `web.route` (falling back to `props.page`) path, with a
 bounded Other/Unknown row.
 
 ```bash

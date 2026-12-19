@@ -1206,6 +1206,27 @@ describe("dashboard", () => {
     expect(script).not.toContain('text: "Event count"');
   });
 
+  it("shows Active now only where there are page views", () => {
+    const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    const start = script.indexOf("function showsActive(");
+    const end = script.indexOf("\n}\n", start) + 2;
+    expect(start).toBeGreaterThanOrEqual(0);
+    const showsActive = new Function(`${script.slice(start, end)}; return showsActive;`)() as (names: unknown[], pv: unknown, active: unknown) => boolean;
+    const idle = { activeVisitors: 0, pageviews: 0 };
+    const job = { name: "job", type: "counter" };
+    const empty = { name: "$pv", points: [{ total: 0 }, { total: 0 }] };
+    expect(showsActive([job], empty, idle)).toBe(false);
+    expect(showsActive([job], null, idle)).toBe(false);
+    expect(showsActive([{ name: "$pv", type: "gauge" }], { type: "gauge", points: [{ total: 3 }] }, idle)).toBe(false);
+    // A quiet site keeps its card: page views in the range, or earlier in the week.
+    expect(showsActive([job, { name: "$pv", type: "counter" }], empty, idle)).toBe(true);
+    expect(showsActive([job], { name: "$pv", points: [{ total: 7 }, { total: 0 }] }, idle)).toBe(true);
+    // The first page views arrive while the dashboard is open.
+    expect(showsActive([job], empty, { activeVisitors: 1, pageviews: 1 })).toBe(true);
+    expect(showsActive([{ name: "$pv" }], empty, null)).toBe(false);
+    expect(script).toContain("showsActive(d.names, o.pv, activeData) ? activeData : null");
+  });
+
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {
     const html = renderDashboard("n");
     expect(html).toContain("Active now");
