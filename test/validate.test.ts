@@ -312,6 +312,40 @@ describe("parseBatch", () => {
     expect(pv.ok && pvOther.ok && eventFingerprint(pv.events[0]!)).not.toBe(pvOther.ok && eventFingerprint(pvOther.events[0]!));
   });
 
+  it("leaves request-derived web audience and geography out of keyed browser content", () => {
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const body = {
+      name: "$pv",
+      idempotencyKey: "pv-network",
+      web: { url: "https://shop.example/pricing", userAgent: "Googlebot/2.1", country: "US", region: "TX" },
+    };
+    const first = parseBatch(body, NOW, "live", { browser: true, userAgent: iphone, country: "de", region: "BE" });
+    const retry = parseBatch(body, NOW + 1000, "live", { browser: true, userAgent: chrome, country: "FR", region: "IDF" });
+    expect(first.ok && retry.ok).toBe(true);
+    if (first.ok && retry.ok) {
+      expect(first.events[0]!.web).toMatchObject({ browser: "Safari", os: "iOS", country: "DE", region: "BE" });
+      expect(retry.events[0]!.web).toMatchObject({ browser: "Chrome", os: "Windows", country: "FR", region: "IDF" });
+      expect(eventFingerprint(first.events[0]!)).toBe(eventFingerprint(retry.events[0]!));
+      expect(Object.keys(first.events[0]!)).not.toContain("serverWebFields");
+    }
+
+    const serverFingerprint = (web: { userAgent: string; country: string; region: string }) => {
+      const parsed = parseBatch(
+        { name: "$pv", ip: "203.0.113.7", idempotencyKey: "pv-server", web: { url: "https://shop.example/pricing", ...web } },
+        NOW,
+      );
+      if (!parsed.ok) throw new Error("server page view rejected");
+      return eventFingerprint(parsed.events[0]!);
+    };
+    const base = { userAgent: iphone, country: "DE", region: "BE" };
+    expect(serverFingerprint({ ...base, country: "FR" })).not.toBe(serverFingerprint(base));
+    expect(serverFingerprint({ ...base, region: "IDF" })).not.toBe(serverFingerprint(base));
+    expect(serverFingerprint({ ...base, userAgent: chrome })).not.toBe(serverFingerprint(base));
+  });
+
   it("reads IPv4 and IPv6 addresses", () => {
     expect(parseIp("192.168.0.1")).toBe("192.168.0.1");
     expect(parseIp("256.1.1.1")).toBeNull();
@@ -554,5 +588,5 @@ describe("parseBatch", () => {
 it("passes only digests of keyed payloads to storage",async()=>{
   const {eventFingerprints}=await import("../src/validate");
   const parsed=parseBatch({name:"$pv",ip:"203.0.113.7",idempotencyKey:"pv"},Date.now());
-  expect(parsed.ok && (await eventFingerprints(parsed.events))[0]).toMatch(/^[0-9a-f]{64}$/);
+  expect(parsed.ok && (await eventFingerprints(parsed.events))[0]?.current).toMatch(/^[0-9a-f]{64}$/);
 });

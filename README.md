@@ -156,14 +156,21 @@ bucket and its current generation, and its acceptance is remembered for 24 hours
   conflicting event; nothing in that batch is stored.
 - Content is compared after normalization: property key order, omitted versus null fields, and explicit `ts` formats
   do not matter, while a server-assigned `ts` (an event sent without `ts`) is ignored so retries at different times
-  still match.
+  still match. Browser `$pv` audience dimensions derived from the request User-Agent (`browser`, `os`, `device` and
+  `bot`) and edge geography (`country` and `region`) are server-assigned in the same way and stay out of the
+  comparison; a server event's explicit `web.userAgent`, `web.country` and `web.region` remain sender content.
 - After the 24-hour window the key may be used again as a new event. Deleting a bucket removes its accepted keys and
   recreating the name starts a new generation and window.
 
 Events without `idempotencyKey` are unchanged and count every time they are sent. Browser and server SDK calls
 accept `idempotencyKey` in their options. Imports (`POST /v1/buckets/:b/import`) follow the same key rules; an import
 without keys still counts every event each time it is sent. Existing buckets gain the deduplication table
-automatically the next time they are opened; no data rewrite or configuration is needed.
+automatically the next time they are opened; no manual migration or configuration is needed. Keys accepted before
+request-derived `$pv` dimensions were left out hold a one-way fingerprint of the old comparison, so they cannot be
+rewritten blindly. A retry that still matches that old fingerprint adds the new fingerprint to the acceptance
+without extending its window, after which network or User-Agent changes collapse normally. If the first retry after
+that upgrade already arrives with different request-derived context, the old fingerprint cannot prove the content is
+the same and the key can still conflict until that acceptance expires, never longer than 24 hours from first acceptance.
 
 ### Counters and measurements
 

@@ -1,7 +1,13 @@
 import { durationField } from "./monitor";
+import { sha256Hex } from "./keys";
 import { normalizeWeb, type WebContext, type WebNormalizeOptions } from "./web";
 
 export type { WebContext } from "./web";
+
+/** `$pv` dimensions that a browser request derives from the request itself rather than from the event body. */
+export type ServerWebField = "browser" | "os" | "device" | "bot" | "country" | "region";
+
+const SERVER_WEB_FIELDS: readonly ServerWebField[] = ["browser", "os", "device", "bot", "country", "region"];
 
 export const LIMITS = {
   maxBatch: 500,
@@ -66,6 +72,8 @@ export interface NormalizedEvent {
   serverTs?: true;
   /** Internal: the explicit visitor IP, kept only to compare keyed content; never stored. */
   idempotencyIp?: string;
+  /** Internal: web dimensions filled in from the request rather than stated by the sender. */
+  serverWebFields?: readonly ServerWebField[];
 }
 
 /** What one event adds to `total`: an explicit counter's increment, otherwise one event or reading. */
@@ -341,13 +349,14 @@ export function normalizeEvent(
   return attachInternal(event, {
     serverTs: key !== null && tsDefaulted,
     idempotencyIp: key !== null && cleanIp !== null ? cleanIp : undefined,
+    serverWebFields: key !== null && options.browser && cleanWeb !== null ? SERVER_WEB_FIELDS : undefined,
   });
 }
 
 /** Copies non-enumerable idempotency metadata onto an event (spreads and RPC clone drop it). */
 function attachInternal<T extends NormalizedEvent>(
   event: T,
-  meta: { serverTs?: boolean; idempotencyIp?: string },
+  meta: { serverTs?: boolean; idempotencyIp?: string; serverWebFields?: readonly ServerWebField[] },
 ): T {
   if (meta.serverTs) {
     Object.defineProperty(event, "serverTs", { value: true, enumerable: false, configurable: true });
@@ -355,19 +364,37 @@ function attachInternal<T extends NormalizedEvent>(
   if (meta.idempotencyIp !== undefined) {
     Object.defineProperty(event, "idempotencyIp", { value: meta.idempotencyIp, enumerable: false, configurable: true });
   }
+  if (meta.serverWebFields !== undefined) {
+    Object.defineProperty(event, "serverWebFields", { value: meta.serverWebFields, enumerable: false, configurable: true });
+  }
   return event;
 }
 
 /**
  * Canonical content of a normalized event for idempotency comparisons. Property key order,
  * omitted-versus-null fields and explicit time formats normalize away; the server-assigned `ts`
- * of an event that named no time is ignored. The key itself is identity, not content.
+ * of an event that named no time is ignored, and so are `$pv` dimensions a browser request derived
+ * from the request itself. The key itself is identity, not content.
  */
 export function eventFingerprint(event: NormalizedEvent): string {
+  return fingerprint(event, false);
+}
+
+/** The canonical content before request-derived web dimensions were left out. */
+function legacyEventFingerprint(event: NormalizedEvent): string {
+  return fingerprint(event, true);
+}
+
+function fingerprint(event: NormalizedEvent, includeServerWeb: boolean): string {
   const props =
     event.props === null
       ? null
       : Object.fromEntries(Object.keys(event.props).sort().map((key) => [key, event.props![key]]));
+  let web: Partial<WebContext> | undefined = event.web;
+  if (!includeServerWeb && web && event.serverWebFields?.length) {
+    web = { ...web };
+    for (const field of event.serverWebFields) delete web[field];
+  }
   return JSON.stringify([
     event.name,
     event.type ?? null,
@@ -379,16 +406,34 @@ export function eventFingerprint(event: NormalizedEvent): string {
     props,
     event.idempotencyIp ?? null,
     ...(event.expectedIntervalMs !== undefined ? [event.expectedIntervalMs, event.graceMs] : []),
-    ...(event.web ? [event.web] : []),
+    ...(web ? [web] : []),
   ]);
 }
 
-/** Fingerprints for a whole batch, preserving metadata that RPC arguments would otherwise drop. */
-export async function eventFingerprints(events: NormalizedEvent[]): Promise<(string | null)[]> {
+/** The current fingerprint, plus the pre-change one when request-derived web fields make it differ. */
+export interface EventFingerprintSet {
+  current: string;
+  legacy?: string;
+}
+
+/** Fingerprints for one normalized event, in canonical form inside the object storage boundary. */
+export function eventFingerprintSet(event: NormalizedEvent): EventFingerprintSet {
+  const current = eventFingerprint(event);
+  if (!event.serverWebFields?.length) return { current };
+  const legacy = legacyEventFingerprint(event);
+  return legacy === current ? { current } : { current, legacy };
+}
+
+/** Digest fingerprints for a whole batch, preserving metadata that RPC arguments would otherwise drop. */
+export async function eventFingerprints(events: NormalizedEvent[]): Promise<(EventFingerprintSet | null)[]> {
   // Never persist the canonical input, which can contain an IP or arbitrary props.
   return Promise.all(events.map(async (event) => {
     if (event.idempotencyKey === undefined) return null;
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(eventFingerprint(event)));
-    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    const both = eventFingerprintSet(event);
+    const [current, legacy] = await Promise.all([
+      sha256Hex(both.current),
+      both.legacy === undefined ? Promise.resolve(undefined) : sha256Hex(both.legacy),
+    ]);
+    return legacy === undefined ? { current } : { current, legacy };
   }));
 }
