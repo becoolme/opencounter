@@ -194,6 +194,106 @@ describe("worker", () => {
     expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null, lastSeenAt: beforeImport });
   });
 
+  it("ingests SDK increments, heartbeats, outcomes and ordinary measurements", async () => {
+    const created = (await (await admin("/v1/buckets/instrumented", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const beats = [now - 3 * 60_000, now - 2 * 60_000, now - 60_000];
+    const batches: { events: unknown[] }[] = [];
+    const recordingFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      batches.push(JSON.parse(String(init?.body)) as { events: unknown[] });
+      return fetch(input, init);
+    };
+    const counter = createClient({
+      endpoint: base,
+      key: created.ingestKey,
+      flushAt: 4,
+      flushIntervalMs: 0,
+      fetch: recordingFetch as typeof fetch,
+    });
+
+    for (const ts of beats) counter.heartbeat("whois_worker", { expectedInterval: "5m", ts });
+    counter.heartbeat("overdue_worker", { expectedInterval: "10s", ts: now - 120_000 });
+    await counter.flush();
+    counter.increment("whois_inserted", 618);
+    counter.increment("single_inserted");
+    counter.result("whois_job", false, { reason: "timeout" });
+    counter.result("whois_job", true);
+    await counter.flush();
+    counter.gauge("queue_depth", 12);
+    counter.track("scroll_depth", { value: 850, idempotencyKey: "scroll-1" });
+    await counter.shutdown();
+
+    // Explicit flushes send each batch, and shutdown sends the remaining queued events.
+    expect(batches.map((b) => b.events.length)).toEqual([4, 4, 2]);
+    const names = (await (await admin("/v1/buckets/instrumented/names?range=24h")).json()) as {
+      names: { name: string; type: string; total: number; ok: number; fail: number; lastSeenAt: string; staleAt: string | null; state: string; expectedIntervalMs: number | null; graceMs: number | null; lastValue: number | null }[];
+    };
+    const byName = new Map(names.names.map((n) => [n.name, n]));
+
+    const worker = byName.get("whois_worker")!;
+    expect(worker).toMatchObject({ type: "counter", total: 3, expectedIntervalMs: 300_000, graceMs: 0, state: "fresh" });
+    expect(worker.lastSeenAt).toBe(new Date(beats[2]!).toISOString());
+    expect(worker.staleAt).toBe(new Date(beats[2]! + 300_000).toISOString());
+    const overdue = byName.get("overdue_worker")!;
+    expect(overdue).toMatchObject({ type: "counter", total: 1, expectedIntervalMs: 10_000, graceMs: 0, state: "stale" });
+    expect(overdue.lastSeenAt).toBe(new Date(now - 120_000).toISOString());
+    expect(overdue.staleAt).toBe(new Date(now - 110_000).toISOString());
+    // The latest activity is exposed through overview too, for the dashboard row.
+    const overview = (await (await admin("/v1/buckets/instrumented/overview?range=24h&interval=15m")).json()) as {
+      names: { name: string; lastSeenAt: string; state: string }[];
+    };
+    expect(overview.names.find((n) => n.name === "whois_worker")).toMatchObject({
+      lastSeenAt: new Date(beats[2]!).toISOString(),
+      state: "fresh",
+    });
+
+    // Repeating the same heartbeat configuration keeps a manager's manual setting and advances only activity.
+    expect((await admin("/v1/buckets/instrumented/monitoring?name=whois_worker", { method: "PUT", body: JSON.stringify({ expectedInterval: "10m" }) })).status).toBe(200);
+    const later = beats[2]! + 2_000;
+    const again = createClient({ endpoint: base, key: created.ingestKey, flushIntervalMs: 0 });
+    again.heartbeat("whois_worker", { expectedInterval: "5m", ts: later });
+    again.heartbeat("whois_worker", { expectedInterval: "5m", ts: later + 1_000 });
+    await again.shutdown();
+    const managed = ((await (await admin("/v1/buckets/instrumented/names?range=24h")).json()) as {
+      names: { name: string; total: number; expectedIntervalMs: number | null; graceMs: number | null; lastSeenAt: string; staleAt: string | null; state: string }[];
+    }).names.find((n) => n.name === "whois_worker")!;
+    expect(managed).toMatchObject({
+      total: 5,
+      expectedIntervalMs: 600_000,
+      graceMs: 0,
+      lastSeenAt: new Date(later + 1_000).toISOString(),
+      staleAt: new Date(later + 1_000 + 600_000).toISOString(),
+      state: "fresh",
+    });
+
+    const inserted = (await (await admin("/v1/buckets/instrumented/series?name=whois_inserted&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number | null };
+    };
+    expect(inserted.summary).toMatchObject({ total: 618, valueSum: 618, valueAvg: 618 });
+    const single = (await (await admin("/v1/buckets/instrumented/series?name=single_inserted&interval=1h&range=24h")).json()) as {
+      summary: { total: number };
+    };
+    expect(single.summary.total).toBe(1);
+
+    const job = (await (await admin("/v1/buckets/instrumented/series?name=whois_job&interval=1h&range=24h")).json()) as {
+      summary: { total: number; ok: number; fail: number; successRate: number | null };
+    };
+    expect(job.summary).toMatchObject({ total: 2, ok: 1, fail: 1, successRate: 0.5 });
+    const reasons = (await (await admin("/v1/buckets/instrumented/breakdown?name=whois_job")).json()) as { rows: { key: string; total: number }[] };
+    expect(reasons.rows).toEqual([{ key: "timeout", total: 1, ok: 0, fail: 0, successRate: null }]);
+
+    const gauge = (await (await admin("/v1/buckets/instrumented/series?name=queue_depth&interval=1h&range=24h")).json()) as {
+      type: string;
+      summary: { total: number; lastValue: number | null };
+    };
+    expect(gauge).toMatchObject({ type: "gauge", summary: { total: 1, lastValue: 12 } });
+    // A duration on an ordinary track event is a sample value: one event, not 850.
+    const scroll = (await (await admin("/v1/buckets/instrumented/series?name=scroll_depth&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueCount: number; valueAvg: number | null };
+    };
+    expect(scroll.summary).toMatchObject({ total: 1, valueSum: 850, valueCount: 1, valueAvg: 850 });
+  });
+
   it("deduplicates retried event submissions by idempotencyKey", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
     const send = (body: unknown, key = ingestKey) =>
@@ -318,6 +418,139 @@ describe("worker", () => {
       summary: { total: number; valueSum: number; valueAvg: number };
     };
     expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
+  });
+
+  it("exposes optional submission counts and extrema on bucket and project series", async () => {
+    const a = (await (await admin("/v1/buckets/inc-a", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/inc-b", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
+    const now = Date.now();
+    // Both events of each bucket share one past hourly slot, away from any boundary the test could straddle.
+    const slot = Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000;
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await send(a.ingestKey, [
+      { name: "whois_inc", type: "counter", value: 738, ts: slot + 1000 },
+      { name: "whois_inc", type: "counter", value: 616, ts: slot + 2000 },
+    ])).status).toBe(202);
+    expect((await send(b.ingestKey, [
+      { name: "whois_inc", type: "counter", value: 0, ts: slot + 1000 },
+      { name: "whois_inc", type: "counter", ts: slot + 2000 },
+    ])).status).toBe(202);
+
+    type Summary = {
+      total: number;
+      valueSum: number;
+      valueCount: number;
+      valueAvg: number | null;
+      submissionCount?: number | null;
+      valueMin?: number | null;
+      valueMax?: number | null;
+      coverage?: string;
+    };
+    type Series = { summary: Summary; points: Summary[]; byBucket?: { bucket: string; summary: Summary }[] };
+    const include = "include=submissionCount,valueMin,valueMax,valueAvg";
+    const one = (await (await admin(`/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&${include}`)).json()) as Series;
+    expect(one.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(one.summary).not.toHaveProperty("coverage");
+    expect(one.points.find((p) => p.total === 1354)).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738 });
+
+    // Default responses stay unchanged; selecting one metric adds only that field.
+    const plain = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h")).json()) as Series;
+    expect(plain.summary).toMatchObject({ total: 1354, valueSum: 1354, valueCount: 2, valueAvg: 677 });
+    const plainPoint = plain.points.find((p) => p.total === 1354)!;
+    for (const key of ["submissionCount", "valueMin", "valueMax", "coverage"] as const) {
+      expect(plain.summary).not.toHaveProperty(key);
+      expect(plainPoint).not.toHaveProperty(key);
+    }
+    const minOnly = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&include=valueMin")).json()) as Series;
+    expect(minOnly.summary.valueMin).toBe(616);
+    expect(minOnly.summary).not.toHaveProperty("submissionCount");
+    expect(minOnly.summary).not.toHaveProperty("valueMax");
+
+    for (const bad of ["nope", "submissionCount,nope", "submissionCount&include=nope", ""]) {
+      const res = await admin(`/v1/buckets/inc-a/series?name=whois_inc&include=${bad}`);
+      expect(res.status, bad).toBe(400);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("invalid_query");
+    }
+    expect((await admin("/v1/projects/inc-proj/series?name=whois_inc&include=nope")).status).toBe(400);
+
+    // Projects merge submission counts and extrema across buckets, and by=bucket keeps each bucket's.
+    const project = (await (await admin(`/v1/projects/inc-proj/series?name=whois_inc&interval=1h&range=24h&by=bucket&${include}`)).json()) as Series;
+    expect(project.summary).toMatchObject({
+      total: 1355,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(project.summary.valueAvg).toBeCloseTo(1354 / 3);
+    expect(project.points.find((p) => p.total === 1355)).toMatchObject({ submissionCount: 4, valueMin: 0, valueMax: 738 });
+    expect(project.byBucket?.find((x) => x.bucket === "inc-a")?.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+    });
+    expect(project.byBucket?.find((x) => x.bucket === "inc-b")?.summary).toMatchObject({
+      total: 1,
+      submissionCount: 2,
+      valueCount: 1,
+      valueMin: 0,
+      valueMax: 0,
+      valueAvg: 0,
+    });
+    const filtered = (await (await admin(`/v1/projects/inc-proj/series?name=whois_inc&interval=1h&range=24h&buckets=inc-a&${include}`)).json()) as Series;
+    expect(filtered.summary).toMatchObject({ total: 1354, submissionCount: 2, valueMin: 616, valueMax: 738 });
+    expect(filtered.byBucket).toBeUndefined();
+
+    // Existing read permissions cover the optional fields too.
+    const readKey = ((await (await admin("/v1/buckets/inc-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const readable = await fetch(`${base}/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&${include}`, {
+      headers: { authorization: `Bearer ${readKey}` },
+    });
+    expect(readable.status).toBe(200);
+    expect(((await readable.json()) as Series).summary).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738 });
+  });
+
+  it("records optional series metrics for imports and late events", async () => {
+    await admin("/v1/buckets/inc-import", { method: "PUT" });
+    const now = Date.now();
+    const old = now - 30 * 86_400_000;
+    const importEvents = (events: unknown[]) =>
+      admin("/v1/buckets/inc-import/import", { method: "POST", body: JSON.stringify(events) });
+    expect((await importEvents([{ name: "imported", type: "counter", value: 738, ts: old }])).status).toBe(200);
+    expect((await importEvents([{ name: "imported", type: "counter", value: 616, ts: old + 1000 }])).status).toBe(200);
+    const from = new Date(old - 3_600_000).toISOString();
+    const to = new Date(old + 2 * 3_600_000).toISOString();
+    const imported = (await (await admin(
+      `/v1/buckets/inc-import/series?name=imported&interval=1h&from=${from}&to=${to}&include=submissionCount,valueMin,valueMax,valueAvg`,
+    )).json()) as { summary: Record<string, unknown> };
+    expect(imported.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+
+    // A late live event merges into the existing counts.
+    const created = (await (await admin("/v1/buckets/inc-import/rotate-key", { method: "POST" })).json()) as { ingestKey: string };
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+    expect((await send([{ name: "live_late", value: 738, ts: now - 120_000 }])).status).toBe(202);
+    expect((await send([{ name: "live_late", value: 616, ts: now - 60_000 }])).status).toBe(202);
+    const live = (await (await admin("/v1/buckets/inc-import/series?name=live_late&interval=1h&range=24h&include=submissionCount,valueMin,valueMax")).json()) as {
+      summary: Record<string, unknown>;
+    };
+    expect(live.summary).toMatchObject({ total: 2, submissionCount: 2, valueCount: 2, valueMin: 616, valueMax: 738 });
   });
 
   it("serves the favicon as ICO and SVG", async () => {
@@ -614,8 +847,15 @@ describe("worker", () => {
     expect((await send("https://evil.example", outgoing.body)).status).toBe(403);
     expect((await send("https://www.shop.example", outgoing.body)).status).toBe(202);
     expect((await send("https://shop.example", outgoing.body)).status).toBe(202);
-    // Server-to-server calls (no Origin) and keys without origins keep working.
-    expect((await send(null, { name: "ping" }, key.ingestKey)).status).toBe(202);
+    expect((await send("https://shop.example", {name:"ping"})).status).toBe(403);
+    expect((await send("https://shop.example", {name:"$pv", expectedInterval:"5m"})).status).toBe(403);
+    expect((await send(null, {name:"$pv",ip:"203.0.113.8"})).status).toBe(403);
+    expect((await fetch(base + "/v1/buckets/tracked/marks", {
+      method: "POST", headers: {authorization: "Bearer " + key.ingestKey, origin: "https://shop.example"},
+      body: JSON.stringify({title:"test"}),
+    })).status).toBe(403);
+    // Server-to-server access is preserved for existing server keys.
+    expect((await send(null, { name: "ping" }, key.ingestKey)).status).toBe(403);
     expect((await send(null, { name: "ping" }, firstKey)).status).toBe(202);
 
     const raw = (await (await admin("/v1/buckets/tracked/events?name=$pv&limit=10")).json()) as {
@@ -648,16 +888,19 @@ describe("worker", () => {
     expect(next.origins).toEqual(["https://shop.example"]);
     expect((await send("https://shop.example", { name: "ping" }, key.ingestKey)).status).toBe(401);
     expect((await send("https://evil.example", { name: "ping" }, next.ingestKey)).status).toBe(403);
-    expect((await send("https://shop.example", { name: "ping" }, next.ingestKey)).status).toBe(202);
+    expect((await send("https://shop.example", outgoing.body, next.ingestKey)).status).toBe(202);
   });
 
   it("rate limits ingest requests per key and visitor address", async () => {
-    const { ingestKey } = (await (await admin("/v1/buckets/limited", { method: "PUT" })).json()) as { ingestKey: string };
+    await admin("/v1/buckets/limited", { method: "PUT" });
+    const { ingestKey } = await (await admin("/v1/buckets/limited/ingest-keys", {
+      method:"POST", body: JSON.stringify({origins:["https://shop.example"]}),
+    })).json() as {ingestKey:string};
     const send = () =>
       fetch(`${base}/v1/events`, {
         method: "POST",
-        headers: { authorization: `Bearer ${ingestKey}` },
-        body: JSON.stringify({ name: "ping" }),
+        headers: { authorization: `Bearer ${ingestKey}`, origin:"https://shop.example" },
+        body: JSON.stringify({ name: "$pv" }),
       });
     for (let i = 0; i < 120; i++) expect((await send()).status).toBe(202);
     const limited = await send();

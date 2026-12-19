@@ -5,7 +5,7 @@ import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
@@ -45,7 +45,7 @@ export class Bucket extends DurableObject<Env> {
   private allowIngest(keyId: string, clientIp: string | null, now: number): boolean {
     if (this.ingestRate.size > 10_000) {
       for (const [k, v] of this.ingestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.ingestRate.delete(k);
-      if (this.ingestRate.size > 10_000) this.ingestRate.clear();
+      if (this.ingestRate.size > 10_000) return false;
     }
     const check = (id: string, limit: number): boolean => {
       const current = this.ingestRate.get(id);
@@ -258,7 +258,10 @@ export class Bucket extends DurableObject<Env> {
     const key = this.store.useIngestKeyInfo(keyHash, now);
     if (!key) return "unauthorized";
     if (!originAllowed(key.origins, origin)) return "forbidden";
-    if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    if (key.origins) {
+      if (events.some((e) => e.name !== "$pv" || e.expectedIntervalMs !== undefined)) return "forbidden";
+      if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    }
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
     const visitors = await this.visitors(events, anons, now);
@@ -429,7 +432,7 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.clearMonitoring(name) : null;
   }
 
-  async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }) {
+  async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] }) {
     return this.store.isReady() ? this.store.series(q) : null;
   }
 
@@ -487,12 +490,12 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.eventDeletions() : null;
   }
 
-  /** Whether `keyHash` is one of this bucket's ingest keys, optionally from an allowed origin. */
-  async isIngestKey(keyHash: string, origin: string | null = null): Promise<boolean | "forbidden"> {
+  /** Only unrestricted server keys may create deployment marks. */
+  async isIngestKey(keyHash: string): Promise<boolean | "forbidden"> {
     if (!this.store.isReady()) return false;
     const key: IngestKey | null = this.store.useIngestKeyInfo(keyHash, Date.now());
     if (!key) return false;
-    return originAllowed(key.origins, origin) ? true : "forbidden";
+    return key.origins ? "forbidden" : true;
   }
 
   /** Null when the bucket does not exist; otherwise what adding the mark did. */

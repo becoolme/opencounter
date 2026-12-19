@@ -4,7 +4,9 @@
  *   const counter = createClient({ key: "oc_myapp_..." });   // sends to https://opencounter.app
  *   // Self-hosted: createClient({ key, endpoint: "https://counter.example.com" })
  *   counter.track("user_signed_up", { props: { plan: "free" } });
- *   counter.failure("export_run", "timeout");
+ *   counter.increment("whois_inserted", 618);
+ *   counter.heartbeat("whois_worker", { expectedInterval: "5m" });
+ *   counter.result("export_run", ok, { reason: ok ? undefined : "timeout" });
  *   counter.gauge("users_total", 12873);
  *   counter.timing("request_duration", 350); // ms histogram: count, mean, p50, p95, p99
  *   await counter.flush();
@@ -60,12 +62,22 @@ export interface TrackOptions {
   idempotencyKey?: string;
 }
 
-export interface GaugeOptions extends Pick<TrackOptions, "props" | "ts" | "idempotencyKey"> {
+export interface FreshnessOptions {
+  /** Expected time between samples, as milliseconds or a compact duration such as "30s" or "5m". */
   expectedInterval?: string | number;
+  /** Numeric form of expectedInterval. */
   expectedIntervalMs?: number;
+  /** Extra time after expectedInterval before the event is stale. Needs expectedInterval. */
   grace?: string | number;
+  /** Numeric form of grace. */
   graceMs?: number;
 }
+
+export type IncrementOptions = Pick<TrackOptions, "ts" | "props" | "idempotencyKey">;
+
+export interface HeartbeatOptions extends Pick<TrackOptions, "ts" | "props" | "idempotencyKey">, FreshnessOptions {}
+
+export interface GaugeOptions extends Pick<TrackOptions, "props" | "ts" | "idempotencyKey">, FreshnessOptions {}
 
 /** Where events go unless `endpoint` names your own deployment. */
 export const DEFAULT_ENDPOINT = "https://opencounter.app";
@@ -92,7 +104,7 @@ export interface ClientOptions {
 
 interface WireEvent {
   name: string;
-  type?: "gauge" | "timing";
+  type?: "counter" | "gauge" | "timing";
   /** Timing histograms are v1 in milliseconds; both fields are optional on the wire and default to these. */
   histogram?: "v1";
   unit?: "ms";
@@ -131,6 +143,29 @@ function durationMs(raw: string | number | undefined, label: string): number | u
   } else throw new TypeError(`[opencounter] ${label} must be milliseconds or a duration such as "30s", "5m", "1h" or "7d"`);
   if (!Number.isSafeInteger(ms) || ms < 0 || ms > MAX_DURATION_MS) throw new TypeError(`[opencounter] ${label} must be a whole number of milliseconds from 0 to ${MAX_DURATION_MS}`);
   return ms;
+}
+
+/** Parses compact/numeric freshness durations into the wire's millisecond fields. */
+function freshness(options: FreshnessOptions): { expectedIntervalMs?: number; graceMs?: number } {
+  const compact = durationMs(options.expectedInterval, "expectedInterval");
+  const millis = durationMs(options.expectedIntervalMs, "expectedIntervalMs");
+  if (compact !== undefined && millis !== undefined && compact !== millis) {
+    throw new TypeError("[opencounter] expectedInterval and expectedIntervalMs disagree");
+  }
+  const expectedIntervalMs = compact ?? millis;
+  if (expectedIntervalMs !== undefined && expectedIntervalMs <= 0) {
+    throw new TypeError("[opencounter] expectedInterval must be longer than zero");
+  }
+  const graceCompact = durationMs(options.grace, "grace");
+  const graceMillis = durationMs(options.graceMs, "graceMs");
+  if (graceCompact !== undefined && graceMillis !== undefined && graceCompact !== graceMillis) {
+    throw new TypeError("[opencounter] grace and graceMs disagree");
+  }
+  const graceMs = graceCompact ?? graceMillis;
+  if (graceMs !== undefined && expectedIntervalMs === undefined) {
+    throw new TypeError("[opencounter] grace needs expectedInterval");
+  }
+  return expectedIntervalMs === undefined ? {} : { expectedIntervalMs, graceMs: graceMs ?? 0 };
 }
 
 /** Matches the server's per-request limit. */
@@ -176,7 +211,7 @@ export class OpenCounter {
     this.track("$pv", options);
   }
 
-  private push(e: TrackOptions & { name: string; type?: "gauge" | "timing"; histogram?: "v1"; expectedIntervalMs?: number; graceMs?: number; unit?: "ms" }): void {
+  private push(e: TrackOptions & { name: string; type?: "counter" | "gauge" | "timing"; histogram?: "v1"; expectedIntervalMs?: number; graceMs?: number; unit?: "ms" }): void {
     if (this.options.disabled) return;
     if (this.queue.length >= this.maxQueueSize) {
       this.onError(new Error("queue is full"), 1);
@@ -203,18 +238,32 @@ export class OpenCounter {
    * instead of adding readings up.
    */
   gauge(name: string, value: number, options: GaugeOptions = {}): void {
-    const compact = durationMs(options.expectedInterval, "expectedInterval");
-    const millis = durationMs(options.expectedIntervalMs, "expectedIntervalMs");
-    if (compact !== undefined && millis !== undefined && compact !== millis) throw new TypeError("[opencounter] expectedInterval and expectedIntervalMs disagree");
-    const expectedIntervalMs = compact ?? millis;
-    if (expectedIntervalMs !== undefined && expectedIntervalMs <= 0) throw new TypeError("[opencounter] expectedInterval must be longer than zero");
-    const graceCompact = durationMs(options.grace, "grace");
-    const graceMillis = durationMs(options.graceMs, "graceMs");
-    if (graceCompact !== undefined && graceMillis !== undefined && graceCompact !== graceMillis) throw new TypeError("[opencounter] grace and graceMs disagree");
-    const graceMs = graceCompact ?? graceMillis;
-    if (graceMs !== undefined && expectedIntervalMs === undefined) throw new TypeError("[opencounter] grace needs expectedInterval");
-    const { expectedInterval: _expectedInterval, grace: _grace, ...rest } = options;
-    this.push({ ...rest, name, type: "gauge", value, ...(expectedIntervalMs !== undefined ? { expectedIntervalMs, graceMs: graceMs ?? 0 } : {}) });
+    const { expectedInterval: _expectedInterval, expectedIntervalMs: _expectedIntervalMs, grace: _grace, graceMs: _graceMs, ...rest } = options;
+    this.push({ ...rest, name, type: "gauge", value, ...freshness(options) });
+  }
+
+  /**
+   * Counts an explicit amount, such as items processed or credits spent. Unlike `track`, the
+   * amount itself is added to the event's total. The amount defaults to 1 and is kept when 0.
+   * Forwards `ts`, `props` and `idempotencyKey`.
+   */
+  increment(name: string, amount = 1, options: IncrementOptions = {}): void {
+    if (this.options.disabled) return;
+    if (typeof amount !== "number" || !Number.isFinite(amount)) {
+      throw new TypeError("[opencounter] increment amount must be a finite number");
+    }
+    this.push({ ...options, name, type: "counter", value: amount });
+  }
+
+  /**
+   * Records a liveness beat as one counted event with a freshness monitor. Use one stable name
+   * per service or worker role, never one per process id, so beats add up in one series. Repeated
+   * identical freshness configuration is cheap: the server updates the monitor only when it changes.
+   */
+  heartbeat(name: string, options: HeartbeatOptions = {}): void {
+    if (this.options.disabled) return;
+    const { expectedInterval: _expectedInterval, expectedIntervalMs: _expectedIntervalMs, grace: _grace, graceMs: _graceMs, ...rest } = options;
+    this.push({ ...rest, name, ...freshness(options) });
   }
 
   /**
@@ -231,6 +280,11 @@ export class OpenCounter {
     this.push({ ...options, name, type: "timing", histogram: "v1", unit: "ms", value: milliseconds });
   }
 
+  /**
+   * Records an outcome for things that can succeed or fail. `ok` counts toward ok or fail and
+   * successRate; a reason such as "timeout" counts under failures for that reason. Forwards the
+   * rest of `TrackOptions`.
+   */
   result(name: string, ok: boolean, options: Omit<TrackOptions, "ok"> = {}): void {
     this.track(name, { ...options, ok });
   }

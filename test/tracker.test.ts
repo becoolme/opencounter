@@ -214,8 +214,9 @@ describe("browser tracker", () => {
       },
     });
     expect(templated.outgoing).toHaveLength(1);
+    expect(JSON.stringify(templated.outgoing)).not.toContain("/products/42");
     expect(templated.outgoing[0]!.body.web).toMatchObject({
-      url: "https://shop.example/products/42?utm_source=ad",
+      url: "https://shop.example/products/:id?utm_source=ad",
       route: "/products/:id",
     });
     templated.history.pushState({}, "", "/object");
@@ -235,7 +236,7 @@ describe("browser tracker", () => {
     });
     broken.history.pushState({}, "", "/throw");
     broken.history.pushState({}, "", "/bad");
-    expect(broken.outgoing.map((r) => r.body.web.route)).toEqual(["/start", "/throw", "/bad"]);
+    expect(broken.outgoing.map((r) => r.body.web.route)).toEqual(["/start"]);
     expect(JSON.stringify(broken.outgoing)).not.toContain("javascript");
   });
 
@@ -273,7 +274,7 @@ describe("browser tracker", () => {
     expect(manual.outgoing).toHaveLength(1);
     m.pageview({ path: "/manually-named", route: "/manually/:id", force: true });
     expect(manual.outgoing).toHaveLength(2);
-    expect(manual.outgoing[1]!.body.web).toMatchObject({ url: "https://shop.example/manually-named", route: "/manually/:id" });
+    expect(manual.outgoing[1]!.body.web).toMatchObject({ url: "https://shop.example/manually/:id", route: "/manually/:id" });
   });
 
   it("fixture: duplicate script initialization counts one initial view and wraps history once", () => {
@@ -331,13 +332,16 @@ describe("browser tracker", () => {
     (queue as unknown as { q: unknown[][] }).q = q;
     f.win.opencounter = queue as unknown;
     queue("init", { disabled: true, beforeSend: () => "/products/:id" });
+    queue("enable");
+    queue("pageview", { force: true });
+    queue("disable");
     const sandbox: Record<string, unknown> = { window: f.win, URL, URLSearchParams, Blob, console: f.win.console };
     vm.runInNewContext(TRACKER_JS, sandbox);
     expect(f.outgoing).toHaveLength(0);
     const api = f.win.opencounter as { enable(): void; pageview(options?: unknown): void; disable(): void };
     api.enable();
     expect(f.outgoing).toHaveLength(1);
-    expect(f.outgoing[0]!.body.web).toMatchObject({ url: "https://shop.example/products/7", route: "/products/:id" });
+    expect(f.outgoing[0]!.body.web).toMatchObject({ url: "https://shop.example/products/:id", route: "/products/:id" });
     expect(f.outgoing[0]!.url).toBe(`${ENDPOINT}/v1/events`);
   });
 
@@ -362,8 +366,18 @@ describe("browser tracker", () => {
 
     // A malformed endpoint must not silently fall back to the hosted service.
     const badEndpoint = browserFixture({ url: "https://shop.example/page" });
-    tracker(badEndpoint, { endpoint: "javascript:alert(1)" });
+    tracker(badEndpoint, { endpoint: "javascript:alert(1)" }).enable();
     expect(badEndpoint.outgoing).toHaveLength(0);
+  });
+
+  it("reuses npm initialization until destroyed", () => {
+    const f = browserFixture({ url: "https://shop.example/a" });
+    const first = tracker(f);
+    expect(tracker(f)).toBe(first);
+    expect(f.outgoing).toHaveLength(1);
+    first.destroy();
+    expect(tracker(f)).not.toBe(first);
+    expect(f.outgoing).toHaveLength(2);
   });
 
   it("isolates a blocked endpoint from navigation", async () => {

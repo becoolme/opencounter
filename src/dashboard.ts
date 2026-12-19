@@ -263,7 +263,7 @@ button.ev:hover{background:var(--sel)}
 .ev .type.t{color:var(--uv)}
 .ev .r{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:13px}
 .ev .seen{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
-.ev .seen.stale{color:var(--muted)}
+.ev .seen.stale{color:var(--fail-ink);font-weight:500}
 .num.stale{color:var(--muted)}
 .meter{display:flex;align-items:center;gap:10px}
 .meter .bar{flex:1 1 auto;height:4px;background:var(--track);position:relative}
@@ -1652,7 +1652,7 @@ function ingestPanel() {
   const panel = (...kids) => el("section", { class: "panel", "aria-label": "Ingest keys" }, ...kids);
   const head = (...right) => el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Ingest keys" }), count), ...right);
   const count = el("span", { class: "s", text: "" });
-  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once. Browser keys are public: list the site origins allowed to use them when you make the key." });
+  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once. Adding origins creates a public, pageview-only key." });
   if (!names.length) return panel(head(), el("p", { class: "empty", style: "padding:12px 18px", text: "No buckets yet." }), note);
 
   const pick = el("select", { "aria-label": "Bucket" }, names.map((n) => el("option", { value: n, text: projectOf.has(n) ? projectOf.get(n) + " / " + n : n })));
@@ -2519,7 +2519,7 @@ async function load(main, quiet, keepLive) {
           const seen = n.lastSeenAt || n.lastSeen;
           const t = seen ? Date.parse(seen) : NaN;
           return el("span", { class: "seen" + (freshness === "stale" ? " stale" : ""), "data-t": Number.isNaN(t) ? null : String(t),
-            title: freshness === "stale" && n.staleAt ? "Stale since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
+            title: freshness === "stale" && n.staleAt ? "Overdue (stale) since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
             text: freshness === "never_seen" ? "never seen" : Number.isNaN(t) ? "—" : ago(t) });
         })());
       onCtx(row, n.name, () => {

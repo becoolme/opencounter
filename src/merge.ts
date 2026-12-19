@@ -1,7 +1,7 @@
 import { mergeTiming, type TimingStats } from "./histogram";
 import { ROLLUP_TIERS } from "./retention";
 import type { Freshness } from "./monitor";
-import { counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesResult, type SeriesPoint } from "./store";
+import { combineSeriesCoverage, counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesCoverage, type SeriesInclude, type SeriesOptionalStats, type SeriesResult, type SeriesPoint } from "./store";
 
 /**
  * Adds up the answers of several buckets queried with the same parameters. Rates and averages
@@ -62,14 +62,68 @@ function mergeFreshness(rows: Freshness[]): Freshness {
   };
 }
 
+/** Optional fields requested for a series, inferred from returned points when not passed explicitly. */
+function includedMetrics(include: SeriesInclude[], items: SeriesOptionalStats[]): Set<SeriesInclude> {
+  const out = new Set(include);
+  if (out.size) return out;
+  for (const item of items) {
+    if ("submissionCount" in item) out.add("submissionCount");
+    if ("valueMin" in item) out.add("valueMin");
+    if ("valueMax" in item) out.add("valueMax");
+  }
+  return out;
+}
+
+/** Merges optional submission counts and extrema from several buckets. */
+function mergeOptional(list: (SeriesOptionalStats & Counts)[], include: SeriesInclude[]): SeriesOptionalStats {
+  const wanted = includedMetrics(include, list);
+  const wantSubmission = wanted.has("submissionCount");
+  const wantMin = wanted.has("valueMin");
+  const wantMax = wanted.has("valueMax");
+  if (!wantSubmission && !wantMin && !wantMax) return {};
+  const states: SeriesCoverage[] = [];
+  let submissions = 0;
+  let min: number | null = null;
+  let max: number | null = null;
+  for (const item of list) {
+    // An empty bucket contributes no evidence about legacy rows in other buckets.
+    // A zero-valued counter is a real sample, even when its weighted total is zero.
+    if (item.coverage || item.submissionCount || item.total || item.valueCount) {
+      states.push(item.coverage ?? "complete");
+    }
+    if (wantSubmission && typeof item.submissionCount === "number" && Number.isFinite(item.submissionCount)) submissions += item.submissionCount;
+    if (wantMin && typeof item.valueMin === "number" && Number.isFinite(item.valueMin)) {
+      min = min === null ? item.valueMin : Math.min(min, item.valueMin);
+    }
+    if (wantMax && typeof item.valueMax === "number" && Number.isFinite(item.valueMax)) {
+      max = max === null ? item.valueMax : Math.max(max, item.valueMax);
+    }
+  }
+  const coverage = combineSeriesCoverage(states);
+  const out: SeriesOptionalStats = {};
+  if (wantSubmission) out.submissionCount = coverage === "unavailable" ? null : submissions;
+  if (wantMin) out.valueMin = coverage === "unavailable" ? null : min;
+  if (wantMax) out.valueMax = coverage === "unavailable" ? null : max;
+  if (coverage !== "complete") out.coverage = coverage;
+  return out;
+}
+
 /** Series from the same from, to, interval and offset, so their points line up one for one. */
 export function mergeSeries(
   list: SeriesResult[],
   fallback: Pick<SeriesResult, "interval" | "from" | "to">,
+  include: SeriesInclude[] = [],
 ): SeriesResult {
   const first = list[0];
   if (!first) {
-    return { ...fallback, ...UNMONITORED, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null, timing: null } };
+    return {
+      ...fallback,
+      ...UNMONITORED,
+      type: "counter",
+      resolution: "5m",
+      points: [],
+      summary: { ...sumCounts([]), ...mergeOptional([], include), uniques: null, timing: null },
+    };
   }
   const type = list.some((s) => s.type === "timing") ? "timing" : list.some((s) => s.type === "gauge") ? "gauge" : "counter";
   const timingOf = (get: (s: SeriesResult) => SeriesPoint | SeriesResult["summary"], total: (s: SeriesResult) => number): TimingStats | null => {
@@ -87,14 +141,22 @@ export function mergeSeries(
     from: first.from,
     to: first.to,
     ...mergeFreshness(list),
-    points: first.points.map((p, i) => ({
-      start: p.start,
-      ...sumCounts(list.map((s) => s.points[i] ?? p)),
-      uniques: sumNullable(list.map((s) => s.points[i]?.uniques)),
-      timing: timingOf((s) => s.points[i] ?? p, (s) => s.points[i]?.total ?? 0),
-    })),
+    points: first.points.map((p, i) => {
+      const items = list.map((s) => s.points[i] ?? p);
+      return {
+        start: p.start,
+        ...sumCounts(items),
+        ...mergeOptional(items, include),
+        uniques: sumNullable(list.map((s) => s.points[i]?.uniques)),
+        timing: timingOf((s) => s.points[i] ?? p, (s) => s.points[i]?.total ?? 0),
+      };
+    }),
     summary: {
       ...sumCounts(list.map((s) => s.summary)),
+      ...mergeOptional(
+        list.map((s) => s.summary),
+        include,
+      ),
       uniques: sumNullable(list.map((s) => s.summary.uniques)),
       timing: timingOf((s) => s.summary, (s) => s.summary.total),
     },

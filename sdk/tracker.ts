@@ -667,6 +667,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
           credentials: "omit",
           cache: "no-store",
           keepalive: true,
+          redirect: "error",
           mode: "cors",
           referrerPolicy: "no-referrer",
         } as unknown as RequestInit;
@@ -675,10 +676,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
           (pending as Promise<unknown>).catch((err) => warn("send failed", err));
         }
         return;
-      }
-      if (nav && typeof nav.sendBeacon === "function" && typeof Blob === "function") {
-        const beaconUrl = `${url}?key=${encodeURIComponent(config.key)}`;
-        nav.sendBeacon(beaconUrl, new Blob([body], { type: "text/plain;charset=UTF-8" }));
       }
     } catch (err) {
       warn("send failed", err);
@@ -810,18 +807,25 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
         if (typeof result === "string") {
           const template = validRoute(result);
           if (template) page.route = template;
-          else log("ignoring invalid route template");
+          else return false;
         } else if (result && typeof result === "object") {
           if (result.route !== undefined) {
             const template = validRoute(result.route);
             if (template) page.route = template;
-            else if (result.route !== null) log("ignoring invalid route template");
+            else if (result.route !== null) return false;
           }
           if (result.props !== undefined) page.props = sanitizeProps(result.props, page.props);
         }
       } catch (err) {
         warn("beforeSend failed", err);
+        return false;
       }
+    }
+    // A path template must also replace identifiers in the transmitted URL.
+    if (page.url && page.route !== path) {
+      const safe = new URL(page.url);
+      safe.pathname = page.route;
+      page.url = safe.href;
     }
     if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
       // A path too long for the web contract stays a page-view identity but is not sent as route.
@@ -983,7 +987,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       }
     },
     enable() {
-      if (!keyValid) return;
+      if (!keyValid || !endpointValid) return;
       enabled = true;
       if (config.manual) return;
       if (!started) startAuto();
@@ -1010,11 +1014,26 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   return tracker;
 }
 
+const instances = new WeakMap<TrackerWindow, Map<string, Tracker>>();
+
 /** Creates a page-view tracker. Starts automatically unless `manual` or `disabled` is set. */
 export function createPageviewTracker(options: TrackerOptions, env?: TrackerEnvironment): Tracker {
   const config = normalizeOptions(options);
   const win = globalWindow(env);
+  const id = JSON.stringify([config.endpoint, config.key]);
+  const registered = win ? instances.get(win) ?? new Map<string, Tracker>() : null;
+  const previous = registered?.get(id);
+  if (previous) return previous;
   const tracker = createTrackerFromConfig(config, env ?? {}, win);
+  if (win && registered) {
+    instances.set(win, registered);
+    registered.set(id, tracker);
+    const destroy = tracker.destroy;
+    tracker.destroy = () => {
+      if (registered.get(id) === tracker) registered.delete(id);
+      destroy();
+    };
+  }
   if (!config.manual && config.disabled === false) {
     // Force the same start path as a queued enable without exposing internals.
     if (tracker.enabled) tracker.enable();
@@ -1104,11 +1123,17 @@ export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
   }
   // Apply enable/disable calls queued before the script runs before any initial page view.
   let disabled = options.disabled === true || options.requireConsent === true;
-  for (const call of queue) {
-    if (call[0] === "enable") disabled = false;
-    else if (call[0] === "disable") disabled = true;
+  let firstAllowed = disabled ? queue.length : 0;
+  for (const [i, call] of queue.entries()) {
+    if (call[0] === "enable" && disabled) {
+      disabled = false;
+      firstAllowed = i + 1;
+    } else if (call[0] === "disable") {
+      disabled = true;
+      firstAllowed = queue.length;
+    }
   }
-  options = { ...options, disabled };
+  options = { ...options, disabled, requireConsent: disabled };
 
   const envWithWindow: TrackerEnvironment = env ? { ...env, window: env.window ?? win } : { window: win };
   const config = normalizeOptions(options);
@@ -1118,12 +1143,10 @@ export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
   win.opencounter = tracker;
   win[GLOBAL_STATE] = tracker;
 
-  for (const call of queue) {
+  for (const [i, call] of queue.entries()) {
     const command = call[0];
     try {
-      if (command === "enable") tracker.enable();
-      else if (command === "disable") tracker.disable();
-      else if (command === "pageview") tracker.pageview((call[1] as PageviewInput) ?? {});
+      if (command === "pageview" && i >= firstAllowed) tracker.pageview((call[1] as PageviewInput) ?? {});
       else if (command === "setProps" || command === "props") tracker.setProps((call[1] as PageviewProps) ?? {});
       else if (command === "setBeforeSend") tracker.setBeforeSend((call[1] as BeforeSend) ?? null);
     } catch {

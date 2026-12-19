@@ -12,6 +12,7 @@ export interface PageviewsEnv {
   OPENCOUNTER_ENDPOINT?: string;
   /** Bucket ingest key. When set, the browser page renders the deferred tracker snippet. */
   OPENCOUNTER_KEY?: string;
+  OPENCOUNTER_SERVER_KEY?: string;
   /** Public origin of this example site, used for the tracker's origins and canonical URLs. */
   OPENCOUNTER_SITE_ORIGIN?: string;
 }
@@ -45,24 +46,28 @@ function ingestKey(env: PageviewsEnv): string {
 
 /** Sends one server-side $pv with the original visitor's context, never the Worker's own. */
 async function sendServerPageview(req: Request, env: PageviewsEnv, url: URL): Promise<void> {
-  const key = ingestKey(env);
+  const key = ingestKey({ OPENCOUNTER_KEY: env.OPENCOUNTER_SERVER_KEY });
   if (!key) return;
   try {
     const site = (env.OPENCOUNTER_SITE_ORIGIN?.trim() || url.origin).replace(/\/+$/, "");
     // Send only the canonical URL: strip arbitrary queries, tracked query secrets and fragments.
-    const safe = new URL(url.pathname || "/", site);
+    const safe = new URL("/orders/:id", site);
     for (const param of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"]) {
       const value = url.searchParams.get(param);
       if (value) safe.searchParams.set(param, value.trim().slice(0, 100));
     }
+    let referrer: string | undefined;
+    try {
+      const source = new URL(req.headers.get("referer") ?? "");
+      if (source.protocol === "https:" || source.protocol === "http:") referrer = source.origin;
+    } catch { /* absent or invalid */ }
     const body = {
       name: "$pv",
       ip: req.headers.get("cf-connecting-ip") ?? undefined,
       web: {
         url: safe.toString(),
-        referrer: req.headers.get("referer"),
+        referrer,
         language: req.headers.get("accept-language"),
-        viewportWidth: 1280, // a coarse width bucket; pass a real width if the server knows one
         route: "/orders/:id",
         userAgent: req.headers.get("user-agent"),
         country: req.headers.get("cf-ipcountry"),

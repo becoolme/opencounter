@@ -59,9 +59,9 @@ curl -X DELETE https://<worker>/v1/buckets/myapp/ingest-keys/ing_… -H "authori
 ```
 
 `label` is optional (up to 100 characters). `origins` (optional, up to 10 site origins such as `https://shop.example`
-or `https://*.shop.example`) narrows where a browser may use a public tracker key: a browser request with another
-`Origin` gets `403 forbidden`, while requests without an `Origin` (server-to-server) and older keys with
-`origins: null` are unrestricted. Each ingest key also accepts at most 120 event-ingest requests a minute from one visitor IP and
+or `https://*.shop.example`) creates a public key for `$pv` only. It requires a matching
+`Origin` and cannot create marks or configure monitoring. Use a separate private key without origins for servers.
+Existing keys with `origins: null` retain their behavior. Each restricted key accepts up to 120 requests a minute per IP and
 6,000 a minute per key; excess requests get `429 rate_limited` with `Retry-After: 60`. The list shows each key's label,
 origins, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
 revoked key gets `401` at once. A bucket with no keys left
@@ -83,11 +83,13 @@ import { createClient } from "opencounter";
 // Sends to https://opencounter.app. Self-hosted: add endpoint: "https://<worker>".
 const counter = createClient({ key: process.env.OPENCOUNTER_KEY! });
 
-counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
-counter.success("export_run", { value: 1240 });          // value: e.g. duration in ms
-counter.failure("export_run", "timeout");
-counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
-counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // a reading, monitored for freshness
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } }); // ordinary event: counts once; value is a sample
+counter.increment("whois_inserted", 618);                // explicit counter: adds 618 (omitted = 1, 0 is kept)
+counter.heartbeat("whois_worker", { expectedInterval: "5m" }); // liveness: dashboard shows last activity and overdue state
+counter.success("export_run", { value: 1240 });          // outcome with a sample value in ms
+counter.failure("export_run", "timeout");                // one failure with a reason
+counter.result("import_csv", ok, { reason: ok ? undefined : err.code }); // outcome helper, boolean in hand
+counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // sample value: latest reading, never summed
 counter.timing("request_duration", 350);                  // ms sample: count, mean, P50, P95, P99
 counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
 // From a server, pass the original visitor's context; the server's own UA and location are never used.
@@ -110,8 +112,17 @@ await counter.shutdown(); // flush before a short-lived process exits
 
 Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx. `key` is
 required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
-Pass an `idempotencyKey` in the event options (`track`, `success`, `failure`, `result` or `gauge`) to collapse
-retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
+Pass an `idempotencyKey` in the event options (`track`, `increment`, `heartbeat`, `success`, `failure`, `result` or
+`gauge`) to collapse retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
+
+The SDK helpers keep the common paths explicit: `track` records an ordinary event once; `increment` records an
+explicit counter amount (`increment("whois_inserted", 618)`, default 1, zero preserved); `gauge` records a sample
+reading whose latest value wins; `heartbeat` records liveness with a freshness monitor (use one stable event name per
+service or worker role, never one per process ID); and `result(name, ok, options)` records an outcome and its optional
+failure reason. **Counts**, **sample values** and **success rates** are separate: `total` counts events or explicit
+increment amounts; an ordinary event's `value` is a sample that is summed and averaged without changing `total`; a
+gauge's value is its latest reading; and `successRate` is `ok / (ok + fail)` over only the events that carried `ok`.
+A runnable example is in [`examples/metrics`](examples/metrics).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:
@@ -154,7 +165,9 @@ automatically the next time they are opened; no data rewrite or configuration is
 
 Without `type`, every event counts once in `total`. Its `value` is then a measurement, such as a duration in ms, and is
 summed and averaged without changing the count. Send `"type": "counter"` when `value` itself is the amount to count:
-`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. This choice is per event, so one
+`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. The SDK spellings are
+`counter.track(name)` for an ordinary counted event and `counter.increment(name, amount)` for an explicit counter;
+a duration on an ordinary event is a sample value and does not inflate `total`. This choice is per event, so one
 batch can hold counted events, explicit counters and gauges.
 
 `ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
@@ -217,9 +230,13 @@ A reading of `0` is different from a reading that stopped arriving. Any event ca
 
 ```ts
 counter.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" });
+counter.heartbeat("whois_worker", { expectedInterval: "5m" });
 ```
 
 A sample at 12:00 with those settings becomes `stale` at 12:06 and becomes `fresh` again on the next live sample.
+`heartbeat()` sends an ordinary counted liveness event with the monitor fields; keep one stable name per service or
+worker role rather than one per process ID, and repeated identical configuration stays cheap because the monitor is
+updated only when its settings change.
 `GET /v1/buckets/:b/names` (and therefore the dashboard's overview) returns `lastSeenAt`, `staleAt` and `state`
 (`never_seen`, `fresh`, `stale` or `unmonitored`) for each event. `lastSeenAt` uses event time, only moves forward,
 and is kept independently of raw-event retention, so importing older data neither moves it backwards nor makes old
@@ -238,7 +255,8 @@ curl -X DELETE "https://<worker>/v1/buckets/myapp/monitoring?name=pool_size" \
 
 Durations accept milliseconds or compact strings such as `"30s"`, `"5m"`, `"1h"` and `"7d"`, up to 3650 days; invalid settings are
 rejected. Read keys can list monitors with `GET /v1/buckets/:b/monitoring`; manage keys can change them. The dashboard
-shows a dash before the first sample, a real zero for a fresh zero, and a muted last value with its age when stale.
+shows a dash before the first sample, a real zero for a fresh zero, a muted last value with its age when stale, and
+for every monitored event exposes the last activity in its **Last seen** column with an overdue state once stale.
 It recomputes freshness on a timer even when no live traffic arrives. In a project, a stale or missing bucket makes the merged event stale, or `never_seen` when none of its
 monitored buckets has reported yet; the tightest interval and grace are shown.
 
@@ -360,11 +378,22 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
   reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
   `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
   return null percentiles and mean, and non-timing series return `timing: null`.
   A series for one event also carries its freshness fields.
+- `include=submissionCount,valueMin,valueMax,valueAvg` adds the selected optional metrics to every point and the
+  `summary` (one token or several; an unknown token is a `400 invalid_query`). `submissionCount` counts accepted event
+  entries after validation, filtering and deduplication, including zero and missing values (two entries in one batch
+  count twice), apart from the weighted `total` and from billing usage. `valueMin`, `valueMax` and `valueAvg` cover
+  explicitly supplied numeric values only, including zero; `valueAvg` is always `valueSum / valueCount`, never divided
+  by `total` or averaged across slots. An empty range has `submissionCount: 0` and null statistics; submissions with
+  no numeric values keep their count and return null statistics. Gauges keep `lastValue`. Extrema and submission
+  counts are recorded in every rollup tier on ingestion (including imports and late events) and merge across buckets.
+  Historical rollups written before these columns existed are marked with `coverage: "unavailable"`, and a range
+  mixing them with newer rows with `coverage: "partial"`; `coverage` is omitted when complete and extrema are never
+  inferred from sums. Without `include` the default response is unchanged.
 - Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
@@ -376,6 +405,12 @@ counts back from `to`.
 ```bash
 curl "https://<worker>/v1/buckets/myapp/series?name=export_run&interval=15m&tz=%2B08:00" \
   -H "authorization: Bearer $ADMIN_TOKEN"
+curl "https://<worker>/v1/buckets/myapp/series?name=whois_inserted&interval=1h&include=submissionCount,valueMin,valueMax,valueAvg" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+# {"interval":"1h","from":"…","to":"…","points":[{"start":"…","total":1354,"ok":0,"fail":0,"successRate":null,
+#   "valueSum":1354,"valueCount":2,"valueAvg":677,"submissionCount":2,"valueMin":616,"valueMax":738}, …],
+#  "summary":{"total":1354,"ok":0,"fail":0,"successRate":null,"valueSum":1354,"valueCount":2,"valueAvg":677,
+#   "submissionCount":2,"valueMin":616,"valueMax":738}}
 ```
 
 ## Unique visitors
@@ -489,6 +524,8 @@ restores (`pageshow.persisted`), and never counts tab switches. `data-exclude` t
 automatic page views off; `data-disabled` or `data-require-consent` starts with collection off until
 `window.opencounter.enable()`; `data-props` supplies explicit JSON props; `data-debug` logs locally;
 `data-max-events-per-minute` caps traffic. A duplicated script tag is ignored after its first initialization.
+
+A template replaces the path in both the URL and route. A thrown hook or invalid template drops the view.
 
 Configure `beforeSend` and consent by queueing calls before the deferred script loads:
 
@@ -652,7 +689,8 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 
 `/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
-buckets. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
+buckets. Optional series metrics merge across buckets: submission counts add up, `valueMin`/`valueMax` take the
+smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
 (made if missing; without `project` the bucket gets a project of its own name). Every bucket must exist when the project
 is saved, a bucket listed in a project moves out of its old one, and a project that still has buckets cannot be
 deleted. The dashboard picks a project, shows all its buckets or the ones you pick, and creates projects and buckets. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
@@ -666,7 +704,7 @@ answer without a token. Raw events, property breakdowns, keys and settings stay 
 
 A mark pins a note to a point in time, such as a release, a config change or a campaign, so a change in the counts can
 be traced to what was done. The dashboard lists marks next to the counts, and the MCP tool `list_marks` gives them to an
-agent. A bucket's ingest key can add marks to it, so a deploy script needs only that key:
+agent. A bucket's unrestricted ingest key can add marks to it, so a deploy script needs only that key:
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/marks -H "authorization: Bearer oc_myapp_…" \

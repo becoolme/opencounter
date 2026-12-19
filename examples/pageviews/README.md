@@ -7,7 +7,7 @@ A runnable Cloudflare Worker showing both ways to send the built-in `$pv` page v
   secrets and fragments before sending, and uses no cookies, localStorage identifiers or
   fingerprinting.
 - `GET /orders/:id` serves a server-rendered page and sends `$pv` from the Worker with the
-  original visitor's `ip` and `web` context (`url`, `referrer`, `language`, `viewportWidth`,
+  original visitor's `ip` and `web` context (`url`, `referrer`, `language`,
   `route`, `userAgent`, `country`, `region`). The Worker's own user agent and location are never
   attributed.
 
@@ -25,6 +25,8 @@ curl -X POST "https://<worker>/v1/buckets/shop-web/ingest-keys" \
 # Keep the returned oc_shop-web_… key; it is shown once.
 ```
 
+Keep the bucket creation key private as `OPENCOUNTER_SERVER_KEY`. Use the second key as `OPENCOUNTER_KEY`. For local testing, set the second key’s allowed origin to `http://localhost:8787` when creating it.
+
 2. Copy `.dev.vars.example` to `.dev.vars` and fill it in:
 
 ```bash
@@ -35,6 +37,7 @@ For local development set `OPENCOUNTER_SITE_ORIGIN=http://localhost:8787`. For d
 `OPENCOUNTER_SITE_ORIGIN` to your real site origin and keep the key in a Wrangler secret:
 
 ```bash
+pnpm wrangler secret put OPENCOUNTER_SERVER_KEY -c examples/pageviews/wrangler.jsonc
 pnpm wrangler secret put OPENCOUNTER_KEY -c examples/pageviews/wrangler.jsonc
 pnpm wrangler secret put OPENCOUNTER_SITE_ORIGIN -c examples/pageviews/wrangler.jsonc
 pnpm wrangler deploy -c examples/pageviews/wrangler.jsonc
