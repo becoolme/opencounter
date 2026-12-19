@@ -957,6 +957,10 @@ tests and even redacted destination status are manager-only.
 
 Metrics and their value semantics match [Stats](#stats): `total`, `valueSum`, `valueAvg`, `lastValue` (gauges),
 `successRate`, `ok`, `fail`. Only `total` accepts a `status` of `ok` or `fail`; others need `status: "all"`.
+A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
+window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
+`unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long
+as raw retention counts as covered; raw retention `0` never covers a filtered window.
 `minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and stored events/readings
 for the others. Too few samples, a missing reading or an evaluation error never resolves an open incident.
 `consecutiveViolations` defaults to 1: higher values emit `pending` before `firing`, and a pending streak that clears
@@ -1269,7 +1273,7 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 
 | Tier | Default | Used for |
 | --- | --- | --- |
-| `raw` | `RAW_RETENTION_DAYS` (90) | Listing events and property breakdowns; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
+| `raw` | `RAW_RETENTION_DAYS` (90) | Listing events, property breakdowns, filtered stats and filtered alert windows/baselines; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
 | `5m` | 90 days, or as long as `raw` if longer | Series at `5m` to `1d` |
 | `1h` | 400 days | Series at `1h` and `1d` |
 | `1d` | forever | Series at `1d` |

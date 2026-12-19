@@ -160,6 +160,9 @@ export function rawCutoff(raw: number, now: number): number {
   return raw > 0 ? now - raw * DAY : Number.MAX_SAFE_INTEGER;
 }
 
+/** How far past the start of a range the raw cutoff may land and still count as covering it. */
+export const RAW_EDGE_MS = 10_000;
+
 /** Optional series metrics selected with `include=`. `valueAvg` and `valueCount` are always returned. */
 export const SERIES_INCLUDES = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
 export type SeriesInclude = (typeof SERIES_INCLUDES)[number];
@@ -987,6 +990,31 @@ export class Store {
    */
   rawGap(): { purged: number; lost: number } {
     return { purged: Number(this.getMeta("purged_raw") ?? 0), lost: Number(this.getMeta("lost_raw") ?? 0) };
+  }
+
+  /** The saved raw retention in days, or null when it is not set (or not a valid number). */
+  private savedRawRetention(): number | null {
+    const saved = this.getMeta("retention");
+    if (!saved) return null;
+    try {
+      const r = JSON.parse(saved) as { raw?: unknown };
+      if (r.raw === null) return null;
+      if (typeof r.raw === "number" && Number.isFinite(r.raw) && r.raw >= 0) return r.raw;
+    } catch {
+      // fall back to forever
+    }
+    return null;
+  }
+
+  /**
+   * From when raw events are complete: within the current raw retention (`rawDays`, by default the
+   * saved setting) and not before a gap recorded when events were purged under an earlier setting.
+   * 0 when nothing is missing; a very large time when no raw events are kept.
+   */
+  rawCompleteFrom(now: number, rawDays?: number | null): number {
+    const raw = rawDays === undefined ? this.savedRawRetention() : rawDays;
+    const kept = raw === null ? 0 : rawCutoff(raw, now);
+    return Math.max(kept, this.rawGap().purged);
   }
 
   /** Browser-key origins were added after named ingest keys; older keys keep null (any origin). */

@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
+import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertMetricSource, type AlertTransitionQuery } from "./alerts";
 import { ALERT_DELIVERY_BACKSTOP_MS, ALERT_DELIVERY_BATCH, ALERT_TESTS_PER_WINDOW, ALERT_TEST_WINDOW_MS, AlertDeliveryStore } from "./alert-deliveries";
 import {
   FORMULA_METRIC,
@@ -27,7 +27,7 @@ import type { MetricComparisonRead, MetricQuery } from "./compare";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
+import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import { validationErrorCode, type NormalizedEvent, type ValidationError } from "./validate";
@@ -41,8 +41,6 @@ const ARCHIVE_BATCH = 5_000;
 const ARCHIVE_ROUNDS = 4;
 /** How soon a changed retention setting is applied. */
 const APPLY_SOON = 5_000;
-/** How far past the start of a stats range the raw cutoff may land and still count as covering it. */
-const RAW_EDGE_MS = 10_000;
 const LIVE_TAG = "live";
 /** Also on the sockets share links opened. */
 const SHARED_TAG = "shared";
@@ -99,10 +97,16 @@ export class Bucket extends DurableObject<Env> {
     this.stats = new StatStore(sql);
     const secretKeys = () => [this.env.ALERTS_SECRET_KEY, this.env.ADMIN_TOKEN].filter((x): x is string => typeof x === "string" && x.length > 0);
     this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys);
+    const alertMetrics: AlertMetricSource = {
+      monitoring: (name, now) => this.store.monitoring(name, now),
+      typeOf: (name) => this.store.typeOf(name),
+      countStats: (queries, from, to) => this.store.countStats(queries, from, to),
+      rawCompleteFrom: (now) => this.store.rawCompleteFrom(now, this.retention().raw),
+    };
     this.alerts = new AlertStore(
       sql,
       transaction,
-      this.store,
+      alertMetrics,
       (ruleId) => this.alertDashboardLink(ruleId),
       // Queue the notification in the same transaction as the incident transition. A restart can
       // therefore never hold a committed transition whose delivery exists only in memory.

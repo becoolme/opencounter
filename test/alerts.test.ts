@@ -7,6 +7,25 @@ import { memorySql, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 12, 0, 0);
 const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+function retention(raw: number | null) {
+  return { raw, "5m": 90, "1h": 400, "1d": null };
+}
+
+function setRetention(store: Store, raw: number | null) {
+  const value = retention(raw);
+  store.setMeta("retention", JSON.stringify(value));
+  return value;
+}
+
+/** Ten matching events on each of ten UTC days ending just before `now`. */
+function dailyPlanEvents(now: number, name: string): NormalizedEvent[] {
+  return Array.from({ length: 10 }, (_, day) =>
+    Array.from({ length: 10 }, (_, i) => ev(name, now - day * DAY - (i + 1) * 1000, { props: { plan: "pro" } })),
+  ).flat();
+}
 
 function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
@@ -232,6 +251,215 @@ describe("AlertStore evaluation", () => {
       expect(fired.deliveries).toHaveLength(1);
       expect(fired.deliveries[0]).toMatchObject({ kind: "firing", observedValue: 80, threshold: 50 });
       expect(alerts.get("al_drop")).toMatchObject({ state: "firing" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks filtered rules unavailable when raw retention is shorter than the window", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      store.insert(dailyPlanEvents(T0, "signup"), T0, true);
+      const kept = setRetention(store, 2);
+      store.purge(kept, T0, 1000);
+
+      const rule = {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 50,
+        window: "7d",
+        where: { plan: "pro" },
+      };
+      // Raw events only reach back two days; the missing five days must not count as zero.
+      expect(alerts.preview(rule, T0)).toMatchObject({
+        evaluation: { outcome: "unavailable", reason: "incomplete_data", violated: null, observedValue: null },
+      });
+      alerts.create("al_pro", rule, T0);
+      expect(tick(alerts, T0 + MIN).deliveries).toEqual([]);
+      expect(alerts.get("al_pro")).toMatchObject({
+        state: "healthy",
+        consecutive: 0,
+        incidentId: null,
+        lastError: "incomplete_data",
+      });
+
+      // The same rule without a property filter reads complete rollups, so it stays healthy.
+      expect(alerts.preview({ ...rule, where: {} }, T0)).toMatchObject({
+        evaluation: { outcome: "ok", observedValue: 70 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks filtered rules unavailable when raw retention is zero", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      // Even a purge long before the window leaves current raw retention of zero decisive.
+      store.insert([ev("signup", T0 - 30 * DAY, { props: { plan: "pro" } })], T0, true);
+      const kept = setRetention(store, 0);
+      store.purge(kept, T0, 1000);
+      const rule = {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 5,
+        window: "5m",
+        where: { plan: "pro" },
+      };
+      expect(alerts.preview(rule, T0)).toMatchObject({
+        evaluation: { outcome: "unavailable", reason: "incomplete_data" },
+      });
+      alerts.create("al_no_raw", rule, T0);
+      expect(tick(alerts, T0 + MIN).deliveries).toEqual([]);
+      expect(alerts.get("al_no_raw")).toMatchObject({ state: "healthy", incidentId: null, lastError: "incomplete_data" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts a filtered window exactly as long as raw retention as covered", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      store.insert(dailyPlanEvents(T0, "signup"), T0, true);
+      const kept = setRetention(store, 7);
+      store.purge(kept, T0, 1000);
+      const base = {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 50,
+        where: { plan: "pro" },
+      };
+      expect(alerts.preview({ ...base, window: "7d" }, T0)).toMatchObject({
+        evaluation: { outcome: "ok", observedValue: 70 },
+      });
+      // Only the small clock-skew edge (up to 10 seconds) counts as covered, not a longer window.
+      expect(alerts.preview({ ...base, windowMs: 7 * DAY + 11_000 }, T0)).toMatchObject({
+        evaluation: { outcome: "unavailable", reason: "incomplete_data" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a drop rule unavailable when its baseline starts before raw retention", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      store.insert(dailyPlanEvents(T0, "signup"), T0, true);
+      const kept = setRetention(store, 3);
+      store.purge(kept, T0, 1000);
+      const rule = {
+        label: "Pro signup drop",
+        name: "signup",
+        condition: "drop",
+        metric: "total",
+        threshold: 50,
+        window: "2d",
+        where: { plan: "pro" },
+      };
+      // The current two days are covered, but the previous two-day baseline is only partly kept.
+      expect(alerts.preview(rule, T0)).toMatchObject({
+        evaluation: { outcome: "unavailable", reason: "incomplete_data", violated: null },
+      });
+      alerts.create("al_drop_pro", rule, T0);
+      expect(tick(alerts, T0 + MIN).deliveries).toEqual([]);
+      expect(alerts.get("al_drop_pro")).toMatchObject({ state: "healthy", lastError: "incomplete_data" });
+
+      // With four days of raw retention from the start the equal baseline is covered and the drop is a real zero.
+      const second = setup(T0);
+      second.store.insert(dailyPlanEvents(T0, "signup"), T0, true);
+      const four = setRetention(second.store, 4);
+      second.store.purge(four, T0, 1000);
+      expect(second.alerts.preview(rule, T0)).toMatchObject({ evaluation: { outcome: "ok", observedValue: 0 } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("remembers purged raw gaps after retention is raised", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      store.insert(dailyPlanEvents(T0, "signup"), T0, true);
+      const small = setRetention(store, 1);
+      store.purge(small, T0, 1000);
+      // Raising raw retention later does not bring back events already purged under the old one.
+      const large = setRetention(store, 30);
+      store.purge(large, T0, 1000);
+      const rule = {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 50,
+        window: "7d",
+        where: { plan: "pro" },
+      };
+      expect(alerts.preview(rule, T0)).toMatchObject({
+        evaluation: { outcome: "unavailable", reason: "incomplete_data" },
+      });
+      // A window entirely after the recorded gap is complete.
+      expect(alerts.preview({ ...rule, window: "12h" }, T0)).toMatchObject({
+        evaluation: { outcome: "violation", observedValue: 10 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not recover a firing filtered rule when its window has incomplete raw events", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      setRetention(store, 30);
+      store.insert(
+        Array.from({ length: 10 }, (_, i) => ev("signup", T0 - 2 * DAY - (i + 1) * 1000, { props: { plan: "pro" } })),
+        T0,
+        true,
+      );
+      alerts.create(
+        "al_firing",
+        {
+          label: "Pro signups",
+          name: "signup",
+          condition: "above",
+          metric: "total",
+          threshold: 0,
+          window: "7d",
+          where: { plan: "pro" },
+        },
+        T0,
+      );
+      expect(tick(alerts, T0 + MIN).deliveries).toMatchObject([{ kind: "firing" }]);
+      const incident = alerts.get("al_firing")!.incidentId!;
+
+      // Shortening retention removes the events; the now-uncovered window must not read as zero
+      // and emit a false recovery.
+      const short = setRetention(store, 1);
+      store.purge(short, T0 + MIN, 1000);
+      expect(tick(alerts, T0 + 2 * MIN).deliveries).toEqual([]);
+      expect(alerts.get("al_firing")).toMatchObject({
+        state: "firing",
+        incidentId: incident,
+        lastError: "incomplete_data",
+      });
+      expect(alerts.transitions({ ruleId: "al_firing", limit: 10 }).map((t) => t.kind)).toEqual(["firing"]);
+      expect(alerts.incidents({ ruleId: "al_firing", limit: 10 })).toMatchObject([{ id: incident, status: "firing" }]);
     } finally {
       vi.useRealTimers();
     }
