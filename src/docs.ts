@@ -4,6 +4,7 @@ import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
 import { MAX_MARKS } from "./marks";
 import { MAX_SHARE_LINKS } from "./projects";
+import { MAX_CHARTS, MAX_CHART_BATCH, MAX_CHART_GROUPS, MAX_CHART_SERIES, MAX_DRAWN_SERIES } from "./charts";
 import { MAX_STATS, MAX_STAT_WHERE } from "./stats";
 import { ANALYTICS, FONTS, SITE_CSS, shareMeta, siteFooter, siteHeader } from "./site";
 import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_VERSION } from "./vendor/tracker";
@@ -31,6 +32,7 @@ export function renderDocs(origin: string): string {
     ["projects", "Projects"],
     ["marks", "Marks"],
     ["stats", "Stats"],
+    ["charts", "Charts"],
     ["mcp", "MCP"],
     ["retention", "Data retention"],
     ["usage", "Usage"],
@@ -580,6 +582,44 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
 <p>Deletes one stat, or <code>404 stat_not_found</code>.</p>
 
+<h2 id="charts">Charts</h2>
+<p>A saved chart draws several series on one aligned timeline in the <a href="/dashboard">dashboard</a>: counters or gauges, filtered by properties and outcome, optionally broken down by a property, on a left or right axis of its own unit, as lines or stacked bars. Gaps in a reading stay gaps. All of a chart's series share one range, timezone and resolution, and the dashboard refreshes them together as live counts arrive. A bucket keeps up to ${MAX_CHARTS} charts of up to ${MAX_CHART_SERIES} series each. Readers see a chart and can toggle its series and change the range; saving, editing and deleting need a manage key. Charts are kept per bucket and are not on public or shared pages.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/charts<span class="who">admin · manage key</span></div>
+<p>Saves a chart (<code>201</code>), or <code>409 too_many_charts</code>. An invalid body answers <code>400 invalid_chart</code> with a message naming the field.</p>
+<table>
+<tr><th>Field</th><th>Type</th><th></th></tr>
+<tr><td><code>title</code></td><td>string</td><td>Required, 1 to 80 characters</td></tr>
+<tr><td><code>kind</code></td><td>string</td><td><code>line</code> (the default) or <code>bar</code>. Bars stack per axis, so the series on one axis must share a unit: <code>events</code> for <code>total</code>, <code>ok</code> and <code>fail</code>, <code>rate</code> for <code>successRate</code>, or the metric's own unit</td></tr>
+<tr><td><code>series</code></td><td>list</td><td>Required, 1 to ${MAX_CHART_SERIES} series (below)</td></tr>
+</table>
+<table>
+<tr><th>Series field</th><th>Type</th><th></th></tr>
+<tr><td><code>name</code></td><td>string</td><td>Required. The event to draw</td></tr>
+<tr><td><code>metric</code></td><td>string</td><td><code>total</code> (the default), <code>ok</code>, <code>fail</code>, <code>successRate</code>, <code>valueAvg</code>, <code>valueSum</code> or <code>lastValue</code>; <code>lastValue</code> reads gauges</td></tr>
+<tr><td><code>where</code></td><td>object</td><td>Property values to match exactly, as for a <a href="#stats">stat</a>. A series reads raw events, so it starts no earlier than they are kept, when it has <code>where</code> or <code>groupBy</code>, when its <code>status</code> is <code>none</code>, or when a value metric is filtered to one outcome; anything else reads the stored counts and covers any range</td></tr>
+<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code>, <code>fail</code> or <code>none</code> (events without an outcome)</td></tr>
+<tr><td><code>label</code></td><td>string</td><td>1 to 80 characters; the default is the event and metric</td></tr>
+<tr><td><code>color</code></td><td>string</td><td>6 hex digits; the dashboard picks one otherwise</td></tr>
+<tr><td><code>axis</code></td><td>string</td><td><code>left</code> (the default) or <code>right</code></td></tr>
+<tr><td><code>groupBy</code></td><td>string</td><td>A property key to break the series down by. The <code>topN</code> largest groups draw one series each; when smaller ones are left out the series answer <code>truncated</code> and the dashboard marks them</td></tr>
+<tr><td><code>topN</code></td><td>number</td><td>1 to ${MAX_CHART_GROUPS}, default 3</td></tr>
+</table>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/charts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"title": "Webshare operations", "kind": "bar", "series": [
+    {"name": "ready_ips", "metric": "lastValue", "label": "Ready IPs", "axis": "left"},
+    {"name": "fetch", "metric": "ok", "where": {"provider": "webshare"}, "label": "Successful fetches", "axis": "right"},
+    {"name": "fetch", "metric": "fail", "where": {"provider": "webshare"}, "status": "fail", "label": "Failed fetches", "axis": "right"},
+    {"name": "fetch", "metric": "fail", "where": {"status": 403}, "label": "HTTP 403", "axis": "right"}]}'
+{"bucket":"myapp","id":"ch_…","title":"Webshare operations","kind":"bar","series":[…],"createdAt":"…","updatedAt":"…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/charts<span class="who">admin · API key</span></div>
+<p>The saved charts in their order, with <code>access</code>: <code>read</code> for a read-only key, <code>manage</code> otherwise.</p>
+<div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/charts/:id<span class="who">admin · manage key</span></div>
+<p>Replaces a chart whole; the body is the same as on create. An unknown id answers <code>404 chart_not_found</code>.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/charts/:id<span class="who">admin · manage key</span></div>
+<p>Deletes one chart, or <code>404 chart_not_found</code>.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/charts/data<span class="who">admin · API key</span></div>
+<p>Draws up to ${MAX_CHART_BATCH} charts in one request. Body: <code>ids</code>, saved charts to draw, and <code>charts</code>, unsaved chart bodies in the create shape, so a client can preview a chart it has not saved. Either alone is enough. Unknown ids come back in <code>missing</code>. Takes the same <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code> and <code>tz</code> as <a href="#series">series</a>; without an interval the range picks one, and a range reaching into coarser retention tiers draws every series at the coarsest step of any of them, so the points still line up. Each series is its config with <code>points</code> (one per step, <code>null</code> where nothing is stored), its <code>unit</code>, its event <code>type</code>, a <code>summary</code> over the range and <code>source</code>: <code>raw</code> series start no earlier than raw events are kept, and a step before then is <code>null</code> with <code>limitedFrom</code> saying from when they are stored. A chart worth more than ${MAX_DRAWN_SERIES} series drawn keeps its first series (groups rank largest first) and answers <code>capped</code>. A series without filters reads the stored counts and covers any range.</p>
+
 <h2 id="mcp">MCP</h2>
 <p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next, and, with a manage key, keep stats, marks and settings up to date.</p>
 <h3>Sign in with OAuth</h3>
@@ -690,8 +730,8 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
 
 <h2 id="live">Live updates</h2>
 <p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>
-<div class="ep"><span class="m POST">POST</span>/v1/live/tickets<span class="who">admin · share link with live view</span></div>
-<p>Trades the admin token for a ticket that opens the listed buckets (1 to 20) for 60 seconds, answered with <code>201</code>. A <a href="#share-links">share link</a> with live view gets tickets for its own buckets only. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/live/tickets<span class="who">admin · API key · share link with live view</span></div>
+<p>Trades the admin token or a key for a ticket that opens the listed buckets (1 to 20) for 60 seconds, answered with <code>201</code>. A key gets tickets for the buckets it covers only, and a <a href="#share-links">share link</a> with live view for its own. Live pushes the same counts a read key may query, so a read key may open them. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
 <pre><code>curl -X POST ${o}/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
 {"ticket":"olt_…","expiresAt":"…"}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/live?ticket=olt_…<span class="who">ticket</span></div>
@@ -703,12 +743,12 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code></td></tr>
+<tr><td>400</td><td><code>invalid_chart</code>, <code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code>, <code>monitoring_not_found</code></td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>chart_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code>, <code>monitoring_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_charts</code>, <code>too_many_shares</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 <tr><td>426</td><td><code>upgrade_required</code>: a <a href="#live">live</a> URL opened without a WebSocket</td></tr>
 <tr><td>500</td><td><code>internal_error</code></td></tr>

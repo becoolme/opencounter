@@ -100,7 +100,7 @@ describe("StatStore", () => {
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 18));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 19));
 
     const upgraded = new Store(sql, transaction);
     expect(upgraded.isReady()).toBe(true);

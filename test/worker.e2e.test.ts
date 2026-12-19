@@ -760,6 +760,111 @@ describe("worker", () => {
     expect(importedSeries.summary.timing).toMatchObject({ count: 1, p50: 300, approximate: true });
   });
 
+  it("saves multi-metric charts and enforces read and manage access", async () => {
+    const created = await admin("/v1/buckets/chartapp", { method: "PUT" });
+    expect(created.status).toBe(201);
+    const { ingestKey } = (await created.json()) as { ingestKey: string };
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "ready_ips", type: "gauge", value: 12, props: { provider: "webshare" } },
+        { name: "fetch", ok: true, props: { provider: "webshare", status: 200 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 403 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 403 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 500 } },
+      ]),
+    });
+    expect(sent.status).toBe(202);
+
+    const chart = {
+      title: "Webshare",
+      kind: "bar",
+      series: [
+        { name: "ready_ips", metric: "lastValue", axis: "left", label: "Ready IPs" },
+        { name: "fetch", metric: "total", status: "ok", axis: "right", label: "Successful fetches", color: "12a36e" },
+        { name: "fetch", metric: "total", status: "fail", axis: "right", label: "Failed fetches", color: "e5533d" },
+        { name: "fetch", metric: "total", status: "fail", where: { provider: "webshare" }, groupBy: "status", topN: 1, axis: "right", label: "HTTP" },
+      ],
+    };
+    const incompatible = await admin("/v1/buckets/chartapp/charts", {
+      method: "POST",
+      body: JSON.stringify({ ...chart, series: chart.series.map((s) => ({ ...s, axis: "left" })) }),
+    });
+    expect(incompatible.status).toBe(400);
+    expect(((await incompatible.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
+    const made = await admin("/v1/buckets/chartapp/charts", { method: "POST", body: JSON.stringify(chart) });
+    expect(made.status).toBe(201);
+    const saved = (await made.json()) as { id: string; title: string; series: unknown[] };
+    expect(saved.title).toBe("Webshare");
+    expect(saved.series).toHaveLength(4);
+
+    const readKey = ((await (await admin("/v1/buckets/chartapp/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/chartapp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const as = (key: string) => (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const reader = as(readKey);
+    const manager = as(manageKey);
+
+    const list = await reader("/v1/buckets/chartapp/charts");
+    expect(list.status).toBe(200);
+    const listed = (await list.json()) as { access: string; charts: { id: string }[] };
+    expect(listed.access).toBe("read");
+    expect(listed.charts.map((c) => c.id)).toEqual([saved.id]);
+    expect((await reader("/v1/buckets/chartapp/charts", { method: "POST", body: JSON.stringify(chart) })).status).toBe(403);
+    expect((await reader(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify(chart) })).status).toBe(403);
+
+    const dataRes = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ ids: [saved.id, "ch_missing"] }),
+    });
+    expect(dataRes.status).toBe(200);
+    const data = (await dataRes.json()) as {
+      missing: string[];
+      charts: {
+        id?: string;
+        data: {
+          resolution: string;
+          series: { key: string; axis: string; type: string; unit: string; group?: number; truncated: boolean; points: { start: string; value: number | null }[] }[];
+        };
+      }[];
+    };
+    expect(data.missing).toEqual(["ch_missing"]);
+    expect(data.charts).toHaveLength(1);
+    const series = data.charts[0]!.data.series;
+    expect(series.length).toBeGreaterThanOrEqual(4);
+    expect(series[0]).toMatchObject({ axis: "left", type: "gauge", unit: "lastValue" });
+    const lengths = new Set(series.map((s) => s.points.length));
+    expect(lengths.size).toBe(1);
+    expect(series.some((s) => s.group === 403 && s.truncated)).toBe(true);
+    expect(series.some((s) => s.type === "counter" && s.axis === "right")).toBe(true);
+
+    // An unsaved chart in the same shape previews in the same request, and a bad one is rejected.
+    const adhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Preview", series: [{ name: "fetch", metric: "total" }] }] }),
+    });
+    expect(adhoc.status).toBe(200);
+    const preview = (await adhoc.json()) as { charts: { id?: string; title: string; data: { series: unknown[] } }[] };
+    expect(preview.charts[0]).toMatchObject({ title: "Preview" });
+    expect(preview.charts[0]!.id).toBeUndefined();
+    expect(preview.charts[0]!.data.series).toHaveLength(1);
+    const badAdhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Bad", series: [{ name: "fetch", metric: "total", axis: "up" }] }] }),
+    });
+    expect(badAdhoc.status).toBe(400);
+    expect(((await badAdhoc.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
+    const replaced = await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify({ ...chart, title: "Webshare operations" }) });
+    expect(replaced.status).toBe(200);
+    expect(((await replaced.json()) as { title: string }).title).toBe("Webshare operations");
+    expect((await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await reader(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "DELETE" })).status).toBe(403);
+
+  });
+
   it("refuses bad keys and invalid events", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/second", { method: "PUT" })).json()) as { ingestKey: string };
     const post = (key: string, body: unknown) =>
@@ -2424,6 +2529,13 @@ describe("worker", () => {
     const issued = await ticketFor(["livebucket"]);
     expect(issued.status).toBe(201);
     const { ticket } = (await issued.json()) as { ticket: string };
+
+    // A read key opens live view for its own bucket, but not for another one.
+    const readKey = ((await (await admin("/v1/buckets/livebucket/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const keyTicket = (buckets: unknown) =>
+      fetch(`${base}/v1/live/tickets`, { method: "POST", headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
+    expect((await keyTicket(["livebucket"])).status).toBe(201);
+    expect((await keyTicket(["elsewhere"])).status).toBe(403);
 
     // Not an upgrade, a bad ticket, or a ticket for another bucket.
     expect((await fetch(`${base}/v1/buckets/livebucket/live?ticket=${ticket}`)).status).toBe(426);
