@@ -18,6 +18,10 @@ class FakeElement {
     this.children = children.flat(Infinity).filter((c): c is FakeElement | string => typeof c === "string" || c instanceof FakeElement) as (FakeElement | string)[];
   }
 
+  append(...children: FakeChild[]): void {
+    this.children.push(...children.flat(Infinity).filter((c): c is FakeElement | string => typeof c === "string" || c instanceof FakeElement) as (FakeElement | string)[]);
+  }
+
   addEventListener(type: string, listener: () => void): void {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
   }
@@ -67,6 +71,151 @@ interface InspectorHarness {
   panel: FakeElement;
   saw: (bucket: string, push: Record<string, unknown>) => void;
   refresh: () => Promise<void>;
+}
+
+function dashboardInlineScript(): string {
+  return renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+}
+
+interface WebHelpers {
+  parseWebFilterParam(raw: string | null): Record<string, string>;
+  parseWebDimParam(raw: string | null): Record<string, string>;
+  orderedWebFilters(input: unknown): Record<string, string>;
+  normalizeWebDims(input: unknown): Record<string, string>;
+  csvCell(value: unknown): string;
+  webReportCsv(input: Record<string, unknown>): string;
+  runLimited<T>(items: T[], concurrency: number, worker: (item: T, index: number) => Promise<void>): Promise<void>;
+}
+
+function makeWebHelpers(): WebHelpers {
+  const script = dashboardInlineScript();
+  const start = script.indexOf("const WEB_FILTER_MAX");
+  const csvEnd = script.indexOf("\nfunction downloadWebCsv", start);
+  const limitedStart = script.indexOf("async function runLimited");
+  const limitedEnd = script.indexOf("\n\nlet webReportSeq", limitedStart);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(csvEnd).toBeGreaterThan(start);
+  expect(limitedStart).toBeGreaterThanOrEqual(0);
+  expect(limitedEnd).toBeGreaterThan(limitedStart);
+  return new Function(
+    `${script.slice(start, csvEnd)}; ${script.slice(limitedStart, limitedEnd)}; return { parseWebFilterParam, parseWebDimParam, orderedWebFilters, normalizeWebDims, csvCell, webReportCsv, runLimited };`,
+  )() as WebHelpers;
+}
+
+interface WebPageHarness {
+  panel: FakeElement;
+  paths: string[];
+  signals: AbortSignal[];
+  location: { hash: string };
+  cancel: () => void;
+  intervals: Array<() => void>;
+  /** Replaces what the next active-visitor read answers. */
+  activeResponse: (body: unknown) => void;
+}
+
+/** Runs the real web analytics page against a fake DOM and API. */
+function makeWebAnalyticsPage(options: {
+  view?: Record<string, unknown>;
+  report?: (path: string) => unknown;
+  active?: unknown;
+} = {}): WebPageHarness {
+  const script = dashboardInlineScript();
+  const start = script.indexOf("const WEB_FILTER_MAX");
+  const end = script.indexOf("\n/* ---------------- Live Inspector", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const paths: string[] = [];
+  const signals: AbortSignal[] = [];
+  const intervals: Array<() => void> = [];
+  const location = { hash: "" };
+  const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
+    const node = fakeEl(tag, attrs, ...children) as FakeElement & { style: Record<string, string> };
+    node.style = {};
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value as () => void);
+    }
+    return node;
+  };
+  const reportBody = (path: string) => {
+    if (options.report) return options.report(path);
+    const url = new URL(path, "https://dashboard.test");
+    const dimension = url.searchParams.get("by") || "";
+    const values: Record<string, unknown[]> = {
+      route: [{ dimensions: { route: "/pricing" }, pageviews: 4, visitors: 3 }],
+      source: [{ dimensions: { source: "newsletter" }, pageviews: 4, visitors: 3 }],
+      device: [{ dimensions: { device: "mobile" }, pageviews: 4, visitors: 3 }],
+    };
+    return {
+      from: "2026-12-18T00:00:00.000Z",
+      to: "2026-12-19T00:00:00.000Z",
+      timezone: "UTC",
+      offsetMinutes: 0,
+      interval: "15m",
+      resolution: "raw",
+      summary: { pageviews: 4, visitors: 3 },
+      series: [{ start: "2026-12-18T00:00:00.000Z", pageviews: 4, visitors: 3 }],
+      rows: values[dimension] || [],
+      paging: { limit: 100, returned: (values[dimension] || []).length, totalRows: (values[dimension] || []).length, nextCursor: null },
+      coverage: { start: "2026-12-18T00:00:00.000Z", complete: true, rawFrom: "2026-12-18T00:00:00.000Z", rawGap: null, sources: ["raw"], archive: { used: false, objects: 0, start: null } },
+      truncated: { rows: false },
+      visitorModel: { anonymous: "daily-salted", crossBucket: "additive" },
+    };
+  };
+  const api = async (path: string, _method?: string, _data?: unknown, init?: { signal?: AbortSignal }) => {
+    paths.push(path);
+    if (init?.signal) signals.push(init.signal);
+    if (path.includes("/active?")) return options.active ?? { asOf: "2026-12-19T00:00:00.000Z", windowSeconds: 300, activeVisitors: 1, pageviews: 2, coverage: { from: "2026-12-18T23:55:00.000Z", to: "2026-12-19T00:00:00.000Z", complete: true } };
+    const body = reportBody(path);
+    if (body instanceof Error) throw body;
+    return body;
+  };
+  class Unauthorized extends Error {}
+  const hashOf = (_kind: string, name: string, tab: string, sel: string[], web?: Record<string, unknown>) => {
+    const params = new URLSearchParams();
+    if (sel.length) params.set("b", sel.join(","));
+    if (web) {
+      params.set("wr", String(web.wr || "24h"));
+      if (web.wf && Object.keys(web.wf as object).length) params.set("wf", JSON.stringify(web.wf));
+      if (web.wd) params.set("wd", JSON.stringify(web.wd));
+    }
+    return "#p/" + encodeURIComponent(name) + "/" + tab + "?" + params;
+  };
+  const env = {
+    el,
+    api,
+    shownBuckets: () => ["shop-web"],
+    side: { buckets: [{ name: "shop-web" }] },
+    location,
+    hashOf,
+    RANGES: { "24h": "15m" },
+    RANGE_DAYS: { "24h": 1 },
+    RANGE_NAMES: { "24h": "last 24 hours" },
+    prefs: { range: "24h" },
+    fmt: (value: unknown) => String(value),
+    signed: (value: number, digits: number, unit: string) => (value >= 0 ? "+" : "-") + Math.abs(value).toFixed(digits) + unit,
+    pct: (now: number, before: number, vs: string) => {
+      const change = before ? (now - before) / before : 0;
+      return Math.abs(change) >= 10 ? "was " + String(before) + " " + vs.replace("vs ", "in ") : (change > 0 ? "+" : change < 0 ? "-" : "±") + Math.abs(change * 100).toFixed(1) + "% " + vs;
+    },
+    drawSavedChart: (host: FakeElement) => host.append(fakeEl("svg")),
+    dropdown: () => fakeEl("span", { class: "wcat-menu" }),
+    notice: () => undefined,
+    fail: () => false,
+    Unauthorized,
+    mergeActive: (list: unknown[]) => list[0],
+    ACTIVE_POLL_MS: 20000,
+    document: { hidden: false },
+    setInterval: (callback: () => void) => intervals.push(callback),
+    clearInterval: (id: number) => { intervals[id - 1] = () => undefined; },
+  };
+  const factory = new Function(
+    ...Object.keys(env),
+    `${script.slice(start, end)}; return { webAnalyticsPage, cancelWebAnalytics };`,
+  ) as (...args: unknown[]) => { webAnalyticsPage: (view: Record<string, unknown>) => FakeElement; cancelWebAnalytics: () => void };
+  const page = factory(...Object.values(env));
+  const view = { kind: "project", name: "shop", tab: "web", sel: [], wr: "24h", wf: {}, wd: null, ...(options.view || {}) };
+  const panel = page.webAnalyticsPage(view);
+  return { panel, paths, signals, location, cancel: page.cancelWebAnalytics, intervals, activeResponse: (body) => { options.active = body; } };
 }
 
 interface SeriesAggregateHarness {
@@ -675,6 +824,283 @@ describe("dashboard", () => {
     expect(scripts[0]).toContain("Overdue (stale) since ");
     expect(scripts[0]).toContain('class: "seen"');
     expect(html).toContain(".ev .seen.stale{color:var(--fail-ink);font-weight:500}");
+  });
+
+  it("keeps web analytics filters and drilldown choices valid, bounded and shareable", () => {
+    const helpers = makeWebHelpers();
+    const raw = JSON.stringify({
+      utm_campaign: "launch",
+      pathname: "/pricing",
+      "prop:variant": "B",
+      source: "newsletter",
+      hostname: "",
+      device: "mobile",
+      browser: "Safari",
+      os: "iOS",
+    });
+    expect(helpers.parseWebFilterParam(raw)).toEqual({
+      browser: "Safari",
+      device: "mobile",
+      pathname: "/pricing",
+      source: "newsletter",
+      utm_campaign: "launch",
+    });
+    expect(helpers.parseWebFilterParam("not json")).toEqual({});
+    expect(helpers.parseWebFilterParam(JSON.stringify({ pathname: "/" + "x".repeat(499) }))).toEqual({ pathname: "/" + "x".repeat(499) });
+    expect(helpers.parseWebFilterParam(JSON.stringify({ pathname: "/" + "x".repeat(500) }))).toEqual({});
+
+    const dims = helpers.parseWebDimParam(JSON.stringify({ pages: "hostname", devices: "viewport", sources: "not-real" }));
+    expect(dims).toMatchObject({ pages: "hostname", devices: "viewport", sources: "source", campaigns: "utm_campaign", locations: "country" });
+
+    const script = dashboardInlineScript();
+    const start = script.indexOf("function hashOf");
+    const end = script.indexOf("\n/** The view of one bucket", start);
+    const hashOf = new Function("RANGES", "prefs", "orderedWebFilters", "normalizeWebDims", `${script.slice(start, end)}; return hashOf;`)(
+      { "7d": "1h" },
+      { range: "24h" },
+      helpers.orderedWebFilters,
+      helpers.normalizeWebDims,
+    ) as (kind: string, name: string, tab: string, sel: string[], web?: Record<string, unknown>) => string;
+    const hash = hashOf("project", "shop", "web", ["web"], { wr: "7d", wf: { source: "newsletter" }, wd: { pages: "hostname" } });
+    expect(hash.startsWith("#p/shop/web?")).toBe(true);
+    const params = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
+    expect(params.get("b")).toBe("web");
+    expect(params.get("wr")).toBe("7d");
+    expect(JSON.parse(params.get("wf")!)).toEqual({ source: "newsletter" });
+    expect(JSON.parse(params.get("wd")!)).toMatchObject({ pages: "hostname" });
+  });
+
+  it("guards spreadsheet formulas in the web analytics CSV and carries totals, timezone and coverage", () => {
+    const helpers = makeWebHelpers();
+    expect(helpers.csvCell("=1+1")).toBe("\"'=1+1\"");
+    expect(helpers.csvCell("-10")).toBe("\"-10\"");
+    expect(helpers.csvCell("-10+1")).toBe("\"'-10+1\"");
+    expect(helpers.csvCell("@cmd")).toBe("\"'@cmd\"");
+    expect(helpers.csvCell('a,"b"')).toBe("\"a,\"\"b\"\"\"");
+    expect(helpers.csvCell(null)).toBe("\"\"");
+
+    const report = {
+      from: "2026-12-18T00:00:00.000Z",
+      to: "2026-12-19T00:00:00.000Z",
+      timezone: "America/New_York",
+      offsetMinutes: -300,
+      interval: "1h",
+      resolution: "raw",
+      summary: { pageviews: 3, visitors: 2 },
+      series: [{ start: "2026-12-18T00:00:00.000Z", pageviews: 3, visitors: 2 }],
+      coverage: {
+        start: "2026-12-18T02:00:00.000Z",
+        complete: false,
+        rawFrom: "2026-12-18T02:00:00.000Z",
+        rawGap: { from: "2026-12-18T00:00:00.000Z", to: "2026-12-18T02:00:00.000Z", reason: "raw_retention" },
+        sources: ["raw"],
+        archive: { used: false, objects: 0, start: null },
+      },
+      visitorModel: { anonymous: "daily-salted", crossBucket: "additive" },
+    };
+    const csv = helpers.webReportCsv({
+      project: "shop",
+      buckets: ["web"],
+      range: "24h",
+      timezone: "America/New_York",
+      filters: { source: "newsletter" },
+      dimensions: { pages: "route" },
+      report,
+      previous: { summary: { pageviews: 2, visitors: 1 }, coverage: { start: "2026-12-17T02:00:00.000Z", complete: false, rawFrom: "2026-12-17T02:00:00.000Z", sources: ["raw"], archive: { used: false } } },
+      active: { asOf: "2026-12-19T00:00:00.000Z", windowSeconds: 300, activeVisitors: 4, pageviews: 5, coverage: { from: "2026-12-18T23:56:00.000Z", to: "2026-12-19T00:00:00.000Z", complete: false } },
+      groups: [
+        {
+          title: "Pages",
+          dimension: "route",
+          report: {
+            rows: [{ dimensions: { route: "=pricing" }, pageviews: 3, visitors: 2 }],
+            paging: { totalRows: 1 },
+            truncated: { rows: false },
+          },
+          error: null,
+        },
+        { title: "Sources", dimension: "source", report: null, error: new Error("cost exceeded") },
+      ],
+    });
+    expect(csv.charCodeAt(0)).toBe(0xfeff);
+    expect(csv).toContain('"timezone","America/New_York"');
+    expect(csv).toContain('"coverage_complete","false"');
+    expect(csv).toContain('"coverage_raw_gap","{""from"":""2026-12-18T00:00:00.000Z""');
+    expect(csv).toContain('"previous_coverage_complete","false"');
+    expect(csv).toContain('"previous_coverage_start","2026-12-17T02:00:00.000Z"');
+    expect(csv).toContain('"pageviews","3","2","50.00",""');
+    expect(csv).toContain('"active_as_of","2026-12-19T00:00:00.000Z"');
+    expect(csv).toContain('"active_window_seconds","300"');
+    expect(csv).toContain('"active_coverage_complete","false"');
+    expect(csv).toContain('"active_visitors_rolling_5m","4","","","separate rolling five-minute scope; report filters not applied; partial coverage"');
+    expect(csv).toContain('"Pages","route","1","\'=pricing","3","2","1","false"');
+    expect(csv).toContain('"export_errors","Sources: cost exceeded"');
+    expect(csv).toContain("\r\n");
+  });
+
+  it("bounds concurrent web analytics report jobs", async () => {
+    const helpers = makeWebHelpers();
+    let running = 0;
+    let highest = 0;
+    const done: number[] = [];
+    await helpers.runLimited([0, 1, 2, 3, 4, 5], 3, async (item) => {
+      running++;
+      highest = Math.max(highest, running);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      running--;
+      done.push(item);
+    });
+    expect(highest).toBe(3);
+    expect(done.sort()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("queries only aggregate web endpoints and turns ranked rows and chips into hash filters", async () => {
+    const ui = makeWebAnalyticsPage();
+    await flushPromises();
+    expect(ui.paths[0]).toBe("/v1/buckets/shop-web/active?window=5m");
+    const reports = ui.paths.filter((path) => path.includes("/web/report?"));
+    expect(reports).toHaveLength(7);
+    expect(ui.paths.some((path) => path.includes("/events"))).toBe(false);
+    expect(ui.paths).toContain("/v1/buckets/shop-web/active?window=5m");
+    expect(ui.intervals).toHaveLength(1);
+    const activeBefore = ui.paths.filter((path) => path.includes("/active?")).length;
+    ui.intervals[0]!();
+    await flushPromises();
+    expect(ui.paths.filter((path) => path.includes("/active?")).length).toBe(activeBefore + 1);
+    const first = new URL(reports[0]!, "https://dashboard.test");
+    expect(first.searchParams.get("metrics")).toBe("pageviews,visitors");
+    expect(first.searchParams.get("interval")).toBe("15m");
+    expect(first.searchParams.get("limit")).toBe("100");
+    expect(ui.panel.text()).toContain("newsletter");
+    expect(ui.panel.text()).toContain("rolling 5-minute scope · report filters not applied");
+
+    const row = descendants(ui.panel).find((node) => node.tagName === "button" && node.className === "wrow" && node.text().includes("newsletter"));
+    expect(row).toBeDefined();
+    row!.click();
+    expect(ui.location.hash).toContain("wf=");
+    expect(decodeURIComponent(ui.location.hash)).toContain('"source":"newsletter"');
+
+    const filtered = makeWebAnalyticsPage({ view: { wf: { source: "newsletter" } } });
+    await flushPromises();
+    const filteredReports = filtered.paths.filter((path) => path.includes("/web/report?"));
+    expect(filteredReports).toHaveLength(7);
+    expect(filteredReports.every((path) => JSON.parse(new URL(path, "https://dashboard.test").searchParams.get("filters") || "{}").source === "newsletter")).toBe(true);
+    expect(filtered.paths.some((path) => path.includes("/active?") && path.includes("filters="))).toBe(false);
+    const chip = descendants(filtered.panel).find((node) => node.tagName === "button" && node.className === "chip" && node.text().includes("source: newsletter"));
+    expect(chip).toBeDefined();
+    chip!.click();
+    expect(filtered.location.hash).not.toContain("wf=");
+  });
+
+  it("polls the active count without rebuilding the rest of the page", async () => {
+    const ui = makeWebAnalyticsPage();
+    await flushPromises();
+    const before = descendants(ui.panel);
+    const active = before.find((node) => node.className === "kpi" && node.text().includes("Active visitors"))!;
+    expect(active.text()).toContain("2 pageviews");
+
+    ui.activeResponse({ asOf: "2026-12-19T00:00:20.000Z", windowSeconds: 300, activeVisitors: 7, pageviews: 9, coverage: { complete: true } });
+    ui.intervals[0]!();
+    await flushPromises();
+    // The same nodes are still in place, so focus and an open menu survive; only the count moved.
+    const after = descendants(ui.panel);
+    expect(after).toHaveLength(before.length);
+    expect(after.every((node, i) => node === before[i])).toBe(true);
+    expect(active.text()).toContain("9 pageviews");
+  });
+
+  it("keeps finished sections and menus in place while other reports load", async () => {
+    let release: (value: unknown) => void = () => undefined;
+    const ui = makeWebAnalyticsPage({ report: () => new Promise((resolve) => { release = resolve; }) });
+    await flushPromises();
+    const menus = descendants(ui.panel).filter((node) => node.className === "wcat-menu");
+    const head = descendants(ui.panel).find((node) => node.className === "phead");
+    expect(menus.length).toBeGreaterThan(0);
+    release(Object.assign(new Error("one report failed"), {}));
+    await flushPromises();
+    const now = descendants(ui.panel);
+    expect(menus.every((menu) => now.includes(menu))).toBe(true);
+    expect(now).toContain(head);
+  });
+
+  it("keeps web analytics empty and restricted states distinct and aborts in-flight report requests", async () => {
+    const empty = makeWebAnalyticsPage({
+      report: (path) => {
+        const url = new URL(path, "https://dashboard.test");
+        return {
+          from: "2026-12-18T00:00:00.000Z", to: "2026-12-19T00:00:00.000Z", timezone: "UTC", offsetMinutes: 0, interval: url.searchParams.get("interval"), resolution: "raw",
+          summary: { pageviews: 0, visitors: 0 }, series: [], rows: [], paging: { limit: 100, returned: 0, totalRows: 0, nextCursor: null },
+          coverage: { start: "2026-12-18T00:00:00.000Z", complete: true, rawFrom: "2026-12-18T00:00:00.000Z", rawGap: null, sources: ["raw"], archive: { used: false, objects: 0, start: null } },
+          truncated: { rows: false }, visitorModel: { anonymous: "daily-salted", crossBucket: "additive" },
+        };
+      },
+    });
+    await flushPromises();
+    expect(empty.panel.text()).toContain("No page views in this range");
+    expect(empty.panel.text()).toContain("No values in this range");
+    expect(empty.panel.text()).not.toContain("Restricted:");
+
+    const forbidden = Object.assign(new Error("This key does not cover the project"), { status: 403 });
+    const restricted = makeWebAnalyticsPage({ report: () => forbidden });
+    await flushPromises();
+    expect(restricted.panel.text()).toContain("Restricted:");
+    expect(restricted.panel.text()).toContain("Unavailable");
+    expect(restricted.panel.text()).not.toContain("No page views in this range");
+    expect(restricted.intervals).toHaveLength(0);
+
+    const waiting = makeWebAnalyticsPage({ report: () => new Promise(() => undefined) });
+    expect(waiting.signals.length).toBeGreaterThan(0);
+    waiting.cancel();
+    expect(waiting.signals.every((signal) => signal.aborted)).toBe(true);
+
+    const cancellable = makeWebAnalyticsPage();
+    await flushPromises();
+    const activeBefore = cancellable.paths.filter((path) => path.includes("/active?")).length;
+    cancellable.cancel();
+    cancellable.intervals[0]!();
+    await flushPromises();
+    expect(cancellable.paths.filter((path) => path.includes("/active?")).length).toBe(activeBefore);
+  });
+
+  it("labels current and previous partial-history coverage separately", async () => {
+    const partial = makeWebAnalyticsPage({
+      report: (path) => {
+        const url = new URL(path, "https://dashboard.test");
+        return {
+          from: url.searchParams.get("from"), to: url.searchParams.get("to"), timezone: "UTC", offsetMinutes: 0, interval: "15m", resolution: "raw",
+          summary: { pageviews: 1, visitors: 1 }, series: [{ start: "2026-12-18T00:00:00.000Z", pageviews: 1, visitors: 1 }], rows: [], paging: { limit: 100, returned: 0, totalRows: 0, nextCursor: null },
+          coverage: { start: "2026-12-18T12:00:00.000Z", complete: false, rawFrom: "2026-12-18T13:00:00.000Z", rawGap: { from: "2026-12-18T00:00:00.000Z", to: "2026-12-18T13:00:00.000Z", reason: "raw_retention" }, sources: ["raw"], archive: { used: false, objects: 0, start: null } },
+          truncated: { rows: false }, visitorModel: { anonymous: "daily-salted", crossBucket: "additive" },
+        };
+      },
+    });
+    await flushPromises();
+    expect(partial.panel.text()).toContain("Partial history:");
+    expect(partial.panel.text()).toContain("current range: coverage evidence starts at 2026-12-18T12:00:00.000Z");
+    expect(partial.panel.text()).toContain("previous comparison: coverage evidence starts at 2026-12-18T12:00:00.000Z");
+    expect(partial.panel.text()).toContain("comparison partial · incomplete previous history");
+  });
+
+  it("ships the web analytics view with cancellation, distinct states, linked filters and export", () => {
+    const script = dashboardInlineScript();
+    for (const text of [
+      "Web analytics",
+      "Active visitors · rolling 5 minutes",
+      "rolling 5-minute scope",
+      "Partial history:",
+      "Restricted:",
+      "Click a ranked row to filter every report",
+      "clear all",
+      "Export CSV",
+      "web/report?",
+      "signal: controller.signal",
+      "cancelWebAnalytics",
+      "runLimited(jobs, 3",
+      "retention|keys|alerts|web",
+    ]) {
+      expect(script).toContain(text);
+    }
+    expect(script).not.toContain("web/report\"");
   });
 
   it("warns on an event row whose name mixes explicit counters and untyped values", () => {

@@ -766,9 +766,46 @@ button.ev:hover{background:var(--sel)}
 .brow a:hover{text-decoration:underline}
 .brow .r{text-align:right}
 .brow>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Web analytics */
+.kpis.webkpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.kpis.webkpis .kpi{border-left:1px solid var(--line)}
+.kpis.webkpis .kpi:first-child{border-left:0}
+.webhead .phead{border-bottom:0;padding-bottom:8px}
+.webmeta{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 18px 14px;color:var(--muted);font-size:12.5px}
+.webmeta .chip{height:26px;font-size:12px}
+.webmeta .x{color:var(--faint);font-weight:500}
+.webnote{margin:0;padding:12px 18px;border-top:1px solid var(--line2);font-size:12.5px;color:var(--muted)}
+.webnote.partial{border-top:1px solid var(--warn-line);background:var(--warn-bg);color:var(--ink2)}
+.webnote.err{color:var(--fail-ink)}
+.webchart{padding:4px 8px 0}
+.weblegend{display:flex;flex-wrap:wrap;gap:6px 16px;padding:6px 18px 12px;color:var(--ink2);font-size:12.5px}
+.weblegend .i{display:inline-flex;align-items:center;gap:7px}
+.weblegend .sw{width:10px;height:10px;flex:none}
+.webgroups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;align-items:start}
+.wcat .phead{padding-top:10px;padding-bottom:10px}
+.wcat .dd-btn{height:28px;min-width:132px;font-size:12.5px}
+.wrows{padding:4px 0 6px}
+.wrow{display:grid;grid-template-columns:minmax(0,1fr) 64px 64px 48px;gap:12px;align-items:center;width:100%;min-height:38px;padding:6px 14px;border:0;border-top:1px solid var(--line2);background:none;color:var(--ink);text-align:left;font:inherit}
+.wrow.h{min-height:0;padding:8px 14px;border-top:0;border-bottom:1px solid var(--line);color:var(--muted);font-size:12px}
+.wrow.h+.wrow{border-top:0}
+button.wrow:hover{background:var(--sel)}
+button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 var(--green)}
+.wrow .k{display:flex;flex-direction:column;gap:5px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.wrow .k>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wrow .track{height:3px;background:var(--track);position:relative}
+.wrow .track i{position:absolute;left:0;top:0;bottom:0;background:var(--green)}
+.wrow .c{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.wrow .c.m{color:var(--muted)}
+.wfoot{margin:0;padding:8px 14px 10px;color:var(--muted);font-size:12px}
+.wempty{padding:18px;margin:0;color:var(--muted);font-size:12.5px}
+.werror{padding:18px;margin:0;color:var(--fail-ink);font-size:12.5px}
+.wactions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+@media (max-width:900px){.webgroups{grid-template-columns:1fr}.kpis.webkpis{grid-template-columns:1fr}.kpis.webkpis .kpi{border-left:0;border-top:1px solid var(--line)}.kpis.webkpis .kpi:first-child{border-top:0}}
+@media (max-width:760px){.wrow{grid-template-columns:minmax(0,1fr) 56px 56px 40px;gap:8px;padding-left:10px;padding-right:10px}.wrow.h{padding-left:10px;padding-right:10px}}
 @media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}.kpis.five{grid-template-columns:repeat(5,minmax(0,1fr)) 300px}.kpis.five.nolive{grid-template-columns:repeat(5,minmax(0,1fr))}}
 .pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
 .vs-s{display:none}
+@media (max-width:760px){.kpis.webkpis .kpi .d{white-space:normal;overflow:visible;text-overflow:clip}}
 @media (max-width:760px){.drill{padding:4px 16px 12px}.drow{grid-template-columns:minmax(0,1fr) 52px 40px 56px;gap:8px;padding:6px 10px}.drow.h{padding:8px 10px}.drows.v .drow{grid-template-columns:minmax(0,1fr) 48px 48px 36px 52px}.vs-l{display:none}.vs-s{display:inline}.kpi .d{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ctitle .s{display:none}.phead .legend{display:contents}.phead .ctitle{order:-2;flex:1 1 55%}.phead:has(.legend){justify-content:flex-start;column-gap:16px}.phead .legend>:last-child{order:-1;margin-left:auto}.phead .legend .i{font-size:12.5px}#bar.pub{gap:10px}#bar.pub .seg{flex:1 1 100%;margin-left:0}}
 .pubtag{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:2px 6px}
 .share{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -864,7 +901,7 @@ pre.policy .c{color:var(--faint)}
 .warn div{display:flex;flex-direction:column;gap:2px;font-size:13px;color:var(--ink2)}
 .warn b{font-weight:500;color:var(--fail-ink)}
 .rt .msg{margin:0}
-@media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi:nth-child(odd){border-left:0}.kpis.five .kpi:nth-child(5){grid-column:1/-1}.kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
+@media (max-width:1180px){.kpis:not(.webkpis){grid-template-columns:repeat(2,minmax(0,1fr))}.kpis:not(.webkpis) .kpi:nth-child(odd){border-left:0}.kpis.five:not(.webkpis) .kpi:nth-child(5){grid-column:1/-1}.kpis:not(.webkpis) .kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
 @media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
 .acts{display:flex;align-items:center;gap:20px}
 body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
@@ -873,8 +910,8 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 .sfoot .in>span:last-child{display:flex;gap:24px}
 .sfoot a{color:var(--muted);text-decoration:none}.sfoot a:hover{color:var(--ink)}
 @media (max-width:760px){.sfoot .in{padding:20px 16px}}
-@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.dd-o{min-height:40px}.tabs{order:2;min-height:36px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
-@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev,.uvt .ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .uv,.ev .h-type,.ev .h-trend,.ev .h-seen,.ev .h-uv{display:none}.kpi .v{font-size:26px}}
+@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.dd-o{min-height:40px}.tabs{order:2;flex:0 1 auto;min-width:0;min-height:36px;max-width:100%;overflow-x:auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
+@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.tabs a{padding:0 7px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev,.uvt .ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .uv,.ev .h-type,.ev .h-trend,.ev .h-seen,.ev .h-uv{display:none}.kpi .v{font-size:26px}}
 </style>
 </head>
 <body>
@@ -1180,10 +1217,10 @@ class Unauthorized extends Error {}
  * under the project then ask for those buckets only.
  */
 let narrow = null;
-async function api(path, method, data) {
+async function api(path, method, data, options) {
   if (!method && narrow && path.startsWith(narrow.root + "/")) path += (path.includes("?") ? "&" : "?") + "buckets=" + narrow.buckets;
   const auth = PUB && PUB.share ? PUB.share : token && !SESSION ? token : null;
-  const init = { headers: auth ? { authorization: "Bearer " + auth } : {} };
+  const init = { headers: auth ? { authorization: "Bearer " + auth } : {}, signal: options && options.signal };
   if (method) {
     init.method = method;
     if (data !== undefined) { init.body = JSON.stringify(data); init.headers["content-type"] = "application/json"; }
@@ -1191,7 +1228,12 @@ async function api(path, method, data) {
   const res = await fetch(path, init);
   if (res.status === 401) throw new Unauthorized();
   const body = await res.json().catch(() => null);
-  if (!res.ok) throw new Error((body && body.error && body.error.message) || "Request failed (" + res.status + ")");
+  if (!res.ok) {
+    const err = new Error((body && body.error && body.error.message) || "Request failed (" + res.status + ")");
+    err.status = res.status;
+    if (body && body.error && body.error.code) err.code = body.error.code;
+    throw err;
+  }
   return body;
 }
 /**
@@ -1476,6 +1518,7 @@ function spark2(days) {
 
 /** Login, and everything after it. */
 function showLogin(message) {
+  cancelWebAnalytics();
   stopLive();
   side = null;
   view = null;
@@ -1540,13 +1583,20 @@ async function start() {
 function projectOf(bucket) { return side.projects.find((p) => p.buckets.includes(bucket)) || null; }
 
 /**
- * #p/name, with /retention, and ?b=a,b to show only some of the project's buckets;
+ * #p/name, with /retention or /web, and ?b=a,b to show only some of the project's buckets;
+ * the web view also carries its non-secret range, breakdown and filter state in the hash.
  * #retention for the global level; #keys for keys, which belong to no project; #new and #new/project to create a project or a
  * bucket. The older #b/name opens the bucket's project with that bucket picked.
  */
 function parseHash() {
   if (PUB) return { kind: "project", name: PUB.project, tab: "overview", sel: [] };
   const [h, qs] = location.hash.split("?");
+  const params = new URLSearchParams(qs || "");
+  const webState = (tab) => tab === "web" ? {
+    wr: RANGES[params.get("wr")] ? params.get("wr") : prefs.range,
+    wf: parseWebFilterParam(params.get("wf")),
+    wd: parseWebDimParam(params.get("wd")),
+  } : {};
   if (h === "#retention" || h === "#settings") return { kind: "global", name: "", tab: "retention", sel: [] };
   if (h === "#keys") return { kind: "global", name: "", tab: "keys", sel: [] };
   const n = /^#new(?:[/]([^/]+))?$/.exec(h);
@@ -1556,29 +1606,39 @@ function parseHash() {
   }
   // Keys are not tied to a project; older project and bucket key links open the one keys page.
   if (/^#(p|b)[/][^/]+[/]keys$/.test(h)) return { kind: "global", name: "", tab: "keys", sel: [] };
-  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys|alerts))?$/.exec(h);
+  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys|alerts|web))?$/.exec(h);
   if (m) {
     const name = decodeURIComponent(m[2]);
     const tab = m[3] || "overview";
     if (m[1] === "b") {
       const p = projectOf(name);
-      if (p) return { kind: "project", name: p.name, tab, sel: p.buckets.length > 1 ? [name] : [], moved: true };
+      if (p) return Object.assign({ kind: "project", name: p.name, tab, sel: p.buckets.length > 1 ? [name] : [], moved: true }, webState(tab));
     } else {
       const p = side.projects.find((x) => x.name === name);
       if (p) {
-        const want = new URLSearchParams(qs || "").get("b");
+        const want = params.get("b");
         const sel = want ? p.buckets.filter((b) => want.split(",").includes(b)) : [];
-        return { kind: "project", name, tab, sel: sel.length === p.buckets.length ? [] : sel };
+        return Object.assign({ kind: "project", name, tab, sel: sel.length === p.buckets.length ? [] : sel }, webState(tab));
       }
     }
   }
   if (side.projects.length) return { kind: "project", name: side.projects[0].name, tab: "overview", sel: [] };
   return null;
 }
-function hashOf(kind, name, tab, sel) {
+function hashOf(kind, name, tab, sel, web) {
   if (kind === "global") return tab === "overview" ? "#" : "#" + tab;
   if (kind === "new") return name ? "#new/" + encodeURIComponent(name) : "#new";
-  return "#p/" + encodeURIComponent(name) + (tab === "overview" ? "" : "/" + tab) + (sel && sel.length ? "?b=" + sel.join(",") : "");
+  const base = "#p/" + encodeURIComponent(name) + (tab === "overview" ? "" : "/" + tab);
+  const params = new URLSearchParams();
+  if (sel && sel.length) params.set("b", sel.join(","));
+  if (tab === "web" && web) {
+    params.set("wr", web.wr && RANGES[web.wr] ? web.wr : prefs.range);
+    const filters = orderedWebFilters(web.wf);
+    if (Object.keys(filters).length) params.set("wf", JSON.stringify(filters));
+    params.set("wd", JSON.stringify(normalizeWebDims(web.wd)));
+  }
+  const query = params.toString();
+  return base + (query ? "?" + query : "");
 }
 /** The view of one bucket: its project, with only that bucket picked. */
 function bucketHash(bucket, tab) {
@@ -1615,12 +1675,16 @@ function renderBar() {
   } });
   const target = (t) => {
     if (t === "keys") return "#keys";
-    if (v && (v.kind === "project" || making && v.name)) return hashOf("project", v.name, t, v.sel);
+    if (v && (v.kind === "project" || making && v.name)) {
+      const web = t === "web" ? webHashState(v, {}) : undefined;
+      return hashOf("project", v.name, t, v.sel, web);
+    }
     if (t !== "overview") return "#" + t;
     return side.projects.length ? hashOf("project", side.projects[0].name, t) : "#";
   };
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
     el("a", { href: target("overview"), "aria-current": !making && tab === "overview" ? "page" : null, text: "Overview" }),
+    el("a", { href: target("web"), "aria-current": !making && tab === "web" ? "page" : null, text: "Web" }),
     el("a", { href: target("alerts"), "aria-current": !making && tab === "alerts" ? "page" : null, text: "Alerts" }),
     el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
     el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }),
@@ -1631,7 +1695,7 @@ function renderBar() {
   // Without projects there are no tabs, so Docs stands on its own.
   kids.push(side.projects.length ? tabs : el("nav", { class: "tabs", "aria-label": "Dashboard" }, el("a", { href: "/docs", text: "Docs" })));
   kids.push(el("span", { class: "sp" }));
-  if (v && v.kind === "project" && tab === "overview") kids.push(rangeSeg());
+  if (v && v.kind === "project" && (tab === "overview" || tab === "web")) kids.push(rangeSeg());
   kids.push(el("span", { class: "acts" }, accountMenu()));
   bar.replaceChildren(...kids);
 }
@@ -1746,6 +1810,10 @@ function rangeSeg() {
       if (r === prefs.range) return;
       prefs.range = r;
       savePrefs();
+      if (view && view.kind === "project" && view.tab === "web") {
+        location.hash = hashOf("project", view.name, "web", view.sel, webHashState(view, { wr: r }));
+        return;
+      }
       renderBar();
       if (mainEl) load(mainEl);
     } })));
@@ -1759,7 +1827,7 @@ function bucketChips(v) {
   const p = side.projects.find((x) => x.name === v.name);
   if (!p) return el("div", { class: "chips" });
   if (PUB) return el("div", { class: "chips", role: "group", "aria-label": "Buckets" }, p.buckets.map((b) => el("span", { class: "chip", style: "cursor:default" }, el("span", { text: b }))));
-  const go = (sel) => { location.hash = hashOf("project", p.name, v.tab, sel.length === p.buckets.length ? [] : sel); };
+  const go = (sel) => { location.hash = hashOf("project", p.name, v.tab, sel.length === p.buckets.length ? [] : sel, v.tab === "web" ? webHashState(v, {}) : undefined); };
   const toggle = (b) => {
     if (!v.sel.length) return go([b]);
     const sel = v.sel.includes(b) ? v.sel.filter((x) => x !== b) : p.buckets.filter((x) => x === b || v.sel.includes(x));
@@ -1778,10 +1846,14 @@ function bucketChips(v) {
 function route() {
   if ((!token && !PUB) || !side) return;
   const target = parseHash();
-  if (target && target.moved) { delete target.moved; history.replaceState(null, "", hashOf(target.kind, target.name, target.tab, target.sel)); }
+  if (target && target.tab === "web" && target.wr && RANGES[target.wr]) prefs.range = target.wr;
+  if (target && target.moved) {
+    delete target.moved;
+    history.replaceState(null, "", hashOf(target.kind, target.name, target.tab, target.sel, target.tab === "web" ? webHashState(target, {}) : undefined));
+  }
   // A new pick of buckets in the same project keeps the event being charted.
   const event = view && target && view.kind === target.kind && view.name === target.name ? view.event : "";
-  if (!view || !target || view.kind !== target.kind || view.name !== target.name || view.sel.join() !== target.sel.join()) view = target ? Object.assign({ event }, target) : null;
+  if (!view || !target || view.kind !== target.kind || view.name !== target.name || view.sel.join() !== target.sel.join() || webStateKey(view) !== webStateKey(target)) view = target ? Object.assign({ event }, target) : null;
   else view.tab = target.tab;
   narrow = null;
   overviewSections = null;
@@ -1789,6 +1861,7 @@ function route() {
   mainEl = el("main", {});
   app.replaceChildren(mainEl);
   if (!view || view.kind === "new") {
+    cancelWebAnalytics();
     stopLive();
     clearInterval(activeTimer);
     loadSeq++;
@@ -1799,12 +1872,18 @@ function route() {
     stopLive();
     clearInterval(activeTimer);
     loadSeq++;
-    const page = el("div", {});
     if (view.kind === "project") mainEl.append(el("div", { class: "meta" }, bucketChips(view)));
+    if (view.tab === "web") {
+      mainEl.append(webAnalyticsPage(view));
+      return;
+    }
+    cancelWebAnalytics();
+    const page = el("div", {});
     mainEl.append(page);
     (view.tab === "retention" ? retentionPage : view.tab === "alerts" ? (p) => alertsPage(view, p) : keysPage)(page);
     return;
   }
+  cancelWebAnalytics();
   load(mainEl);
 }
 
@@ -2578,6 +2657,550 @@ function mergeActivePages(list) {
     .sort((a, b) => b.visitors - a.visitors || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   for (const r of sorted.slice(8)) other += r.visitors;
   return { rows: sorted.slice(0, 8), otherVisitors: other, unknownVisitors: unknown };
+}
+
+/* ---------------- Web analytics ---------------- */
+
+const WEB_FILTER_MAX = 5;
+const WEB_FILTER_VALUE_MAX = 500;
+const WEB_TABLE_LIMIT = 100;
+const WEB_TABLE_SHOWN = 10;
+const WEB_GROUPS = [
+  { id: "pages", title: "Pages", dimensions: [
+    { name: "route", label: "Pages" },
+    { name: "pathname", label: "Paths" },
+    { name: "hostname", label: "Hostnames" },
+  ] },
+  { id: "sources", title: "Sources", dimensions: [
+    { name: "source", label: "Sources" },
+    { name: "referrer", label: "Referrers" },
+    { name: "channel", label: "Channels" },
+  ] },
+  { id: "campaigns", title: "Campaigns", dimensions: [
+    { name: "utm_campaign", label: "Campaign" },
+    { name: "utm_source", label: "UTM source" },
+    { name: "utm_medium", label: "UTM medium" },
+    { name: "utm_content", label: "UTM content" },
+    { name: "utm_term", label: "UTM term" },
+  ] },
+  { id: "locations", title: "Locations", dimensions: [
+    { name: "country", label: "Countries" },
+    { name: "region", label: "Regions" },
+  ] },
+  { id: "devices", title: "Devices", dimensions: [
+    { name: "device", label: "Devices" },
+    { name: "browser", label: "Browsers" },
+    { name: "os", label: "Operating systems" },
+    { name: "language", label: "Languages" },
+    { name: "viewport", label: "Viewports" },
+  ] },
+];
+const WEB_DIMENSIONS = new Map(WEB_GROUPS.flatMap((group) => group.dimensions.map((dimension) => [dimension.name, dimension])));
+const WEB_DEFAULT_DIMS = Object.fromEntries(WEB_GROUPS.map((group) => [group.id, group.dimensions[0].name]));
+
+/** Only built-in aggregate dimensions go into a shareable filter state; never raw URLs or visitor data. */
+function normalizeWebFilters(input) {
+  const out = {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) return out;
+  for (const [key, value] of Object.entries(input)) {
+    if (!WEB_DIMENSIONS.has(key) || typeof value !== "string" || !value || value.length > WEB_FILTER_VALUE_MAX) continue;
+    if (Object.keys(out).length >= WEB_FILTER_MAX) break;
+    out[key] = value;
+  }
+  return out;
+}
+function orderedWebFilters(input) {
+  const filters = normalizeWebFilters(input);
+  return Object.fromEntries(Object.keys(filters).sort().map((key) => [key, filters[key]]));
+}
+function parseWebFilterParam(raw) {
+  if (!raw) return {};
+  try { return orderedWebFilters(JSON.parse(raw)); } catch { return {}; }
+}
+function normalizeWebDims(input) {
+  const out = {};
+  const given = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  for (const group of WEB_GROUPS) {
+    const wanted = given[group.id];
+    out[group.id] = group.dimensions.some((dimension) => dimension.name === wanted) ? wanted : WEB_DEFAULT_DIMS[group.id];
+  }
+  return out;
+}
+function parseWebDimParam(raw) {
+  if (!raw) return normalizeWebDims(null);
+  try { return normalizeWebDims(JSON.parse(raw)); } catch { return normalizeWebDims(null); }
+}
+function webStateKey(v) {
+  if (!v || v.tab !== "web") return "";
+  return JSON.stringify([v.wr || "", orderedWebFilters(v.wf), normalizeWebDims(v.wd)]);
+}
+function webHashState(v, changes) {
+  const current = {
+    wr: v.wr && RANGES[v.wr] ? v.wr : prefs.range,
+    wf: orderedWebFilters(v.wf),
+    wd: normalizeWebDims(v.wd),
+  };
+  return Object.assign(current, changes || {});
+}
+
+/** CSV cells are always quoted; a formula-looking first character is neutralized with an apostrophe. */
+function csvCell(value) {
+  let s = value === null || value === undefined ? "" : String(value);
+  let i = 0;
+  while (i < s.length && s.charCodeAt(i) <= 32) i++;
+  const plainNumber = /^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:e[+-]?[0-9]+)?$/i.test(s);
+  if (i < s.length && "=+-@".indexOf(s[i]) >= 0 && !plainNumber) s = "'" + s;
+  return '"' + s.split('"').join('""') + '"';
+}
+
+/** One CSV document for the filtered aggregate report: metadata, totals, series and ranked breakdowns. */
+function webReportCsv(input) {
+  const report = input.report;
+  const coverage = report && report.coverage ? report.coverage : {};
+  const archive = coverage.archive || {};
+  const lines = [];
+  const row = (...cells) => lines.push(cells.map(csvCell).join(","));
+  const bool = (v) => v ? "true" : "false";
+  const metricRow = (metric, current, previous, note) => {
+    const before = previous === null || previous === undefined ? null : Number(previous);
+    const now = current === null || current === undefined ? null : Number(current);
+    const change = before ? (now - before) / before * 100 : null;
+    row(metric, now === null ? "" : now, before === null ? "" : before, change === null ? "" : change.toFixed(2), note || "");
+  };
+
+  row("key", "value");
+  row("report", "OpenCounter web analytics");
+  row("project", input.project || "");
+  row("buckets", (input.buckets || []).join(","));
+  row("range", input.range || "");
+  row("filters", JSON.stringify(input.filters || {}));
+  row("breakdown_dimensions", JSON.stringify(input.dimensions || {}));
+  row("from", report ? report.from : "");
+  row("to", report ? report.to : "");
+  row("interval", report ? report.interval : "");
+  row("timezone", report ? report.timezone : "");
+  row("timezone_requested", input.timezone || "");
+  row("offset_minutes", report ? report.offsetMinutes : "");
+  row("resolution", report ? report.resolution : "");
+  row("coverage_complete", coverage.complete === undefined ? "" : bool(coverage.complete));
+  row("coverage_start", coverage.start || "");
+  row("coverage_raw_from", coverage.rawFrom || "");
+  row("coverage_raw_gap", coverage.rawGap ? JSON.stringify(coverage.rawGap) : "");
+  row("coverage_sources", (coverage.sources || []).join("+"));
+  row("coverage_archive_used", archive.used === undefined ? "" : bool(archive.used));
+  row("coverage_archive_objects", archive.objects === undefined ? "" : archive.objects);
+  row("coverage_per_bucket", coverage.perBucket ? JSON.stringify(coverage.perBucket) : "");
+  const previousCoverage = input.previous && input.previous.coverage ? input.previous.coverage : {};
+  const previousArchive = previousCoverage.archive || {};
+  row("previous_coverage_complete", previousCoverage.complete === undefined ? "" : bool(previousCoverage.complete));
+  row("previous_coverage_start", previousCoverage.start || "");
+  row("previous_coverage_raw_from", previousCoverage.rawFrom || "");
+  row("previous_coverage_raw_gap", previousCoverage.rawGap ? JSON.stringify(previousCoverage.rawGap) : "");
+  row("previous_coverage_sources", (previousCoverage.sources || []).join("+"));
+  row("previous_coverage_archive_used", previousArchive.used === undefined ? "" : bool(previousArchive.used));
+  const active = input.active || null;
+  const activeCoverage = active && active.coverage ? active.coverage : {};
+  row("active_as_of", active ? active.asOf || "" : "");
+  row("active_window_seconds", active ? (active.windowSeconds === undefined ? "" : active.windowSeconds) : "");
+  row("active_coverage_from", activeCoverage.from || "");
+  row("active_coverage_to", activeCoverage.to || "");
+  row("active_coverage_complete", activeCoverage.complete === undefined ? "" : bool(activeCoverage.complete));
+  row("visitor_anonymous_model", report && report.visitorModel ? report.visitorModel.anonymous : "");
+  row("visitor_cross_bucket_model", report && report.visitorModel ? report.visitorModel.crossBucket : "");
+  const errors = (input.groups || []).filter((group) => group.error).map((group) => group.title + ": " + group.error.message);
+  row("export_errors", errors.join("; "));
+  lines.push("");
+
+  row("summary");
+  row("metric", "current", "previous", "change_percent", "note");
+  const summary = report && report.summary ? report.summary : {};
+  const previous = input.previous && input.previous.summary ? input.previous.summary : {};
+  metricRow("pageviews", summary.pageviews || 0, previous.pageviews, input.previous ? "" : "previous comparison unavailable");
+  metricRow("visitors", summary.visitors || 0, previous.visitors, input.previous ? "" : "previous comparison unavailable");
+  const activeNote = active ? "separate rolling five-minute scope; report filters not applied" + (activeCoverage.complete === false ? "; partial coverage" : "") : "unavailable";
+  metricRow("active_visitors_rolling_5m", active ? active.activeVisitors : null, null, activeNote);
+  metricRow("active_pageviews_rolling_5m", active ? active.pageviews : null, null, activeNote);
+  lines.push("");
+
+  row("series");
+  row("start", "pageviews", "visitors");
+  for (const point of (report && report.series) || []) row(point.start, point.pageviews || 0, point.visitors || 0);
+  lines.push("");
+
+  row("breakdowns");
+  row("group", "dimension", "rank", "value", "pageviews", "visitors", "total_rows", "truncated");
+  for (const group of input.groups || []) {
+    if (!group.report) continue;
+    const paging = group.report.paging || {};
+    const rows = group.report.rows || [];
+    rows.forEach((reportRow, index) => {
+      const value = reportRow.dimensions ? reportRow.dimensions[group.dimension] : "";
+      row(group.title, group.dimension, index + 1, value === null || value === undefined ? "Unknown" : value,
+        reportRow.pageviews || 0, reportRow.visitors || 0, paging.totalRows === undefined ? "" : paging.totalRows,
+        group.report.truncated && group.report.truncated.rows ? "true" : "false");
+    });
+  }
+  return String.fromCharCode(65279) + lines.join("\\r\\n") + "\\r\\n";
+}
+
+function downloadWebCsv(filename, text) {
+  const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Runs report jobs through a small concurrency window; each job handles and records its own failure. */
+async function runLimited(items, concurrency, worker) {
+  let next = 0;
+  const one = async () => {
+    while (next < items.length) {
+      const index = next++;
+      await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, one));
+}
+
+let webReportSeq = 0;
+let webAbort = null;
+let webActiveTimer = 0;
+function cancelWebAnalytics() {
+  webReportSeq++;
+  if (webAbort) webAbort.abort();
+  webAbort = null;
+  if (webActiveTimer) clearInterval(webActiveTimer);
+  webActiveTimer = 0;
+}
+
+/**
+ * The project Web Analytics tab. It reads only the aggregate web-report API, keeps its filters in
+ * the hash for sharing and back/forward navigation, and abandons both queued and in-flight work
+ * whenever the view changes so one bucket's numbers cannot appear in another's.
+ */
+function webAnalyticsPage(v) {
+  cancelWebAnalytics();
+  const my = ++webReportSeq;
+  const controller = new AbortController();
+  webAbort = controller;
+  const alive = () => my === webReportSeq && !controller.signal.aborted;
+  const known = new Set(side.buckets.map((b) => b.name));
+  const buckets = shownBuckets(v).filter((b) => known.has(b));
+  const single = buckets.length === 1;
+  const root = single ? "/v1/buckets/" + encodeURIComponent(buckets[0]) : "/v1/projects/" + encodeURIComponent(v.name);
+  const filters = orderedWebFilters(v.wf);
+  const dims = normalizeWebDims(v.wd);
+  const range = v.wr && RANGES[v.wr] ? v.wr : prefs.range;
+  const interval = RANGES[range];
+  const span = Math.round(RANGE_DAYS[range] * 864e5);
+  const to = Date.now();
+  const from = to - span;
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const groups = WEB_GROUPS.map((group) => Object.assign({}, group, { dimension: dims[group.id], report: null, error: null }));
+  const state = {
+    report: null,
+    reportError: null,
+    previous: null,
+    previousError: null,
+    active: null,
+    activeError: null,
+    done: 0,
+    total: 0,
+  };
+  const box = el("div", { class: "stack" });
+
+  if (!buckets.length) {
+    box.replaceChildren(el("section", { class: "panel" }, el("p", { class: "empty", text: "No buckets in this project are available." })));
+    return box;
+  }
+
+  const go = (changes) => { location.hash = hashOf("project", v.name, "web", v.sel, webHashState(v, changes)); };
+  const toggleFilter = (dimension, value) => {
+    const next = Object.assign({}, filters);
+    if (next[dimension] === value) delete next[dimension];
+    else {
+      if (!Object.prototype.hasOwnProperty.call(next, dimension) && Object.keys(next).length >= WEB_FILTER_MAX) {
+        notice("At most " + WEB_FILTER_MAX + " web analytics filters can be active. Remove one first.");
+        return;
+      }
+      next[dimension] = value;
+    }
+    go({ wf: orderedWebFilters(next) });
+  };
+  const changeDimension = (group, dimension) => {
+    if (dims[group] === dimension) return;
+    go({ wd: Object.assign({}, dims, { [group]: dimension }) });
+  };
+
+  const reportPath = (dimension, reportFrom, reportTo) => {
+    const q = new URLSearchParams({
+      from: String(reportFrom),
+      to: String(reportTo),
+      interval,
+      metrics: "pageviews,visitors",
+      tz: zone,
+      limit: String(WEB_TABLE_LIMIT),
+    });
+    if (dimension) q.set("by", dimension);
+    if (Object.keys(filters).length) q.set("filters", JSON.stringify(filters));
+    if (!single && v.sel.length) q.set("buckets", v.sel.join(","));
+    return root + "/web/report?" + q;
+  };
+
+  // Every section is built once and updated in place when its own data arrives. Rebuilding the page
+  // would drop keyboard focus and close an open menu on every poll.
+  const entries = Object.entries(filters);
+  const exportButton = el("button", { type: "button", class: "btn small", disabled: true, onclick: () => {
+    const csv = webReportCsv({ project: v.name, buckets, range, timezone: zone, filters, dimensions: dims, report: state.report, previous: state.previous, active: state.active, groups });
+    downloadWebCsv("opencounter-web-" + v.name + "-" + range + ".csv", csv);
+  } });
+  const clearButton = entries.length ? el("button", { type: "button", class: "chip danger", title: "Remove every web analytics filter", onclick: () => go({ wf: {} }) },
+    el("span", { text: "clear all" }), el("span", { class: "x", "aria-hidden": "true", text: "×" })) : null;
+  const filterNodes = entries.length ? entries.map(([dimension, value]) => el("button", { type: "button", class: "chip", "aria-pressed": "true",
+      title: "Remove filter " + dimension + " = " + value,
+      onclick: () => toggleFilter(dimension, value) },
+      el("span", { text: dimension + ": " + value }), el("span", { class: "x", "aria-hidden": "true", text: "×" })))
+    : [el("span", { text: "Click a ranked row to filter every report. Only aggregates are shown; raw visitor, full URL and user-agent data never leave the API." })];
+  const partialNote = el("p", { class: "webnote partial", hidden: true });
+  const head = el("section", { class: "panel webhead", "aria-label": "Web analytics" },
+    el("div", { class: "phead" },
+      el("span", { class: "ctitle" }, el("span", { class: "t", text: "Web analytics" }), el("span", { class: "s", text: RANGE_NAMES[range] + " · " + zone })),
+      el("span", { class: "wactions" }, clearButton, exportButton)),
+    el("div", { class: "webmeta" }, filterNodes),
+    partialNote);
+  const drawHead = () => {
+    const ready = state.done >= state.total && !!state.report;
+    const failed = !!state.reportError;
+    exportButton.disabled = !ready;
+    exportButton.title = ready ? "Download the filtered aggregate report as CSV" : failed ? "The report did not finish, so there is no CSV to export" : "Wait for every report to finish";
+    exportButton.textContent = ready ? "Export CSV" : failed ? "Unavailable" : "Preparing…";
+    const partialCoverage = [
+      state.report && state.report.coverage && !state.report.coverage.complete ? ["current range", state.report.coverage] : null,
+      state.previous && state.previous.coverage && !state.previous.coverage.complete ? ["previous comparison", state.previous.coverage] : null,
+    ].filter(Boolean);
+    partialNote.hidden = !partialCoverage.length;
+    if (partialCoverage.length) {
+      const part = partialCoverage.map(([label, coverage]) => {
+        const gap = coverage.rawGap ? " Raw retention gap: " + coverage.rawGap.from + " to " + coverage.rawGap.to + "." : "";
+        return label + ": coverage evidence starts at " + coverage.start + ", while raw events are complete from " + coverage.rawFrom + "." + gap;
+      }).join(" ");
+      const archive = partialCoverage.some(([, coverage]) => coverage.archive && coverage.archive.used) ? " The archive is helping fill older data." : " No archive data is part of this report.";
+      partialNote.textContent = "Partial history: " + part + archive;
+    }
+  };
+
+  const kpi = (label) => {
+    const value = el("span", { class: "v", text: "…" });
+    const detail = el("span", { class: "d" });
+    const set = (text, note, tone) => { value.textContent = text; detail.textContent = note; detail.className = "d" + (tone ? " " + tone : ""); };
+    return { node: el("div", { class: "kpi" }, el("span", { class: "l", text: label }), value, detail), set };
+  };
+  const activeTile = kpi("Active visitors · rolling 5 minutes");
+  const visitorsTile = kpi("Visitors · " + RANGE_NAMES[range]);
+  const pageviewsTile = kpi("Pageviews · " + RANGE_NAMES[range]);
+  const drawActive = () => {
+    const scope = "rolling 5-minute scope · report filters not applied · ";
+    const detail = state.active
+      ? scope + fmt(state.active.pageviews, "total") + (state.active.pageviews === 1 ? " pageview" : " pageviews") + (state.active.coverage && !state.active.coverage.complete ? " · partial coverage" : "")
+      : scope + (state.activeError ? "unavailable" : "loading…");
+    activeTile.set(state.active ? fmt(state.active.activeVisitors, "total") : state.activeError ? "—" : "…", detail, "");
+  };
+  const drawTotals = () => {
+    const delta = (metric) => {
+      if (state.previousError) return { text: "comparison unavailable", tone: "" };
+      if (!state.previous) return { text: "comparing…", tone: "" };
+      if (state.previous.coverage && !state.previous.coverage.complete) return { text: "comparison partial · incomplete previous history", tone: "" };
+      const now = state.report && state.report.summary ? state.report.summary[metric] || 0 : 0;
+      const before = state.previous.summary ? state.previous.summary[metric] || 0 : 0;
+      if (!before) return { text: now ? "new · none in previous " + range : "unchanged · none in previous " + range, tone: "" };
+      const c = (now - before) / before;
+      return { text: pct(now, before, "vs previous " + range), tone: c > 0 ? "good" : c < 0 ? "bad" : "" };
+    };
+    const summary = state.report && state.report.summary ? state.report.summary : null;
+    for (const [tile, metric] of [[visitorsTile, "visitors"], [pageviewsTile, "pageviews"]]) {
+      const change = summary ? delta(metric) : { text: "loading…", tone: "" };
+      tile.set(summary ? fmt(summary[metric], "total") : "…", change.text, change.tone);
+    }
+  };
+
+  const chartPanel = el("section", { class: "panel", "aria-label": "Web traffic over time" });
+  const drawChart = () => {
+    const summary = state.report && state.report.summary ? state.report.summary : null;
+    const chartHost = el("div", { class: "webchart chwrap" });
+    let chartNote = null;
+    if (!state.report) chartHost.append(el("p", { class: "wempty", text: "Loading traffic…" }));
+    else if (!summary || !summary.pageviews) {
+      chartHost.append(el("p", { class: "wempty", text: entries.length ? "No page views match these filters in this range." : "No page views in this range. Add the browser tracker or send $pv events to use this view." }));
+      chartNote = el("p", { class: "wfoot", text: "The event dashboard remains available on the Overview tab for non-web events." });
+    } else {
+      drawSavedChart(chartHost, {
+        kind: "line",
+        title: "Page views and visitors",
+        data: {
+          from: state.report.from,
+          to: state.report.to,
+          interval: state.report.interval,
+          series: [
+            { key: "pageviews", label: "Page views", metric: "total", unit: "count", axis: "left", color: "12A36E", points: state.report.series.map((point) => ({ start: point.start, value: point.pageviews || 0 })) },
+            { key: "visitors", label: "Visitors", metric: "total", unit: "count", axis: "left", color: "7C5CE0", points: state.report.series.map((point) => ({ start: point.start, value: point.visitors || 0 })) },
+          ],
+        },
+      }, new Set(), []);
+    }
+    chartPanel.replaceChildren(...[
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Traffic" }), el("span", { class: "s", text: state.report ? state.report.interval + " points · filtered aggregate" : interval + " points" }))),
+      chartHost,
+      state.report && summary && summary.pageviews ? el("div", { class: "weblegend" },
+        el("span", { class: "i" }, el("i", { class: "sw", style: "background:#12A36E" }), el("span", { text: "Page views" })),
+        el("span", { class: "i" }, el("i", { class: "sw", style: "background:#7C5CE0" }), el("span", { text: "Visitors" }))) : null,
+      chartNote].filter(Boolean));
+  };
+
+  const groupPanel = (group) => {
+    const picker = dropdown({ cls: "wdim", label: group.title + " dimension", value: group.dimension,
+      groups: [{ items: group.dimensions.map((dimension) => ({ value: dimension.name, text: dimension.label })) }],
+      onChange: (dimension) => changeDimension(group.id, dimension) });
+    const label = (WEB_DIMENSIONS.get(group.dimension) || { label: group.dimension }).label;
+    const content = el("div", {});
+    const section = el("section", { class: "panel wcat", "aria-label": group.title },
+      el("div", { class: "phead" }, el("span", { class: "t", text: group.title }), picker), content);
+    const drawGroup = () => {
+      let body;
+      if (group.error) body = el("p", { class: "werror", text: group.error.message });
+      else if (!group.report) body = el("p", { class: "wempty", text: "Loading…" });
+      else {
+        const allRows = group.report.rows || [];
+        const rows = allRows.slice(0, WEB_TABLE_SHOWN);
+        const total = group.report.summary ? group.report.summary.pageviews || 0 : 0;
+        if (!rows.length) body = el("p", { class: "wempty", text: entries.length ? "No values match these filters." : "No values in this range." });
+        else {
+          body = el("div", { class: "wrows" },
+            el("div", { class: "wrow h" }, el("span", { text: label }), el("span", { class: "c", text: "Views" }), el("span", { class: "c", text: "Visitors" }), el("span", { class: "c", text: "Share" })),
+            rows.map((reportRow) => {
+              const rawValue = reportRow.dimensions ? reportRow.dimensions[group.dimension] : null;
+              const value = rawValue === null || rawValue === undefined ? "Unknown" : String(rawValue);
+              const selected = filters[group.dimension] === value;
+              const share = total ? (reportRow.pageviews || 0) / total : 0;
+              const fill = el("i", {});
+              fill.style.width = (Math.min(1, share) * 100).toFixed(1) + "%";
+              return el("button", { type: "button", class: "wrow", "aria-pressed": String(selected),
+                title: (selected ? "Remove filter " : "Filter to ") + group.dimension + " = " + value,
+                onclick: () => toggleFilter(group.dimension, value) },
+                el("span", { class: "k" }, el("span", { class: value === "Unknown" ? "muted" : "", text: value }), el("span", { class: "track" }, fill)),
+                el("span", { class: "c", text: fmt(reportRow.pageviews, "total") }),
+                el("span", { class: "c", text: fmt(reportRow.visitors, "total") }),
+                el("span", { class: "c m", text: Math.round(share * 100) + "%" }));
+            }));
+        }
+      }
+      let foot = null;
+      if (group.report && group.report.rows && group.report.rows.length) {
+        const paging = group.report.paging || {};
+        const shown = Math.min(group.report.rows.length, WEB_TABLE_SHOWN);
+        const pieces = [];
+        if ((paging.totalRows || 0) > shown) pieces.push("Top " + shown + " shown of " + paging.totalRows + " values");
+        if (group.report.rows.length > shown) pieces.push("CSV includes the first " + group.report.rows.length);
+        if (group.report.truncated && group.report.truncated.rows) pieces.push("more rows are available through the API cursor");
+        if (pieces.length) foot = el("p", { class: "wfoot", text: pieces.join("; ") + "." });
+      }
+      content.replaceChildren(...[body, foot].filter(Boolean));
+    };
+    return { node: section, draw: drawGroup };
+  };
+
+  const panels = groups.map(groupPanel);
+  const drawError = () => {
+    const restricted = state.reportError instanceof Unauthorized || state.reportError.status === 401 || state.reportError.status === 403;
+    box.replaceChildren(head,
+      el("section", { class: "panel", "aria-label": restricted ? "Restricted web analytics" : "Web analytics error" },
+        el("p", { class: restricted ? "wempty" : "werror", text: restricted
+          ? "Restricted: this access level cannot read the web analytics report for the selected scope. Public projects and share links do not expose it; read-only keys use retained raw events only."
+          : state.reportError.message })));
+  };
+
+  const startActiveTimer = () => {
+    if (!alive() || webActiveTimer || state.reportError) return;
+    const activeTimer = setInterval(() => {
+      if (!alive()) {
+        clearInterval(activeTimer);
+        if (webActiveTimer === activeTimer) webActiveTimer = 0;
+        return;
+      }
+      if (!document.hidden) readActive(false);
+    }, ACTIVE_POLL_MS);
+    webActiveTimer = activeTimer;
+  };
+  const finishJob = () => {
+    state.done++;
+    if (!alive()) return;
+    drawHead();
+    if (state.done >= state.total) startActiveTimer();
+  };
+  const reportJob = (dimension, reportFrom, reportTo, assign, redraw) => async () => {
+    try {
+      const report = await api(reportPath(dimension, reportFrom, reportTo), undefined, undefined, { signal: controller.signal });
+      if (!alive()) return;
+      assign(report, null);
+      redraw();
+    } catch (x) {
+      if (!alive()) return;
+      if (x instanceof Unauthorized) fail(x);
+      assign(null, x);
+      redraw();
+    } finally {
+      finishJob();
+    }
+  };
+  let activeBusy = false;
+  const readActive = async (countsTowardLoad) => {
+    if (activeBusy) return;
+    activeBusy = true;
+    try {
+      const parts = [];
+      for (const bucket of buckets) {
+        if (controller.signal.aborted) return;
+        parts.push(await api("/v1/buckets/" + encodeURIComponent(bucket) + "/active?window=5m", undefined, undefined, { signal: controller.signal }));
+      }
+      if (!alive()) return;
+      state.active = mergeActive(parts);
+      state.activeError = null;
+      drawActive();
+    } catch (x) {
+      if (!alive()) return;
+      if (x instanceof Unauthorized) fail(x);
+      state.active = null;
+      state.activeError = x;
+      drawActive();
+    } finally {
+      activeBusy = false;
+      if (countsTowardLoad) finishJob();
+    }
+  };
+  const jobs = [
+    () => readActive(true),
+    reportJob(null, from, to, (report, error) => { state.report = report; state.reportError = error; },
+      () => { if (state.reportError) drawError(); else { drawTotals(); drawChart(); } }),
+    reportJob(null, from - span, from, (report, error) => { state.previous = report; state.previousError = error; }, drawTotals),
+    ...groups.map((group, i) => reportJob(group.dimension, from, to, (report, error) => { group.report = report; group.error = error; }, panels[i].draw)),
+  ];
+  state.total = jobs.length;
+  drawHead();
+  drawActive();
+  drawTotals();
+  drawChart();
+  for (const panel of panels) panel.draw();
+  box.replaceChildren(
+    head,
+    el("section", { class: "panel kpis webkpis", "aria-label": "Web analytics summary" }, activeTile.node, visitorsTile.node, pageviewsTile.node),
+    chartPanel,
+    el("div", { class: "webgroups" }, panels.map((panel) => panel.node)));
+  runLimited(jobs, 3, (job) => job());
+  return box;
 }
 
 /* ---------------- Live Inspector ---------------- */
