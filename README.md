@@ -967,6 +967,14 @@ for the others. Too few samples, a missing reading or an evaluation error never 
 emits `healthy` without opening an incident. `cooldown` defaults to 0 and suppresses new incidents after a recovery.
 `window` and `cooldown` accept compact durations such as `15m`, `1h` or `7d`.
 
+Numeric conditions count the exact trailing window ending at evaluation time. Without `where`, partial slots at each
+end are counted from raw events and whole slots between them from stored rollups. For rules without `where`, when raw
+events do not reach the window's ends (raw retention `0`, or older than raw retention), evaluation uses adjacent,
+non-overlapping aligned windows of equal whole-slot length ending at the last completed slot boundary, rounded down to
+whole slots, and reports those bounds in `from`/`to` and in transition windows. A window shorter than one rollup slot
+cannot be evaluated from rollups alone and answers `unavailable` with reason `window_too_short`. For `drop`, the
+previous equal window ends where the current one starts, so the two never share events.
+
 ```bash
 # No samples for 15m (silence starts at rule creation if the event was never seen)
 curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \

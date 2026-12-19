@@ -306,6 +306,10 @@ export interface AlertMetricSource {
   countStats(queries: StatQuery[], from: number, to: number): { value: number | null; samples?: number }[];
   /** From when raw events are complete under the current retention and earlier purges; 0 when always kept. */
   rawCompleteFrom(now: number): number;
+  /** Exact-window counts for rollup-backed metrics; optional for simple test sources. */
+  countStatsExact?(queries: StatQuery[], from: number, to: number, rawCompleteFrom?: number): { value: number | null; samples: number; complete: boolean }[];
+  /** Length of one whole rollup slot covering `from`. */
+  statSlotSize?(from: number): number;
 }
 
 const INPUT_FIELDS = new Set([
@@ -578,8 +582,8 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
 
   // A rule with a property filter counts raw events. Missing history before the window or drop
   // baseline would otherwise count as zero, so refuse to decide when raw events do not reach back.
+  const completeFrom = source.rawCompleteFrom(now);
   if (Object.keys(rule.where).length > 0) {
-    const completeFrom = source.rawCompleteFrom(now);
     const covered = (start: number, end: number) =>
       completeFrom <= start || (completeFrom < end && completeFrom - start <= RAW_EDGE_MS);
     if (!covered(from, to) || (rule.condition === "drop" && !covered(from - windowMs, from))) {
@@ -588,26 +592,58 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
   }
 
   const query: StatQuery = { name: rule.name, where: whereFilters(rule.where), status: rule.status, metric: rule.metric as StatMetric };
-  const metrics = source.countStats([query], from, queryTo);
-  const current = metrics[0];
+  type Reading = { value: number | null; samples?: number };
+  const readExact = (start: number, end: number): Reading & { complete: boolean } => {
+    if (source.countStatsExact) {
+      const read = source.countStatsExact([query], start, end, completeFrom)[0];
+      return read ?? { value: null, samples: 0, complete: false };
+    }
+    return { ...(source.countStats([query], start, end)[0] ?? { value: null, samples: 0 }), complete: true };
+  };
+  let currentFrom = from;
+  let currentTo = to;
+  let current: Reading | undefined;
+  let previous: Reading | undefined;
+  const currentExact = readExact(from, queryTo);
+  const previousExact = rule.condition === "drop" ? readExact(from - windowMs, from) : null;
+  if (currentExact.complete && (!previousExact || previousExact.complete)) {
+    current = currentExact;
+    previous = previousExact ?? undefined;
+  } else if (query.where.length === 0 && source.statSlotSize) {
+    // Whole rollup slots cannot split the requested window: use equal, adjacent aligned windows
+    // that end at the last completed slot boundary and report those bounds.
+    const oldest = rule.condition === "drop" ? from - windowMs : from;
+    const slot = source.statSlotSize(oldest);
+    const slots = Math.floor(windowMs / slot);
+    if (slots < 1) return unavailable("window_too_short", from, to, rule.threshold, null);
+    currentTo = Math.floor(now / slot) * slot;
+    currentFrom = currentTo - slots * slot;
+    current = source.countStats([query], currentFrom, currentTo)[0];
+    if (rule.condition === "drop") {
+      const previousFrom = currentFrom - slots * slot;
+      previous = source.countStats([query], previousFrom, currentFrom)[0];
+    }
+  } else {
+    current = currentExact;
+    previous = previousExact ?? undefined;
+  }
   const sampleCount = current?.samples ?? 0;
   if (!current || current.value === null) {
     const reason =
       rule.metric === "successRate"
         ? sampleCount < rule.minSamples ? "insufficient_samples" : "no_value"
         : sampleCount < rule.minSamples ? "insufficient_samples" : "no_value";
-    return unavailable(reason, from, to, rule.threshold, sampleCount);
+    return unavailable(reason, currentFrom, currentTo, rule.threshold, sampleCount);
   }
-  if (sampleCount < rule.minSamples) return unavailable("insufficient_samples", from, to, rule.threshold, sampleCount);
+  if (sampleCount < rule.minSamples) return unavailable("insufficient_samples", currentFrom, currentTo, rule.threshold, sampleCount);
 
   const value = current.value;
   if (rule.condition === "drop") {
-    const previous = source.countStats([query], from - windowMs, from)[0];
     const prevSamples = previous?.samples ?? 0;
     if (!previous || previous.value === null || prevSamples < rule.minSamples) {
-      return unavailable("insufficient_samples", from, to, rule.threshold, sampleCount);
+      return unavailable("insufficient_samples", currentFrom, currentTo, rule.threshold, sampleCount);
     }
-    if (previous.value <= 0) return unavailable("zero_baseline", from, to, rule.threshold, sampleCount);
+    if (previous.value <= 0) return unavailable("zero_baseline", currentFrom, currentTo, rule.threshold, sampleCount);
     const drop = ((previous.value - value) / previous.value) * 100;
     const violated = drop >= rule.threshold!;
     return {
@@ -617,8 +653,8 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
       threshold: rule.threshold,
       sampleCount,
       reason: null,
-      from: new Date(from).toISOString(),
-      to: new Date(to).toISOString(),
+      from: new Date(currentFrom).toISOString(),
+      to: new Date(currentTo).toISOString(),
     };
   }
 
@@ -633,8 +669,8 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
     threshold: rule.threshold,
     sampleCount,
     reason: null,
-    from: new Date(from).toISOString(),
-    to: new Date(to).toISOString(),
+    from: new Date(currentFrom).toISOString(),
+    to: new Date(currentTo).toISOString(),
   };
 }
 
