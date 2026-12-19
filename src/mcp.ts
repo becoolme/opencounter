@@ -410,7 +410,8 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
     const end = start + size;
     lastCompleteEnd = end;
     const point = byStart.get(start);
-    const value = point && coverageComplete(point.start, countsFrom) ? metricValue(point, metric) : null;
+    const currentCovered = point !== undefined && coverageComplete(point.start, countsFrom);
+    const value = point && currentCovered ? metricValue(point, metric) : null;
     const historical: number[] = [];
     let expectedSamples = 0;
     let missingSamples = 0;
@@ -438,12 +439,14 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       rows.push({
         ...baseRow,
         status: "unavailable",
-        reason: point ? "missing_current_value" : "missing_current_point",
+        reason: point ? (currentCovered ? "missing_current_value" : "incomplete_current_coverage") : "missing_current_point",
         direction: null,
         delta: null,
         score: null,
         explanation: point
-          ? "This completed slot has no value for the selected metric; it is left out rather than treated as zero."
+          ? currentCovered
+            ? "This completed slot has no value for the selected metric; it is left out rather than treated as zero."
+            : "Aggregate coverage does not reach this completed slot, so its stored zero or partial value is not evidence."
           : "This completed slot is absent from the aligned series; it is left out rather than treated as zero.",
       });
       continue;
@@ -483,7 +486,7 @@ async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
       explanation: anomalous
         ? `The value moved ${direction === "decrease" ? "down" : "up"} by ${round6(deltaValue)} from the matched median ${round6(center!)}.${zeroExplanation}`
         : mad === 0
-          ? `The value matches or remains within the absolute threshold of a constant matched baseline (MAD 0).${zeroExplanation}`
+          ? `The value matches or remains within the absolute threshold of a constant matched baseline.${zeroExplanation}`
           : `The value is within ${zThreshold} robust z-scores of the matched median.`,
     });
   }
@@ -871,6 +874,7 @@ async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
 
   const overlapWindows = [
     ...(beforeWindow ? [{ key: "before", from: beforeWindow.from, to: beforeWindow.to }] : []),
+    ...(onBoundary ? [] : [{ key: "boundary", from: slotStart, to: slotStart + size }]),
     ...(afterStart > at ? [{ key: "warmup", from: at, to: afterStart }] : []),
     ...(afterWindow ? [{ key: "after", from: afterWindow.from, to: afterWindow.to }] : []),
   ];
@@ -895,6 +899,9 @@ async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
   }
   if ((beforeAggregate?.slots.missing ?? 0) || (afterAggregate?.slots.missing ?? 0)) {
     caveats.push("Some aligned series slots are missing; incomplete windows are not treated as zero and suppress the comparison baseline.");
+  }
+  if ((beforeAggregate?.complete && beforeAggregate.value === null) || (afterAggregate?.complete && afterAggregate.value === null)) {
+    caveats.push("The selected metric has no value in at least one otherwise complete window; that null is not treated as zero.");
   }
   if (overlapping.length) caveats.push(`${overlapping.length} other mark${overlapping.length === 1 ? "" : "s"} overlap the evidence windows and may confound the change.`);
   caveats.push("Timing around a deployment does not establish causation; use this as evidence to investigate, not proof of cause.");
@@ -940,7 +947,8 @@ async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
     coverage: {
       requestedSlots: windowSlots,
       comparedSlots,
-      requestedSeconds: seconds,
+      requestedSeconds: windowArg.ms / 1000,
+      alignedSeconds: seconds,
       comparedSeconds: comparedSlots * size / 1000,
       wallClock: wallClockComplete ? "complete" : "partial",
       complete: wallClockComplete && evidenceComplete,

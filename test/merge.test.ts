@@ -43,6 +43,26 @@ describe("series window aggregation", () => {
     const missing = aggregateSeriesPoints([point(T0, 1)], "total", T0, T0 + 2 * HOUR, HOUR);
     expect(missing).toMatchObject({ value: null, complete: false, slots: { expected: 2, present: 1, missing: 1 } });
   });
+
+  it("derives rates and averages from combined parts rather than averaging slot values", () => {
+    const point = (start: number, ok: number, fail: number, valueSum: number, valueCount: number) => ({
+      start: new Date(start).toISOString(),
+      total: ok + fail,
+      ok,
+      fail,
+      successRate: ok + fail ? ok / (ok + fail) : null,
+      valueSum,
+      valueCount,
+      valueAvg: valueCount ? valueSum / valueCount : null,
+      lastValue: null,
+      submissionCount: ok + fail,
+      uniques: null,
+      timing: null,
+    });
+    const points = [point(T0, 1, 1, 10, 1), point(T0 + HOUR, 3, 0, 9, 3)];
+    expect(aggregateSeriesPoints(points, "successRate", T0, T0 + 2 * HOUR, HOUR).value).toBeCloseTo(0.8);
+    expect(aggregateSeriesPoints(points, "valueAvg", T0, T0 + 2 * HOUR, HOUR).value).toBeCloseTo(4.75);
+  });
 });
 
 describe("merge timing distributions", () => {

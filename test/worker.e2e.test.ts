@@ -1333,7 +1333,11 @@ describe("worker", () => {
     });
     expect(note.status).toBe(202);
 
-    const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
+    const listedTools = ((await (await rpc("tools/list")).json()) as any).result.tools;
+    const tools = listedTools.map((t: { name: string }) => t.name);
+    for (const name of ["detect_anomalies", "get_metric_correlations", "compare_before_after_deploy"]) {
+      expect(listedTools.find((t: { name: string }) => t.name === name).annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+    }
     expect(tools).toEqual([
       "list_events",
       "query_series",
@@ -1837,6 +1841,12 @@ describe("worker", () => {
     expect(compared.structuredContent.comparison.baseline).not.toBeNull();
     expect(compared.structuredContent.before.samples).toBeGreaterThan(0);
     expect(compared.structuredContent.after.samples).toBeGreaterThan(0);
+
+    await admin("/v1/buckets/evidence-other", { method: "PUT" });
+    const foreign = (await (await admin("/v1/buckets/evidence-other/marks", { method: "POST", body: JSON.stringify({ title: "Other deploy", at: deployAt }) })).json()) as { id: string };
+    const denied = await call("compare_before_after_deploy", { id: foreign.id, name: "fetch", metric: "total", window: "10m", interval: "5m" });
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toMatch(/No authorized mark/);
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {

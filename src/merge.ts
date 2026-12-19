@@ -473,7 +473,7 @@ export function alignValuePairs(
     const leftPartial = lp?.partial === true;
     const rightPartial = rp?.partial === true;
     if (leftPartial || rightPartial) partialSlots++;
-    if (!leftComplete || !rightComplete) incompleteCoverageSlots++;
+    if (lp?.complete === false || rp?.complete === false) incompleteCoverageSlots++;
     const lv = leftComplete && !leftPartial ? lp!.value : null;
     const rv = rightComplete && !rightPartial ? rp!.value : null;
     if (lv !== null && rv !== null && Number.isFinite(lv) && Number.isFinite(rv)) {

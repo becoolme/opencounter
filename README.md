@@ -1067,10 +1067,11 @@ distinct, so `403` below is intentionally the number sent with the event:
 
 `compare_before_after_deploy` resolves a mark by `id` through the marks visible to the key (`searchRange` default `90d`, at most `400d`
 and the newest 1000 marks), then compares equal aligned slots before and after it. `window` (default `24h`, at most `30d`) is the requested
-length on each side and `warmup` (default `0m`, at most `7d`) excludes time immediately after deployment. Rollup slots cannot be split at
+length on each side and `warmup` (default `0m`, at most `7d`) excludes time immediately after deployment. Window lengths round to the nearest
+whole slot (at least one), while warm-up rounds up because partial slots cannot be excluded. Rollup slots cannot be split at
 the exact mark timestamp, so a slot containing a non-boundary mark is excluded; requested, aligned and actually compared windows are all
 returned. If the after side has not finished, the completed slots after the mark are compared with an equal-length portion immediately before it and `coverage.wallClock` is `partial`.
-Missing slots and slots before `countsFrom` suppress the comparison baseline rather than becoming zero. Other marks overlapping the before, warm-up or after evidence
+Missing slots and slots before `countsFrom` suppress the comparison baseline rather than becoming zero. Other marks overlapping the before, boundary-exclusion, warm-up or after windows
 are listed in time order as possible confounders. The result always carries `causation: "not-established"`: timing near a deployment is
 evidence to investigate, never proof that the deployment caused the movement. A fuller walkthrough is in
 [examples/mcp-evidence](examples/mcp-evidence/README.md).

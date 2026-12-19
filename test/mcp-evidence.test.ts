@@ -341,6 +341,8 @@ describe("evidence MCP tools", () => {
     const sparsePair = out.correlations.find((c: any) => c.right.name === "sparse");
     expect(sparsePair).toMatchObject({ status: "unavailable", unavailableReason: "too_few_pairs", coefficient: null });
     expect(sparsePair.pairedSampleCount).toBeLessThan(3);
+    expect(constantPair.incompleteCoverageSlotCount).toBe(0);
+    expect(sparsePair.incompleteCoverageSlotCount).toBe(0);
     expect(out.status).toBe("unavailable");
   });
 
@@ -383,6 +385,20 @@ describe("evidence MCP tools", () => {
     expect(out.caveats.join(" ")).toMatch(/Only 3 of 4/);
   });
 
+  it("reads deployment evidence through an authorized project scope", async () => {
+    const scope: McpScope = { kind: "project", name: "shop", buckets: ["app"], access: "read" };
+    const deploy = at(18, 8);
+    const { invoke, calls } = harness({
+      scope,
+      values: { signups: () => 10 },
+      marks: [{ id: "mk_project", at: new Date(deploy).toISOString(), title: "Project deploy", project: "shop" }],
+    });
+    const result = await invoke("compare_before_after_deploy", { id: "mk_project", name: "signups", window: "2h", interval: "1h" });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent.status).toBe("ok");
+    expect(calls.map((c) => c.path)).toEqual(["projects/shop/marks", "projects/shop/series"]);
+  });
+
   it("refuses marks outside the key's authorized target", async () => {
     const scope: McpScope = { kind: "project", name: "shop", buckets: ["app"], access: "read" };
     const { invoke, calls } = harness({ scope, denyPrefix: "buckets/other" });
@@ -392,6 +408,16 @@ describe("evidence MCP tools", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: "GET", path: "buckets/other/marks" });
   });
+
+  it("explains current slots that precede aggregate coverage instead of calling their values missing", async () => {
+    const { invoke } = harness({ countsFrom: new Date(NOW - 2 * HOUR).toISOString() });
+    const result = await invoke("detect_anomalies", { name: "fetch", metric: "total", range: "4h", history: "2d", interval: "1h", minHistory: 2 });
+    expect(result.isError).toBeFalsy();
+    const preCoverage = result.structuredContent.points.find((p: any) => Date.parse(p.end) <= NOW - 2 * HOUR);
+    expect(preCoverage).toMatchObject({ status: "unavailable", reason: "incomplete_current_coverage", value: null });
+    expect(preCoverage.explanation).toMatch(/Aggregate coverage does not reach/);
+  });
+
   it("does not count slots before aggregate coverage as zero anomaly history", async () => {
     const { invoke } = harness({ countsFrom: new Date(at(15, 12)).toISOString() });
     const result = await invoke("detect_anomalies", { name: "fetch", metric: "total", range: "24h", history: "7d", interval: "1h", minHistory: 3 });
@@ -472,7 +498,6 @@ describe("evidence MCP tools", () => {
     expect(result.structuredContent.correlations[0]).toMatchObject({ status: "ok", coefficient: 1, pairedSampleCount: 4, incompleteCoverageSlotCount: 0 });
   });
 
-
   it("marks raw-truncated correlation slots as incomplete coverage", async () => {
     const first = NOW - 4 * HOUR;
     const linear = (t: number) => Math.floor((t - first) / HOUR) + 1;
@@ -532,11 +557,41 @@ describe("evidence MCP tools", () => {
     expect((await invoke("compare_before_after_deploy", { id: "mk_missing", name: "signups", window: "31d" })).isError).toBe(true);
   });
 
+
+  it("explains a null deployment metric instead of treating it as zero", async () => {
+    const deploy = at(18, 8);
+    const { invoke } = harness({
+      values: { signups: () => null },
+      marks: [{ id: "mk_null", at: new Date(deploy).toISOString(), title: "Null metric deploy" }],
+    });
+    const result = await invoke("compare_before_after_deploy", { id: "mk_null", name: "signups", metric: "successRate", window: "2h", interval: "1h" });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent.comparison).toMatchObject({ baseline: null, difference: null, incomplete: false });
+    expect(result.structuredContent.caveats.join(" ")).toMatch(/no value in at least one otherwise complete window/);
+  });
+
+  it("distinguishes requested and aligned deployment window durations", async () => {
+    const deploy = at(18, 8);
+    const { invoke } = harness({
+      values: { signups: () => 10 },
+      marks: [{ id: "mk_rounded", at: new Date(deploy).toISOString(), title: "Rounded window deploy" }],
+    });
+    const result = await invoke("compare_before_after_deploy", { id: "mk_rounded", name: "signups", window: "80m", interval: "1h" });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent.coverage).toMatchObject({ requestedSlots: 1, requestedSeconds: 4800, alignedSeconds: 3600, comparedSeconds: 3600 });
+    expect(result.structuredContent.windows.before.requested).toEqual({ from: new Date(deploy - 80 * 60_000).toISOString(), to: new Date(deploy).toISOString() });
+    expect(result.structuredContent.windows.before.aligned).toEqual({ from: new Date(deploy - 60 * 60_000).toISOString(), to: new Date(deploy).toISOString() });
+  });
+
   it("excludes the mixed slot around a non-boundary deployment mark", async () => {
     const deployAt = at(18, 8) + 30 * 60_000;
     const { invoke } = harness({
       values: { signups: (t) => (Math.floor(t / HOUR) * HOUR < at(18, 8) ? 100 : 50) },
-      marks: [{ id: "mk_mid", at: new Date(deployAt).toISOString(), title: "Mid-hour deploy" }],
+      marks: [
+        { id: "mk_mid", at: new Date(deployAt).toISOString(), title: "Mid-hour deploy" },
+        { id: "mk_pre_boundary", at: new Date(deployAt - 10 * 60_000).toISOString(), title: "Boundary predecessor" },
+        { id: "mk_boundary", at: new Date(deployAt + 10 * 60_000).toISOString(), title: "Boundary follow-up" },
+      ],
     });
     const result = await invoke("compare_before_after_deploy", { id: "mk_mid", name: "signups", window: "2h", interval: "1h" });
     expect(result.isError).toBeFalsy();
@@ -550,6 +605,10 @@ describe("evidence MCP tools", () => {
     expect(out.windows.after.compared).toEqual({ from: new Date(at(18, 9)).toISOString(), to: new Date(at(18, 11)).toISOString() });
     expect(out.before.value).toBe(200);
     expect(out.after.value).toBe(100);
+    expect(out.overlappingDeployments.map((m: any) => [m.id, m.windows])).toEqual([
+      ["mk_pre_boundary", ["boundary"]],
+      ["mk_boundary", ["boundary", "warmup"]],
+    ]);
   });
 
   it("refetches deployment series at a coarser stored interval", async () => {
