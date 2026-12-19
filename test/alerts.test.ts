@@ -1024,5 +1024,47 @@ describe("exact alert windows", () => {
       now,
     );
     expect(short).toMatchObject({ outcome: "unavailable", reason: "window_too_short" });
+
+    alerts.create(
+      "al_aligned",
+      { label: "Aligned", name: "hit", condition: "above", metric: "total", threshold: 0, window: "5m" },
+      T0 - 10 * MIN,
+    );
+    expect(alerts.evaluateDue(now, 10).deliveries).toMatchObject([
+      {
+        kind: "firing",
+        observedValue: counted,
+        windowFrom: new Date(alignedFrom).toISOString(),
+        windowTo: new Date(alignedTo).toISOString(),
+      },
+    ]);
+  });
+
+  it("aligns fallback windows to a coarser tier when finer rollups were purged", () => {
+    const { store, alerts } = setup(T0);
+    const now = T0 + 10 * MIN;
+    const events: NormalizedEvent[] = [];
+    for (let t = T0 - 3 * HOUR; t < now; t += 6_000) events.push(ev("hit", t));
+    store.insert(events, now, false);
+    store.purge({ raw: 0, "5m": 1, "1h": 400, "1d": null }, T0 + 2 * 24 * HOUR, 1_000_000);
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([query], T0 - 10 * MIN, T0 + 5 * MIN)[0]).toMatchObject({ complete: false });
+    expect(store.countStatsExact([query], T0 - HOUR, T0)[0]).toMatchObject({ complete: true });
+    const alignedFrom = T0 - HOUR;
+    const alignedTo = T0;
+    const counted = events.filter((e) => e.ts >= alignedFrom && e.ts < alignedTo).length;
+    const high = evaluate(
+      alerts,
+      { label: "High", name: "hit", condition: "above", metric: "total", threshold: counted, window: "1h" },
+      now,
+    );
+    expect(high).toMatchObject({
+      outcome: "ok",
+      violated: false,
+      observedValue: counted,
+      sampleCount: counted,
+      from: new Date(alignedFrom).toISOString(),
+      to: new Date(alignedTo).toISOString(),
+    });
   });
 });
