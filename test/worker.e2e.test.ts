@@ -3382,6 +3382,16 @@ describe("worker", () => {
         }
       }
     }
+    const adhocTo = slotStart + 75_000;
+    const adhocRes = await admin(
+      `/v1/buckets/cmpexact/compare?name=hit&from=${encodeURIComponent(new Date(adhocTo - H).toISOString())}&to=${encodeURIComponent(new Date(adhocTo).toISOString())}&compare=lastWeek&timeZone=UTC`,
+    );
+    expect(adhocRes.status).toBe(200);
+    expect(await adhocRes.json()).toMatchObject({
+      current: { value: 60, complete: true },
+      windows: [{ value: 60, complete: true }],
+      comparison: { baseline: 60, difference: 0, relative: 0, incomplete: false },
+    });
 
     // A baseline past the finer tiers cannot be split at its offset; plain and formula stats mark
     // it incomplete instead of comparing whole coarser slots.
@@ -3409,6 +3419,15 @@ describe("worker", () => {
       expect(st.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null, incomplete: true });
       expect(st.comparison!.windows[0]).toMatchObject({ value: null, complete: false });
     }
+    const coarseAdhoc = await admin(
+      `/v1/buckets/cmpcoarse/compare?name=hit&from=${encodeURIComponent(new Date(anchor - H).toISOString())}&to=${encodeURIComponent(new Date(anchor).toISOString())}&compare=lastWeek&timeZone=UTC`,
+    );
+    expect(coarseAdhoc.status).toBe(200);
+    expect(await coarseAdhoc.json()).toMatchObject({
+      current: { value: 60, complete: true },
+      windows: [{ value: null, complete: false }],
+      comparison: { baseline: null, difference: null, relative: null, incomplete: true },
+    });
   });
 
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
