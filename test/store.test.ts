@@ -483,6 +483,64 @@ describe("Store", () => {
     expect(mixed.summary.valueAvg).toBe(90 / 4);
   });
 
+  it("uses total as the sample estimate for legacy and partially covered rollup rows", () => {
+    const FIVE_MIN = 5 * 60_000;
+    const MIN = 60_000;
+    const now = T0 + 20 * MIN;
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const old = new Store(sql, tx);
+    expect(old.initialize("hash", T0, GEN_A)).toBe(true);
+    // Simulate the schema before submission counts existed.
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.exec(`ALTER TABLE ${table} DROP COLUMN submissions`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_min`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_max`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN stats_complete`);
+    }
+    for (const [table, slot, total] of [
+      ["rollups", T0, 60],
+      ["rollups", T0 + FIVE_MIN, 30],
+      ["rollups_1h", T0, 90],
+      ["rollups_1d", T0, 90],
+    ] as const) {
+      db.prepare(`INSERT INTO ${table} (name, slot, total, ok, fail, value_sum, value_count) VALUES ('jobs', ?, ?, 0, 0, 0, 0)`).run(slot, total);
+    }
+
+    const store = new Store(sql, tx);
+    expect(store.isReady()).toBe(true);
+    store.insert(
+      [
+        // A late event turns the second legacy row into a partial row (stats_complete 2).
+        ev("jobs", T0 + FIVE_MIN + 1000),
+        ...Array.from({ length: 30 }, (_, i) => ev("jobs", T0 + 10 * MIN + i)),
+        ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * MIN + i)),
+        ev("typed", T0 + 16 * MIN, { type: "counter", value: 100 }),
+      ],
+      now,
+      true,
+    );
+
+    const query = (name: string) => [{ name, where: [], status: "all" as const, metric: "total" as const }];
+    const stat = (name: string, from: number, to: number) => store.countStats(query(name), from, to)[0]!;
+    const exact = (name: string, from: number, to: number) => store.countStatsExact(query(name), from, to)[0]!;
+    // Legacy (60) + partial (30 old + 1 new) + fresh (80): total and estimated samples agree.
+    for (const read of [stat, exact]) {
+      expect(read("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+      expect(read("jobs", T0, T0 + 10 * MIN)).toMatchObject({ value: 91, samples: 91 });
+      // Data written entirely after the upgrade keeps its recorded submission count.
+      expect(read("jobs", T0 + 10 * MIN, now)).toMatchObject({ value: 80, samples: 80 });
+      expect(read("typed", T0, now)).toMatchObject({ value: 100, samples: 1 });
+    }
+    // The hourly and daily rows carry the same legacy estimate after finer tiers are purged.
+    store.setMeta("purged_5m", String(T0 + 1));
+    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+    expect(exact("jobs", T0, T0 + HOUR)).toMatchObject({ value: 171, samples: 171 });
+    store.setMeta("purged_1h", String(T0 + 1));
+    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+  });
+
   it("keeps optional metrics in the rollup tiers that cover imported events", () => {
     const store = readyStore();
     const now = T0 + 10 * DAY;

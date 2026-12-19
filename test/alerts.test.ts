@@ -1070,3 +1070,60 @@ describe("exact alert windows", () => {
     });
   });
 });
+
+it("does not silence minSamples on legacy rollup rows or a legacy drop baseline", () => {
+  const FIVE_MIN = 5 * MIN;
+  const now = T0 + 20 * MIN;
+  const db = new DatabaseSync(":memory:");
+  const sql = memorySql(db);
+  const transaction = memoryTransaction(db);
+  const old = new Store(sql, transaction);
+  expect(old.initialize("hash", T0, undefined, "oc_test_aaaaaaaa")).toBe(true);
+  // An older bucket has no submission counts or stats_complete flag.
+  for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN submissions`);
+    db.exec(`ALTER TABLE ${table} DROP COLUMN value_min`);
+    db.exec(`ALTER TABLE ${table} DROP COLUMN value_max`);
+    db.exec(`ALTER TABLE ${table} DROP COLUMN stats_complete`);
+  }
+  for (const [table, slot, total] of [
+    ["rollups", T0, 60],
+    ["rollups", T0 + FIVE_MIN, 30],
+    ["rollups_1h", T0, 90],
+    ["rollups_1d", T0, 90],
+  ] as const) {
+    db.prepare(`INSERT INTO ${table} (name, slot, total, ok, fail, value_sum, value_count) VALUES ('jobs', ?, ?, 0, 0, 0, 0)`).run(slot, total);
+  }
+
+  const store = new Store(sql, transaction);
+  expect(store.isReady()).toBe(true);
+  const alerts = new AlertStore(sql, transaction, store, (id) => `/dashboard#b/test/alerts?rule=${id}`);
+  store.insert(
+    [
+      // The second legacy slot also receives a new event, so its row is only partly covered.
+      ev("jobs", T0 + FIVE_MIN + 1000),
+      ...Array.from({ length: 30 }, (_, i) => ev("jobs", T0 + 10 * MIN + 1000 + i)),
+      ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * MIN + 1000 + i)),
+    ],
+    now,
+    true,
+  );
+
+  // Legacy 60 + legacy/partial 31 = 91 samples; an old row alone would read as 0 and the
+  // partial row as 1, both below the minimum of 80.
+  expect(
+    alerts.preview(
+      { label: "Old jobs", name: "jobs", condition: "above", metric: "total", threshold: 50, window: "10m", minSamples: 80 },
+      T0 + 10 * MIN,
+    ),
+  ).toMatchObject({ evaluation: { outcome: "violation", violated: true, observedValue: 91, sampleCount: 91 } });
+
+  // The previous equal window of a drop rule has 91 samples (legacy + partial) and the current
+  // has 80 fresh submissions, so the 12.1% drop is decided instead of silenced.
+  const drop = alerts.preview(
+    { label: "Drop", name: "jobs", condition: "drop", metric: "total", threshold: 10, window: "10m", minSamples: 80 },
+    now,
+  );
+  expect(drop).toMatchObject({ evaluation: { outcome: "violation", violated: true, sampleCount: 80, threshold: 10 } });
+  if ("evaluation" in drop) expect(drop.evaluation.observedValue).toBeCloseTo(((91 - 80) / 91) * 100);
+});

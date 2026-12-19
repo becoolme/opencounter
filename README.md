@@ -972,8 +972,11 @@ A rule with a property filter `where` counts raw events. If its trailing `window
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long
 as raw retention counts as covered; raw retention `0` never covers a filtered window.
-`minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and stored events/readings
-for the others. Too few samples, a missing reading or an evaluation error never resolves an open incident.
+`minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and submissions for the
+others. Rollup rows written before accepted-entry counting, or only partly covered since (see the `coverage` notes for
+`series` under [Query](#query)), use `total` as the sample-count estimate; `total` is the sum of increments and can
+differ from the number of submissions for typed counters with explicit amounts. Fully recorded rows use their submission
+count. Too few samples, a missing reading or an evaluation error never resolves an open incident.
 `consecutiveViolations` defaults to 1: higher values emit `pending` before `firing`, and a pending streak that clears
 emits `healthy` without opening an incident. `cooldown` defaults to 0 and suppresses new incidents after a recovery.
 `window` and `cooldown` accept compact durations such as `15m`, `1h` or `7d`.

@@ -2689,6 +2689,13 @@ export class Store {
    * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property filters
    * reads raw events; one without reads the finest rollups that cover the range. Queries that
    * differ only in status or metric are read once.
+   *
+   * `samples` counts what a minimum-samples rule checks: outcomes for a success rate, values for
+   * value metrics, and submissions for the others. Rollup rows whose submission count is not
+   * complete (`stats_complete` not 1, written before submissions were recorded or only partly
+   * covered since) have an unknown or understated count, so `total` is used as the documented
+   * estimate for them. It is the sum of increments, which can differ from the number of
+   * submissions for typed counters with explicit amounts. Fully recorded rows use `submissions`.
    */
   countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number; samples: number; parts: StatMetricParts }[] {
     const t = TIER_TABLES[this.tierFor(from)];
@@ -2771,11 +2778,12 @@ export class Store {
       } else {
         // Hourly or daily rows in the middle of a long range; a step that is not whole hours
         // reads the finest rows. A coarse slot counts in the step it starts in.
-        const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name, "submissions");
+        const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name, "submissions, stats_complete");
         const rows = this.sql
           .exec<{
             slot: number;
             submissions: number | null;
+            stats_complete: number | null;
             total: number | null;
             ok: number | null;
             fail: number | null;
@@ -2783,13 +2791,15 @@ export class Store {
             value_count: number | null;
             value_last: number | null;
             value_last_ts: number | null;
-          }>(`SELECT slot, submissions, total, ok, fail, value_sum, value_count, value_last, value_last_ts FROM ${src.sql}`, ...src.bindings)
+          }>(`SELECT slot, submissions, stats_complete, total, ok, fail, value_sum, value_count, value_last, value_last_ts FROM ${src.sql}`, ...src.bindings)
           .toArray();
         for (const r of rows) {
           const i = Math.min(n - 1, Math.max(0, Math.floor((Number(r.slot) - from) / step)));
           const b = bins[i]!;
-          b.submissions += Number(r.submissions ?? 0);
-          b.total += Number(r.total ?? 0);
+          const total = Number(r.total ?? 0);
+          // Legacy rows have unknown (0) or partial (2) submissions; estimate them with total.
+          b.submissions += Number(r.stats_complete ?? 0) === 1 ? Number(r.submissions ?? 0) : total;
+          b.total += total;
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
           b.valueSum += Number(r.value_sum ?? 0);
@@ -2903,7 +2913,7 @@ export class Store {
       };
     };
     const addRollup = (name: string, lo: number, hi: number): Totals => {
-      const src = this.rollupRows(this.spans(lo, hi, DAY, 0), name, "submissions");
+      const src = this.rollupRows(this.spans(lo, hi, DAY, 0), name, "submissions, stats_complete");
       const row = this.sql
         .exec<{
           submissions: number | null;
@@ -2913,7 +2923,9 @@ export class Store {
           value_sum: number | null;
           value_count: number | null;
         }>(
-          `SELECT SUM(submissions) AS submissions, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail,
+          // Estimate unknown or partial legacy submission counts with total, as countStats does.
+          `SELECT SUM(CASE WHEN stats_complete = 1 THEN COALESCE(submissions, 0) ELSE total END) AS submissions,
+             SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail,
              SUM(value_sum) AS value_sum, SUM(value_count) AS value_count
            FROM ${src.sql}`,
           ...src.bindings,
