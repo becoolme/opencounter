@@ -121,9 +121,11 @@ The SDK helpers keep the common paths explicit: `track` records an ordinary even
 explicit counter amount (`increment("whois_inserted", 618)`, default 1, zero preserved); `gauge` records a sample
 reading whose latest value wins; `heartbeat` records liveness with a freshness monitor (use one stable event name per
 service or worker role, never one per process ID); and `result(name, ok, options)` records an outcome and its optional
-failure reason. **Counts**, **sample values** and **success rates** are separate: `total` counts events or explicit
-increment amounts; an ordinary event's `value` is a sample that is summed and averaged without changing `total`; a
-gauge's value is its latest reading; and `successRate` is `ok / (ok + fail)` over only the events that carried `ok`.
+failure reason. An increment amount must be a finite nonnegative number: zero and fractions are allowed, while a
+negative amount throws a `TypeError`; use `gauge` for a number that goes up and down. **Counts**, **sample values** and
+**success rates** are separate: `total` counts events or explicit increment amounts; an ordinary event's `value` is a
+sample that is summed and averaged without changing `total`; a gauge's value is its latest reading; and `successRate`
+is `ok / (ok + fail)` over only the events that carried `ok`.
 A runnable example is in [`examples/metrics`](examples/metrics).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
@@ -154,14 +156,21 @@ bucket and its current generation, and its acceptance is remembered for 24 hours
   conflicting event; nothing in that batch is stored.
 - Content is compared after normalization: property key order, omitted versus null fields, and explicit `ts` formats
   do not matter, while a server-assigned `ts` (an event sent without `ts`) is ignored so retries at different times
-  still match.
+  still match. Browser `$pv` audience dimensions derived from the request User-Agent (`browser`, `os`, `device` and
+  `bot`) and edge geography (`country` and `region`) are server-assigned in the same way and stay out of the
+  comparison; a server event's explicit `web.userAgent`, `web.country` and `web.region` remain sender content.
 - After the 24-hour window the key may be used again as a new event. Deleting a bucket removes its accepted keys and
   recreating the name starts a new generation and window.
 
 Events without `idempotencyKey` are unchanged and count every time they are sent. Browser and server SDK calls
 accept `idempotencyKey` in their options. Imports (`POST /v1/buckets/:b/import`) follow the same key rules; an import
 without keys still counts every event each time it is sent. Existing buckets gain the deduplication table
-automatically the next time they are opened; no data rewrite or configuration is needed.
+automatically the next time they are opened; no manual migration or configuration is needed. Keys accepted before
+request-derived `$pv` dimensions were left out hold a one-way fingerprint of the old comparison, so they cannot be
+rewritten blindly. A retry that still matches that old fingerprint adds the new fingerprint to the acceptance
+without extending its window, after which network or User-Agent changes collapse normally. If the first retry after
+that upgrade already arrives with different request-derived context, the old fingerprint cannot prove the content is
+the same and the key can still conflict until that acceptance expires, never longer than 24 hours from first acceptance.
 
 ### Counters and measurements
 
@@ -172,9 +181,35 @@ summed and averaged without changing the count. Send `"type": "counter"` when `v
 a duration on an ordinary event is a sample value and does not inflate `total`. This choice is per event, so one
 batch can hold counted events, explicit counters and gauges.
 
+On live ingest, an explicit counter's `value` must be a finite nonnegative number: zero and fractions are allowed,
+while a negative value is rejected with `400 invalid_events` and the SDK's `increment()` throws a `TypeError`. For a
+number that can go up and down, such as queue depth or account balance, send a `gauge` instead. Negative values remain
+valid on untyped measurements and on gauge readings. Imports keep historical negative counter increments so existing
+data restores with its original totals.
+
 `ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
 carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
 count.
+
+Every `value` — an ordinary measurement, gauge reading, timing sample or explicit counter increment — has a magnitude
+of at most 1,000,000,000,000 (`1e12`), both live and on import. A stored value sum that is not finite (from older data
+written before this limit) saturates to ±`Number.MAX_VALUE` (`1.7976931348623157e308`) when updated and read, so
+responses remain valid JSON and new events can still be stored in that slot.
+
+When one name receives both an explicit counter (`type: "counter"`) and an untyped event with a `value`, `total`
+mixes increment amounts and counts; the bucket stays accepted and reports `mixed: true` on that event's `names` and
+`series` metadata (with the recorded `kinds`), and the dashboard marks its events-table row with a warning. Untyped events without a `value` next
+to explicit counters do not warn, and gauge/timing type conflicts are still rejected. Names stored before kinds were
+recorded stay unknown and are not warned about until new events show a mix. To fix the producer, use the name one way
+consistently: send `"type": "counter"` (or `counter.increment`) for amounts added to `total`, or omit `type` (or use
+`counter.track`) for measurements; `valueSum` remains the numeric sum of supplied values. Deleting an event name's
+data clears its recorded kinds, so it starts fresh.
+
+`total` is therefore a sum of increments, not a universal event count: one for an ordinary event, but the producer's own
+unit for an explicit counter. Across a whole bucket or project those units can mix, so the bucket-wide `total` is a
+weighted sum rather than the number of events. The series API can return the unweighted accepted-entry count as
+`submissionCount`; the dashboard's all-events **Events** number and the default all-events embedded chart use it. `ok`
+and `fail` remain event counts.
 
 Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
@@ -272,6 +307,7 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
+| `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); on live ingest an explicit counter's value is nonnegative (zero and fractions allowed), negative measurements and gauge readings are allowed, and imports keep historical negative counter increments; timing values are also nonnegative |
 | `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
@@ -346,6 +382,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
 - It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
 - A `distinctId` counts as a unique visitor only within the last 7 days.
 - An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
+- Imports accept historical explicit counters with negative values, so existing data restores with its original
+  totals instead of failing or being clamped; live ingest and the SDK still reject negative increments.
 - Imports add to the counts: without `idempotencyKey`, sending the same events twice counts them twice, so import
   each range once. Keyed events are deduplicated across live ingest and imports within the same 24-hour window, and
   `duplicates` reports the collapsed retries.
@@ -360,7 +398,7 @@ counts back from `to`.
 | --- | --- |
 | `GET /v1/buckets` | All buckets |
 | `GET /v1/buckets/:b` | Bucket info |
-| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors and freshness state, most frequent first (default last 7 days) |
+| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors, freshness state, `mixed` (true when both explicit counters and untyped values were received) and `kinds` (recorded uses), most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/monitoring` | Freshness monitors; read keys may list them |
 | `PUT /v1/buckets/:b/monitoring` | Create or replace a freshness monitor (manage key) |
 | `DELETE /v1/buckets/:b/monitoring?name` | Clear a freshness monitor (manage key) |
@@ -372,11 +410,12 @@ counts back from `to`.
 | `GET /v1/buckets/:b/alerts/transitions` · `/incidents` | Alert transition and incident history (read keys may inspect) |
 | `DELETE /v1/buckets/:b/alerts/:id` | Delete an alert rule and its history (manage key) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name&include` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
 | `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views and visitors as a summary, aligned series and breakdown rows |
+| `GET /v1/buckets/:b/web/engagement?range&interval&limit` | [Engagement report](#engagement-reports): opt-in visible time, coverage and scroll-depth reach by canonical path |
 | `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
@@ -395,7 +434,8 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; `mixed` is true when the
+  named event received both explicit counters and untyped values, and `kinds` lists the recorded uses. For a gauge, `lastValue` is its
   reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
   `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
   return null percentiles and mean, and non-timing series return `timing: null`.
@@ -403,7 +443,8 @@ counts back from `to`.
 - `include=submissionCount,valueMin,valueMax,valueAvg` adds the selected optional metrics to every point and the
   `summary` (one token or several; an unknown token is a `400 invalid_query`). `submissionCount` counts accepted event
   entries after validation, filtering and deduplication, including zero and missing values (two entries in one batch
-  count twice), apart from the weighted `total` and from billing usage. `valueMin`, `valueMax` and `valueAvg` cover
+  count twice), apart from the weighted `total` and from billing usage. Use it when a bucket- or project-wide number of
+  events is needed; `total` adds explicit counter increments in their own units. `valueMin`, `valueMax` and `valueAvg` cover
   explicitly supplied numeric values only, including zero; `valueAvg` is always `valueSum / valueCount`, never divided
   by `total` or averaged across slots. An empty range has `submissionCount: 0` and null statistics; submissions with
   no numeric values keep their count and return null statistics. Gauges keep `lastValue`. Extrema and submission
@@ -470,9 +511,12 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
 The response carries `summary`, `series` (aligned points with empty intervals as zeros), `rows`, `paging`,
 `resolution` (`raw` because reports aggregate event rows rather than materialized cross-products), `timezone`,
 `offsetMinutes`, `coverage` and `truncated`. `coverage.start`, `coverage.complete`, `coverage.rawFrom` and
-`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. They follow what was actually
-removed, so raising raw retention later does not make a purged range complete; a bucket from before this was recorded
-may report less coverage than it has. Archived coverage counts from the start of the first archived UTC day.
+`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. A current-retention cutoff inside
+the requested range and no more than 10 seconds after its `from` counts as reaching `from`, because the request and bucket
+clocks are read moments apart; a recorded purge gap ending after `from` is not absorbed by that edge.
+Coverage follows what was actually removed, so raising raw retention later does not make a purged range complete; a bucket
+from before this was recorded may report less coverage than it has. Archived coverage counts from the start of the first
+archived UTC day.
 `truncated.rows` says whether more breakdown rows remain behind `nextCursor`.
 
 Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
@@ -506,6 +550,77 @@ populate when session metrics exist — the exact landing report is:
 curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=pageviews,visitors&by=utm_campaign,pathname&filters=%7B%22prop%3Alanding%22%3Atrue%7D&limit=100" \
   -H "authorization: Bearer $KEY"
 ```
+
+### Engagement reports
+
+`GET /v1/buckets/:b/web/engagement` reports opt-in visible time and scroll depth by canonical path. It is
+available at project scope as `GET /v1/projects/:p/web/engagement` and as the MCP `web_engagement` tool, with the
+same time, interval, paging, coverage, archive and scoped-key rules as a web report.
+
+The browser tracker only measures a view when explicitly enabled. Sampling is per page view and independent:
+`sampleRate` is `1` when measurement is enabled, so high-traffic sites should choose a deliberate lower rate.
+
+```html
+<script defer src="https://<worker>/tracker.js"
+        data-key="oc_myapp_…"
+        data-engagement
+        data-engagement-sample-rate="0.1"
+        data-engagement-interval="30000"></script>
+```
+
+```ts
+createPageviewTracker({
+  key: "oc_myapp_…",
+  engagement: { sampleRate: 0.1, intervalMs: 30_000 },
+});
+```
+
+A sampled `$pv` carries `web.engagementToken`, a random ephemeral token for that one route measurement (never a
+visitor, session or persistent identifier). Measurement with that token ends after at most ten minutes; retained
+rows then age out with their page-view evidence. The tracker uses monotonic elapsed time,
+pauses while the document is hidden or prerendering, resumes when visible, and ends the measurement on an SPA
+route change, `pagehide` or the token lifetime cap. Scroll depth is the maximum percentage of the document reached,
+clamped to 0–100; short documents are 100%, upward scrolling never lowers the maximum, and resize/dynamic content
+are recalculated when an update is prepared. No scroll listener sends a request.
+
+Transport is bounded and cumulative: at most one update every `intervalMs` while visible (5,000–120,000 ms, default
+30,000), at most 20 periodic updates per measured view, plus one best-effort final update. At the default interval
+that is at most two periodic requests per minute until the cap, and never more than 21 measurement requests for one
+view; a sample rate of `0.1` reduces the expected volume to one tenth. Updates are not retried offline: a lost final leaves earlier
+updates explicitly partial, and a view with no updates is missing measurement data rather than a measured zero.
+Finals use `sendBeacon` when available. Measurement requests share the tracker's rolling `maxEventsPerMinute`
+budget with page views. Updates contain only the token, canonical path, sequence number,
+cumulative `visibleMs`, maximum depth and final flag — never element text, form contents, a raw
+URL query or fragment, an IP address or a visitor id.
+
+`POST /v1/engagement` is the ingest endpoint the tracker uses. It accepts one update, an array, or
+`{"updates": [...]}` with the same write-only ingest key as `/v1/events` (Bearer, or `?key=` for a beacon), including
+origin-restricted browser keys. Unknown fields, malformed canonical paths, sequence numbers outside 1–10,000,
+negative or over-lifetime visible time and depths outside 0–100 reject the whole batch.
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/web/engagement?range=24h&interval=1h&limit=20" \
+  -H "authorization: Bearer $KEY"
+```
+
+Each summary, series point and row carries:
+
+- `pageviews` and `instrumentedViews`: all `$pv` views in scope, and those sampled for measurement.
+- `measuredViews` and `measuredCoverage`: views with usable updates, and measured views as a percentage of all page
+  views. Simultaneous visible tabs are independent measured page views; neither pauses the other.
+- `missingViews`: instrumented views whose updates did not arrive (for example offline loss), not measured zeros.
+- `partialViews`: measured views without a final update; their best cumulative values still count.
+- `averageVisibleMs` and `averageMaxDepth`: averages over measured views only, null when there are none.
+- `reach.25`, `reach.50`, `reach.75` and `reach.100`: percentages of measured views whose maximum depth reached
+  each threshold. Duplicate final sends collapse by sequence, out-of-order cumulative updates keep the highest
+  sequence's values, and project reports sum these covered sample counts before deriving averages and rates.
+
+Measurement rows are stored only as bounded raw measurement evidence for their page views. They never create `$pv`
+events, count in event names/series/breakdowns or conversions, enter unique-visitor state, or extend the rolling
+five-minute active-visitor window. Accepted updates do count as ingest usage because they are measurement traffic.
+They follow raw retention and R2 archiving, are hidden from public archive exports and raw event reads, and deleting
+`$pv` also deletes the measurement evidence that existed at that point. Compatibility is additive: existing `$pv`
+events need no migration and simply have no token, while old archives are unchanged.
 
 ## Inspect ingestion
 
@@ -606,7 +721,7 @@ are bounded; attribution `source` and `channel` are non-null strings and all oth
 | `referrerHost` | `web.referrer` | yes | External referrer host, kept with campaigns too; null when there is no external referrer |
 | `source` | UTMs, referrer, URL | no | Campaign source, referrer host, `direct` or `Unknown` |
 | `channel` | UTMs, referrer, URL | no | Campaign medium, `referral`, `direct` or `Unknown` |
-| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters |
+| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters, shortened without splitting an emoji |
 | `language` | `web.language` | yes | First normalized language tag (e.g. `en-CA`) |
 | `viewport` | `web.viewportWidth` | yes | `sm`, `md`, `lg` or `xl` bucket |
 | `browser` | request UA or `web.userAgent` | yes | Bounded browser family (Chrome, Safari, Firefox, Edge, Opera, IE) |
@@ -627,7 +742,7 @@ When a bucket has `$pv` events, the dashboard shows one card with page views (th
 
 ### Browser tracker
 
-The Worker serves a small standalone tracker at `/tracker.js` (about 15 KB minified, about 6 KB gzip). Add the deferred
+The Worker serves a small standalone tracker at `/tracker.js` (about 19 KB minified, about 7 KB gzip). Add the deferred
 snippet to your pages; it sends the built-in `$pv` with the normalized `web` context:
 
 ```html
@@ -643,12 +758,22 @@ token or a read key (`ocr_…`, `ocp_…`, `ocg_…`) in a page.
 The tracker sends the first visible load and SPA navigations (`pushState`, `replaceState`, `popstate`; `hashchange`
 only when hash routing is opted into with `data-hash`). It deduplicates unchanged canonical routes (query-only changes
 do not count), counts back/forward to a different route, waits for hidden/prerendered pages and deduplicated bfcache
-restores (`pageshow.persisted`), and never counts tab switches. `data-exclude` takes route globs; `data-manual` turns
-automatic page views off; `data-disabled` or `data-require-consent` starts with collection off until
-`window.opencounter.enable()`; `data-props` supplies explicit JSON props; `data-debug` logs locally;
-`data-max-events-per-minute` caps traffic. A duplicated script tag is ignored after its first initialization.
+restores (`pageshow.persisted`), and never counts tab switches. Manual page views with a custom `path` or `url`
+(for example virtual steps) do not change the address-bar route used for automatic deduplication: tab switches,
+query-only `replaceState` calls and unchanged bfcache restores after one still send nothing, and a later real
+navigation counts normally. `data-exclude` takes route globs; `data-manual` turns automatic page views off;
+`data-disabled` or `data-require-consent` starts with collection off until `window.opencounter.enable()`;
+`data-props` supplies explicit JSON props; `data-debug` logs locally;
+`data-max-events-per-minute` caps traffic. `data-engagement` opts into visible-time and scroll-depth measurement,
+with `data-engagement-sample-rate` (0–1) and `data-engagement-interval` (milliseconds) controlling its bounded
+update traffic; see [engagement reports](#engagement-reports). A duplicated script tag is ignored after its first initialization.
+`disable()` and `destroy()` restore the original `history` methods when they are still the outermost wrapper; if
+another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
+re-enabling never counts a route twice.
 
-A template replaces the path in both the URL and route. A thrown hook or invalid template drops the view.
+A template replaces the path in both the URL and route. If the encoded template path would exceed the URL
+path limit, the URL is omitted and the view is sent under its route alone, never under the original path.
+A thrown hook or invalid template drops the view.
 
 Configure `beforeSend` and consent by queueing calls before the deferred script loads:
 
@@ -701,8 +826,9 @@ attributed. See [examples/pageviews](examples/pageviews/README.md) for a runnabl
 
 **Migration from `props.page`.** Existing `$pv` events with `props: {"page": "pricing"}` keep working and remain
 unchanged; no archive or stored event is rewritten. Use `web.url` or `web.route` (or the browser tracker) for the
-normalized page dimensions instead. The tracker writes the existing `$pv`/`web` shape; ingest key `origins` is an
-additive nullable field (`null` for older keys, which keep working from any origin).
+normalized page dimensions instead. The tracker writes the existing `$pv`/`web` shape; engagement only adds the
+optional `web.engagementToken` field to sampled new views. Ingest key `origins` is an additive nullable field (`null`
+for older keys, which keep working from any origin).
 
 **A/B tests.** Send the variant as a property on the exposure and the conversion event, break both down by it, and
 divide conversion visitors by exposure visitors per variant:
@@ -784,7 +910,7 @@ key per site so you can revoke one without the others.
 | Parameter | Default | |
 | --- | --- | --- |
 | `name` | all events | Event name |
-| `metric` | `total`, or `lastValue` for a gauge | `total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
+| `metric` | `submissionCount` for all events, `lastValue` for a gauge, `total` otherwise | `total`, `submissionCount`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
 | `range` | `24h` | Or `from` / `to` |
 | `interval` | from the range | `5m` … `1d`; by default the smallest that gives at most 200 points |
 | `tz` | `+00:00` | UTC offset for labels and boundaries |
@@ -813,7 +939,9 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 `/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown`, `/web/report` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
 buckets. Optional series metrics merge across buckets: submission counts add up, `valueMin`/`valueMax` take the
-smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
+smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. A merged gauge
+series also carries `lastValueContributors`: each bucket whose latest reading is part of `summary.lastValue`, with `bucket`,
+`lastValue`, freshness `state` and `lastSeenAt`; a bucket that never recorded the gauge is absent. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
 (made if missing; without `project` the bucket gets a project of its own name). Every bucket must exist when the project
 is saved, a bucket listed in a project moves out of its old one, and a project that still has buckets cannot be
 deleted. The dashboard picks a project, shows all its buckets or the ones you pick, and creates projects and buckets. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
@@ -855,7 +983,7 @@ application-to-target mapping, completion-time placement and retry deduplication
 
 A stat is a number pinned above a bucket's chart. A metric stat aggregates an event of one name in the range on screen,
 optionally only those whose properties match and only those that succeeded or failed, under a label you pick. `metric` is
-`total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
+`total` (the sum of increments, one for an ordinary event; the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
 Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
 (empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
 and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`.
@@ -880,8 +1008,16 @@ The panel's compare menu measures each stat against a baseline: the previous equ
 week, or the average of the seven matching daily windows, in the browser's own time zone so partial days line up at the same wall-clock
 time. The card then shows the signed difference, with the relative change behind it for counts and sums; rates move in percentage
 points and never show a relative percentage, because one ratio divided by another reads as something it is not. The arrow and color say
-whether the movement is the one the stat calls better (its `direction`); a stat whose history does not reach back over both windows
-shows partial history rather than a comparison partial data would fake, and one with nothing counted in the baseline shows no baseline.
+whether the movement is the one the stat calls better (its `direction`); the current value and each baseline are counted over exactly
+the same length and boundaries, with raw events covering partial rollup slots, so steady traffic shows no false change. A stat whose
+history cannot represent either window exactly shows partial history rather than a comparison partial data would fake, and one with
+nothing counted in the baseline shows no baseline.
+
+The dashboard updates its stat cards live: unfiltered counts, outcomes, value sums and formulas built from them add a pushed
+count at once, while filtered stats, ratios, averages, latest gauge readings and formulas that need them fetch the stats again
+at most every 30 seconds. Whenever the selected range window moves forward by a point, the panel fetches the stats again with its
+hidden-tab hold, so values, trends, comparisons and formulas drop events that have left the range even when no new events arrive.
+A hidden tab does not poll and catches up when shown again, and a refresh keeps open stat, chart and formula forms open.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -910,23 +1046,29 @@ a formula and clear `unit` with `null`; deleting a referenced stat turns depende
 For a metric stat, `label` (1 to 60 characters) and `name` are required; for a formula stat, `label` and `formula` are.
 `where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
-`metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
+`metric` defaults to `total`; requests from before it existed keep their increment-total semantics, and stats stored without it load as
 `total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
 metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
 it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. Formula
 source and units are nullable columns added in the same idempotent fashion; existing metric stats are unchanged and older clients
 simply do not create formulas. `GET /v1/buckets/:b/stats` (`range` or
 `from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
-steps of `trendStep` ms from `from` on), with the admin token or an API key.
+steps of `trendStep` ms from `from` on), with the admin token or an API key. The `value` counts the exact `[from, to)` range: partial
+rollup slots at the ends are read from raw events where they exist, with whole stored slots in between, and it falls back to aligned
+rollup slots when those raw events are not kept. The trend uses the aligned steps from `from`.
 `compare` (`previous`, `yesterday`, `lastWeek` or `weekAverage`, default `off`) adds a `comparison` to each stat: the same metric,
 filters and status counted over the baseline window or windows, or the same formula evaluated from them, batched across all stats. `yesterday` and `lastWeek` are the same
 elapsed window one or seven calendar days before in `timeZone` (an IANA zone such as `Europe/Berlin`, default `UTC`), so a partial
 today compares with the same part of the earlier day and daylight-saving shifts move with the wall clock; `previous` is the equal
-period just before `from`; `weekAverage` averages the seven matching daily windows. The comparison carries the `baseline`, the signed
+period just before `from`; `weekAverage` averages the seven matching daily windows. The current value and every baseline window are
+counted over the same length with raw events for partial rollup slots where they exist and whole slots in between, so a steady stream
+compares as unchanged and `previous` never counts an event in both windows. The comparison carries the `baseline`, the signed
 `difference`, the `relative` change as a ratio for counts and sums (`unit` `percent`) or the percentage-point difference for
 successRate (`unit` `percentage-points`, relative always `null` there), `favorable` (`null` for neutral or unmoved stats),
-`incomplete` when retention does not cover the current or every baseline window, and the `windows` it read. A window partial history
-truncates, or one with nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
+`incomplete` when retention or rollup resolution cannot cover the current or every baseline window exactly — including when only a
+coarser tier whose slots do not line up with the window's ends covers a baseline, or when a formula's input cannot be counted — and
+the `windows` it read. An incomplete window has value `null` and `complete` false; partial history that truncates a window, or a
+window with nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
 and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. A share link's stats never carry a
 comparison, because the baseline would read before the shared range. Ratios combine numerators and denominators,
 so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample
@@ -961,11 +1103,22 @@ A rule with a property filter `where` counts raw events. If its trailing `window
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long
 as raw retention counts as covered; raw retention `0` never covers a filtered window.
-`minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and stored events/readings
-for the others. Too few samples, a missing reading or an evaluation error never resolves an open incident.
+`minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and submissions for the
+others. Rollup rows written before accepted-entry counting, or only partly covered since (see the `coverage` notes for
+`series` under [Query](#query)), use `total` as the sample-count estimate; `total` is the sum of increments and can
+differ from the number of submissions for typed counters with explicit amounts. Fully recorded rows use their submission
+count. Too few samples, a missing reading or an evaluation error never resolves an open incident.
 `consecutiveViolations` defaults to 1: higher values emit `pending` before `firing`, and a pending streak that clears
 emits `healthy` without opening an incident. `cooldown` defaults to 0 and suppresses new incidents after a recovery.
 `window` and `cooldown` accept compact durations such as `15m`, `1h` or `7d`.
+
+Numeric conditions count the exact trailing window ending at evaluation time. Without `where`, partial slots at each
+end are counted from raw events and whole slots between them from stored rollups. For rules without `where`, when raw
+events do not reach the window's ends (raw retention `0`, or older than raw retention), evaluation uses adjacent,
+non-overlapping aligned windows of equal whole-slot length ending at the last completed slot boundary, rounded down to
+whole slots, and reports those bounds in `from`/`to` and in transition windows. A window shorter than one rollup slot
+cannot be evaluated from rollups alone and answers `unavailable` with reason `window_too_short`. For `drop`, the
+previous equal window ends where the current one starts, so the two never share events.
 
 ```bash
 # No samples for 15m (silence starts at rule creation if the event was never seen)
@@ -1182,7 +1335,9 @@ most `30d`, alias `range`). It reads only those event series over one aligned wi
 raw events and no writes) and returns `backlog`, `completionRate`, `arrivalRate`, `netDrainRate` (units per second),
 `estimatedRemainingSeconds`, a UTC `completionAt`, `assumptions`, `units` and `coverage`. It uses the latest fresh
 backlog reading: a fresh zero is complete rather than missing, while a stale backlog or insufficient history answers
-`status: "unavailable"`. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`);
+`status: "unavailable"`. In a project, every bucket whose reading is part of the backlog sum is judged with the same
+freshness rules as a single bucket; any stale contributor makes the forecast unavailable, while a bucket that never
+recorded the gauge contributes nothing. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`);
 when arrivals meet or exceed completions it answers `status: "non_draining"` with no completion time. `coverage`
 names the aligned window, covered `seconds` versus `requestedSeconds`, whether the inputs covered it completely, and
 each series's resolution and freshness.
@@ -1483,12 +1638,13 @@ curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_T
 const ws = new WebSocket("wss://<worker>/v1/buckets/myapp/live?ticket=olt_…");
 ws.onmessage = (e) => console.log(e.data);
 // {"type":"ready","at":…}
-// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
+// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"submissionCount":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
 setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 ```
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
-epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
+epoch; `last` is the newest event time in it). `total` sums explicit counter increments, while `submissionCount` is the
+unweighted number of accepted entries. Gauge items carry `type: "gauge"`; timing items carry
 `type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). Admin-ticket sockets also carry a bounded sample of detailed accepted
 rows and rejection diagnostics for the inspector; share-link sockets receive only the aggregate `items`. The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
@@ -1629,7 +1785,7 @@ events (`query.recent`), `getBucket`, `getProject` and bucket or project retenti
 for authenticating before it constructs one of these callers: possession of the `core` object is not itself
 authentication.
 
-The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
+The public ingest surface is deliberately separate. `core.ingest` has only `record`, `recordBatch` and `recordEngagement`, authenticates the
 ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
 `core.manage` or `core.query`.
 
@@ -1642,13 +1798,13 @@ the same ISO strings as the standalone API. Ingest uses its own result union bec
 | Group | Methods |
 | --- | --- |
 | `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
-| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
+| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)`, `recordEngagement(key, updateOrBatch, context?)` |
 | `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
 
 `recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
-public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
-does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
-size before parsing it. Its result is:
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. Ingest methods take parsed
+input, so they do not apply the ingest endpoints' 256 KB request-body limit: a host that accepts input from outside must
+cap the body size before parsing it. The `recordBatch` result is:
 
 - `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
 - `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
@@ -1659,10 +1815,17 @@ size before parsing it. Its result is:
 request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
 present. Event `ip` values are used only for visitor hashes and are never stored.
 
+`recordEngagement` accepts one update, an array or `{ updates: [...] }` and applies the same validation, atomic batch
+behavior, key authentication, origin rules and rate controls as `POST /v1/engagement`. Updates are measurement evidence
+for page views, not user events; its result is `{ kind: "accepted", accepted }`, `{ kind: "invalid", errors }` or one of
+`unauthorized`, `forbidden`, `rate_limited` and `deleting`.
+
 `query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
 events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
-property keys. Raw-event results and raw breakdowns reach only as far as raw retention; their `rawFrom` fields expose that
-boundary. Series continue through the 5-minute, hourly and daily rollups according to their configured retention.
+property keys. Raw property breakdowns and property-key results reach only as far as raw retention; their `rawFrom`
+fields expose that boundary, with a current-retention cutoff inside the range and no more than 10 seconds after its
+start reported as the start because the request and bucket clocks are read moments apart. Series continue through the
+5-minute, hourly and daily rollups according to their configured retention.
 Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
 pushed to existing buckets when changed.
 
