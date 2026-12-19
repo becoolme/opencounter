@@ -2,7 +2,7 @@ import { mergeTiming, type TimingStats } from "./histogram";
 import { ROLLUP_TIERS } from "./retention";
 import type { Freshness } from "./monitor";
 import { combineSeriesCoverage, counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesCoverage, type SeriesInclude, type SeriesOptionalStats, type SeriesResult, type SeriesPoint } from "./store";
-import type { StatComparisonMode, StatDirection, StatMetric } from "./stats";
+import { statMetricValue, type StatComparisonMode, type StatDirection, type StatMetric, type StatMetricParts } from "./stats";
 
 /**
  * Adds up the answers of several buckets queried with the same parameters. Rates and averages
@@ -122,6 +122,7 @@ export function mergeSeries(
       ...UNMONITORED,
       type: "counter",
       resolution: "5m",
+      countsFrom: null,
       points: [],
       summary: { ...sumCounts([]), ...mergeOptional([], include), uniques: null, timing: null },
     };
@@ -134,11 +135,15 @@ export function mergeSeries(
     // Another bucket stored the same name with a different type: do not pass off its data as timing.
     return list.some((s) => s.type !== "timing" && total(s) > 0) ? degradeTiming(merged) : merged;
   };
+  const countsFrom = list
+    .map((s) => (s.countsFrom ? Date.parse(s.countsFrom) : 0))
+    .reduce((acc, at) => Math.max(acc, at), 0);
   return {
     type,
     interval: first.interval,
     // The coarsest any bucket had to use.
     resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
+    countsFrom: countsFrom ? new Date(countsFrom).toISOString() : null,
     from: first.from,
     to: first.to,
     ...mergeFreshness(list),
@@ -275,6 +280,252 @@ export function compareStatMetric(q: {
         ? difference > 0
         : difference < 0;
   return { baseline, difference, relative, unit, favorable, incomplete: !complete };
+}
+
+/** The value of one series point or summary under a metric, with missing values kept null. */
+export function metricValue(row: Counts, metric: StatMetric): number | null {
+  const value =
+    metric === "successRate"
+      ? row.successRate
+      : metric === "valueSum"
+        ? row.valueSum
+        : metric === "valueAvg"
+          ? row.valueAvg
+          : metric === "lastValue"
+            ? row.lastValue
+            : metric === "ok"
+              ? row.ok
+              : metric === "fail"
+                ? row.fail
+                : row.total;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Median of a non-empty list, without mutating it. */
+export function median(values: number[]): number {
+  if (!values.length) throw new Error("median needs at least one value");
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Median absolute deviation from `center` (itself the median when omitted). */
+export function medianAbsoluteDeviation(values: number[], center = median(values)): number {
+  return median(values.map((v) => Math.abs(v - center)));
+}
+
+export interface SeriesWindowAggregate {
+  value: number | null;
+  /**
+   * Evidence count for the metric: accepted submissions for counts, outcomes for rates,
+   * numeric values for value metrics and gauge readings. Null when historical rollups do not know it.
+   */
+  samples: number | null;
+  /** Accepted event entries in the window when the stored rollups know them. */
+  submissionCount: number | null;
+  slots: { expected: number; present: number; missing: number };
+  /** Present slots over expected slots in the aligned window. */
+  coverage: number;
+  /** False when a slot in the aligned lattice is absent. */
+  complete: boolean;
+  parts: StatMetricParts;
+}
+
+/**
+ * Re-derives a metric over whole aligned series slots. Rates and averages are derived after their
+ * numerators and denominators are added, never by averaging point values. `from` and `to` must be
+ * slot boundaries of the lattice the points came from.
+ */
+export function aggregateSeriesPoints(points: SeriesPoint[], metric: StatMetric, from: number, to: number, intervalMs: number, countsFrom: number | null = null): SeriesWindowAggregate {
+  const expected = Math.max(0, Math.round((to - from) / intervalMs));
+  const byStart = new Map<number, SeriesPoint>();
+  for (const point of points) {
+    const at = Date.parse(point.start);
+    if (Number.isFinite(at)) byStart.set(at, point);
+  }
+  const parts: StatMetricParts = { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null };
+  let present = 0;
+  let submissionCount: number | null = 0;
+  for (let i = 0; i < expected; i++) {
+    const at = from + i * intervalMs;
+    if (countsFrom !== null && at < countsFrom) continue;
+    const point = byStart.get(at);
+    if (!point) continue;
+    present++;
+    parts.total += point.total;
+    parts.ok += point.ok;
+    parts.fail += point.fail;
+    parts.valueSum += point.valueSum;
+    parts.valueCount += point.valueCount;
+    if (point.lastValue !== null) parts.lastValue = point.lastValue;
+    if (submissionCount !== null) {
+      if (typeof point.submissionCount === "number" && Number.isFinite(point.submissionCount)) submissionCount += point.submissionCount;
+      else submissionCount = null;
+    }
+  }
+  const missing = Math.max(0, expected - present);
+  const samples =
+    metric === "successRate"
+      ? parts.ok + parts.fail
+      : metric === "valueSum" || metric === "valueAvg"
+        ? parts.valueCount
+        : metric === "lastValue"
+          ? parts.valueCount
+          : submissionCount;
+  return {
+    value: statMetricValue(metric, "all", parts),
+    samples,
+    submissionCount,
+    slots: { expected, present, missing },
+    coverage: expected ? present / expected : 0,
+    complete: expected > 0 && missing === 0,
+    parts,
+  };
+}
+
+export interface PairedMetricPoint {
+  start: string;
+  left: number;
+  right: number;
+}
+
+export interface MetricSeriesGap {
+  /** First excluded slot, inclusive. */
+  from: string;
+  /** End of the last excluded slot, exclusive. */
+  to: string;
+  slots: number;
+  reasons: string[];
+}
+
+export interface MetricPairAlignment {
+  pairs: PairedMetricPoint[];
+  gaps: MetricSeriesGap[];
+  slotCount: number;
+  /** Slots at a partial edge of the requested wall-clock window. */
+  partialSlots: number;
+  /** Slots where retention coverage is incomplete on either side. */
+  incompleteCoverageSlots: number;
+}
+
+export interface ValuePoint {
+  start: string;
+  value: number | null;
+  /** False when count retention does not cover this slot, so a stored zero is not evidence. */
+  complete?: boolean;
+  /** True when the slot is cut off by the start or end of the requested wall-clock window. */
+  partial?: boolean;
+}
+
+/**
+ * Aligns two metric value series on the lattice requested from the API and pairs only slots where
+ * both have finite values. Excluded slots are coalesced into deterministic gap ranges so a missing
+ * point or a null metric is visible instead of silently becoming zero.
+ */
+export function alignValuePairs(
+  leftPoints: ValuePoint[],
+  rightPoints: ValuePoint[],
+  from: number,
+  to: number,
+  intervalMs: number,
+): MetricPairAlignment {
+  const points = (list: ValuePoint[]) => {
+    const map = new Map<number, ValuePoint>();
+    for (const point of list) {
+      const at = Date.parse(point.start);
+      if (Number.isFinite(at)) map.set(at, point);
+    }
+    return map;
+  };
+  const left = points(leftPoints);
+  const right = points(rightPoints);
+  const pairs: PairedMetricPoint[] = [];
+  const gaps: MetricSeriesGap[] = [];
+  let open: { from: number; to: number; slots: number; reasons: string[] } | null = null;
+  const close = () => {
+    if (!open) return;
+    gaps.push({ from: new Date(open.from).toISOString(), to: new Date(open.to + intervalMs).toISOString(), slots: open.slots, reasons: open.reasons });
+    open = null;
+  };
+  const exclude = (at: number, reasons: string[]) => {
+    if (open && open.to + intervalMs === at) {
+      open.to = at;
+      open.slots++;
+      for (const reason of reasons) if (!open.reasons.includes(reason)) open.reasons.push(reason);
+    } else {
+      close();
+      open = { from: at, to: at, slots: 1, reasons: [...new Set(reasons)] };
+    }
+  };
+  const first = Math.floor(from / intervalMs) * intervalMs;
+  let slotCount = 0;
+  let partialSlots = 0;
+  let incompleteCoverageSlots = 0;
+  for (let at = first; at < to; at += intervalMs) {
+    slotCount++;
+    const hasLeft = left.has(at);
+    const hasRight = right.has(at);
+    const lp = hasLeft ? left.get(at)! : null;
+    const rp = hasRight ? right.get(at)! : null;
+    const leftComplete = lp !== null && lp.complete !== false;
+    const rightComplete = rp !== null && rp.complete !== false;
+    const leftPartial = lp?.partial === true;
+    const rightPartial = rp?.partial === true;
+    if (leftPartial || rightPartial) partialSlots++;
+    if (!leftComplete || !rightComplete) incompleteCoverageSlots++;
+    const lv = leftComplete && !leftPartial ? lp!.value : null;
+    const rv = rightComplete && !rightPartial ? rp!.value : null;
+    if (lv !== null && rv !== null && Number.isFinite(lv) && Number.isFinite(rv)) {
+      close();
+      pairs.push({ start: new Date(at).toISOString(), left: lv, right: rv });
+      continue;
+    }
+    const reasons: string[] = [];
+    if (!lp) reasons.push("missing-left-point");
+    else {
+      if (!leftComplete) reasons.push("incomplete-left-coverage");
+      if (leftPartial) reasons.push("partial-left-slot");
+      if (leftComplete && !leftPartial && (lv === null || !Number.isFinite(lv))) reasons.push("missing-left-value");
+    }
+    if (!rp) reasons.push("missing-right-point");
+    else {
+      if (!rightComplete) reasons.push("incomplete-right-coverage");
+      if (rightPartial) reasons.push("partial-right-slot");
+      if (rightComplete && !rightPartial && (rv === null || !Number.isFinite(rv))) reasons.push("missing-right-value");
+    }
+    exclude(at, reasons);
+  }
+  close();
+  return { pairs, gaps, slotCount, partialSlots, incompleteCoverageSlots };
+}
+
+export interface PearsonResult {
+  coefficient: number | null;
+  leftConstant: boolean;
+  rightConstant: boolean;
+}
+
+/** Pearson's product-moment coefficient. A constant input has no defined coefficient. */
+export function pearsonCorrelation(pairs: PairedMetricPoint[]): PearsonResult {
+  const n = pairs.length;
+  if (!n) return { coefficient: null, leftConstant: false, rightConstant: false };
+  const lx = pairs.reduce((sum, p) => sum + p.left, 0) / n;
+  const rx = pairs.reduce((sum, p) => sum + p.right, 0) / n;
+  let leftSS = 0;
+  let rightSS = 0;
+  let cross = 0;
+  for (const p of pairs) {
+    const l = p.left - lx;
+    const r = p.right - rx;
+    leftSS += l * l;
+    rightSS += r * r;
+    cross += l * r;
+  }
+  const leftConstant = leftSS === 0;
+  const rightConstant = rightSS === 0;
+  if (leftConstant || rightConstant) return { coefficient: null, leftConstant, rightConstant };
+  const coefficient = Math.max(-1, Math.min(1, cross / Math.sqrt(leftSS * rightSS)));
+  return { coefficient, leftConstant, rightConstant };
 }
 
 /** A baseline window as the stats API returns it, with ISO times. */

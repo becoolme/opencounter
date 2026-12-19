@@ -1114,7 +1114,7 @@ async function bucketAction(
       if (!r) return missing();
       const first = r.charts[0]?.data;
       return json(200, {
-        ...(first ? { interval: first.interval, resolution: first.resolution, from: first.from, to: first.to, rawFrom: first.rawFrom } : {}),
+        ...(first ? { interval: first.interval, resolution: first.resolution, countsFrom: first.countsFrom, from: first.from, to: first.to, rawFrom: first.rawFrom } : {}),
         missing: r.missing,
         charts: r.charts,
       });

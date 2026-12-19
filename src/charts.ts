@@ -65,6 +65,8 @@ export interface ChartSeriesData {
 export interface ChartData {
   interval: "5m" | "15m" | "30m" | "1h" | "1d";
   resolution: "5m" | "1h" | "1d";
+  /** From when aggregate counts are complete, or null when no counts were removed. */
+  countsFrom: string | null;
   from: string;
   to: string;
   rawFrom: string;

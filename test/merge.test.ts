@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { mergeNames, mergeSeries } from "../src/merge";
+import { aggregateSeriesPoints, mergeNames, mergeSeries } from "../src/merge";
 import { DAY, HOUR, Store, type SeriesResult } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction, memoryStore } from "./memory-store";
@@ -19,6 +19,29 @@ function readyStore(): Store {
   store.initialize("hash", T0);
   return store;
 }
+
+describe("series window aggregation", () => {
+  it("keeps submission evidence null once any slot cannot supply it", () => {
+    const point = (start: number, submissionCount: number | null) => ({
+      start: new Date(start).toISOString(),
+      total: 10,
+      ok: 8,
+      fail: 2,
+      successRate: 0.8,
+      valueSum: 20,
+      valueCount: 2,
+      valueAvg: 10,
+      lastValue: null,
+      submissionCount,
+      uniques: null,
+      timing: null,
+    });
+    const aggregate = aggregateSeriesPoints([point(T0, 1), point(T0 + HOUR, null)], "total", T0, T0 + 2 * HOUR, HOUR);
+    expect(aggregate).toMatchObject({ value: 20, samples: null, submissionCount: null, complete: true });
+    const known = aggregateSeriesPoints([point(T0, 1), point(T0 + HOUR, 2)], "total", T0, T0 + 2 * HOUR, HOUR);
+    expect(known).toMatchObject({ value: 20, samples: 3, submissionCount: 3 });
+  });
+});
 
 describe("merge timing distributions", () => {
   it("merges bins across buckets before computing percentiles instead of averaging them", () => {
@@ -51,6 +74,9 @@ describe("merge timing distributions", () => {
       [String(binOf(1000))]: 2,
     });
     expect(merged.points[0]!.timing).toEqual(merged.summary.timing);
+
+    const newer = { ...sa, countsFrom: new Date(T0 + HOUR).toISOString() };
+    expect(mergeSeries([newer, sb], FALLBACK).countsFrom).toBe(new Date(T0 + HOUR).toISOString());
 
     const names = mergeNames(
       [a.names({ from: T0, to: T0 + DAY, limit: 10 }), b.names({ from: T0, to: T0 + DAY, limit: 10 })],

@@ -166,6 +166,34 @@ export class MarkStore {
   }
 }
 
+export interface MarkOverlapWindow {
+  key: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * Marks whose timestamps fall in any half-open window, oldest first with ties by id. `windows`
+ * carries the keys of every window each mark overlaps, so callers can explain where a possibly
+ * confounding change landed without guessing at causation.
+ */
+export function overlappingMarks<T extends Pick<Mark, "id" | "at" | "title">>(
+  marks: T[],
+  windows: MarkOverlapWindow[],
+  excludeId?: string,
+): (T & { windows: string[] })[] {
+  const out: (T & { windows: string[] })[] = [];
+  const ordered = [...marks].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+  for (const mark of ordered) {
+    if (mark.id === excludeId) continue;
+    const at = Date.parse(mark.at);
+    if (!Number.isFinite(at)) continue;
+    const keys = windows.filter((w) => w.to > w.from && at >= w.from && at < w.to).map((w) => w.key);
+    if (keys.length) out.push({ ...mark, windows: keys });
+  }
+  return out;
+}
+
 const URL_RE = /^https?:\/\/[^\s]{1,490}$/;
 const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,200}$/;
 

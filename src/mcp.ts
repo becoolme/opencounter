@@ -8,7 +8,19 @@
  */
 
 import type { KeyPrincipal } from "./authz";
+import {
+  aggregateSeriesPoints,
+  alignValuePairs,
+  compareStatMetric,
+  median,
+  medianAbsoluteDeviation,
+  metricValue,
+  pearsonCorrelation,
+  type SeriesWindowAggregate,
+} from "./merge";
+import { overlappingMarks } from "./marks";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
+import { INTERVALS, type Interval, type SeriesPoint } from "./store";
 import {
   QUEUE_COUNTER_METRICS,
   QUEUE_LOOKBACK_DEFAULT,
@@ -18,7 +30,7 @@ import {
   type QueueCounterMetric,
   type QueueSeries,
 } from "./queue";
-import { STAT_COMPARISONS, STAT_DIRECTIONS, STAT_METRICS } from "./stats";
+import { defaultStatDirection, parseWhere, STAT_COMPARISONS, STAT_DIRECTIONS, STAT_METRICS, type StatDirection, type StatMetric } from "./stats";
 import { NAME_RE as EVENT_NAME_RE } from "./validate";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -235,6 +247,700 @@ function change(a: number, b: number): number | null {
 }
 
 const UNITS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+const DAY_MS = 86_400_000;
+const MAX_SERIES_POINTS = 2000;
+const MAX_CORRELATION_SERIES = 5;
+const MAX_GAP_RANGES = 100;
+const INTERVAL_NAMES = Object.keys(INTERVALS) as Interval[];
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function round6(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
+}
+
+function finiteNumber(args: Record<string, unknown>, key: string, fallback?: number): number | undefined {
+  const v = args[key];
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new ToolError(`${key} must be a finite number`);
+  return v;
+}
+
+function integerNumber(args: Record<string, unknown>, key: string, fallback: number): number {
+  const v = finiteNumber(args, key, fallback)!;
+  if (!Number.isInteger(v)) throw new ToolError(`${key} must be an integer`);
+  return v;
+}
+
+/** Parses the compact duration syntax the public API uses, with an explicit per-tool upper bound. */
+function durationMs(raw: string, maxMs: number, allowZero = false): number | null {
+  const m = /^(\d{1,4})([mhd])$/.exec(raw);
+  if (!m) return null;
+  const ms = Number(m[1]) * UNITS[m[2]!]!;
+  if ((!allowZero && ms <= 0) || ms > maxMs) return null;
+  return ms;
+}
+
+function durationArg(args: Record<string, unknown>, key: string, fallback: string, maxMs: number, allowZero = false): { raw: string; ms: number } {
+  const raw = str(args, key, fallback)!;
+  const ms = durationMs(raw, maxMs, allowZero);
+  if (ms === null) throw new ToolError(`${key} must look like 30m, 1h or 7d${allowZero ? "" : " and be longer than zero"} (at most ${Math.round(maxMs / DAY_MS)}d)`);
+  return { raw, ms };
+}
+
+function intervalArg(args: Record<string, unknown>, key: string, fallback: Interval): Interval {
+  const raw = str(args, key, fallback)!;
+  if (!(INTERVAL_NAMES as string[]).includes(raw)) throw new ToolError(`${key} must be one of ${INTERVAL_NAMES.join(", ")}`);
+  return raw as Interval;
+}
+
+function metricArg(args: Record<string, unknown>, key = "metric"): StatMetric {
+  const raw = str(args, key, "total")!;
+  if (!(STAT_METRICS as readonly string[]).includes(raw)) throw new ToolError(`${key} must be one of ${STAT_METRICS.join(", ")}`);
+  return raw as StatMetric;
+}
+
+function directionArg(args: Record<string, unknown>, metric: StatMetric): StatDirection {
+  const raw = str(args, "direction");
+  if (raw === undefined) return defaultStatDirection(metric, "all");
+  if (!(STAT_DIRECTIONS as readonly string[]).includes(raw)) throw new ToolError(`direction must be one of ${STAT_DIRECTIONS.join(", ")}`);
+  return raw as StatDirection;
+}
+
+function checkPointBudget(spanMs: number, interval: Interval, what: string) {
+  if (spanMs / INTERVALS[interval] > MAX_SERIES_POINTS) {
+    throw new ToolError(`${what} would need more than ${MAX_SERIES_POINTS} ${interval} points; narrow it or use a larger interval`);
+  }
+}
+
+/** The finest stored interval that keeps a deployment's two windows plus slot margins in budget. */
+function automaticDeploymentInterval(windowMs: number, warmupMs: number): Interval {
+  for (const interval of INTERVAL_NAMES) {
+    const span = 2 * windowMs + warmupMs + 4 * INTERVALS[interval];
+    if (span / INTERVALS[interval] <= MAX_SERIES_POINTS) return interval;
+  }
+  return "1d";
+}
+
+function metricUnit(metric: StatMetric, series?: { summary?: { timing?: { unit?: string | null } | null } }): string {
+  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "successRate") return "ratio";
+  if (metric === "lastValue") return "gauge-reading";
+  return series?.summary?.timing?.unit ?? "event-value";
+}
+
+function actualInterval(body: any, fallback: Interval): Interval {
+  return typeof body?.interval === "string" && (INTERVAL_NAMES as string[]).includes(body.interval) ? (body.interval as Interval) : fallback;
+}
+
+/** The time from which aggregate counts are complete; null means no counts were removed. */
+function countsFromMs(body: any): number | null {
+  const at = typeof body?.countsFrom === "string" ? Date.parse(body.countsFrom) : NaN;
+  return Number.isFinite(at) ? at : null;
+}
+
+function coverageComplete(start: string, countsFrom: number | null): boolean {
+  if (countsFrom === null) return true;
+  const at = Date.parse(start);
+  return !Number.isFinite(at) || at >= countsFrom;
+}
+
+function edgePartial(start: string, from: number, to: number, size: number): boolean {
+  const at = Date.parse(start);
+  return Number.isFinite(at) && (at < from || at + size > to);
+}
+
+function seriesPoints(body: any): SeriesPoint[] {
+  return Array.isArray(body?.points) ? (body.points as SeriesPoint[]) : [];
+}
+
+async function detectAnomalies(args: Record<string, unknown>, ctx: Ctx) {
+  const name = eventName(args, "name", true)!;
+  const metric = metricArg(args);
+  const range = durationArg(args, "range", "24h", 7 * DAY_MS);
+  const history = durationArg(args, "history", "7d", 30 * DAY_MS);
+  const interval = intervalArg(args, "interval", "1h");
+  const minHistory = integerNumber(args, "minHistory", 3);
+  if (minHistory < 2 || minHistory > 30) throw new ToolError("minHistory must be an integer from 2 to 30");
+  const zThreshold = finiteNumber(args, "zThreshold", 3.5)!;
+  if (zThreshold < 1 || zThreshold > 20) throw new ToolError("zThreshold must be from 1 to 20");
+  const minAbsoluteChange = finiteNumber(args, "minAbsoluteChange", 0)!;
+  if (minAbsoluteChange < 0) throw new ToolError("minAbsoluteChange must be zero or positive");
+  checkPointBudget(range.ms + history.ms, interval, "range plus history");
+
+  const now = Date.now();
+  const currentTo = now;
+  const currentFrom = now - range.ms;
+  const historyFrom = currentFrom - history.ms;
+  const body = await ok(
+    ctx,
+    "series",
+    params({ name, from: iso(historyFrom), to: iso(currentTo), interval }),
+  );
+  const resolvedInterval = actualInterval(body, interval);
+  const size = INTERVALS[resolvedInterval];
+  const points = seriesPoints(body);
+  const countsFrom = countsFromMs(body);
+  const byStart = new Map<number, SeriesPoint>();
+  for (const point of points) {
+    const at = Date.parse(point.start);
+    if (Number.isFinite(at)) byStart.set(at, point);
+  }
+
+  const firstStart = Math.ceil(currentFrom / size) * size;
+  const edgePartialSlots = Math.floor(currentFrom / size) * size < firstStart ? 1 : 0;
+  let partialCurrentSlots = 0;
+  for (let at = firstStart; at < currentTo; at += size) if (at + size > currentTo) partialCurrentSlots++;
+
+  const rows: any[] = [];
+  let anomalyCount = 0;
+  let evaluated = 0;
+  let unavailable = 0;
+  let missingCurrentSamples = 0;
+  let insufficientHistory = 0;
+  let lastCompleteEnd: number | null = null;
+  for (let start = firstStart; start + size <= currentTo; start += size) {
+    const end = start + size;
+    lastCompleteEnd = end;
+    const point = byStart.get(start);
+    const value = point && coverageComplete(point.start, countsFrom) ? metricValue(point, metric) : null;
+    const historical: number[] = [];
+    let expectedSamples = 0;
+    let missingSamples = 0;
+    for (let at = start - DAY_MS; at >= historyFrom; at -= DAY_MS) {
+      expectedSamples++;
+      const hp = byStart.get(at);
+      const hv = hp && coverageComplete(hp.start, countsFrom) ? metricValue(hp, metric) : null;
+      if (hv === null) missingSamples++;
+      else historical.push(hv);
+    }
+    const center = historical.length ? median(historical) : null;
+    const mad = center !== null ? medianAbsoluteDeviation(historical, center) : null;
+    const baseline = {
+      median: center === null ? null : round6(center),
+      mad: mad === null ? null : round6(mad),
+      samples: historical.length,
+      expectedSamples,
+      missingSamples,
+      zeroVariance: mad === 0,
+    };
+    const baseRow = { start: iso(start), end: iso(end), value, baseline };
+    if (value === null) {
+      unavailable++;
+      missingCurrentSamples++;
+      rows.push({
+        ...baseRow,
+        status: "unavailable",
+        reason: point ? "missing_current_value" : "missing_current_point",
+        direction: null,
+        delta: null,
+        score: null,
+        explanation: point
+          ? "This completed slot has no value for the selected metric; it is left out rather than treated as zero."
+          : "This completed slot is absent from the aligned series; it is left out rather than treated as zero.",
+      });
+      continue;
+    }
+    if (historical.length < minHistory) {
+      unavailable++;
+      insufficientHistory++;
+      rows.push({
+        ...baseRow,
+        status: "unavailable",
+        reason: "insufficient_history",
+        direction: null,
+        delta: null,
+        score: null,
+        explanation: `Only ${historical.length} usable matched historical samples are available (${missingSamples} missing); at least ${minHistory} are required.`,
+      });
+      continue;
+    }
+    const deltaValue = value - center!;
+    const robustScore = mad === 0 ? null : (0.6745 * deltaValue) / mad!;
+    const meetsAbsoluteChange = Math.abs(deltaValue) >= minAbsoluteChange;
+    const anomalous = meetsAbsoluteChange && (mad === 0 ? deltaValue !== 0 : Math.abs(robustScore!) >= zThreshold);
+    const direction = deltaValue === 0 ? null : deltaValue < 0 ? "decrease" : "increase";
+    if (anomalous) anomalyCount++;
+    evaluated++;
+    const zeroExplanation =
+      mad === 0
+        ? " The robust scale is zero because the matched baseline is constant (MAD 0), so no finite z-score exists; any nonzero change meeting the absolute threshold is flagged."
+        : "";
+    rows.push({
+      ...baseRow,
+      status: anomalous ? "anomaly" : "normal",
+      reason: null,
+      direction,
+      delta: round6(deltaValue),
+      score: robustScore === null ? null : round6(robustScore),
+      explanation: anomalous
+        ? `The value moved ${direction === "decrease" ? "down" : "up"} by ${round6(deltaValue)} from the matched median ${round6(center!)}.${zeroExplanation}`
+        : mad === 0
+          ? `The value matches or remains within the absolute threshold of a constant matched baseline (MAD 0).${zeroExplanation}`
+          : `The value is within ${zThreshold} robust z-scores of the matched median.`,
+    });
+  }
+
+  const unit = metricUnit(metric, body);
+  return {
+    status: evaluated ? "ok" : "unavailable",
+    unavailableReason: evaluated ? null : rows.length ? "insufficient_or_missing_evidence" : "no_completed_slots",
+    name,
+    metric,
+    unit,
+    type: body.type ?? "counter",
+    method: {
+      baseline: "median",
+      scale: "median-absolute-deviation",
+      matching: "same UTC time of day in the preceding history window",
+      robustZScore: "0.6745 * (value - median) / MAD",
+      minHistory,
+      zThreshold,
+      minAbsoluteChange,
+      zeroVariance: "when MAD is 0 the score is null; a nonzero change meeting minAbsoluteChange is anomalous",
+    },
+    window: {
+      requested: { from: iso(currentFrom), to: iso(currentTo), range: range.raw, history: history.raw },
+      analyzed: { from: rows.length ? iso(firstStart) : null, to: lastCompleteEnd === null ? null : iso(lastCompleteEnd) },
+      interval: resolvedInterval,
+      requestedInterval: interval,
+      resolution: body.resolution ?? null,
+      countsFrom: body.countsFrom ?? null,
+    },
+    limits: {
+      maxRange: "7d",
+      maxHistory: "30d",
+      maxPoints: MAX_SERIES_POINTS,
+      minHistory: { min: 2, max: 30 },
+      ordering: "points ascending by start",
+    },
+    summary: {
+      completedSlots: rows.length,
+      evaluated,
+      anomalies: anomalyCount,
+      unavailable,
+      missingCurrentSamples,
+      insufficientHistory,
+      partialCurrentSlots,
+      rangeEdgeSlots: edgePartialSlots,
+      matchedHistorySamples: rows.reduce((sum, row) => sum + (row.baseline?.samples ?? 0), 0),
+      missingHistorySamples: rows.reduce((sum, row) => sum + (row.baseline?.missingSamples ?? 0), 0),
+    },
+    points: rows,
+  };
+}
+
+type CorrelationStatus = "all" | "ok" | "fail" | "none";
+
+interface CorrelationSpec {
+  name: string;
+  metric: StatMetric;
+  where: Record<string, unknown>;
+  status: CorrelationStatus;
+}
+
+interface AlignedCorrelationSeries {
+  points: { start: string; value: number | null }[];
+  type: string;
+  unit: string;
+  interval: Interval;
+  resolution: string | null;
+  countsFrom: string | null;
+  source: "rollup" | "raw";
+  limitedFrom: string | null;
+}
+
+function correlationSpecs(args: Record<string, unknown>): CorrelationSpec[] {
+  const raw = args.series;
+  if (!Array.isArray(raw)) throw new ToolError("series must be a list of 2 to 5 explicitly selected series");
+  if (raw.length < 2 || raw.length > MAX_CORRELATION_SERIES) throw new ToolError(`series must contain from 2 to ${MAX_CORRELATION_SERIES} entries`);
+  return raw.map((entry, index) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new ToolError(`series[${index}] must be an object`);
+    const obj = entry as Record<string, unknown>;
+    const name = typeof obj.name === "string" ? obj.name : "";
+    if (!EVENT_NAME_RE.test(name)) throw new ToolError(`series[${index}].name must be a valid event name`);
+    const metric = obj.metric === undefined ? "total" : obj.metric;
+    if (typeof metric !== "string" || !(STAT_METRICS as readonly string[]).includes(metric)) {
+      throw new ToolError(`series[${index}].metric must be one of ${STAT_METRICS.join(", ")}`);
+    }
+    const parsedWhere = parseWhere(obj.where, `series[${index}].where`);
+    if (typeof parsedWhere === "string") throw new ToolError(parsedWhere);
+    const status = obj.status === undefined ? "all" : obj.status;
+    if (!["all", "ok", "fail", "none"].includes(status as string)) throw new ToolError(`series[${index}].status must be "all", "ok", "fail" or "none"`);
+    return {
+      name,
+      metric: metric as StatMetric,
+      where: Object.fromEntries(parsedWhere.map((w) => [w.key, w.value])),
+      status: status as CorrelationStatus,
+    };
+  });
+}
+
+/** Reads the explicitly selected series through the aligned chart contract when any selection is filtered. */
+async function filteredCorrelationSeries(specs: CorrelationSpec[], ctx: Ctx, from: number, to: number, interval: Interval): Promise<AlignedCorrelationSeries[]> {
+  if (!ctx.at.startsWith("buckets/")) {
+    throw new ToolError("Property- or outcome-filtered correlation series read one bucket; pass one of the project's buckets as bucket");
+  }
+  const body = await send(
+    ctx,
+    "POST",
+    `${ctx.at}/charts/data`,
+    params({ from: iso(from), to: iso(to), interval }),
+    {
+      charts: [
+        {
+          title: "MCP metric correlations",
+          kind: "line",
+          series: specs.map((spec) => ({
+            name: spec.name,
+            metric: spec.metric,
+            where: spec.where,
+            status: spec.status,
+            label: null,
+            color: null,
+            axis: "left",
+            groupBy: null,
+            topN: 3,
+          })),
+        },
+      ],
+    },
+  );
+  const rows = body?.charts?.[0]?.data?.series;
+  if (!Array.isArray(rows) || rows.length < specs.length) throw new ToolError("The aligned series endpoint did not return every selected series");
+  return specs.map((spec, index) => {
+    const row = rows[index]!;
+    return {
+      points: (Array.isArray(row.points) ? row.points : []).map((p: any) => ({
+        start: String(p.start),
+        value: typeof p.value === "number" ? p.value : null,
+        complete: coverageComplete(String(p.start), countsFromMs(body?.charts?.[0]?.data)),
+      })),
+      type: row.type ?? "counter",
+      unit: metricUnit(spec.metric, row.type === "timing" ? { summary: { timing: { unit: "ms" } } } : undefined),
+      interval: actualInterval(body?.charts?.[0]?.data, interval),
+      resolution: body?.charts?.[0]?.data?.resolution ?? null,
+      countsFrom: body?.charts?.[0]?.data?.countsFrom ?? null,
+      source: row.source === "raw" ? "raw" : "rollup",
+      limitedFrom: row.limitedFrom ?? null,
+    };
+  });
+}
+
+async function metricCorrelations(args: Record<string, unknown>, ctx: Ctx) {
+  const specs = correlationSpecs(args);
+  const range = durationArg(args, "range", "24h", 30 * DAY_MS);
+  const interval = intervalArg(args, "interval", "1h");
+  const minPairs = integerNumber(args, "minPairs", 3);
+  if (minPairs < 3 || minPairs > 500) throw new ToolError("minPairs must be an integer from 3 to 500");
+  checkPointBudget(range.ms, interval, "range");
+
+  const now = Date.now();
+  const from = now - range.ms;
+  const to = now;
+  const filtered = specs.some((spec) => Object.keys(spec.where).length > 0 || spec.status !== "all");
+  let aligned: AlignedCorrelationSeries[];
+  if (filtered) {
+    aligned = await filteredCorrelationSeries(specs, ctx, from, to, interval);
+  } else {
+    const names = [...new Set(specs.map((s) => s.name))];
+    const results = await Promise.all(
+      names.map(async (seriesName) => [seriesName, await ok(ctx, "series", params({ name: seriesName, from: iso(from), to: iso(to), interval }))] as const),
+    );
+    const byName = new Map(results);
+    aligned = specs.map((spec) => {
+      const body = byName.get(spec.name) as any;
+      return {
+        points: seriesPoints(body).map((point) => ({
+          start: point.start,
+          value: metricValue(point, spec.metric),
+          complete: coverageComplete(point.start, countsFromMs(body)),
+        })),
+        type: body?.type ?? "counter",
+        unit: metricUnit(spec.metric, body),
+        interval: actualInterval(body, interval),
+        resolution: body?.resolution ?? null,
+        countsFrom: body?.countsFrom ?? null,
+        source: "rollup" as const,
+        limitedFrom: null,
+      };
+    });
+  }
+  const intervals = new Set(aligned.map((series) => series.interval));
+  const resolutions = new Set(aligned.map((series) => series.resolution));
+  const shared = intervals.size === 1 && resolutions.size === 1;
+  const sharedInterval = shared ? [...intervals][0]! : interval;
+  const seriesInfo = specs.map((spec, index) => ({
+    ...spec,
+    type: aligned[index]?.type ?? "counter",
+    unit: aligned[index]?.unit ?? metricUnit(spec.metric),
+    interval: aligned[index]?.interval ?? interval,
+    resolution: aligned[index]?.resolution ?? null,
+    countsFrom: aligned[index]?.countsFrom ?? null,
+    source: aligned[index]?.source ?? "rollup",
+    limitedFrom: aligned[index]?.limitedFrom ?? null,
+  }));
+  const limits = {
+    maxSeries: MAX_CORRELATION_SERIES,
+    maxRange: "30d",
+    maxPoints: MAX_SERIES_POINTS,
+    maxGapRanges: MAX_GAP_RANGES,
+    ordering: "series in input order; pairs in nested input-position order; gaps ascending by start",
+  };
+  if (!shared) {
+    return {
+      status: "unavailable",
+      unavailableReason: "resolution_mismatch",
+      method: { name: "pearson", coefficientUnit: "unitless", minPairs },
+      series: seriesInfo,
+      window: { from: iso(from), to: iso(to), range: range.raw, requestedInterval: interval },
+      correlations: [],
+      limits,
+    };
+  }
+
+  const size = INTERVALS[sharedInterval];
+  const correlations: any[] = [];
+  for (let leftIndex = 0; leftIndex < specs.length; leftIndex++) {
+    for (let rightIndex = leftIndex + 1; rightIndex < specs.length; rightIndex++) {
+      const left = specs[leftIndex]!;
+      const right = specs[rightIndex]!;
+      const withPartial = (points: AlignedCorrelationSeries["points"]) => points.map((point) => ({ ...point, partial: edgePartial(point.start, from, to, size) }));
+      const alignment = alignValuePairs(withPartial(aligned[leftIndex]!.points), withPartial(aligned[rightIndex]!.points), from, to, size);
+      const pearson = pearsonCorrelation(alignment.pairs);
+      let status = "ok";
+      let unavailableReason: string | null = null;
+      let coefficient: number | null = null;
+      if (alignment.pairs.length < minPairs) {
+        status = "unavailable";
+        unavailableReason = "too_few_pairs";
+      } else if (pearson.leftConstant || pearson.rightConstant) {
+        status = "unavailable";
+        unavailableReason = "constant_input";
+      } else {
+        coefficient = round6(pearson.coefficient!);
+      }
+      correlations.push({
+        left: { index: leftIndex, ...left },
+        right: { index: rightIndex, ...right },
+        status,
+        unavailableReason,
+        coefficient,
+        pairedSampleCount: alignment.pairs.length,
+        slotCount: alignment.slotCount,
+        partialSlotCount: alignment.partialSlots,
+        incompleteCoverageSlotCount: alignment.incompleteCoverageSlots,
+        coverage: alignment.slotCount ? round6(alignment.pairs.length / alignment.slotCount) : 0,
+        constant: { left: pearson.leftConstant, right: pearson.rightConstant },
+        excludedGaps: alignment.gaps.slice(0, MAX_GAP_RANGES),
+        excludedGapCount: alignment.gaps.length,
+        gapsTruncated: alignment.gaps.length > MAX_GAP_RANGES,
+      });
+    }
+  }
+  const anyOk = correlations.some((c) => c.status === "ok");
+  return {
+    status: anyOk ? "ok" : "unavailable",
+    unavailableReason: anyOk ? null : "no_pair_has_sufficient_varying_samples",
+    method: { name: "pearson", coefficientUnit: "unitless", minPairs },
+    series: seriesInfo,
+    window: {
+      from: iso(from),
+      to: iso(to),
+      range: range.raw,
+      interval: sharedInterval,
+      requestedInterval: interval,
+      resolution: [...resolutions][0] ?? null,
+    },
+    units: { coefficient: "unitless", coverage: "ratio" },
+    correlations,
+    limits,
+  };
+}
+
+function windowEvidence(window: { from: number; to: number }, aggregate: SeriesWindowAggregate) {
+  return {
+    from: iso(window.from),
+    to: iso(window.to),
+    seconds: (window.to - window.from) / 1000,
+    value: aggregate.value,
+    samples: aggregate.samples,
+    slots: aggregate.slots,
+    coverage: round6(aggregate.coverage),
+    complete: aggregate.complete,
+    counts: aggregate.parts,
+  };
+}
+
+async function beforeAfterDeploy(args: Record<string, unknown>, ctx: Ctx) {
+  const markId = id(args);
+  const name = eventName(args, "name", true)!;
+  const metric = metricArg(args);
+  const direction = directionArg(args, metric);
+  const windowArg = durationArg(args, "window", "24h", 30 * DAY_MS);
+  const warmup = durationArg(args, "warmup", "0m", 7 * DAY_MS, true);
+  const search = durationArg(args, "searchRange", "90d", 400 * DAY_MS);
+  const requestedInterval = str(args, "interval");
+  if (requestedInterval !== undefined && !(INTERVAL_NAMES as string[]).includes(requestedInterval)) {
+    throw new ToolError(`interval must be one of ${INTERVAL_NAMES.join(", ")}`);
+  }
+
+  const now = Date.now();
+  const marksBody = await ok(ctx, "marks", params({ range: search.raw, limit: "1000" }));
+  const marks = Array.isArray(marksBody?.marks) ? (marksBody.marks as any[]) : [];
+  const matches = marks.filter((m) => m?.id === markId);
+  if (!matches.length) throw new ToolError(`No authorized mark "${markId}" was found in the last ${search.raw}; list_marks names the marks this key can read`);
+  if (matches.length > 1) throw new ToolError(`Mark id "${markId}" is ambiguous in this scope`);
+  const mark = matches[0]!;
+  const at = Date.parse(mark.at);
+  if (!Number.isFinite(at)) throw new ToolError("The mark has an invalid time");
+
+  let interval = requestedInterval ? (requestedInterval as Interval) : automaticDeploymentInterval(windowArg.ms, warmup.ms);
+  if (requestedInterval) checkPointBudget(2 * windowArg.ms + warmup.ms + 4 * INTERVALS[interval], interval, "both deployment windows");
+  const fetchSeries = async (chosen: Interval) => {
+    const margin = 2 * INTERVALS[chosen];
+    const from = at - windowArg.ms - margin;
+    const to = at + warmup.ms + windowArg.ms + margin;
+    return ok(ctx, "series", params({ name, from: iso(from), to: iso(to), interval: chosen, include: "submissionCount" }));
+  };
+  let body = await fetchSeries(interval);
+  // Coarser storage can move the mixed mark slot much farther from the mark, which in turn
+  // widens the margin the query needs. Iterate the few rollup tiers until the read is stable.
+  for (let attempt = 0; attempt < INTERVAL_NAMES.length; attempt++) {
+    const actual = actualInterval(body, interval);
+    if (actual === interval) break;
+    interval = actual;
+    body = await fetchSeries(interval);
+  }
+  const resolvedInterval = actualInterval(body, interval);
+  const size = INTERVALS[resolvedInterval];
+  const points = seriesPoints(body);
+  const countsFrom = countsFromMs(body);
+
+  const slotStart = Math.floor(at / size) * size;
+  const onBoundary = at === slotStart;
+  // A non-boundary slot mixes what happened before and after the mark. Because rollups cannot
+  // split it, that slot is excluded; exact boundaries need no such exclusion.
+  const beforeEnd = onBoundary ? at : slotStart;
+  const afterBase = onBoundary ? at : slotStart + size;
+  const windowSlots = Math.max(1, Math.round(windowArg.ms / size));
+  const warmupSlots = warmup.ms === 0 ? 0 : Math.ceil(warmup.ms / size);
+  const afterStart = afterBase + warmupSlots * size;
+  const fullBefore = { from: beforeEnd - windowSlots * size, to: beforeEnd };
+  const fullAfter = { from: afterStart, to: afterStart + windowSlots * size };
+  const completedAfterSlots = Math.max(0, Math.min(windowSlots, Math.floor((now - afterStart) / size)));
+  const comparedSlots = completedAfterSlots;
+  const beforeWindow = comparedSlots ? { from: fullBefore.to - comparedSlots * size, to: fullBefore.to } : null;
+  const afterWindow = comparedSlots ? { from: fullAfter.from, to: fullAfter.from + comparedSlots * size } : null;
+  const beforeAggregate = beforeWindow ? aggregateSeriesPoints(points, metric, beforeWindow.from, beforeWindow.to, size, countsFrom) : null;
+  const afterAggregate = afterWindow ? aggregateSeriesPoints(points, metric, afterWindow.from, afterWindow.to, size, countsFrom) : null;
+  const comparison =
+    beforeWindow && afterWindow && beforeAggregate && afterAggregate
+      ? compareStatMetric({
+          mode: "previous",
+          metric,
+          direction,
+          current: afterAggregate.value,
+          windows: [{ from: beforeWindow.from, to: beforeWindow.to, value: beforeAggregate.value, complete: beforeAggregate.complete }],
+          currentComplete: afterAggregate.complete,
+        })
+      : null;
+
+  const overlapWindows = [
+    ...(beforeWindow ? [{ key: "before", from: beforeWindow.from, to: beforeWindow.to }] : []),
+    ...(afterStart > at ? [{ key: "warmup", from: at, to: afterStart }] : []),
+    ...(afterWindow ? [{ key: "after", from: afterWindow.from, to: afterWindow.to }] : []),
+  ];
+  const overlapping = overlappingMarks(marks, overlapWindows, markId).map((m) => ({
+    id: m.id,
+    at: m.at,
+    title: m.title,
+    note: m.note ?? null,
+    name: m.name ?? null,
+    url: m.url ?? null,
+    bucket: m.bucket ?? null,
+    project: m.project ?? null,
+    windows: m.windows,
+  }));
+  const wallClockComplete = comparedSlots === windowSlots;
+  const evidenceComplete = Boolean(beforeAggregate?.complete && afterAggregate?.complete);
+  const caveats: string[] = [];
+  if (!wallClockComplete) {
+    caveats.push(
+      `Only ${comparedSlots} of ${windowSlots} requested after-window slots had completed; the comparison uses the newest equal completed portions of the before and after windows.`,
+    );
+  }
+  if ((beforeAggregate?.slots.missing ?? 0) || (afterAggregate?.slots.missing ?? 0)) {
+    caveats.push("Some aligned series slots are missing; incomplete windows are not treated as zero and suppress the comparison baseline.");
+  }
+  if (overlapping.length) caveats.push(`${overlapping.length} other mark${overlapping.length === 1 ? "" : "s"} overlap the evidence windows and may confound the change.`);
+  caveats.push("Timing around a deployment does not establish causation; use this as evidence to investigate, not proof of cause.");
+
+  const seconds = windowSlots * size / 1000;
+  return {
+    status: comparedSlots ? "ok" : "unavailable",
+    unavailableReason: comparedSlots ? null : "no_completed_after_slots",
+    mark: {
+      id: mark.id,
+      at: mark.at,
+      title: mark.title,
+      note: mark.note ?? null,
+      name: mark.name ?? null,
+      url: mark.url ?? null,
+      bucket: mark.bucket ?? null,
+      project: mark.project ?? null,
+    },
+    name,
+    metric,
+    unit: metricUnit(metric, body),
+    direction,
+    type: body.type ?? "counter",
+    windows: {
+      before: {
+        requested: { from: iso(at - windowArg.ms), to: iso(at) },
+        aligned: { from: iso(fullBefore.from), to: iso(fullBefore.to) },
+        compared: beforeWindow ? { from: iso(beforeWindow.from), to: iso(beforeWindow.to) } : null,
+      },
+      warmup: {
+        requestedSeconds: warmup.ms / 1000,
+        actual: { from: iso(at), to: iso(afterStart), seconds: (afterStart - at) / 1000 },
+      },
+      after: {
+        requested: { from: iso(at + warmup.ms), to: iso(at + warmup.ms + windowArg.ms) },
+        aligned: { from: iso(fullAfter.from), to: iso(fullAfter.to) },
+        compared: afterWindow ? { from: iso(afterWindow.from), to: iso(afterWindow.to) } : null,
+      },
+      boundarySlotExcluded: onBoundary ? null : { from: iso(slotStart), to: iso(slotStart + size), reason: "the stored slot containing the mark mixes before and after evidence" },
+    },
+    resolution: body.resolution ?? null,
+    interval: resolvedInterval,
+    coverage: {
+      requestedSlots: windowSlots,
+      comparedSlots,
+      requestedSeconds: seconds,
+      comparedSeconds: comparedSlots * size / 1000,
+      wallClock: wallClockComplete ? "complete" : "partial",
+      complete: wallClockComplete && evidenceComplete,
+      countsFrom: body.countsFrom ?? null,
+    },
+    before: beforeWindow && beforeAggregate ? windowEvidence(beforeWindow, beforeAggregate) : null,
+    after: afterWindow && afterAggregate ? windowEvidence(afterWindow, afterAggregate) : null,
+    comparison,
+    overlappingDeployments: overlapping,
+    caveats,
+    causation: "not-established",
+    limits: {
+      maxWindow: "30d",
+      maxWarmup: "7d",
+      markSearchRange: search.raw,
+      markLimit: 1000,
+      maxPoints: MAX_SERIES_POINTS,
+      ordering: "overlapping deployments ascending by time, then id",
+    },
+  };
+}
 
 const TOOLS: Tool[] = [
   {
@@ -618,6 +1324,95 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "detect_anomalies",
+    description:
+      "Detects anomalous completed slots in one metric. Each completed current slot is compared only with historical slots at the same UTC time of day, using a robust median baseline and median absolute deviation (MAD). The robust z-score is 0.6745 * (value - median) / MAD. At least minHistory usable matched samples are required; missing current or historical samples are reported rather than treated as zero. When MAD is zero the baseline is constant: no finite z-score exists, and a nonzero change meeting minAbsoluteChange is flagged with that uncertainty explained. The still-open current slot and partial range-edge slot are excluded. Counters' empty completed slots are real zero samples while aggregate coverage reaches them; null rates, averages and gauge readings are missing. Results are ascending by start and include units, windows, sample counts, resolution and explicit limits.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { ...NAME, description: "Event name to inspect." },
+        metric: { type: "string", enum: [...STAT_METRICS], default: "total", description: "Metric per slot: total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail." },
+        range: { type: "string", pattern: "^\\d{1,4}[mhd]$", default: "24h", description: "Current period to inspect, at most 7d." },
+        history: { type: "string", pattern: "^\\d{1,4}[mhd]$", default: "7d", description: "How far before the current period to look for matched slots, at most 30d." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], default: "1h", description: "Slot size. The series endpoint may answer at a coarser resolution, which is then used and reported." },
+        minHistory: { type: "integer", minimum: 2, maximum: 30, default: 3, description: "Minimum usable matched historical samples per slot." },
+        zThreshold: { type: "number", minimum: 1, maximum: 20, default: 3.5, description: "Absolute robust z-score at or above which a slot is anomalous." },
+        minAbsoluteChange: { type: "number", minimum: 0, default: 0, description: "Minimum absolute change in the metric's unit needed before any score is flagged; use it to suppress tiny movements." },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    text: (r) =>
+      r.status === "ok"
+        ? `${r.summary.anomalies} anomalous of ${r.summary.evaluated} evaluated ${r.window.interval} slots; ${r.summary.unavailable} unavailable, ${r.summary.partialCurrentSlots} still open.`
+        : `Anomaly detection unavailable: ${r.unavailableReason}.`,
+    run: detectAnomalies,
+  },
+  {
+    name: "get_metric_correlations",
+    description:
+      "Correlates a bounded list of 2 to 5 explicitly selected event series over one shared window and resolution. Each selection is an event and metric with optional property filters (where) and outcome filter (status), using the same aligned-series contract as charts; property- or outcome-filtered selections use the aligned chart-data contract of one bucket; raw-backed series report limitedFrom when retention truncates them. Series are aligned slot by slot; only positions where both metrics have finite values are paired, and excluded missing points or values and partial edge slots are coalesced into explicit gap ranges. Reports Pearson's method, coefficient (unitless), paired sample count, coverage as a ratio, constant-input flags and gaps in input order. A pair is unavailable rather than inventing a coefficient when it has fewer than minPairs paired samples (default 3) or either input is constant. This is correlation only, not causation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        series: {
+          type: "array",
+          minItems: 2,
+          maxItems: 5,
+          description: "Explicitly selected series, in the order they should be reported.",
+          items: {
+            type: "object",
+            properties: {
+              name: { ...NAME, description: "Event name." },
+              metric: { type: "string", enum: [...STAT_METRICS], default: "total", description: "Metric per slot." },
+              where: WHERE,
+              status: { type: "string", enum: ["all", "ok", "fail", "none"], default: "all", description: "Outcome filter; none selects events without an outcome." },
+            },
+            required: ["name"],
+            additionalProperties: false,
+          },
+        },
+        range: { type: "string", pattern: "^\\d{1,4}[mhd]$", default: "24h", description: "Shared window ending now, at most 30d." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], default: "1h", description: "Requested shared slot size." },
+        minPairs: { type: "integer", minimum: 3, maximum: 500, default: 3, description: "Minimum paired samples needed for a coefficient." },
+      },
+      required: ["series"],
+      additionalProperties: false,
+    },
+    text: (r) => {
+      const okCount = r.correlations.filter((c: any) => c.status === "ok").length;
+      return `${okCount} of ${r.correlations.length} series pairs have a Pearson coefficient; ${r.correlations.length - okCount} unavailable.`;
+    },
+    run: metricCorrelations,
+  },
+  {
+    name: "compare_before_after_deploy",
+    description:
+      "Resolves a deployment or change mark visible to this key, then compares equal aligned metric windows before and after it. window is the requested length (default 24h); warmup optionally excludes time after the mark. Because stored slots cannot be split, the slot containing a non-boundary mark is excluded and the actual aligned windows are returned beside the requested ones. If the after window is still partial, only the newest equal completed portions before and after are compared and coverage says so. Missing slots and slots before countsFrom suppress the baseline instead of becoming zero. Other overlapping marks are listed as possible confounders. The result never infers causation from timing or correlation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Mark id, such as mk_1a2b3c4d; list_marks gives the authorized ids." },
+        name: { ...NAME, description: "Event name to compare." },
+        metric: { type: "string", enum: [...STAT_METRICS], default: "total", description: "Metric aggregated over each window." },
+        direction: { type: "string", enum: [...STAT_DIRECTIONS], description: "Which movement is better: higher, lower or neutral. Inferred from the metric when omitted." },
+        window: { type: "string", pattern: "^\\d{1,4}[mhd]$", default: "24h", description: "Requested length of each side, at most 30d." },
+        warmup: { type: "string", pattern: "^\\d{1,4}[mhd]$", default: "0m", description: "Time immediately after the mark to exclude, at most 7d; 0m excludes nothing beyond any mixed boundary slot." },
+        searchRange: { type: "string", pattern: "^\\d{1,4}[mhd]$", default: "90d", description: "How far back to resolve the mark, at most 400d." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], description: "Requested slot size. Defaults to the finest size within the point limit." },
+      },
+      required: ["id", "name"],
+      additionalProperties: false,
+    },
+    text: (r) => {
+      if (r.status !== "ok") return `Deployment comparison unavailable: ${r.unavailableReason}.`;
+      const c = r.comparison;
+      const change = c?.difference === null || c?.difference === undefined ? "no sound comparison" : `difference ${c.difference} ${r.unit}`;
+      return `${r.name} around "${r.mark.title}": ${change}; coverage ${r.coverage.comparedSlots}/${r.coverage.requestedSlots} slots. Timing does not establish causation.`;
+    },
+    run: beforeAfterDeploy,
+  },
+  {
     name: "list_buckets",
     target: "none",
     scopes: ["all", "multi"],
@@ -892,7 +1687,7 @@ function instructions(scope: McpScope): string {
     scope.access === "manage"
       ? " To change what is watched, use create_stat, update_stat and reorder_stats; add_mark records a release or change; get_retention and set_retention control how long data is kept."
       : "";
-  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, compare_ranges or compare_periods to check whether a change helped, find_stale_metrics to see what stopped reporting, and estimate_queue_completion to forecast when a gauge backlog will clear.${manage}`;
+  return `${verb} for ${reach}. Start with list_stats for the numbers the owner pinned, or list_events or success_rate, then breakdown and query_series; list_properties shows what an event can be split by, and breakdown's where drills into a property value; use list_marks to see what was changed when, compare_ranges or compare_periods to check whether a change helped, detect_anomalies for robust slot outliers, get_metric_correlations for aligned correlations, compare_before_after_deploy for evidence around a mark, find_stale_metrics to see what stopped reporting, and estimate_queue_completion to forecast when a gauge backlog will clear.${manage}`;
 }
 
 async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<object | null> {
