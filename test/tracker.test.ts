@@ -287,6 +287,71 @@ describe("browser tracker", () => {
     expect(JSON.stringify(broken.outgoing)).not.toContain("javascript");
   });
 
+  it("shortens UTM values without splitting emoji or keeping lone surrogates", () => {
+    const emoji = "🎉";
+    const cases: [string, string, string][] = [
+      ["under the limit", "a".repeat(97) + emoji, "a".repeat(97) + emoji],
+      ["exactly at the limit", "a".repeat(98) + emoji, "a".repeat(98) + emoji],
+      ["cut through an emoji", "a".repeat(99) + emoji, "a".repeat(99)],
+      ["after the limit", "a".repeat(100) + emoji, "a".repeat(100)],
+    ];
+    for (const [label, raw, expected] of cases) {
+      const f = browserFixture({ url: "https://shop.example/" });
+      f.location.search = `?utm_campaign=${raw}`;
+      tracker(f);
+      expect(f.outgoing, label).toHaveLength(1);
+      const body = f.outgoing[0]!.body;
+      expect(body.web.url, label).toBe(`https://shop.example/?utm_campaign=${encodeURIComponent(expected)}`);
+      const parsed = parseBatch(body, Date.now(), "live", { browser: true });
+      expect(parsed.ok, label).toBe(true);
+      if (parsed.ok) expect(parsed.events[0]!.web?.utmCampaign, label).toBe(expected);
+    }
+
+  });
+
+  it("compares the encoded path after a beforeSend template and omits an oversized URL", () => {
+    const original = "/products/private-42?utm_source=ad";
+    const route = "/" + "产".repeat(40);
+    const f = browserFixture({ url: `https://shop.example${original}` });
+    tracker(f, { beforeSend: (page) => (page.path.startsWith("/products/") ? route : undefined) });
+    expect(f.outgoing).toHaveLength(1);
+    const body = f.outgoing[0]!.body;
+    expect(body.web.route).toBe(route);
+    expect(body.web.url).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain("private-42");
+    expect(JSON.stringify(body)).not.toContain("utm_source");
+    const parsed = parseBatch(body, Date.now(), "live", { browser: true });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.events[0]!.web).toMatchObject({ host: null, path: null, route, source: "Unknown", channel: "Unknown" });
+    }
+
+    // A template whose encoded path still fits is sent in both the URL and route.
+    const fittingRoute = "/" + "产".repeat(33);
+    const fits = browserFixture({ url: "https://shop.example/products/7?utm_source=ad" });
+    tracker(fits, { beforeSend: () => fittingRoute });
+    expect(fits.outgoing).toHaveLength(1);
+    const expectedUrl = new URL("https://shop.example/");
+    expectedUrl.pathname = fittingRoute;
+    expect(fits.outgoing[0]!.body.web).toEqual({
+      url: `${expectedUrl.href}?utm_source=ad`,
+      route: fittingRoute,
+      language: "en-CA",
+      viewportWidth: 1280,
+    });
+    const fitsParsed = parseBatch(fits.outgoing[0]!.body, Date.now(), "live", { browser: true });
+    expect(fitsParsed.ok).toBe(true);
+  });
+
+  it("bounds prop strings without splitting emoji or keeping lone surrogates", () => {
+    const f = browserFixture({ url: "https://shop.example/" });
+    tracker(f, { props: { note: "x".repeat(499) + "🎉", lone: "a\ud83cb" } });
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.outgoing[0]!.body.props).toEqual({ note: "x".repeat(499), lone: "ab" });
+    const parsed = parseBatch(f.outgoing[0]!.body, Date.now(), "live", { browser: true });
+    expect(parsed.ok).toBe(true);
+  });
+
   it("fixture: opt-out before consent, disable/enable and manual page views", () => {
     const f = browserFixture({ url: "https://shop.example/landing" });
     const t = tracker(f, { disabled: true });

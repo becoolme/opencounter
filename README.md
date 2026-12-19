@@ -606,7 +606,7 @@ are bounded; attribution `source` and `channel` are non-null strings and all oth
 | `referrerHost` | `web.referrer` | yes | External referrer host, kept with campaigns too; null when there is no external referrer |
 | `source` | UTMs, referrer, URL | no | Campaign source, referrer host, `direct` or `Unknown` |
 | `channel` | UTMs, referrer, URL | no | Campaign medium, `referral`, `direct` or `Unknown` |
-| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters |
+| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters, shortened without splitting an emoji |
 | `language` | `web.language` | yes | First normalized language tag (e.g. `en-CA`) |
 | `viewport` | `web.viewportWidth` | yes | `sm`, `md`, `lg` or `xl` bucket |
 | `browser` | request UA or `web.userAgent` | yes | Bounded browser family (Chrome, Safari, Firefox, Edge, Opera, IE) |
@@ -654,7 +654,7 @@ navigation counts normally. `data-exclude` takes route globs; `data-manual` turn
 another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
 re-enabling never counts a route twice.
 
-A template replaces the path in both the URL and route. A thrown hook or invalid template drops the view.
+A template replaces the path in both the URL and route. If the encoded template path would exceed the URL path limit, the URL is omitted and the view is sent under its route alone, never under the original path. A thrown hook or invalid template drops the view.
 
 Configure `beforeSend` and consent by queueing calls before the deferred script loads:
 
