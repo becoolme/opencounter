@@ -816,11 +816,25 @@ export class Bucket extends DurableObject<Env> {
    * the current retention and not removed under an earlier one. Before `lostBefore` the archive may
    * lack events too. Null when there is no bucket.
    */
-  async webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; scan: boolean; name?: string }) {
+  async webReportEvents(q: {
+    from: number;
+    to: number;
+    limit: number;
+    maxBytes: number;
+    fields: WebReportFields;
+    scan: boolean;
+    asOf: number;
+    visits: boolean;
+    visitLimit: number;
+    name?: string;
+  }) {
     if (!this.store.isReady()) return null;
     const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
+    const visits = q.visits
+      ? this.store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: q.visitLimit, maxBytes: Math.max(1, q.maxBytes - scanned.bytes) })
+      : { sessions: [], bytes: 0, truncated: false, since: 0, availableFrom: q.from, incomplete: false };
     const gap = this.store.rawGap();
-    return { ...scanned, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
+    return { ...scanned, visits, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
 
   /**

@@ -414,7 +414,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
-| `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views and visitors as a summary, aligned series and breakdown rows |
+| `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views, visitors, finalized visits and engagement rates as a summary, aligned series and breakdown rows |
 | `GET /v1/buckets/:b/web/engagement?range&interval&limit` | [Engagement report](#engagement-reports): opt-in visible time, coverage and scroll-depth reach by canonical path |
 | `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
@@ -483,14 +483,22 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   -H "authorization: Bearer $KEY"
 ```
 
-- `metrics` is `pageviews`, `visitors` or both (default both). Page views count every `$pv`; both metrics come from the
-  same filtered `$pv` scope, and summary visitors are recomputed independently of the grouped rows.
+- `metrics` is a comma-separated list of `pageviews`, `visitors`, `visits`, `views_per_visit`, `visit_duration`
+  and `bounce_rate` (default `pageviews,visitors`). Page views count every `$pv`; visitors come from the same filtered
+  `$pv` scope, and summary visitors are recomputed independently of the grouped rows. Session metrics count only
+  finalized visits, attributed to each visit's start time. `visit_duration` is mean seconds from the visit's first
+  page view to its last qualifying activity. A bounce is a finalized visit with one page view and no qualifying
+  interaction. Rates are calculated from grouped totals, never by averaging row rates; response objects carry explicit
+  `*_numerator` and `*_denominator` fields beside them, and a rate is `null` when its denominator is zero visits.
 - `by` is empty or up to two comma-separated dimensions for a bounded secondary breakdown, such as `source,pathname`.
-  Dimensions are `hostname` (alias `host`), `pathname` (alias `path`), `route`, `source`, `channel`, `referrer`,
-  `utm_source`, `utm_medium`, `utm_campaign` (alias `campaign`), `utm_content`, `utm_term`, `country`, `region`,
-  `browser`, `os`, `device`, `language`, `viewport` and validated custom properties as `prop:<key>`.
-  `GET /v1/buckets/:b/web/dimensions` returns the same catalog. Built-in dimension values are strings; custom
-  properties keep their stored scalar type, so `true`, `"true"`, `1` and `"1"` are distinct report values.
+  Dimensions are `hostname` (alias `host`), `pathname` (alias `path`), `route`, `entry_path`, `exit_path`, `source`,
+  `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign` (alias `campaign`), `utm_content`, `utm_term`,
+  `country`, `region`, `browser`, `os`, `device`, `language`, `viewport` and validated custom properties as
+  `prop:<key>`. `GET /v1/buckets/:b/web/dimensions` returns the same catalog. Built-in dimension values are strings;
+  custom properties keep their stored scalar type, so `true`, `"true"`, `1` and `"1"` are distinct report values.
+  `pathname` remains per page view; `entry_path` and `exit_path` are properties of the finalized visit. In a finalized
+  visit, `source`, `channel`, `referrer` and the UTM dimensions are acquisition dimensions preserved from its first
+  page view, so an internal navigation does not rewrite the visit's acquisition.
 - `filters` is a URL-encoded JSON object of up to five exact dimension values, for example
   `filters=%7B%22source%22%3A%22google%22%2C%22utm_campaign%22%3A%22launch%22%7D`. `null` matches a missing value;
   missing dimensions are grouped and filtered as `Unknown`.
@@ -500,7 +508,7 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
 - `limit` is 1–100 rows per page (default 20). Rows sort by the requested metrics descending, then dimension values
   ascending (strings, then numbers, then booleans when a custom property mixes scalar types), so ties are stable.
   Pass the response's `paging.nextCursor` as `cursor` for the next page of the same
-  report query; the cursor pins the first page's absolute time window so a relative range does not drift.
+  report query; the cursor pins the first page's absolute time window and visit-finalization read time so a relative range does not drift.
 - `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
   indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 50,000 candidate `$pv`
   rows overall, or 25,000 rows or 24 MiB of the fields it reads in one bucket, or group more than 5,000 dimension
@@ -519,6 +527,39 @@ from before this was recorded may report less coverage than it has. Archived cov
 archived UTC day.
 `truncated.rows` says whether more breakdown rows remain behind `nextCursor`.
 
+#### Visit derivation
+
+A visit is grouped within one bucket by the normalized page hostname and the bucket-scoped visitor key. It begins on a
+page view and ends after 30 minutes without a page view or qualifying interaction; a gap of exactly 30 minutes starts a
+new visit (29:59 does not). The key is the same daily-salted visitor hash used for unique counts, not a persistent ID:
+UTC midnight or a change between anonymous and `distinctId` identity starts a different key and therefore a different
+visit, even without a 30-minute gap. Keys are bucket-scoped and never become cross-site identifiers.
+
+Only finalized visits enter `visits`, `views_per_visit`, `visit_duration` and `bounce_rate`.
+A visit is current until its idle timeout has passed at the report read time; current visits are excluded from those
+metrics rather than shown as partial rates, while their page views and visitors still count as event metrics. Their
+acquisition and entry path already apply to breakdowns; a current exit path is provisional until finalization. A finalized visit and its
+rates are attributed to its start time when a report range or series boundary crosses the visit; individual page views
+remain attributed to their own event time. The visit's end time is derived when it is written, so an idle visit
+finalizes even when no later write arrives.
+
+Qualifying interactions are ordinary counted custom events, such as an explicit `signup` or `purchase` conversion.
+Gauges, timing samples, monitored heartbeat streams, and ambient event names containing `heartbeat`, `keepalive`,
+`ping`, `visibility` or `timer` never qualify; interactions never start a visit without a page view. In overlapping
+visits on several hostnames, an interaction is attributed to the visit with the most recent activity, but that choice
+is not persisted as a cross-site identity. Qualifying activity extends duration and the idle deadline; internal page
+navigations update only `exit_path`, while the first external acquisition and `entry_path` stay fixed.
+
+Accepted events are ordered by event time for derivation, so a late page view or conversion reconciles deterministically
+even when it arrives after later rows. Deduplicated retries are never stored and cannot open or extend a visit. Each
+touched visitor-day is rebuilt within a bounded scan of at most 10,000 events; if that bound is hit, the bucket's visit
+coverage is marked incomplete rather than silently sampling. Events more than seven days late cannot be reconciled.
+The small derivation state lives as long as the raw events it is rebuilt from: the bucket's raw retention window,
+never shorter than that seven-day reconciliation window, and forever when raw events are kept forever. Deleting a `$pv`
+event removes affected visits; deleting a conversion or interaction rebuilds affected visits without it; deleting the
+bucket removes the state with it. `coverage.visits` in the report says whether this evidence is used and complete, and
+`visitModel` restates the public semantics.
+
 Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
 bucket-scoped salt that changes every UTC day, so that person counts once per UTC day represented in the report scope,
 not once over an arbitrary multi-day range. Within one bucket, an event with a `distinctId` counts once over the
@@ -532,22 +573,22 @@ key; public projects and share links do not expose them. Web reports from read-o
 only: the default `source=auto` acts like `raw`, and explicit `source=archive` returns 403. The admin token and scoped
 manage keys can use the archive. This also applies to the MCP web report tool.
 
-Compatibility: the report is additive and read-only; it does not change event, rollup or archive line formats. `$pv` rows
-written before the normalized `web` field existed (or without it) group its dimensions as `Unknown`.
+Compatibility: the report is additive and read-only. Session derivation adds bounded per-bucket tables for finalized
+visit evidence and their event links; existing event, rollup and archive formats do not change. There is no historical
+backfill when an existing bucket first opens the new version, and `coverage.visits` says where that evidence starts.
+`$pv` rows written before the normalized `web` field existed (or without it) group its dimensions as `Unknown`.
 
-Yesterday's paths by campaign use absolute UTC boundaries and the bounded secondary breakdown:
+Yesterday's entry pages by campaign use absolute UTC boundaries and the bounded secondary breakdown:
 
 ```bash
-curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=pageviews,visitors&by=utm_campaign,pathname&limit=100" \
+curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=visits,views_per_visit,bounce_rate&by=utm_campaign,entry_path&limit=100" \
   -H "authorization: Bearer $KEY"
 ```
 
-There is no session model yet, so that query ranks all page paths by campaign rather than strictly landing paths. If the
-first view of a session is marked with a custom property such as `landing: true` — the forward-compatible shape to
-populate when session metrics exist — the exact landing report is:
+Exit pages and engagement use the same finalized-visit scope:
 
 ```bash
-curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=pageviews,visitors&by=utm_campaign,pathname&filters=%7B%22prop%3Alanding%22%3Atrue%7D&limit=100" \
+curl "https://<worker>/v1/buckets/myapp/web/report?range=7d&interval=1d&metrics=visits,visit_duration,bounce_rate&by=exit_path&limit=100" \
   -H "authorization: Bearer $KEY"
 ```
 
@@ -737,8 +778,10 @@ Migration is additive: opening a bucket adds the `web` column and leaves existin
 addresses and user agents are still only hashed or reduced and never stored, and no persistent visitor ID is added.
 
 When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
-`uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day. Use
-[web reports](#web-reports) to query these normalized dimensions directly.
+`uniques`) side by side, on public pages too. For signed-in dashboard reads whose web-report coverage is complete, it
+also shows finalized visits, pages per visit, mean visit duration and bounce rate with their denominators. The
+`overview` endpoint returns the daily page-view card data as `pv`, per UTC day. Use [web reports](#web-reports) to
+query these normalized dimensions and visit metrics directly.
 
 ### Browser tracker
 
@@ -1453,6 +1496,12 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 Every batch of events is counted into all three count tiers as it arrives. Timing histogram bins are kept and purged
 with the same tiers as their counts. A coarser tier is never kept shorter than a finer one; a shorter value is raised
 to match. Old data is removed every few hours.
+
+Web visit derivation keeps a separate small state: for each daily visitor key, finalized sessions and the event links
+needed to reconcile or delete them. It is not a report tier or a persistent visitor ID. Because reports join sessions
+to the raw events they were derived from, the state lives for the bucket's raw retention window — never shorter than
+the seven-day late-event reconciliation window, and forever when raw events are kept forever. Web reports mark visit
+coverage incomplete for older or partially covered ranges rather than mixing partial visit evidence into rates.
 
 Settings apply in layers, each overriding only the tiers it sets: the defaults above, then the global setting, then
 the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.

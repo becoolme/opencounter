@@ -90,9 +90,11 @@ import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, ENGAGEMENT_EVENT, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
+import { VISIT_TIMEOUT_MS, type StoredVisitSession } from "./sessions";
 import {
   REPORT_DIMENSIONS,
   REPORT_LIMITS,
+  REPORT_METRICS,
   ReportError,
   aggregateWebReportEvents,
   decodeReportCursor,
@@ -104,6 +106,7 @@ import {
   reportPointStarts,
   sortWebReportRows,
   webReportFields,
+  webReportUsesVisits,
   type WebReportEventRow,
   type WebReportPart,
   type WebReportQuery,
@@ -881,6 +884,8 @@ type RegistryStub = DurableObjectStub<Registry>;
 interface WebReportRowsScan {
   bucket: string;
   events: WebReportEventRow[];
+  /** Finalized visits starting in the window; empty unless the read asked for them. */
+  sessions: StoredVisitSession[];
   scanned: number;
   bytes: number;
   rawFrom: number;
@@ -889,16 +894,20 @@ interface WebReportRowsScan {
   archiveStart: number | null;
   coverageStart: number;
   complete: boolean;
+  visitsUsed: boolean;
+  visitSince: number;
+  visitAvailableFrom: number;
+  visitsIncomplete: boolean;
 }
 
-interface WebReportBucketScan extends Omit<WebReportRowsScan, "events" | "scanned" | "bytes"> {
+interface WebReportBucketScan extends Omit<WebReportRowsScan, "events" | "sessions" | "scanned" | "bytes"> {
   part: WebReportPart;
 }
 
 function reportCostError(): ReportError {
   return new ReportError(
     "report_cost_exceeded",
-    `The report scans more than ${REPORT_LIMITS.maxScanEvents} rows (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields in one bucket), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
+    `The report scans more than ${REPORT_LIMITS.maxScanEvents} rows (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields and derived visits in one bucket), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
   );
 }
 
@@ -923,12 +932,25 @@ async function scanWebReportRows(
   budget: WebReportBudget,
   scanCap: { events: number; bytes: number },
   name: string = PAGE_VIEW,
+  visits?: { asOf: number },
 ): Promise<WebReportRowsScan | null> {
   const scanRaw = query.source !== "archive";
   const rawLimit = Math.min(scanCap.events, budget.events);
-  const raw = await target.stub.webReportEvents({ from: query.from, to: query.to, limit: Math.max(1, rawLimit), maxBytes: scanCap.bytes, fields, scan: scanRaw, name });
+  const raw = await target.stub.webReportEvents({
+    from: query.from,
+    to: query.to,
+    limit: Math.max(1, rawLimit),
+    maxBytes: scanCap.bytes,
+    fields,
+    scan: scanRaw,
+    name,
+    asOf: visits?.asOf ?? query.to,
+    visits: visits !== undefined,
+    visitLimit: Math.max(1, rawLimit),
+  });
   if (!raw) return null;
-  if (raw.truncated || raw.events.length > scanCap.events || raw.events.length > budget.events || raw.bytes > scanCap.bytes) throw reportCostError();
+  const rawBytes = raw.bytes + raw.visits.bytes;
+  if (raw.truncated || raw.visits.truncated || raw.events.length > scanCap.events || raw.events.length > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
   budget.events -= raw.events.length;
 
   let archiveUsed = false;
@@ -952,12 +974,12 @@ async function scanWebReportRows(
         fields,
         {
           limit: Math.max(1, archiveLimit),
-          maxBytes: scanCap.bytes - raw.bytes,
+          maxBytes: scanCap.bytes - rawBytes,
           objectEvents: budget.archiveEvents,
           objectBytes: budget.archiveBytes,
         },
       );
-      if (rows.truncated || rows.events.length > archiveLimit || rows.bytes > scanCap.bytes - raw.bytes) throw reportCostError();
+      if (rows.truncated || rows.events.length > archiveLimit || rows.bytes > scanCap.bytes - rawBytes) throw reportCostError();
       archived = rows.events;
       archivedBytes = rows.bytes;
       archiveCount = objects.length;
@@ -987,14 +1009,19 @@ async function scanWebReportRows(
   return {
     bucket: target.bucket,
     events,
+    sessions: raw.visits.sessions,
     scanned: raw.events.length + archived.length,
-    bytes: raw.bytes + archivedBytes,
+    bytes: rawBytes + archivedBytes,
     rawFrom: raw.rawFrom,
     archiveUsed,
     archiveObjects: archiveCount,
     archiveStart,
     coverageStart,
     complete,
+    visitsUsed: visits !== undefined,
+    visitSince: raw.visits.since,
+    visitAvailableFrom: raw.visits.availableFrom,
+    visitsIncomplete: raw.visits.incomplete,
   };
 }
 
@@ -1017,10 +1044,12 @@ async function scanWebReportBucket(
     webReportFields(query),
     budget,
     { events: REPORT_LIMITS.maxScanEventsPerBucket, bytes: REPORT_LIMITS.maxScanBytesPerBucket },
+    PAGE_VIEW,
+    webReportUsesVisits(query) ? { asOf: query.asOf } : undefined,
   );
   if (!scan) return null;
-  const { events, scanned: _scanned, bytes: _bytes, ...rest } = scan;
-  return { ...rest, part: aggregateWebReportEvents(events, query) };
+  const { events, sessions, scanned: _scanned, bytes: _bytes, ...rest } = scan;
+  return { ...rest, part: aggregateWebReportEvents(events, query, sessions) };
 }
 
 function webReportVisitorModel() {
@@ -1050,7 +1079,7 @@ async function webReportRead(
   const scope = JSON.stringify(targets.map((target) => target.bucket));
   const cursor = decodeReportCursor(inputQuery.cursor, inputQuery, scope);
   if (typeof cursor === "string") throw bad(cursor);
-  const query = { ...inputQuery, from: cursor.from, to: cursor.to };
+  const query = { ...inputQuery, from: cursor.from, to: cursor.to, asOf: cursor.asOf };
   if (query.timeZoneName) query.offsetMinutes = namedTimeZoneOffsetMinutes(query.timeZoneName, query.from);
   if (reportPointStarts(query).length > REPORT_LIMITS.maxPoints) throw bad(`At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`);
 
@@ -1079,6 +1108,10 @@ async function webReportRead(
   const archiveObjects = scans.reduce((n, scan) => n + scan.archiveObjects, 0);
   const archiveUsed = scans.some((scan) => scan.archiveUsed);
   const rawGap = rawFrom > query.from ? { from: iso(query.from), to: iso(Math.min(rawFrom, query.to)), reason: "raw_retention" } : null;
+  const visitsUsed = scans.some((scan) => scan.visitsUsed);
+  const visitSince = scans.length ? Math.max(...scans.map((scan) => scan.visitSince)) : query.from;
+  const visitAvailableFrom = scans.length ? Math.max(...scans.map((scan) => scan.visitAvailableFrom)) : query.from;
+  const visitsComplete = !visitsUsed || (scans.every((scan) => !scan.visitsIncomplete) && visitAvailableFrom <= query.from);
   const perBucket = scans.map((scan) => ({
     bucket: scan.bucket,
     start: iso(scan.coverageStart),
@@ -1118,10 +1151,28 @@ async function webReportRead(
         objects: archiveObjects,
         start: archiveStarts.length ? iso(Math.min(...archiveStarts)) : null,
       },
+      visits: {
+        used: visitsUsed,
+        since: visitSince ? iso(visitSince) : null,
+        availableFrom: visitAvailableFrom ? iso(visitAvailableFrom) : null,
+        complete: visitsComplete,
+        finalizedAt: iso(query.asOf),
+        current: "attributed_not_counted",
+        timeAttribution: "visit_start",
+      },
       ...(includeBuckets ? { perBucket } : {}),
     },
     truncated: { rows: nextCursor !== null },
     visitorModel: webReportVisitorModel(),
+    visitModel: {
+      timeoutSeconds: VISIT_TIMEOUT_MS / 1000,
+      boundary: "a gap of exactly 30 minutes starts a new visit",
+      attribution: "a finalized visit and its rates are attributed to its start time; page views remain attributed to their own event time",
+      finalized: "session metrics include a visit only when its 30-minute idle timeout has passed by the report read time; an open visit still carries provisional acquisition and entry/exit attribution",
+      identity: "bucket-scoped daily salted visitor hashes; UTC midnight or an identity change starts a different visitor key and therefore a different visit",
+      interactions: "ordinary counted custom events qualify; gauges, timing samples, monitored heartbeat streams and heartbeat/ping/visibility/timer ambient names never do",
+      retention: "only bounded derivation state is kept, for as long as the raw events it is rebuilt from: the bucket's raw retention window, never less than the seven-day late-event reconciliation window",
+    },
     ...(includeBuckets ? { buckets: targets.map((target) => target.bucket) } : {}),
   });
 }
@@ -1272,7 +1323,7 @@ async function engagementReportRead(
 
 function webReportDimensionsResponse() {
   return json(200, {
-    metrics: ["pageviews", "visitors"],
+    metrics: REPORT_METRICS,
     dimensions: REPORT_DIMENSIONS.map((dimension) => ({
       name: dimension.name,
       aliases: dimension.aliases,
