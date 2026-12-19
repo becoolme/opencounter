@@ -142,7 +142,13 @@ export class Bucket extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets(LIVE_TAG)) {
       if (ws.readyState !== WebSocket.OPEN) continue;
       try {
-        ws.send(sharedSockets.has(ws) ? sharedMsg : managerMsg);
+        // A share link is not sent at all when a flush carries only manager-only detail: before
+        // detailed rows existed its sockets never saw a push without items.
+        if (sharedSockets.has(ws)) {
+          if (push.items.length) ws.send(sharedMsg);
+        } else {
+          ws.send(managerMsg);
+        }
       } catch {
         // closing; the runtime drops it
       }

@@ -2326,7 +2326,7 @@ function liveInspector(buckets, seq) {
   };
   const drawMeta = (parts) => {
     if (!parts.length) {
-      note.textContent = "Inspector unavailable: no bucket answered. Read-only keys cannot use it.";
+      note.textContent = "Inspector unavailable: no bucket answered. It retries with the next refresh.";
       return;
     }
     const hs = parts.map((p) => p.history || {});
@@ -2687,6 +2687,8 @@ async function load(main, quiet, keepLive) {
     el("div", { class: "phead" }, el("span", { class: "t", text: "Recent" })), recentBox);
   let recentTimer = 0;
   const refreshRecent = () => {
+    // Managers see the inspector instead of this panel; fetching rows for it would be wasted work.
+    if (inspectorUi) return;
     if (recentTimer) return;
     recentTimer = setTimeout(async () => {
       recentTimer = 0;
