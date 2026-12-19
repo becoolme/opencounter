@@ -744,7 +744,7 @@ curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN
   }
 }</code></pre>
 <h3>Charts</h3>
-<p>Every tool returns its data as JSON text and <code>structuredContent</code>. Clients that support MCP Apps also draw it: the chart tools point at <code>ui://opencounter/chart.html</code> (<code>_meta.ui.resourceUri</code>), a self-contained view that draws series, success rates, breakdowns and comparisons and makes no network requests.</p>
+<p>Every tool returns its data as JSON text and <code>structuredContent</code>. Clients that support MCP Apps also draw it: the chart tools point at <code>ui://opencounter/chart.html</code> (<code>_meta.ui.resourceUri</code>), a self-contained view that draws series, success rates, breakdowns, web reports and comparisons and makes no network requests.</p>
 <table>
 <tr><th>Tool</th><th>What it returns</th><th>Chart</th></tr>
 <tr><td><code>list_events</code></td><td>Every event name in the range with totals, ok, fail, success rate and when it was last seen</td><td>bars</td></tr>

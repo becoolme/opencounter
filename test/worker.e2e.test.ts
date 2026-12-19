@@ -3302,7 +3302,7 @@ describe("worker", () => {
     expect(page2.from).toBe(page1.from);
     expect(page2.to).toBe(page1.to);
     expect(page2.paging.nextCursor).toBeNull();
-    expect((await admin(reportUrl(`&by=source&limit=1&cursor=${encodeURIComponent(page1.paging.nextCursor)}x`))).status).toBe(400);
+    expect((await admin(reportUrl(`&by=source&limit=2&cursor=${encodeURIComponent(page1.paging.nextCursor)}`))).status).toBe(400);
 
     const onlyVisitors = (await (await admin(reportBase("&metrics=visitors&by=source"))).json()) as any;
     expect(onlyVisitors.summary).toEqual({ visitors: 2 });
@@ -3374,6 +3374,24 @@ describe("worker", () => {
     const narrowed = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&buckets=webreport-b")).json()) as any;
     expect(narrowed.summary).toEqual({ pageviews: 1, visitors: 1 });
     expect(narrowed.buckets).toEqual(["webreport-b"]);
+
+    const narrowedRpc = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${projectKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "web_report", arguments: { range: "1h", buckets: ["webreport-b"] } } }),
+    });
+    const narrowedTool = ((await narrowedRpc.json()) as any).result;
+    expect(narrowedTool.isError).not.toBe(true);
+    expect(narrowedTool.structuredContent.summary).toEqual({ pageviews: 1, visitors: 1 });
+    expect(narrowedTool.structuredContent.buckets).toEqual(["webreport-b"]);
+
+    const wrongScopeRpc = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "web_report", arguments: { range: "1h", buckets: ["webreport"] } } }),
+    });
+    expect(((await wrongScopeRpc.json()) as any).result.isError).toBe(true);
+
     const projectPage = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1")).json()) as any;
     expect(projectPage.paging.nextCursor).toMatch(/^wr_/);
     expect((await admin(`/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1&buckets=webreport-b&cursor=${encodeURIComponent(projectPage.paging.nextCursor)}`)).status).toBe(400);

@@ -9,6 +9,7 @@
 
 import type { KeyPrincipal } from "./authz";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
+import { MAX_PROJECT_BUCKETS } from "./projects";
 import {
   QUEUE_COUNTER_METRICS,
   QUEUE_LOOKBACK_DEFAULT,
@@ -365,6 +366,13 @@ const TOOLS: Tool[] = [
         limit: { ...LIMIT(100), default: 20 },
         cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
         source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured for data older than raw retention; raw: retained events only; archive: archived events only", default: "auto" },
+        buckets: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: MAX_PROJECT_BUCKETS,
+          description: "For a project target only, narrow the report to some of its buckets.",
+        },
       },
       additionalProperties: false,
     },
@@ -372,6 +380,11 @@ const TOOLS: Tool[] = [
       const filters = args.filters;
       if (filters !== undefined && filters !== null && (typeof filters !== "object" || Array.isArray(filters))) throw new ToolError("filters must be an object of dimension values");
       if (Array.isArray(args.metrics) && args.metrics.length === 0) throw new ToolError("metrics must not be empty");
+      const bucketSubset = list(args, "buckets", MAX_PROJECT_BUCKETS);
+      if (args.buckets !== undefined && args.buckets !== null) {
+        if (!bucketSubset) throw new ToolError("buckets must not be empty");
+        if (!ctx.at.startsWith("projects/")) throw new ToolError("buckets only narrows a project report");
+      }
       return ok(
         ctx,
         "web/report",
@@ -388,6 +401,7 @@ const TOOLS: Tool[] = [
           limit: int(args, "limit"),
           cursor: str(args, "cursor"),
           source: str(args, "source"),
+          buckets: bucketSubset,
         }),
       );
     },

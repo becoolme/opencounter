@@ -497,6 +497,7 @@ populate when session metrics exist — the exact landing report is:
 curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=pageviews,visitors&by=utm_campaign,pathname&filters=%7B%22prop%3Alanding%22%3Atrue%7D&limit=100" \
   -H "authorization: Bearer $KEY"
 ```
+
 ## Inspect ingestion
 
 `GET /v1/buckets/:b/inspect` is the manager-only feed behind the dashboard's **Live Inspector**. It returns recent
@@ -524,6 +525,7 @@ Rejected entries of authenticated ingest or import requests appear only as a bat
 including deduplicated retries, which are valid input but contribute nothing. They live in memory only (at most 100
 entries for at most 15 minutes) and vanish when the bucket restarts; failed authentication is never attributed
 to a bucket. The response's `history` object says exactly how far raw events and diagnostics can reach.
+
 ## Unique visitors
 
 Each person counts once per UTC day, for each event name and for the bucket as a whole. A person is the event's

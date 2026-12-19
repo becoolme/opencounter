@@ -78,6 +78,14 @@ describe("web report aggregation", () => {
       ["google", 2, 1],
       ["direct", 1, 1],
     ]);
+
+    const pathQuery = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), interval: "1h", metrics: "pageviews,visitors", by: "pathname" });
+    const byPath = aggregateWebReportEvents(fixture(), pathQuery);
+    expect(byPath.summary).toEqual({ pageviews: 3, visitors: 2 });
+    expect(sortWebReportRows(byPath.rows, pathQuery).map((r) => [r.dimensions.pathname, r.pageviews, r.visitors])).toEqual([
+      ["/pricing", 2, 2],
+      ["/docs", 1, 1],
+    ]);
   });
 
   it("filters exact source, campaign and property values within the same $pv scope", () => {
