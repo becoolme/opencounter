@@ -1681,6 +1681,7 @@ export class Store {
       day,
       now,
     );
+    const rowsById = new Map(events.map((event) => [event.id, event]));
     visits.forEach((visit, index) => {
       const id = index + 1;
       this.sql.exec(
@@ -1706,7 +1707,6 @@ export class Store {
         visit.utmContent,
         visit.utmTerm,
       );
-      const rowsById = new Map(events.map((event) => [event.id, event]));
       for (const eventId of visit.eventIds) {
         const event = rowsById.get(eventId)!;
         this.sql.exec(
@@ -3286,7 +3286,7 @@ export class Store {
    * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
    * bounded reconciliation scan. No key, raw IP or persistent identifier is part of the result.
    */
-  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number }): {
+  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number; keepDays: number | null }): {
     sessions: StoredVisitSession[];
     bytes: number;
     truncated: boolean;
@@ -3341,7 +3341,7 @@ export class Store {
       kept.push(row);
     }
     const sessions = new Map<string, StoredVisitSession>();
-    const keyOf = (visitorKey: string, id: number) => `${visitorKey} ${id}`;
+    const keyOf = (visitorKey: string, id: number) => `${visitorKey}\u0000${id}`;
     for (const row of kept) {
       const visitorKey = row.visitor_key;
       const id = Number(row.id);
@@ -3400,7 +3400,8 @@ export class Store {
         .toArray()[0]?.n ?? 0,
     ) > 0;
     const since = Number(this.getMeta("visits_since") ?? 0);
-    const retentionFrom = floorTo(q.asOf, DAY) - (UNIQUE_DAYS - 1) * DAY;
+    // The horizon purge() keeps visitor-day keys for; null raw retention keeps them forever.
+    const retentionFrom = q.keepDays === null ? 0 : floorTo(q.asOf, DAY) - (q.keepDays - 1) * DAY;
     return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, retentionFrom), incomplete };
   }
 
@@ -3625,16 +3626,20 @@ export class Store {
       // Active state only serves rolling windows, never chart ranges.
       deleteSome("active_events", "id", "ts", now - MAX_ACTIVE_WINDOW_MS + 1);
       deleteSome("active_aliases", "hash", "expires_at", now);
-      // A daily visitor key can reconcile writes up to seven days after its day ends. After that,
-      // its derived visits, event links and interaction evidence are deleted with the salt era.
-      const visitCutoff = floorTo(now, DAY) - (UNIQUE_DAYS - 1) * DAY;
-      const expiredVisits = this.sql
-        .exec<{ visitor_key: string }>(`SELECT visitor_key FROM visit_state WHERE day < ? LIMIT ?`, visitCutoff, limit)
-        .toArray();
-      for (const row of expiredVisits) this.deleteVisitKey(row.visitor_key);
-      if (expiredVisits.length === limit) more = true;
-      const firstVisitDay = oldest("visit_state", "day");
-      if (firstVisitDay !== null) soonest(firstVisitDay + UNIQUE_DAYS * DAY);
+      // Derived visits join the events they were rebuilt from, so they live while those events
+      // can: the raw retention window, never shorter than the late-event reconciliation window.
+      // A bucket keeping raw events forever keeps their derived visits too.
+      const visitDays = raw === null ? null : Math.max(raw, UNIQUE_DAYS);
+      if (visitDays !== null) {
+        const visitCutoff = floorTo(now, DAY) - (visitDays - 1) * DAY;
+        const expiredVisits = this.sql
+          .exec<{ visitor_key: string }>(`SELECT visitor_key FROM visit_state WHERE day < ? LIMIT ?`, visitCutoff, limit)
+          .toArray();
+        for (const row of expiredVisits) this.deleteVisitKey(row.visitor_key);
+        if (expiredVisits.length === limit) more = true;
+        const firstVisitDay = oldest("visit_state", "day");
+        if (firstVisitDay !== null) soonest(firstVisitDay + visitDays * DAY);
+      }
       // Expired idempotency keys are forgotten, in bounded batches, once their window ends.
       const expiredKeys = Number(
         this.sql

@@ -2837,7 +2837,7 @@ async function load(main, quiet, keepLive) {
   // Cost-limited or otherwise unavailable reports simply leave those tiles out.
   const visitQuery = new URLSearchParams({ range: prefs.range, interval, tz: tz(), metrics: "visits,views_per_visit,visit_duration,bounce_rate" });
   if (narrow) visitQuery.set("buckets", narrow.buckets);
-  const visitReportPromise = PUB || RANGE_DAYS[prefs.range] > 7 ? Promise.resolve(null) : api(root + "/web/report?" + visitQuery).catch(() => null);
+  const visitReportPromise = PUB ? Promise.resolve(null) : api(root + "/web/report?" + visitQuery).catch(() => null);
   let o;
   try {
     o = await api(root + "/overview?" + q);

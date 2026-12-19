@@ -130,7 +130,7 @@ describe("stored visit derivation and report metrics", () => {
       maxBytes: 1024 * 1024,
       fields: { web: ["host", "path", "source", "channel", "referrerHost", "utmSource", "utmMedium", "utmCampaign"], props: [], visitors: true },
     });
-    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024 });
+    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
     return { q, part: aggregateWebReportEvents(scan.events, q, visits.sessions), stored: visits.sessions };
   }
 
@@ -198,6 +198,22 @@ describe("stored visit derivation and report metrics", () => {
     ]);
   });
 
+  it("puts finalized visit metrics in the series slot where the visit started", () => {
+    const store = seedAcceptance();
+    const q = reportQuery({
+      from: new Date(T0 - MIN).toISOString(),
+      to: new Date(T0 + HOUR).toISOString(),
+      interval: "15m",
+      metrics: "pageviews,visits",
+    });
+    const scan = store.webReportEvents({ from: q.from, to: q.to, limit: 100, maxBytes: 1024 * 1024, fields: { web: ["path"], props: [], visitors: true } });
+    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
+    const part = aggregateWebReportEvents(scan.events, q, visits.sessions);
+    expect(part.points.length).toBeGreaterThan(2);
+    expect(part.points.map((point) => point.visits)).toEqual([0, 2, ...Array(part.points.length - 2).fill(0)]);
+    expect(part.points.reduce((n, point) => n + point.pageviews, 0)).toBe(3);
+  });
+
   it("derives visits before event filters, so filtering to one page does not invent a bounce", () => {
     const store = seedAcceptance();
     const q = reportQuery({
@@ -207,7 +223,7 @@ describe("stored visit derivation and report metrics", () => {
       filters: JSON.stringify({ pathname: "/buy" }),
     });
     const scan = store.webReportEvents({ from: q.from, to: q.to, limit: 100, maxBytes: 1024 * 1024, fields: { web: ["path"], props: [], visitors: true } });
-    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024 });
+    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
     const part = aggregateWebReportEvents(scan.events, q, visits.sessions);
     expect(part.summary).toMatchObject({ pageviews: 1, visits: 1, visitPageviews: 2, views_per_visit: 2, bounce_rate: 0 });
   });
@@ -232,7 +248,7 @@ describe("stored visit derivation and report metrics", () => {
       true,
       ["visitor", "visitor"],
     );
-    const read = () => store.webReportVisits({ from: T0 - 1, to: T0 + 2 * HOUR, asOf: T0 + 3 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions;
+    const read = () => store.webReportVisits({ from: T0 - 1, to: T0 + 2 * HOUR, asOf: T0 + 3 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions;
     expect(read()).toHaveLength(2);
 
     store.insert([ev("$pv", T0 + 15 * MIN, { web: web("/cart") })], T0 + 32 * MIN, true, ["visitor"]);
@@ -251,7 +267,7 @@ describe("stored visit derivation and report metrics", () => {
       true,
       ["visitor-day-one", "visitor-day-two"],
     );
-    const visits = store.webReportVisits({ from: midnight - HOUR, to: midnight + HOUR, asOf: midnight + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions;
+    const visits = store.webReportVisits({ from: midnight - HOUR, to: midnight + HOUR, asOf: midnight + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions;
     expect(visits).toHaveLength(2);
     expect(visits.map((visit) => visit.visitorKey).sort()).toEqual(["visitor-day-one", "visitor-day-two"]);
   });
@@ -261,7 +277,7 @@ describe("stored visit derivation and report metrics", () => {
     store.initialize("hash", T0 - HOUR);
     store.insert([ev("$pv", T0, { web: web("/offer") })], T0, true, ["visitor"]);
     store.insert([ev("signup", T0 + VISIT_TIMEOUT_MS - 1000)], T0 + VISIT_TIMEOUT_MS, true, ["visitor"]);
-    let sessions = store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions;
+    let sessions = store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions;
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({ interactions: 1, lastTs: T0 + VISIT_TIMEOUT_MS - 1000 });
 
@@ -269,7 +285,7 @@ describe("stored visit derivation and report metrics", () => {
     exact.initialize("hash", T0 - HOUR);
     exact.insert([ev("$pv", T0, { web: web("/offer") })], T0, true, ["visitor"]);
     exact.insert([ev("signup", T0 + VISIT_TIMEOUT_MS)], T0 + VISIT_TIMEOUT_MS, true, ["visitor"]);
-    sessions = exact.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions;
+    sessions = exact.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions;
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({ interactions: 0, lastTs: T0 });
   });
@@ -298,7 +314,7 @@ describe("stored visit derivation and report metrics", () => {
       metrics: "pageviews,visits,views_per_visit,visit_duration",
     });
     const scan = store.webReportEvents({ from: q.from, to: q.to, limit: 100, maxBytes: 1024 * 1024, fields: { web: ["path"], props: [], visitors: true } });
-    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024 });
+    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
     const part = aggregateWebReportEvents(scan.events, q, visits.sessions);
     expect(scan.events).toHaveLength(1);
     expect(part.summary).toMatchObject({ pageviews: 1, visits: 1, visitPageviews: 2, views_per_visit: 2, visit_duration: 20 * 60 });
@@ -319,25 +335,37 @@ describe("stored visit derivation and report metrics", () => {
       ["visitor-a", "visitor-a"],
     );
     const beforeScan = before.webReportEvents({ from: beforeQ.from, to: beforeQ.to, limit: 100, maxBytes: 1024 * 1024, fields: { web: ["path"], props: [], visitors: true } });
-    const beforeVisits = before.webReportVisits({ from: beforeQ.from, to: beforeQ.to, asOf: beforeQ.asOf, limit: 100, maxBytes: 1024 * 1024 });
+    const beforeVisits = before.webReportVisits({ from: beforeQ.from, to: beforeQ.to, asOf: beforeQ.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
     const beforePart = aggregateWebReportEvents(beforeScan.events, beforeQ, beforeVisits.sessions);
     expect(beforePart.summary).toMatchObject({ pageviews: 1, visits: 0, views_per_visit: null });
   });
 
   it("removes derived visits when page-view data is deleted", () => {
     const store = seedAcceptance();
-    expect(store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions).toHaveLength(2);
+    expect(store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions).toHaveLength(2);
     expect(store.deleteEvent("$pv", T0 + 3 * HOUR)).toMatchObject({ raw: 3 });
-    expect(store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions).toHaveLength(0);
+    expect(store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions).toHaveLength(0);
     expect(acceptanceReport(store).part.summary.pageviews).toBe(0);
   });
 
-  it("expires bounded visit state with the late-event reconciliation window", () => {
-    const store = seedAcceptance();
-    const read = () => store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions;
-    expect(read()).toHaveLength(2);
-    store.purge({ raw: null, "5m": null, "1h": null, "1d": null }, T0 + 8 * 24 * HOUR, 100);
-    expect(read()).toHaveLength(0);
+  it("keeps derived visits while their raw events live and expires them with raw retention", () => {
+    const forever = seedAcceptance();
+    const read = (store: ReturnType<typeof seedAcceptance>) =>
+      store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024, keepDays: 90 }).sessions;
+    expect(read(forever)).toHaveLength(2);
+    forever.purge({ raw: null, "5m": null, "1h": null, "1d": null }, T0 + 200 * 24 * HOUR, 100);
+    expect(read(forever)).toHaveLength(2);
+
+    const finite = seedAcceptance();
+    finite.purge({ raw: 90, "5m": 90, "1h": 90, "1d": 90 }, T0 + 8 * 24 * HOUR, 100);
+    expect(read(finite)).toHaveLength(2);
+    finite.purge({ raw: 90, "5m": 90, "1h": 90, "1d": 90 }, T0 + 91 * 24 * HOUR, 100);
+    expect(read(finite)).toHaveLength(0);
+
+    // Never shorter than the reconciliation window, even when no raw events are kept at all.
+    const rawless = seedAcceptance();
+    rawless.purge({ raw: 0, "5m": 90, "1h": 90, "1d": 90 }, T0 + 2 * 24 * HOUR, 100);
+    expect(read(rawless)).toHaveLength(2);
   });
 
   it("attributes current visits without counting them in session metrics", () => {
@@ -362,7 +390,7 @@ describe("stored visit derivation and report metrics", () => {
       T0 + 5 * MIN,
     );
     const scan = store.webReportEvents({ from: q.from, to: q.to, limit: 100, maxBytes: 1024 * 1024, fields: { web: ["path", "source"], props: [], visitors: true } });
-    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024 });
+    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
     const part = aggregateWebReportEvents(scan.events, q, visits.sessions);
     expect(part.summary).toMatchObject({ pageviews: 2, visits: 0, bounce_rate: null });
     expect(part.rows).toHaveLength(1);
@@ -385,7 +413,7 @@ describe("stored visit derivation and report metrics", () => {
       T0 + 10 * MIN,
     );
     const scan = store.webReportEvents({ from: q.from, to: q.to, limit: 100, maxBytes: 1024 * 1024, fields: { web: ["path"], props: [], visitors: true } });
-    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024 });
+    const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024, keepDays: 90 });
     const part = aggregateWebReportEvents(scan.events, q, visits.sessions);
     expect(part.summary).toMatchObject({ pageviews: 3, visits: 0, bounce_rate: null });
   });

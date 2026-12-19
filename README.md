@@ -509,8 +509,9 @@ navigations update only `exit_path`, while the first external acquisition and `e
 Accepted events are ordered by event time for derivation, so a late page view or conversion reconciles deterministically
 even when it arrives after later rows. Deduplicated retries are never stored and cannot open or extend a visit. Each
 touched visitor-day is rebuilt within a bounded scan of at most 10,000 events; if that bound is hit, the bucket's visit
-coverage is marked incomplete rather than silently sampling. Events more than seven days late cannot be reconciled,
-and the small derivation state expires with the daily visitor salts after that reconciliation window. Deleting a `$pv`
+coverage is marked incomplete rather than silently sampling. Events more than seven days late cannot be reconciled.
+The small derivation state lives as long as the raw events it is rebuilt from: the bucket's raw retention window,
+never shorter than that seven-day reconciliation window, and forever when raw events are kept forever. Deleting a `$pv`
 event removes affected visits; deleting a conversion or interaction rebuilds affected visits without it; deleting the
 bucket removes the state with it. `coverage.visits` in the report says whether this evidence is used and complete, and
 `visitModel` restates the public semantics.
@@ -1352,9 +1353,10 @@ with the same tiers as their counts. A coarser tier is never kept shorter than a
 to match. Old data is removed every few hours.
 
 Web visit derivation keeps a separate small state: for each daily visitor key, finalized sessions and the event links
-needed to reconcile or delete them. It is not a report tier or a persistent visitor ID, and it expires with the daily
-visitor hashes after the seven-day late-event reconciliation window. Web reports mark visit coverage incomplete for
-older ranges rather than mixing partial visit evidence into rates.
+needed to reconcile or delete them. It is not a report tier or a persistent visitor ID. Because reports join sessions
+to the raw events they were derived from, the state lives for the bucket's raw retention window — never shorter than
+the seven-day late-event reconciliation window, and forever when raw events are kept forever. Web reports mark visit
+coverage incomplete for older or partially covered ranges rather than mixing partial visit evidence into rates.
 
 Settings apply in layers, each overriding only the tiers it sets: the defaults above, then the global setting, then
 the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.

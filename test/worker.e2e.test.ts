@@ -4042,13 +4042,12 @@ describe("worker", () => {
   });
 
   it("fills web reports from the archive and makes raw-only retention gaps explicit", async () => {
-    const created = (await (await admin("/v1/buckets/webarch", { method: "PUT" })).json()) as { ingestKey: string };
-    const sent = await fetch(`${base}/v1/events`, {
+    expect((await admin("/v1/buckets/webarch", { method: "PUT" })).status).toBe(201);
+    const sent = await admin("/v1/buckets/webarch/import", {
       method: "POST",
-      headers: { authorization: `Bearer ${created.ingestKey}` },
-      body: JSON.stringify([{ name: "$pv", ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive" } }]),
+      body: JSON.stringify([{ name: "$pv", ts: Date.now() - 50 * 60_000, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive" } }]),
     });
-    expect(sent.status).toBe(202);
+    expect(sent.status).toBe(200);
     expect((await admin("/v1/buckets/webarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
 
     const objects = async () => ((await (await admin("/v1/buckets/webarch/archive?range=2d")).json()) as { objects: unknown[] }).objects;
@@ -4058,15 +4057,38 @@ describe("worker", () => {
     }
     expect((await objects()).length).toBeGreaterThan(0);
 
-    const auto = (await (await admin("/v1/buckets/webarch/web/report?range=1h&by=utm_campaign")).json()) as any;
-    expect(auto.summary).toEqual({ pageviews: 1, visitors: 1 });
-    expect(auto.rows).toEqual([{ dimensions: { utm_campaign: "archive" }, pageviews: 1, visitors: 1 }]);
+    const auto = (await (await admin("/v1/buckets/webarch/web/report?range=1h&by=utm_campaign&metrics=pageviews,visitors,visits,views_per_visit,bounce_rate")).json()) as any;
+    expect(auto.summary).toEqual({
+      pageviews: 1,
+      visitors: 1,
+      visits: 1,
+      views_per_visit: 1,
+      views_per_visit_numerator: 1,
+      views_per_visit_denominator: 1,
+      bounce_rate: 1,
+      bounce_rate_numerator: 1,
+      bounce_rate_denominator: 1,
+    });
+    expect(auto.rows).toEqual([
+      {
+        dimensions: { utm_campaign: "archive" },
+        pageviews: 1,
+        visitors: 1,
+        visits: 1,
+        views_per_visit: 1,
+        views_per_visit_numerator: 1,
+        views_per_visit_denominator: 1,
+        bounce_rate: 1,
+        bounce_rate_numerator: 1,
+        bounce_rate_denominator: 1,
+      },
+    ]);
     expect(auto.coverage.sources).toContain("archive");
     expect(auto.coverage.archive.used).toBe(true);
     expect(auto.coverage.rawGap).toMatchObject({ reason: "raw_retention" });
 
-    const archived = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=archive")).json()) as any;
-    expect(archived.summary).toEqual({ pageviews: 1, visitors: 1 });
+    const archived = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=archive&metrics=pageviews,visitors,visits,bounce_rate")).json()) as any;
+    expect(archived.summary).toMatchObject({ pageviews: 1, visitors: 1, visits: 1, bounce_rate: 1 });
     const raw = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=raw")).json()) as any;
     expect(raw.summary).toEqual({ pageviews: 0, visitors: 0 });
     expect(raw.coverage.complete).toBe(false);

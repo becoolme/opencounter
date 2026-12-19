@@ -90,6 +90,7 @@ import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
+import { VISIT_TIMEOUT_MS } from "./sessions";
 import {
   REPORT_DIMENSIONS,
   REPORT_LIMITS,
@@ -1099,13 +1100,13 @@ async function webReportRead(
     truncated: { rows: nextCursor !== null },
     visitorModel: webReportVisitorModel(),
     visitModel: {
-      timeoutSeconds: 1800,
+      timeoutSeconds: VISIT_TIMEOUT_MS / 1000,
       boundary: "a gap of exactly 30 minutes starts a new visit",
       attribution: "a finalized visit and its rates are attributed to its start time; page views remain attributed to their own event time",
       finalized: "session metrics include a visit only when its 30-minute idle timeout has passed by the report read time; an open visit still carries provisional acquisition and entry/exit attribution",
       identity: "bucket-scoped daily salted visitor hashes; UTC midnight or an identity change starts a different visitor key and therefore a different visit",
       interactions: "ordinary counted custom events qualify; gauges, timing samples, monitored heartbeat streams and heartbeat/ping/visibility/timer ambient names never do",
-      retention: "only bounded derivation state is kept, expiring with the seven-day late-event reconciliation window",
+      retention: "only bounded derivation state is kept, for as long as the raw events it is rebuilt from: the bucket's raw retention window, never less than the seven-day late-event reconciliation window",
     },
     ...(includeBuckets ? { buckets: targets.map((target) => target.bucket) } : {}),
   });
