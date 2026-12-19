@@ -166,6 +166,8 @@ function effectiveWindow(
       if (lastEnd < to) to = lastEnd;
     }
   }
+  from = Math.min(Math.max(from, requestedFrom), requestedTo);
+  to = Math.max(Math.min(to, requestedTo), requestedFrom);
   if (to < from) to = from;
   return { from, to, points, interval: seriesInterval };
 }
@@ -306,9 +308,10 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   // Align the two rate inputs over their common covered window; backlog is a latest reading, not a sum.
   const rateFrom = Math.max(compWindow.from, arrWindow?.from ?? compWindow.from);
   const rateTo = Math.min(compWindow.to, arrWindow?.to ?? compWindow.to);
-  const rateWindowFrom = rateFrom < rateTo ? rateFrom : from;
-  const rateWindowTo = rateFrom < rateTo ? rateTo : to;
-  const coveredSeconds = Math.max(0, (rateWindowTo - rateWindowFrom) / 1000);
+  const hasCommonWindow = rateFrom < rateTo;
+  const rateWindowFrom = hasCommonWindow ? rateFrom : from;
+  const rateWindowTo = hasCommonWindow ? rateTo : from;
+  const coveredSeconds = hasCommonWindow ? (rateTo - rateFrom) / 1000 : 0;
   const allPresent = [backlog, completion, ...(arrival ? [arrival] : [])];
   const complete = [backWindow, compWindow, ...(arrWindow ? [arrWindow] : [])].every((w) => w.from === from && w.to === to);
   const resolution = coarsestResolution(allPresent);
@@ -424,7 +427,7 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
       arrivalRate,
       netDrainRate,
       estimatedRemainingSeconds: 0,
-      completionAt: iso(rateWindowTo),
+      completionAt: iso(to),
       assumptions,
     };
   }
@@ -483,7 +486,7 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
     arrivalRate,
     netDrainRate,
     estimatedRemainingSeconds,
-    completionAt: new Date(rateWindowTo + remaining * 1000).toISOString(),
+    completionAt: new Date(to + remaining * 1000).toISOString(),
     assumptions,
   };
 }

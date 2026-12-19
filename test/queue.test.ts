@@ -190,6 +190,19 @@ describe("forecastQueue", () => {
     });
   });
 
+  it("returns unavailable when rate series do not share any covered window", () => {
+    const disjoint = arrival({
+      from: new Date(T0 + 5 * MIN).toISOString(),
+      to: new Date(T0 + 10 * MIN).toISOString(),
+      points: [{ start: new Date(T0 + 5 * MIN).toISOString(), total: 300, valueSum: 300 }],
+      summary: { total: 300, valueSum: 300 },
+    });
+    const result = forecastQueue(base({ arrival: disjoint }));
+    expect(result).toMatchObject({ status: "unavailable", available: false, reasonCode: "insufficient_history", estimatedRemainingSeconds: null, completionAt: null });
+    expect(result.coverage.seconds).toBe(0);
+    expect(result.coverage.complete).toBe(false);
+  });
+
   it("returns unavailable for stale or missing backlogs and insufficient history", () => {
     const stale = forecastQueue(base({ backlog: backlog(90, { state: "stale" }) }));
     expect(stale).toMatchObject({ status: "unavailable", available: false, backlog: null, reasonCode: "stale_backlog" });
