@@ -49,6 +49,12 @@ export interface WebContext {
   /** ISO 3166-1 alpha-2 country code from trusted edge context or a server-supplied visitor. */
   country: string | null;
   region: string | null;
+  /**
+   * Random ephemeral correlation token for opt-in engagement measurement. It is present only
+   * when the browser tracker samples this view, never identifies a visitor, and is omitted for
+   * page views written before engagement measurement existed.
+   */
+  engagementToken?: string | null;
 }
 
 /** Request context used while normalizing a `$pv`. Browser request headers are trusted edge context. */
@@ -63,7 +69,10 @@ export interface WebNormalizeOptions {
   region?: string | null;
 }
 
-const WEB_KEYS = new Set(["url", "referrer", "language", "viewportWidth", "route", "userAgent", "country", "region"]);
+const WEB_KEYS = new Set(["url", "referrer", "language", "viewportWidth", "route", "userAgent", "country", "region", "engagementToken"]);
+
+/** Ephemeral page-view tokens are URL-safe random strings, never visitor or session identifiers. */
+export const ENGAGEMENT_TOKEN_RE = /^[A-Za-z0-9_-]{16,100}$/;
 
 const UTM_FIELDS = [
   ["utm_source", "utmSource"],
@@ -212,6 +221,13 @@ export function normalizeWeb(raw: unknown, options: WebNormalizeOptions = {}): W
   if ("error" in countryRaw) return countryRaw.error;
   const regionRaw = readString(input, "region", WEB_LIMITS.maxRegionLength);
   if ("error" in regionRaw) return regionRaw.error;
+  const tokenRaw = readString(input, "engagementToken", 100);
+  if ("error" in tokenRaw) return tokenRaw.error;
+  let engagementToken: string | null = null;
+  if (tokenRaw.value !== null) {
+    if (!ENGAGEMENT_TOKEN_RE.test(tokenRaw.value)) return "web.engagementToken must be 16-100 letters, digits, _ or -";
+    engagementToken = tokenRaw.value;
+  }
 
   let viewport: ViewportBucket | null = null;
   const viewportRaw = input.viewportWidth;
@@ -351,5 +367,6 @@ export function normalizeWeb(raw: unknown, options: WebNormalizeOptions = {}): W
     bot: ua.bot,
     country: finalCountry,
     region: finalRegion,
+    ...(engagementToken !== null ? { engagementToken } : {}),
   };
 }

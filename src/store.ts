@@ -14,7 +14,8 @@ import { monitorState, type Freshness, type MonitorState, type MonitorStatus } f
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { ensureAlertSchema } from "./alerts";
 import { ensureStatDirection, ensureStatFormula, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
-import { PAGE_VIEW, totalIncrement, eventFingerprintSet, type EventFingerprintSet, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import { ENGAGEMENT_EVENT, PAGE_VIEW, totalIncrement, eventFingerprintSet, type EventFingerprintSet, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import type { EngagementUpdate } from "./engagement";
 import {
   HISTOGRAM_UNIT,
   HISTOGRAM_VERSION,
@@ -1335,6 +1336,18 @@ export class Store {
         throughId,
       );
       this.sql.exec(`DELETE FROM events WHERE name = ?`, name);
+      if (name === PAGE_VIEW) {
+        // Engagement rows are measurement evidence for page views, so deleting page views also
+        // retires every measurement that existed at this point. Later rows belong to new page views.
+        this.sql.exec(
+          `INSERT INTO event_deletions (name, deleted_at, through_id) VALUES (?, ?, ?)
+           ON CONFLICT (name) DO UPDATE SET deleted_at = excluded.deleted_at, through_id = excluded.through_id`,
+          ENGAGEMENT_EVENT,
+          now,
+          throughId,
+        );
+        this.sql.exec(`DELETE FROM events WHERE name = ?`, ENGAGEMENT_EVENT);
+      }
       for (const tier of ROLLUP_TIERS) {
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].rollups} WHERE name = ?`, name);
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].reasons} WHERE name = ?`, name);
@@ -1653,6 +1666,42 @@ export class Store {
       this.setMeta(k, salt);
     }
     return salt;
+  }
+
+  /**
+   * Stores internal engagement updates as raw rows only. They deliberately bypass rollups,
+   * unique-visitor state, monitoring, live notifications and active-visitor state: an update is
+   * measurement evidence for an existing `$pv`, never a page view, conversion or activity signal.
+   * Usage accounting still counts accepted updates because they are received measurement traffic.
+   * Returns how many rows raw retention kept.
+   */
+  insertEngagementUpdates(updates: EngagementUpdate[], receivedAt: number, keepRaw: boolean, rawFrom: number = -Infinity): number {
+    return this.transaction(() => {
+      const kept = keepRaw ? updates.filter((update) => update.ts >= rawFrom) : [];
+      if (kept.length) {
+        let nextId = this.takeEventIds(kept.length);
+        for (const update of kept) {
+          const props = {
+            token: update.token,
+            path: update.path,
+            seq: update.seq,
+            visibleMs: update.visibleMs,
+            maxDepth: update.maxDepth,
+            final: update.final,
+          };
+          this.sql.exec(
+            `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
+            nextId++,
+            update.ts,
+            receivedAt,
+            ENGAGEMENT_EVENT,
+            JSON.stringify(props),
+          );
+        }
+      }
+      this.addUsage(usageMonth(receivedAt), updates.length, receivedAt);
+      return kept.length;
+    });
   }
 
   /**
@@ -3197,18 +3246,18 @@ export class Store {
   }
 
   /**
-   * Distinct visitors in [from, to), per event name and for the bucket as a whole, read from raw
-   * events. A distinctId counts once over the range; a visitor without one once per UTC day, since
+   * Distinct visitors in [from, to), per user event name and for the bucket as a whole, read from
+   * raw events. A distinctId counts once over the range; a visitor without one once per UTC day, since
    * their hash changes daily. Gauges are not counted. It reads every raw event in the range, so it
    * is meant for short ranges; longer ones add up the daily counts.
    */
   rangeUniques(from: number, to: number): { total: number; names: { name: string; uniques: number }[] } {
-    const where = `ts >= ? AND ts < ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
+    const where = `ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
     const names = this.sql
-      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to)
+      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to, ENGAGEMENT_EVENT)
       .toArray()
       .map((r) => ({ name: r.name, uniques: Number(r.n) }));
-    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to).toArray()[0]?.n ?? 0);
+    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to, ENGAGEMENT_EVENT).toArray()[0]?.n ?? 0);
     return { total, names };
   }
 
@@ -3219,11 +3268,11 @@ export class Store {
   }
 
   /**
-   * Up to `limit` raw `$pv` rows in [from, to) and `maxBytes` of their `fields`, for a web report.
+   * Up to `limit` raw rows of one event name in [from, to) and `maxBytes` of their `fields`.
    * `truncated` means there was at least one further row, so the caller must refuse or widen the
    * budget rather than answer partial aggregates as if they were complete.
    */
-  webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields }): {
+  webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; name?: string }): {
     events: WebReportEventRow[];
     bytes: number;
     truncated: boolean;
@@ -3236,7 +3285,7 @@ export class Store {
     const events: WebReportEventRow[] = [];
     let bytes = 0;
     // Read row by row: a full result could be more than the object can hold.
-    for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, PAGE_VIEW, q.from, q.to, q.limit + 1)) {
+    for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, q.name ?? PAGE_VIEW, q.from, q.to, q.limit + 1)) {
       const event: WebReportEventRow = {
         id: Number(r.id),
         ts: Number(r.ts),
@@ -3318,6 +3367,8 @@ export class Store {
       where.push("events.name = ?");
       bindings.push(q.name);
     }
+    where.push("events.name != ?");
+    bindings.push(ENGAGEMENT_EVENT);
     const rows = this.sql
       .exec<{
         id: number;
@@ -3369,6 +3420,8 @@ export class Store {
       where.push("ts < ?");
       bindings.push(q.before);
     }
+    where.push("name != ?");
+    bindings.push(ENGAGEMENT_EVENT);
     const rows = this.sql
       .exec<{
         id: number;

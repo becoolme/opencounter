@@ -1642,6 +1642,7 @@ describe("worker", () => {
       "success_rate",
       "breakdown",
       "web_report",
+      "web_engagement",
       "list_properties",
       "list_marks",
       "list_stats",
@@ -4259,14 +4260,193 @@ describe("worker", () => {
     expect((await admin(`/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1&buckets=webreport-b&cursor=${encodeURIComponent(projectPage.paging.nextCursor)}`)).status).toBe(400);
   });
 
+  it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
+    const a = (await (await admin("/v1/buckets/engage-a", { method: "PUT" })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/engage-b", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/engage-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const now = Date.now();
+    const token = (letter: string) => `pv_${letter.repeat(32)}`;
+    const view = (ts: number, path: string, tokenValue?: string) => ({
+      name: "$pv",
+      ts,
+      ip: "203.0.113.40",
+      web: {
+        url: `https://shop.example${path}`,
+        language: "en-US",
+        viewportWidth: 1200,
+        userAgent: "Mozilla/5.0 Chrome/120 Safari/537.36",
+        country: "US",
+        ...(tokenValue ? { engagementToken: tokenValue } : {}),
+      },
+    });
+    const postEvents = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await postEvents(a.ingestKey, [
+      view(now - 50_000, "/a", token("a")),
+      view(now - 40_000, "/a", token("b")),
+      view(now - 30_000, "/a"),
+      view(now - 20_000, "/b", token("d")),
+    ])).status).toBe(202);
+    expect((await postEvents(b.ingestKey, [view(now - 10_000, "/b", token("e"))])).status).toBe(202);
+
+    const postEngagement = (key: string, updates: unknown[]) =>
+      fetch(`${base}/v1/engagement`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify({ updates }) });
+    const upd = (ts: number, tokenValue: string, path: string, seq: number, visibleMs: number, maxDepth: number, final = false) => ({
+      token: tokenValue,
+      path,
+      seq,
+      ts,
+      visibleMs,
+      maxDepth,
+      final,
+    });
+    // A final replay is idempotent in the report; B arrives out of order and never sends a final.
+    expect((await postEngagement(a.ingestKey, [
+      upd(now - 35_000, token("a"), "/a", 2, 15_000, 80, true),
+      upd(now - 38_000, token("b"), "/a", 2, 10_000, 20),
+    ])).status).toBe(202);
+    expect((await postEngagement(a.ingestKey, [
+      upd(now - 35_000, token("a"), "/a", 2, 15_000, 80, true),
+      upd(now - 39_000, token("b"), "/a", 1, 5_000, 10),
+    ])).status).toBe(202);
+    expect((await postEngagement(b.ingestKey, [upd(now - 5_000, token("e"), "/b", 1, 30_000, 100, true)])).status).toBe(202);
+
+    const report = (await (await admin("/v1/buckets/engage-a/web/engagement?range=1h&interval=1h")).json()) as any;
+    expect(report.summary).toEqual({
+      pageviews: 4,
+      instrumentedViews: 3,
+      measuredViews: 2,
+      measuredCoverage: 50,
+      missingViews: 1,
+      partialViews: 1,
+      averageVisibleMs: 12_500,
+      averageMaxDepth: 50,
+      reach: { "25": 50, "50": 50, "75": 50, "100": 0 },
+    });
+    expect(report.rows.map((row: any) => [row.path, row.pageviews, row.measuredViews, row.missingViews])).toEqual([
+      ["/a", 3, 2, 0],
+      ["/b", 1, 0, 1],
+    ]);
+    expect(report.measurement.simultaneousTabs).toContain("independent");
+
+    // The internal rows are not user events: names, recent raw reads and series cannot surface them.
+    const names = (await (await admin("/v1/buckets/engage-a/names?range=1h")).json()) as any;
+    expect(names.names.map((row: any) => row.name)).toEqual(["$pv"]);
+    expect(names.names[0].total).toBe(4);
+    const recent = (await (await admin("/v1/buckets/engage-a/events?limit=20")).json()) as any;
+    expect(recent.events).toHaveLength(4);
+    expect(recent.events.every((event: any) => event.name === "$pv")).toBe(true);
+    expect((await admin("/v1/buckets/engage-a/series?name=%24engagement&range=1h")).status).toBe(400);
+
+    // Engagement updates neither add pageviews nor extend the rolling active-visitor window.
+    const webReport = (await (await admin("/v1/buckets/engage-a/web/report?range=1h")).json()) as any;
+    expect(webReport.summary.pageviews).toBe(4);
+    const active = (await (await admin("/v1/buckets/engage-a/active?window=5m")).json()) as any;
+    expect(active).toMatchObject({ activeVisitors: 1, pageviews: 4 });
+
+    // Origin-restricted browser ingest keys use the same rules as /v1/events.
+    const restrictedRes = await admin("/v1/buckets/engage-a/ingest-keys", { method: "POST", body: JSON.stringify({ origins: ["https://shop.example"] }) });
+    const restricted = ((await restrictedRes.json()) as { ingestKey: string }).ingestKey;
+    const scopedUpdate = JSON.stringify(upd(now, token("9"), "/a", 1, 0, 0, true));
+    const scopedPost = (origin: string | null) => fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${restricted}`, ...(origin ? { origin } : {}) },
+      body: scopedUpdate,
+    });
+    expect((await scopedPost("https://evil.example")).status).toBe(403);
+    expect((await scopedPost(null)).status).toBe(403);
+    expect((await scopedPost("https://shop.example")).status).toBe(202);
+
+    // Invalid measurement input is rejected atomically at the endpoint, including attempted extra fields.
+    const invalid = await fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${a.ingestKey}` },
+      body: JSON.stringify({ token: token("8"), path: "/a", seq: 1, visibleMs: 0, maxDepth: 0, text: "element text" }),
+    });
+    expect(invalid.status).toBe(400);
+    expect((await invalid.json()).error.code).toBe("invalid_engagement");
+    expect(((await (await admin("/v1/buckets/engage-a/web/engagement?range=1h")).json()) as any).summary.measuredViews).toBe(2);
+
+    // Read-only keys can read the report; missing buckets and malformed input keep normal semantics.
+    expect((await fetch(`${base}/v1/buckets/engage-a/web/engagement?range=1h`, { headers: { authorization: `Bearer ${readKey}` } })).status).toBe(200);
+    expect((await admin("/v1/buckets/nope/web/engagement?range=1h")).status).toBe(404);
+    expect((await admin("/v1/buckets/engage-a/web/engagement?range=1h&by=path")).status).toBe(400);
+
+    // Projects merge numerator and denominator samples before deriving weighted averages.
+    expect((await admin("/v1/projects/engage-p", { method: "PUT", body: JSON.stringify({ buckets: ["engage-a", "engage-b"] }) })).status).toBe(201);
+    const project = (await (await admin("/v1/projects/engage-p/web/engagement?range=1h&interval=1h")).json()) as any;
+    expect(project.summary).toMatchObject({
+      pageviews: 5,
+      instrumentedViews: 4,
+      measuredViews: 3,
+      measuredCoverage: 60,
+      missingViews: 1,
+      partialViews: 1,
+      averageVisibleMs: 18_333.333333,
+      averageMaxDepth: 66.666667,
+    });
+    expect(project.buckets).toEqual(["engage-a", "engage-b"]);
+
+    // Cursor paging keeps the first window and walks deterministic path rows without repeats.
+    const pageOne = (await (await admin("/v1/buckets/engage-a/web/engagement?range=1h&interval=1h&limit=1")).json()) as any;
+    expect(pageOne.rows.map((row: any) => row.path)).toEqual(["/a"]);
+    expect(pageOne.paging).toMatchObject({ limit: 1, returned: 1, totalRows: 2 });
+    expect(pageOne.paging.nextCursor).toBeTruthy();
+    const pageTwo = (await (await admin(`/v1/buckets/engage-a/web/engagement?range=1h&interval=1h&limit=1&cursor=${encodeURIComponent(pageOne.paging.nextCursor)}`)).json()) as any;
+    expect(pageTwo.rows.map((row: any) => row.path)).toEqual(["/b"]);
+    expect(pageTwo.paging.nextCursor).toBeNull();
+    expect((await admin(`/v1/buckets/engage-a/web/engagement?range=2h&interval=1h&limit=1&cursor=${encodeURIComponent(pageOne.paging.nextCursor)}`)).status).toBe(400);
+
+    const rpc = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "web_engagement", arguments: { range: "1h" } } }),
+    });
+    const tool = ((await rpc.json()) as any).result;
+    expect(tool.isError).not.toBe(true);
+    expect(tool.structuredContent.summary).toMatchObject({ pageviews: 4, measuredViews: 2, averageVisibleMs: 12_500 });
+
+    // sendBeacon cannot set Authorization, so the same ingest key is accepted in `?key=`.
+    const beacon = await fetch(`${base}/v1/engagement?key=${encodeURIComponent(a.ingestKey)}`, {
+      method: "POST",
+      body: JSON.stringify(upd(now, token("0"), "/beacon", 1, 0, 0, true)),
+    });
+    expect(beacon.status).toBe(202);
+
+    // A final can cross the exact ten-minute lookahead through transport delay or tolerated clock skew.
+    const edgeStart = now - 20 * 60_000;
+    const edgeEnd = edgeStart + 60_000;
+    expect((await postEvents(a.ingestKey, [view(edgeEnd - 1_000, "/edge", token("f"))])).status).toBe(202);
+    expect((await postEngagement(a.ingestKey, [
+      {
+        token: token("f"),
+        path: "/edge",
+        seq: 1,
+        ts: edgeEnd + 600_001,
+        visibleMs: 599_000,
+        maxDepth: 60,
+        final: true,
+      },
+    ])).status).toBe(202);
+    const edge = (await (await admin(`/v1/buckets/engage-a/web/engagement?from=${edgeStart}&to=${edgeEnd}`)).json()) as any;
+    expect(edge.summary).toMatchObject({ pageviews: 1, instrumentedViews: 1, measuredViews: 1, averageVisibleMs: 599_000 });
+    expect(edge.rows).toEqual([expect.objectContaining({ path: "/edge", measuredViews: 1 })]);
+  });
+
   it("fills web reports from the archive and makes raw-only retention gaps explicit", async () => {
     const created = (await (await admin("/v1/buckets/webarch", { method: "PUT" })).json()) as { ingestKey: string };
     const sent = await fetch(`${base}/v1/events`, {
       method: "POST",
       headers: { authorization: `Bearer ${created.ingestKey}` },
-      body: JSON.stringify([{ name: "$pv", ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive" } }]),
+      body: JSON.stringify([{ name: "$pv", ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive", engagementToken: `pv_${"f".repeat(32)}` } }]),
     });
     expect(sent.status).toBe(202);
+    const engagementSent = await fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${created.ingestKey}` },
+      body: JSON.stringify({ token: `pv_${"f".repeat(32)}`, path: "/landing", seq: 1, visibleMs: 5_000, maxDepth: 75, final: true }),
+    });
+    expect(engagementSent.status).toBe(202);
     expect((await admin("/v1/buckets/webarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
 
     const objects = async () => ((await (await admin("/v1/buckets/webarch/archive?range=2d")).json()) as { objects: unknown[] }).objects;
@@ -4289,6 +4469,17 @@ describe("worker", () => {
     expect(raw.summary).toEqual({ pageviews: 0, visitors: 0 });
     expect(raw.coverage.complete).toBe(false);
     expect(raw.coverage.rawGap).toMatchObject({ reason: "raw_retention" });
+
+    const archivedEngagement = (await (await admin("/v1/buckets/webarch/web/engagement?range=1h&source=archive")).json()) as any;
+    expect(archivedEngagement.summary).toMatchObject({
+      pageviews: 1,
+      instrumentedViews: 1,
+      measuredViews: 1,
+      averageVisibleMs: 5_000,
+      averageMaxDepth: 75,
+    });
+    const rawEngagement = (await (await admin("/v1/buckets/webarch/web/engagement?range=1h&source=raw")).json()) as any;
+    expect(rawEngagement.summary).toMatchObject({ pageviews: 0, measuredViews: 0 });
 
     const keyFor = async (path: string, access: "read" | "manage") => {
       const res = await admin(`${path}/keys`, { method: "POST", body: JSON.stringify({ access }) });
@@ -4319,6 +4510,17 @@ describe("worker", () => {
     const permitted = await asKey(manageProject, projectPath, "&source=archive");
     expect(permitted.status).toBe(200);
     expect(await permitted.json()).toMatchObject({ summary: { pageviews: 1 } });
+
+    const asEngagementKey = (key: string, path: string, source = "") => fetch(`${base}${path}/web/engagement?range=1h${source}`, {
+      headers: { authorization: `Bearer ${key}` },
+    });
+    for (const [key, path] of [[readBucket, bucketPath], [readProject, projectPath], [readAll, projectPath]] as const) {
+      expect((await asEngagementKey(key, path, "&source=archive")).status).toBe(403);
+      const res = await asEngagementKey(key, path, "&source=auto");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ source: "raw", summary: { pageviews: 0, measuredViews: 0 }, coverage: { archive: { used: false } } });
+    }
+    expect((await asEngagementKey(manageProject, projectPath, "&source=archive")).status).toBe(200);
 
     const rpc = (source: "archive" | "auto") => fetch(`${base}/mcp`, {
       method: "POST",
@@ -4603,6 +4805,8 @@ describe("worker", () => {
     const content = ((await (await rpc("resources/read", { uri }, t1.access_token)).json()) as any).result.contents[0];
     expect(content.mimeType).toBe("text/html;profile=mcp-app");
     expect(content.text).toContain("ui/notifications/tool-result");
+    expect(content.text).toContain("Engagement by path");
+    expect(content.text).toContain('s.measurement && s.dimension === "path"');
     expect(((await (await rpc("resources/read", { uri: "ui://nope" }, t1.access_token)).json()) as any).error.code).toBe(-32002);
 
     // Refresh tokens rotate and work once.

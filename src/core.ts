@@ -1,6 +1,7 @@
 import type { Bucket } from "./bucket";
 import type { Registry } from "./registry";
 import { newArchiveGeneration } from "./archive";
+import { engagementErrorCode, parseEngagementBatch } from "./engagement";
 import {
   accessAllowsAction,
   coversBucket,
@@ -198,6 +199,7 @@ export interface CoreEventInput {
     userAgent?: string | null;
     country?: string | null;
     region?: string | null;
+    engagementToken?: string | null;
   } | null;
   idempotencyKey?: string | null;
 }
@@ -218,6 +220,14 @@ export type CoreIngestResult =
   | { kind: "invalid"; errors: ValidationError[] }
   | { kind: "type_conflict"; errors: ValidationError[] }
   | { kind: "idempotency_conflict"; errors: ValidationError[] }
+  | { kind: "unauthorized" }
+  | { kind: "forbidden" }
+  | { kind: "rate_limited" }
+  | { kind: "deleting" };
+
+export type CoreEngagementResult =
+  | { kind: "accepted"; accepted: number }
+  | { kind: "invalid"; errors: ValidationError[] }
   | { kind: "unauthorized" }
   | { kind: "forbidden" }
   | { kind: "rate_limited" }
@@ -338,6 +348,7 @@ export interface OpenCounterCore {
   ingest: {
     record(key: string, event: CoreEventInput, context?: CoreIngestContext): Promise<CoreIngestResult>;
     recordBatch(key: string, batch: CoreEventBatchInput, context?: CoreIngestContext): Promise<CoreIngestResult>;
+    recordEngagement(key: string, batch: unknown, context?: CoreIngestContext): Promise<CoreEngagementResult>;
   };
   query: {
     summaries(caller: Principal, query: CoreSummariesQuery): Promise<CoreResult<CoreSummariesResult>>;
@@ -793,6 +804,22 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
       if ("errors" in result) return { kind: "type_conflict", errors: result.errors };
       if ("conflicts" in result) return { kind: "idempotency_conflict", errors: result.conflicts };
       return { kind: "accepted", accepted: result.accepted, duplicates: result.duplicates };
+    },
+
+    async recordEngagement(key, batchInput, context = {}) {
+      const parsedKey = typeof key === "string" ? parseIngestKey(key) : null;
+      if (!parsedKey) return { kind: "unauthorized" };
+      const keyHash = await sha256Hex(key);
+      const ip = context.clientIp ?? null;
+      const batch = parseEngagementBatch(batchInput, Date.now());
+      if (!batch.ok) {
+        const entries = batch.errors.map((e) => ({ index: e.index, code: engagementErrorCode(e.message) }));
+        const recorded = await bucketStub(parsedKey.bucket).recordIngestRejection(keyHash, entries, context.origin ?? null, ip);
+        return recorded ? { kind: "invalid", errors: batch.errors } : { kind: "unauthorized" };
+      }
+      const result = await bucketStub(parsedKey.bucket).ingestEngagement(keyHash, batch.updates, context.origin ?? null, ip);
+      if (result === "unauthorized" || result === "forbidden" || result === "rate_limited" || result === "deleting") return { kind: result };
+      return { kind: "accepted", accepted: result.accepted };
     },
   };
 

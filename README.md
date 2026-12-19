@@ -415,6 +415,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
 | `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views and visitors as a summary, aligned series and breakdown rows |
+| `GET /v1/buckets/:b/web/engagement?range&interval&limit` | [Engagement report](#engagement-reports): opt-in visible time, coverage and scroll-depth reach by canonical path |
 | `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
@@ -550,6 +551,77 @@ curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=
   -H "authorization: Bearer $KEY"
 ```
 
+### Engagement reports
+
+`GET /v1/buckets/:b/web/engagement` reports opt-in visible time and scroll depth by canonical path. It is
+available at project scope as `GET /v1/projects/:p/web/engagement` and as the MCP `web_engagement` tool, with the
+same time, interval, paging, coverage, archive and scoped-key rules as a web report.
+
+The browser tracker only measures a view when explicitly enabled. Sampling is per page view and independent:
+`sampleRate` is `1` when measurement is enabled, so high-traffic sites should choose a deliberate lower rate.
+
+```html
+<script defer src="https://<worker>/tracker.js"
+        data-key="oc_myapp_…"
+        data-engagement
+        data-engagement-sample-rate="0.1"
+        data-engagement-interval="30000"></script>
+```
+
+```ts
+createPageviewTracker({
+  key: "oc_myapp_…",
+  engagement: { sampleRate: 0.1, intervalMs: 30_000 },
+});
+```
+
+A sampled `$pv` carries `web.engagementToken`, a random ephemeral token for that one route measurement (never a
+visitor, session or persistent identifier). Measurement with that token ends after at most ten minutes; retained
+rows then age out with their page-view evidence. The tracker uses monotonic elapsed time,
+pauses while the document is hidden or prerendering, resumes when visible, and ends the measurement on an SPA
+route change, `pagehide` or the token lifetime cap. Scroll depth is the maximum percentage of the document reached,
+clamped to 0–100; short documents are 100%, upward scrolling never lowers the maximum, and resize/dynamic content
+are recalculated when an update is prepared. No scroll listener sends a request.
+
+Transport is bounded and cumulative: at most one update every `intervalMs` while visible (5,000–120,000 ms, default
+30,000), at most 20 periodic updates per measured view, plus one best-effort final update. At the default interval
+that is at most two periodic requests per minute until the cap, and never more than 21 measurement requests for one
+view; a sample rate of `0.1` reduces the expected volume to one tenth. Updates are not retried offline: a lost final leaves earlier
+updates explicitly partial, and a view with no updates is missing measurement data rather than a measured zero.
+Finals use `sendBeacon` when available. Measurement requests share the tracker's rolling `maxEventsPerMinute`
+budget with page views. Updates contain only the token, canonical path, sequence number,
+cumulative `visibleMs`, maximum depth and final flag — never element text, form contents, a raw
+URL query or fragment, an IP address or a visitor id.
+
+`POST /v1/engagement` is the ingest endpoint the tracker uses. It accepts one update, an array, or
+`{"updates": [...]}` with the same write-only ingest key as `/v1/events` (Bearer, or `?key=` for a beacon), including
+origin-restricted browser keys. Unknown fields, malformed canonical paths, sequence numbers outside 1–10,000,
+negative or over-lifetime visible time and depths outside 0–100 reject the whole batch.
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/web/engagement?range=24h&interval=1h&limit=20" \
+  -H "authorization: Bearer $KEY"
+```
+
+Each summary, series point and row carries:
+
+- `pageviews` and `instrumentedViews`: all `$pv` views in scope, and those sampled for measurement.
+- `measuredViews` and `measuredCoverage`: views with usable updates, and measured views as a percentage of all page
+  views. Simultaneous visible tabs are independent measured page views; neither pauses the other.
+- `missingViews`: instrumented views whose updates did not arrive (for example offline loss), not measured zeros.
+- `partialViews`: measured views without a final update; their best cumulative values still count.
+- `averageVisibleMs` and `averageMaxDepth`: averages over measured views only, null when there are none.
+- `reach.25`, `reach.50`, `reach.75` and `reach.100`: percentages of measured views whose maximum depth reached
+  each threshold. Duplicate final sends collapse by sequence, out-of-order cumulative updates keep the highest
+  sequence's values, and project reports sum these covered sample counts before deriving averages and rates.
+
+Measurement rows are stored only as bounded raw measurement evidence for their page views. They never create `$pv`
+events, count in event names/series/breakdowns or conversions, enter unique-visitor state, or extend the rolling
+five-minute active-visitor window. Accepted updates do count as ingest usage because they are measurement traffic.
+They follow raw retention and R2 archiving, are hidden from public archive exports and raw event reads, and deleting
+`$pv` also deletes the measurement evidence that existed at that point. Compatibility is additive: existing `$pv`
+events need no migration and simply have no token, while old archives are unchanged.
+
 ## Inspect ingestion
 
 `GET /v1/buckets/:b/inspect` is the manager-only feed behind the dashboard's **Live Inspector**. It returns recent
@@ -670,7 +742,7 @@ When a bucket has `$pv` events, the dashboard shows one card with page views (th
 
 ### Browser tracker
 
-The Worker serves a small standalone tracker at `/tracker.js` (about 15 KB minified, about 6 KB gzip). Add the deferred
+The Worker serves a small standalone tracker at `/tracker.js` (about 19 KB minified, about 7 KB gzip). Add the deferred
 snippet to your pages; it sends the built-in `$pv` with the normalized `web` context:
 
 ```html
@@ -692,7 +764,9 @@ query-only `replaceState` calls and unchanged bfcache restores after one still s
 navigation counts normally. `data-exclude` takes route globs; `data-manual` turns automatic page views off;
 `data-disabled` or `data-require-consent` starts with collection off until `window.opencounter.enable()`;
 `data-props` supplies explicit JSON props; `data-debug` logs locally;
-`data-max-events-per-minute` caps traffic. A duplicated script tag is ignored after its first initialization.
+`data-max-events-per-minute` caps traffic. `data-engagement` opts into visible-time and scroll-depth measurement,
+with `data-engagement-sample-rate` (0–1) and `data-engagement-interval` (milliseconds) controlling its bounded
+update traffic; see [engagement reports](#engagement-reports). A duplicated script tag is ignored after its first initialization.
 `disable()` and `destroy()` restore the original `history` methods when they are still the outermost wrapper; if
 another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
 re-enabling never counts a route twice.
@@ -752,8 +826,9 @@ attributed. See [examples/pageviews](examples/pageviews/README.md) for a runnabl
 
 **Migration from `props.page`.** Existing `$pv` events with `props: {"page": "pricing"}` keep working and remain
 unchanged; no archive or stored event is rewritten. Use `web.url` or `web.route` (or the browser tracker) for the
-normalized page dimensions instead. The tracker writes the existing `$pv`/`web` shape; ingest key `origins` is an
-additive nullable field (`null` for older keys, which keep working from any origin).
+normalized page dimensions instead. The tracker writes the existing `$pv`/`web` shape; engagement only adds the
+optional `web.engagementToken` field to sampled new views. Ingest key `origins` is an additive nullable field (`null`
+for older keys, which keep working from any origin).
 
 **A/B tests.** Send the variant as a property on the exposure and the conversion event, break both down by it, and
 divide conversion visitors by exposure visitors per variant:
@@ -1695,7 +1770,7 @@ events (`query.recent`), `getBucket`, `getProject` and bucket or project retenti
 for authenticating before it constructs one of these callers: possession of the `core` object is not itself
 authentication.
 
-The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
+The public ingest surface is deliberately separate. `core.ingest` has only `record`, `recordBatch` and `recordEngagement`, authenticates the
 ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
 `core.manage` or `core.query`.
 
@@ -1708,13 +1783,13 @@ the same ISO strings as the standalone API. Ingest uses its own result union bec
 | Group | Methods |
 | --- | --- |
 | `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
-| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
+| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)`, `recordEngagement(key, updateOrBatch, context?)` |
 | `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
 
 `recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
-public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
-does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
-size before parsing it. Its result is:
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. Ingest methods take parsed
+input, so they do not apply the ingest endpoints' 256 KB request-body limit: a host that accepts input from outside must
+cap the body size before parsing it. The `recordBatch` result is:
 
 - `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
 - `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
@@ -1724,6 +1799,11 @@ size before parsing it. Its result is:
 `context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`) for a host that already has an inbound
 request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
 present. Event `ip` values are used only for visitor hashes and are never stored.
+
+`recordEngagement` accepts one update, an array or `{ updates: [...] }` and applies the same validation, atomic batch
+behavior, key authentication, origin rules and rate controls as `POST /v1/engagement`. Updates are measurement evidence
+for page views, not user events; its result is `{ kind: "accepted", accepted }`, `{ kind: "invalid", errors }` or one of
+`unauthorized`, `forbidden`, `rate_limited` and `deleting`.
 
 `query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
 events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw

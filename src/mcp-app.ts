@@ -92,6 +92,16 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     return (Math.round(v * 100) / 100).toLocaleString("en-US");
   }
   function pct(v) { return v === null || v === undefined ? "–" : (Math.round(v * 1000) / 10) + "%"; }
+  function pct100(v) { return v === null || v === undefined ? "–" : (Math.round(v * 10) / 10) + "%"; }
+  function durationMs(v) {
+    if (v === null || v === undefined) return "–";
+    if (v < 1000) return Math.round(v) + " ms";
+    var seconds = v / 1000;
+    if (seconds < 60) return (Math.round(seconds * 10) / 10) + " s";
+    var minutes = seconds / 60;
+    if (minutes < 60) return (Math.round(minutes * 10) / 10) + " min";
+    return (Math.round(minutes / 6) / 10) + " h";
+  }
   function when(iso, daily) {
     var d = new Date(iso);
     var mo = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][d.getMonth()];
@@ -110,6 +120,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     if (!s || typeof s !== "object") { app.appendChild(el("div", { class: "empty", text: "No chart for this result." })); return; }
     if (Array.isArray(s.points) && s.summary) series(s);
     else if (s.current && s.previous && s.change) compare(s);
+    else if (s.measurement && s.dimension === "path" && Array.isArray(s.series) && Array.isArray(s.rows) && s.summary) engagement(s);
     else if (Array.isArray(s.series) && Array.isArray(s.rows) && s.summary) rows(
       "Web report" + (s.dimensions && s.dimensions.length ? " by " + s.dimensions.join(", ") : ""),
       span(s.from, s.to),
@@ -240,8 +251,29 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     app.appendChild(el("div", { class: "foot", text: "Now " + span(a.from, a.to) + " · before " + span(b.from, b.to) }));
   }
 
-  function rows(title, sub, list, mode) {
-    app.appendChild(head(title, sub));
+  function engagement(s) {
+    var sum = s.summary;
+    app.appendChild(head("Engagement by path", span(s.from, s.to)));
+    var k = el("div", { class: "kpis" });
+    k.appendChild(kpi("Page views", num(sum.pageviews)));
+    k.appendChild(kpi("Measured", num(sum.measuredViews), pct100(sum.measuredCoverage) + " of page views"));
+    k.appendChild(kpi("Avg visible", durationMs(sum.averageVisibleMs)));
+    k.appendChild(kpi("Avg max depth", pct100(sum.averageMaxDepth)));
+    app.appendChild(k);
+    rows("", "", s.rows.map(function (r) {
+      return {
+        label: r.path,
+        total: r.pageviews,
+        ok: 0,
+        fail: 0,
+        rate: null,
+        text: num(r.pageviews) + " PV · " + num(r.measuredViews) + " measured · " + durationMs(r.averageVisibleMs) + " visible · " + pct100(r.averageMaxDepth) + " depth"
+      };
+    }), "count", true);
+  }
+
+  function rows(title, sub, list, mode, skipHead) {
+    if (!skipHead) app.appendChild(head(title, sub));
     if (!list.length) { app.appendChild(el("div", { class: "empty", text: "Nothing in this range." })); return; }
     var max = 0;
     list.forEach(function (r) { if (r.total > max) max = r.total; });
@@ -256,7 +288,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
         bar.style.background = "transparent";
         bar.appendChild(el("span", { style: "width:" + Math.max(1, r.total / (max || 1) * 100) + "%;background:var(--gauge);border-radius:4px" }));
       }
-      var value = mode === "split" ? pct(r.rate) + " · " + num(r.fail) + " failed" : num(r.total) + (r.rate !== null && r.rate !== undefined ? " · " + pct(r.rate) : "");
+      var value = r.text !== undefined ? r.text : mode === "split" ? pct(r.rate) + " · " + num(r.fail) + " failed" : num(r.total) + (r.rate !== null && r.rate !== undefined ? " · " + pct(r.rate) : "");
       if (typeof r.uniques === "number") value += " · " + num(r.uniques) + " visitors";
       tb.appendChild(el("tr", {}, [el("td", { class: "n", text: r.label }), el("td", { class: "b" }, [bar]), el("td", { class: "v", text: value })]));
     });

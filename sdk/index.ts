@@ -38,6 +38,8 @@ export interface WebContext {
   country?: string | null;
   /** Original visitor's region name or code from a server. */
   region?: string | null;
+  /** Ephemeral random token correlating this view with opt-in engagement measurement. */
+  engagementToken?: string | null;
 }
 
 export type PageviewOptions = Omit<TrackOptions, "ok" | "value">;

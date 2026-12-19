@@ -13,6 +13,7 @@ export type {
   CoreCreatedBucket,
   CoreError,
   CoreErrorCode,
+  CoreEngagementResult,
   CoreEventBatchInput,
   CoreEventInput,
   CoreGlobalRetention,
