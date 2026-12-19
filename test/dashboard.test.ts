@@ -415,6 +415,43 @@ describe("dashboard", () => {
     expect(scripts[0]!).toContain("TIMING_BOUNDS");
     expect(scripts[0]!).toContain("approx. bin lower edge");
     expect(scripts[0]).toContain(STATS_ORDER_SCRIPT);
+
+    const visitStart = scripts[0]!.indexOf("const visitTiles");
+    const visitEnd = scripts[0]!.indexOf("const drawActiveDetails", visitStart);
+    expect(visitStart).toBeGreaterThanOrEqual(0);
+    expect(visitEnd).toBeGreaterThan(visitStart);
+    const visitTiles = new Function(
+      "el",
+      "num",
+      "fmt",
+      "pageViews",
+      `${scripts[0]!.slice(visitStart, visitEnd)}; return visitTiles`,
+    )(
+      fakeEl,
+      (_key: string, value: number | null) => fakeEl("span", { text: value === null ? "—" : String(value) }),
+      (value: number | null) => (value === null ? "—" : String(value)),
+      () => ({
+        pv: 3,
+        uv: 2,
+        visits: {
+          visits: 2,
+          views_per_visit: 1.5,
+          views_per_visit_numerator: 3,
+          views_per_visit_denominator: 2,
+          visit_duration: 30,
+          visit_duration_numerator: 60,
+          visit_duration_denominator: 2,
+          bounce_rate: 0.5,
+          bounce_rate_numerator: 1,
+          bounce_rate_denominator: 2,
+        },
+      }),
+    ) as () => { label: string; node: FakeElement }[];
+    const tiles = visitTiles();
+    expect(tiles.map((tile) => tile.label)).toEqual(["Visits", "Pages / visit", "Visit duration", "Bounce rate"]);
+    expect(tiles.map((tile) => tile.node.text()).join("\n")).toContain("3 views / 2 visits");
+    expect(tiles.map((tile) => tile.node.text()).join("\n")).toContain("1 bounced / 2 visits");
+    expect(scripts[0]).toContain('metrics: "visits,views_per_visit,visit_duration,bounce_rate"');
     expect(scripts[0]).toContain(STATS_COMPARE_SCRIPT);
     expect(scripts[0]).toContain(STATS_FORMULA_SCRIPT);
     expect(scripts[0]).toContain("Formula from stats");

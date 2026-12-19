@@ -3858,7 +3858,7 @@ describe("worker", () => {
     expect(onlyVisitors.summary.pageviews).toBeUndefined();
 
     const dimensions = (await (await admin("/v1/buckets/webreport/web/dimensions")).json()) as any;
-    expect(dimensions.dimensions.map((d: any) => d.name)).toEqual(expect.arrayContaining(["hostname", "pathname", "source", "channel", "referrer", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "country", "region", "browser", "os", "device", "language", "viewport"]));
+    expect(dimensions.dimensions.map((d: any) => d.name)).toEqual(expect.arrayContaining(["hostname", "pathname", "entry_path", "exit_path", "source", "channel", "referrer", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "country", "region", "browser", "os", "device", "language", "viewport"]));
     expect(dimensions.props.name).toBe("prop:<key>");
     expect((await admin(reportUrl("&by=not-a-dimension"))).status).toBe(400);
     expect((await admin("/v1/buckets/nope/web/report?range=1h")).status).toBe(404);
@@ -3873,12 +3873,25 @@ describe("worker", () => {
     const rpc = await fetch(`${base}/mcp`, {
       method: "POST",
       headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_report", arguments: { range: "1h", interval: "1h", by: ["source"], metrics: ["pageviews", "visitors"] } } }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_report", arguments: { range: "1h", interval: "1h", by: ["source"], metrics: ["pageviews", "visitors", "visits", "views_per_visit", "visit_duration", "bounce_rate"] } } }),
     });
     expect(rpc.status).toBe(200);
     const tool = ((await rpc.json()) as any).result;
     expect(tool.isError).not.toBe(true);
-    expect(tool.structuredContent.summary).toEqual({ pageviews: 3, visitors: 2 });
+    expect(tool.structuredContent.summary).toEqual({
+      pageviews: 3,
+      visitors: 2,
+      visits: 2,
+      views_per_visit: 1.5,
+      views_per_visit_numerator: 3,
+      views_per_visit_denominator: 2,
+      visit_duration: 30,
+      visit_duration_numerator: 60,
+      visit_duration_denominator: 2,
+      bounce_rate: 0.5,
+      bounce_rate_numerator: 1,
+      bounce_rate_denominator: 2,
+    });
     expect(tool.structuredContent.rows.map((r: any) => [r.dimensions.source, r.pageviews])).toEqual([
       ["google", 2],
       ["direct", 1],
@@ -3915,8 +3928,21 @@ describe("worker", () => {
     expect((await asKey(projectKey, "/v1/buckets/webreport/web/report?range=1h")).status).toBe(200);
     expect((await asKey(projectKey, "/v1/buckets/webreport-other/web/report?range=1h")).status).toBe(403);
     expect((await asKey(projectKey, "/v1/projects/webreport-p/web/report?range=1h&buckets=outside")).status).toBe(400);
-    const project = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&interval=1h&by=source")).json()) as any;
-    expect(project.summary).toEqual({ pageviews: 4, visitors: 3 });
+    const project = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&interval=1h&by=source&metrics=pageviews,visitors,visits,views_per_visit,visit_duration,bounce_rate")).json()) as any;
+    expect(project.summary).toEqual({
+      pageviews: 4,
+      visitors: 3,
+      visits: 3,
+      views_per_visit: 4 / 3,
+      views_per_visit_numerator: 4,
+      views_per_visit_denominator: 3,
+      visit_duration: 20,
+      visit_duration_numerator: 60,
+      visit_duration_denominator: 3,
+      bounce_rate: 2 / 3,
+      bounce_rate_numerator: 2,
+      bounce_rate_denominator: 3,
+    });
     expect(project.buckets).toEqual(["webreport", "webreport-b"]);
     expect(project.coverage.perBucket.map((b: any) => b.bucket)).toEqual(["webreport", "webreport-b"]);
     expect(project.visitorModel.crossBucket).toContain("additive");
@@ -3944,6 +3970,75 @@ describe("worker", () => {
     const projectPage = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1")).json()) as any;
     expect(projectPage.paging.nextCursor).toMatch(/^wr_/);
     expect((await admin(`/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1&buckets=webreport-b&cursor=${encodeURIComponent(projectPage.paging.nextCursor)}`)).status).toBe(400);
+  });
+
+  it("derives finalized web visits, entry and exit paths, rates and acquisition in the report API", async () => {
+    expect((await admin("/v1/buckets/webvisits", { method: "PUT" })).status).toBe(201);
+    const now = Date.now();
+    const start = now - 50 * 60_000;
+    const view = (ts: number, user: "user-a" | "user-b", path: string, campaign = false) => ({
+      name: "$pv",
+      ts,
+      distinctId: user,
+      ip: user === "user-a" ? "203.0.113.40" : "203.0.113.41",
+      web: { url: `https://shop.example${path}${campaign ? "?utm_source=newsletter&utm_medium=email&utm_campaign=launch" : ""}` },
+    });
+    const imported = await admin("/v1/buckets/webvisits/import", {
+      method: "POST",
+      body: JSON.stringify([
+        view(start, "user-a", "/offer", true),
+        view(start + 60_000, "user-a", "/buy"),
+        view(start + 30_000, "user-b", "/offer"),
+      ]),
+    });
+    expect(imported.status).toBe(200);
+
+    const report = async (extra = "") =>
+      (await (await admin(`/v1/buckets/webvisits/web/report?from=${start - 60_000}&to=${start + 10 * 60_000}&interval=1h&metrics=pageviews,visitors,visits,views_per_visit,visit_duration,bounce_rate${extra}`)).json()) as any;
+    const first = await report();
+    expect(first.summary).toEqual({
+      pageviews: 3,
+      visitors: 2,
+      visits: 2,
+      views_per_visit: 1.5,
+      views_per_visit_numerator: 3,
+      views_per_visit_denominator: 2,
+      visit_duration: 30,
+      visit_duration_numerator: 60,
+      visit_duration_denominator: 2,
+      bounce_rate: 0.5,
+      bounce_rate_numerator: 1,
+      bounce_rate_denominator: 2,
+    });
+    expect(first.coverage.visits).toMatchObject({ used: true, complete: true, current: "attributed_not_counted", timeAttribution: "visit_start" });
+    expect(first.visitModel.timeoutSeconds).toBe(1800);
+
+    const entries = await report("&by=entry_path");
+    expect(entries.rows).toHaveLength(1);
+    expect(entries.rows[0]).toMatchObject({ dimensions: { entry_path: "/offer" }, pageviews: 3, visits: 2, bounce_rate: 0.5 });
+    const exits = await report("&by=exit_path");
+    expect(exits.rows).toHaveLength(2);
+    expect(exits.rows.map((row: any) => [row.dimensions.exit_path, row.visits])).toEqual(
+      expect.arrayContaining([
+        ["/offer", 1],
+        ["/buy", 1],
+      ]),
+    );
+    const sources = await report("&by=source,utm_campaign");
+    expect(sources.rows.map((row: any) => [row.dimensions.source, row.dimensions.utm_campaign, row.pageviews, row.visits])).toEqual(
+      expect.arrayContaining([
+        ["direct", "Unknown", 1, 1],
+        ["newsletter", "launch", 2, 1],
+      ]),
+    );
+
+    const conversion = await admin("/v1/buckets/webvisits/import", {
+      method: "POST",
+      body: JSON.stringify([{ name: "signup", ts: start + 5 * 60_000, distinctId: "user-b", ip: "203.0.113.41" }]),
+    });
+    expect(conversion.status).toBe(200);
+    const after = await report();
+    expect(after.summary).toMatchObject({ visits: 2, bounce_rate: 0, bounce_rate_numerator: 0, bounce_rate_denominator: 2 });
   });
 
   it("fills web reports from the archive and makes raw-only retention gaps explicit", async () => {

@@ -2833,6 +2833,11 @@ async function load(main, quiet, keepLive) {
     q.set("compare", cmp);
     q.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   }
+  // Session metrics ride beside the overview when the bounded web report can answer this same view.
+  // Cost-limited or otherwise unavailable reports simply leave those tiles out.
+  const visitQuery = new URLSearchParams({ range: prefs.range, interval, tz: tz(), metrics: "visits,views_per_visit,visit_duration,bounce_rate" });
+  if (narrow) visitQuery.set("buckets", narrow.buckets);
+  const visitReportPromise = PUB || RANGE_DAYS[prefs.range] > 7 ? Promise.resolve(null) : api(root + "/web/report?" + visitQuery).catch(() => null);
   let o;
   try {
     o = await api(root + "/overview?" + q);
@@ -2841,6 +2846,7 @@ async function load(main, quiet, keepLive) {
     if (!fail(x)) main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "err empty", text: x.message })));
     return;
   }
+  const visitReport = await visitReportPromise;
   const { series, prev, perEvent, reasons, marks, stats } = o;
   const names = { names: o.names };
   const recent = o.recent || [];
@@ -2906,7 +2912,15 @@ async function load(main, quiet, keepLive) {
     const s = d.perEvent.find((e) => e.name === "$pv");
     // Two lines per UTC day, page views and visitors, over the range's days or at least a week.
     const days = o.pv && o.pv.type !== "gauge" ? o.pv.points.slice(PUB ? 0 : -Math.max(uvDays, 7)) : null;
-    return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, days, charted: v.event === "$pv" };
+    return {
+      pv: n.total,
+      uv: uvNames.has("$pv") ? uvNames.get("$pv") : null,
+      daily: !exact,
+      points: s ? s.series.points : null,
+      days,
+      charted: v.event === "$pv",
+      visits: visitReport && visitReport.coverage && visitReport.coverage.visits && visitReport.coverage.visits.complete ? visitReport.summary : null,
+    };
   };
   const readOnly = PUB || !stats;
   statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
@@ -4639,6 +4653,39 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       el("span", { class: "v pvuv" }, el("span", {}, num("active:visitors", a.activeVisitors, "total")), el("span", {}, el("span", { class: "sep", text: "/" }), num("active:views", a.pageviews, "total"))),
       el("span", { class: "q", text: "active visitors / views" + (a.coverage.complete ? "" : " · coverage partial") }))];
   };
+  const visitTiles = () => {
+    const p = pageViews ? pageViews() : null;
+    const visits = p && p.visits;
+    if (!visits) return [];
+    const tile = (key, label, value, metric, unit, detail, title) => ({
+      label,
+      value: typeof value === "number" ? value : null,
+      node: el("div", { class: "st", title },
+        el("span", { class: "l", text: label }),
+        el("span", { class: "v" }, num("visit:" + key, value, metric), unit ? el("span", { class: "u", text: unit }) : null),
+        el("span", { class: "q", text: detail })),
+    });
+    const out = [];
+    if ("visits" in visits) {
+      out.push(tile("visits", "Visits", visits.visits, "total", null, "finalized · start-attributed", "Finalized page-view visits in this range. A visit starts on a page view, ends after 30 minutes idle, and is attributed to its start time."));
+    }
+    if ("views_per_visit" in visits) {
+      out.push(tile("vpv", "Pages / visit", visits.views_per_visit, "formula", null,
+        fmt(visits.views_per_visit_numerator, "total") + " views / " + fmt(visits.views_per_visit_denominator, "total") + " visits",
+        "Total page views of finalized visits divided by those visits; null when there are no visits."));
+    }
+    if ("visit_duration" in visits) {
+      out.push(tile("duration", "Visit duration", visits.visit_duration, "formula", "s",
+        fmt(visits.visit_duration_numerator, "total") + " s / " + fmt(visits.visit_duration_denominator, "total") + " visits",
+        "Mean seconds from each finalized visit's first page view to its last qualifying activity; null when there are no visits."));
+    }
+    if ("bounce_rate" in visits) {
+      out.push(tile("bounce", "Bounce rate", visits.bounce_rate, "successRate", null,
+        fmt(visits.bounce_rate_numerator, "total") + " bounced / " + fmt(visits.bounce_rate_denominator, "total") + " visits",
+        "Finalized visits with one page view and no qualifying interaction, divided by finalized visits; null when there are no visits."));
+    }
+    return out;
+  };
   const drawActiveDetails = () => {
     const a = active && active.data;
     const show = !!(a && !PUB && active.open);
@@ -4658,6 +4705,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const tiles = activeTile().map(node => ({label:"Active now", value:active.data.activeVisitors, node}));
     const pv = pvTile();
     if (pv) tiles.push(pv);
+    tiles.push(...visitTiles());
     for (const st of list) {
       const metric = st.metric || "total";
       const bad = metric === "fail" || (metric === "total" && st.status === "fail");
