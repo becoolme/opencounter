@@ -110,11 +110,11 @@ Or load the same tracker with a deferred script tag; the snippet and options are
 `endpoint`), and allow the script and `connect-src` in your CSP.
 
 Engagement measurement is off unless `engagement` is set. For sampled views it correlates cumulative visible time
-and maximum scroll depth with a random per-route token that lives at most ten minutes; it sends no per-scroll
-requests, element text, form contents, persistent identifier or raw URL secrets. Use `sampleRate` deliberately:
+and maximum scroll depth with a random per-route token whose measurement ends after at most ten minutes; it sends no per-scroll
+requests, element text, form contents, persistent identifier or raw URL secrets. Measurement requests share the
+tracker's rolling `maxEventsPerMinute` budget with page views. Use `sampleRate` deliberately:
 measurement can add one update per interval plus a final update for each sampled view. See
 [engagement reports](https://opencounter.app/docs#engagement-reports) for exact semantics.
-
 
 ### Migration from `props.page`
 

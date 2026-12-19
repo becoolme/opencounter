@@ -533,8 +533,9 @@ createPageviewTracker({
 ```
 
 A sampled `$pv` carries `web.engagementToken`, a random ephemeral token for that one route measurement (never a
-visitor, session or persistent identifier). The token lives at most ten minutes. The tracker uses monotonic elapsed
-time, pauses while the document is hidden or prerendering, resumes when visible, and ends the measurement on an SPA
+visitor, session or persistent identifier). Measurement with that token ends after at most ten minutes; retained
+rows then age out with their page-view evidence. The tracker uses monotonic elapsed time,
+pauses while the document is hidden or prerendering, resumes when visible, and ends the measurement on an SPA
 route change, `pagehide` or the token lifetime cap. Scroll depth is the maximum percentage of the document reached,
 clamped to 0–100; short documents are 100%, upward scrolling never lowers the maximum, and resize/dynamic content
 are recalculated when an update is prepared. No scroll listener sends a request.
@@ -544,7 +545,8 @@ Transport is bounded and cumulative: at most one update every `intervalMs` while
 that is at most two periodic requests per minute until the cap, and never more than 21 measurement requests for one
 view; a sample rate of `0.1` reduces the expected volume to one tenth. Updates are not retried offline: a lost final leaves earlier
 updates explicitly partial, and a view with no updates is missing measurement data rather than a measured zero.
-Finals use `sendBeacon` when available. Updates contain only the token, canonical path, sequence number,
+Finals use `sendBeacon` when available. Measurement requests share the tracker's rolling `maxEventsPerMinute`
+budget with page views. Updates contain only the token, canonical path, sequence number,
 cumulative `visibleMs`, maximum depth and final flag — never element text, form contents, a raw
 URL query or fragment, an IP address or a visitor id.
 
@@ -1722,7 +1724,7 @@ events (`query.recent`), `getBucket`, `getProject` and bucket or project retenti
 for authenticating before it constructs one of these callers: possession of the `core` object is not itself
 authentication.
 
-The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
+The public ingest surface is deliberately separate. `core.ingest` has only `record`, `recordBatch` and `recordEngagement`, authenticates the
 ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
 `core.manage` or `core.query`.
 
@@ -1735,13 +1737,13 @@ the same ISO strings as the standalone API. Ingest uses its own result union bec
 | Group | Methods |
 | --- | --- |
 | `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
-| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
+| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)`, `recordEngagement(key, updateOrBatch, context?)` |
 | `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
 
 `recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
-public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
-does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
-size before parsing it. Its result is:
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. Ingest methods take parsed
+input, so they do not apply the ingest endpoints' 256 KB request-body limit: a host that accepts input from outside must
+cap the body size before parsing it. The `recordBatch` result is:
 
 - `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
 - `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
@@ -1751,6 +1753,11 @@ size before parsing it. Its result is:
 `context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`) for a host that already has an inbound
 request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
 present. Event `ip` values are used only for visitor hashes and are never stored.
+
+`recordEngagement` accepts one update, an array or `{ updates: [...] }` and applies the same validation, atomic batch
+behavior, key authentication, origin rules and rate controls as `POST /v1/engagement`. Updates are measurement evidence
+for page views, not user events; its result is `{ kind: "accepted", accepted }`, `{ kind: "invalid", errors }` or one of
+`unauthorized`, `forbidden`, `rate_limited` and `deleting`.
 
 `query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
 events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw

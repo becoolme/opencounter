@@ -755,6 +755,37 @@ describe("browser tracker", () => {
     expect(f.outgoing[2]!.body.web.engagementToken).not.toBe(token);
   });
 
+  it("finishes the old measurement when an SPA route changes while hidden", () => {
+    const f = browserFixture({ url: "https://shop.example/start-hidden", scrollHeight: 800, innerHeight: 800 });
+    tracker(f, { engagement: { intervalMs: 60_000 } });
+    const firstToken = f.outgoing[0]!.body.web.engagementToken as string;
+
+    f.clock.advance(10_000);
+    f.document.visibilityState = "hidden";
+    f.dispatch("document", "visibilitychange");
+    f.clock.advance(60_000);
+    f.history.pushState({}, "", "/background-route");
+
+    let updates = f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.body).toMatchObject({ token: firstToken, path: "/start-hidden", visibleMs: 10_000, final: true });
+    expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/events`)).toHaveLength(1);
+
+    f.document.visibilityState = "visible";
+    f.dispatch("document", "visibilitychange");
+    const events = f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/events`);
+    expect(events).toHaveLength(2);
+    const secondToken = events[1]!.body.web.engagementToken as string;
+    expect(secondToken).toMatch(/^pv_[0-9a-f]{32}$/);
+    expect(secondToken).not.toBe(firstToken);
+
+    f.clock.advance(5_000);
+    f.history.pushState({}, "", "/after-background");
+    updates = f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`);
+    expect(updates).toHaveLength(2);
+    expect(updates[1]!.body).toMatchObject({ token: secondToken, path: "/background-route", visibleMs: 5_000, final: true });
+  });
+
   it("sends bounded cumulative periodic updates with sequence numbers", () => {
     vi.useFakeTimers();
     try {
@@ -834,6 +865,87 @@ describe("browser tracker", () => {
     expect(f.beacons[0]!.url).toBe(`${ENDPOINT}/v1/engagement?key=${encodeURIComponent(KEY)}`);
     expect(f.beacons[0]!.body).toMatchObject({ token, visibleMs: 3_000, final: true });
     expect(f.beacons[0]!.body).not.toHaveProperty("key");
+    expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(0);
+  });
+
+  it("attaches measurement listeners only while a measurement is active", () => {
+    vi.useFakeTimers();
+    try {
+      const plain = browserFixture({ url: "https://shop.example/plain-listeners" });
+      const plainState = tracker(plain);
+      expect(plain.listenerCount("window", "scroll")).toBe(0);
+      expect(plain.listenerCount("window", "pagehide")).toBe(0);
+      expect(plain.listenerCount("document", "visibilitychange")).toBe(1);
+      plainState.destroy();
+      expect(plain.listenerCount("document", "visibilitychange")).toBe(0);
+
+      const unsampled = browserFixture({ url: "https://shop.example/unsampled-listeners" });
+      tracker(unsampled, { engagement: { sampleRate: 0 } });
+      expect(unsampled.listenerCount("window", "scroll")).toBe(0);
+      expect(unsampled.listenerCount("window", "pagehide")).toBe(0);
+
+      const f = browserFixture({ url: "https://shop.example/measured-listeners" });
+      const measuredState = tracker(f, { engagement: { intervalMs: 120_000 } });
+      expect(f.listenerCount("window", "scroll")).toBe(1);
+      expect(f.listenerCount("window", "pagehide")).toBe(1);
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      expect(f.listenerCount("window", "scroll")).toBe(0);
+      expect(f.listenerCount("window", "pagehide")).toBe(0);
+      expect(f.listenerCount("document", "visibilitychange")).toBe(1);
+      measuredState.destroy();
+      expect(f.listenerCount("document", "visibilitychange")).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps manual-mode visibility measurement scoped to active measurement", () => {
+    const f = browserFixture({ url: "https://shop.example/manual-measured" });
+    const state = tracker(f, { manual: true, engagement: { intervalMs: 60_000 } });
+    expect(f.listenerCount("document", "visibilitychange")).toBe(0);
+    state.pageview();
+    expect(f.listenerCount("document", "visibilitychange")).toBe(1);
+    expect(f.listenerCount("window", "scroll")).toBe(1);
+    state.pageview({ force: true });
+    expect(f.listenerCount("document", "visibilitychange")).toBe(1);
+    expect(f.listenerCount("window", "scroll")).toBe(1);
+    state.destroy();
+    expect(f.listenerCount("document", "visibilitychange")).toBe(0);
+    expect(f.listenerCount("window", "scroll")).toBe(0);
+  });
+
+  it("does not start document engagement measurement outside a browser document", () => {
+    vi.useFakeTimers();
+    try {
+      const outgoing: { url: string; init: Record<string, unknown>; body: any }[] = [];
+      const state = createPageviewTracker(
+        { key: KEY, endpoint: ENDPOINT, manual: true, engagement: { intervalMs: 5_000 } },
+        {
+          fetch(url, init) {
+            outgoing.push({ url: String(url), init: init as Record<string, unknown>, body: JSON.parse(String(init?.body)) });
+            return Promise.resolve({ ok: true }) as never;
+          },
+        },
+      );
+      state.pageview({ url: "https://shop.example/server-rendered" });
+      expect(outgoing).toHaveLength(1);
+      expect(outgoing[0]!.body.web.engagementToken).toBeUndefined();
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      expect(outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(0);
+      state.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not instrument a page view with no reportable canonical path", () => {
+    const longPath = `/${"a".repeat(301)}`;
+    const f = browserFixture({ url: `https://shop.example${longPath}` });
+    tracker(f, { engagement: { intervalMs: 60_000 } });
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.outgoing[0]!.body.web.engagementToken).toBeUndefined();
+    expect(f.outgoing[0]!.body.web.route).toBeUndefined();
+    f.history.pushState({}, "", "/next");
     expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`)).toHaveLength(0);
   });
 

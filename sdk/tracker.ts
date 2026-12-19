@@ -881,6 +881,8 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     // A final cumulative update is the measurement end. It is best-effort: offline or fatal
     // navigation loss leaves earlier periodic updates, explicitly partial on the server.
     sendEngagement(state, true);
+    detachMeasurement();
+    if (!attached) detachVisibility();
   };
 
   const cancelEngagement = () => {
@@ -888,6 +890,8 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     clearEngagementTimer(engagement);
     clearEngagementExpiry(engagement);
     engagement = null;
+    detachMeasurement();
+    if (!attached) detachVisibility();
   };
 
   const randomToken = (): string => {
@@ -928,6 +932,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       // The token reaches its short lifetime even when the route itself is still open.
       finishEngagement();
     }, Math.max(0, state.expiresAt - Date.now()));
+    attachVisibility();
     attachMeasurement();
     if (state.visibleSince !== null) scheduleEngagement(state);
   };
@@ -1089,7 +1094,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       page.route = "";
       page.url = null;
     }
-    const engagementToken = config.engagement.enabled && Math.random() < config.engagement.sampleRate ? randomToken() : null;
+    const engagementToken = config.engagement.enabled && doc !== undefined && page.route !== "" && Math.random() < config.engagement.sampleRate ? randomToken() : null;
     const web: PageviewWeb = {};
     if (page.url) web.url = page.url;
     if (page.route) web.route = page.route;
@@ -1177,6 +1182,29 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     }
   };
 
+  let visibilityAttached = false;
+  const attachVisibility = () => {
+    if (visibilityAttached) return;
+    visibilityAttached = true;
+    try {
+      doc?.addEventListener?.("visibilitychange", onVisibility);
+      doc?.addEventListener?.("prerenderingchange", onVisibility);
+    } catch {
+      // ignore
+    }
+  };
+
+  const detachVisibility = () => {
+    if (!visibilityAttached) return;
+    visibilityAttached = false;
+    try {
+      doc?.removeEventListener?.("visibilitychange", onVisibility);
+      doc?.removeEventListener?.("prerenderingchange", onVisibility);
+    } catch {
+      // ignore
+    }
+  };
+
   let measurementAttached = false;
   const attachMeasurement = () => {
     if (measurementAttached) return;
@@ -1185,12 +1213,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       win?.addEventListener?.("pagehide", onPageHide);
       win?.addEventListener?.("scroll", onScrollOrResize);
       win?.addEventListener?.("resize", onScrollOrResize);
-    } catch {
-      // ignore
-    }
-    try {
-      doc?.addEventListener?.("visibilitychange", onVisibility);
-      doc?.addEventListener?.("prerenderingchange", onVisibility);
     } catch {
       // ignore
     }
@@ -1203,12 +1225,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       win?.removeEventListener?.("pagehide", onPageHide);
       win?.removeEventListener?.("scroll", onScrollOrResize);
       win?.removeEventListener?.("resize", onScrollOrResize);
-    } catch {
-      // ignore
-    }
-    try {
-      doc?.removeEventListener?.("visibilitychange", onVisibility);
-      doc?.removeEventListener?.("prerenderingchange", onVisibility);
     } catch {
       // ignore
     }
@@ -1264,12 +1280,13 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     } catch {
       // ignore
     }
-    attachMeasurement();
+    attachVisibility();
   };
 
   const detach = () => {
     if (!attached) {
       detachMeasurement();
+      detachVisibility();
       return;
     }
     attached = false;
@@ -1298,6 +1315,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       // ignore
     }
     detachMeasurement();
+    detachVisibility();
   };
 
   const startAuto = () => {

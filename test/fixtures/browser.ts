@@ -44,6 +44,7 @@ export interface BrowserFixture {
   setScroll(y: number, height?: number): void;
   setUrl(raw: string): void;
   dispatch(target: "window" | "document", type: string, event?: unknown): void;
+  listenerCount(target: "window" | "document", type: string): number;
   pending: Promise<unknown>[];
 }
 
@@ -205,6 +206,9 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
     },
     setUrl,
     dispatch,
+    listenerCount(target: "window" | "document", type: string) {
+      return (target === "window" ? windowListeners : docListeners).get(type)?.size ?? 0;
+    },
     pending,
   };
 }
