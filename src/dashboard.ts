@@ -3779,11 +3779,11 @@ async function load(main, quiet, keepLive, preserveForms) {
     }
   };
   const activeControl = {
-    get data() { return activeData; },
+    get data() { return showsActive(d.names, o.pv, activeData) ? activeData : null; },
     get pages() { return activePages; },
     get open() { return activeOpen; },
     toggle() {
-      if (PUB || !activeData) return;
+      if (PUB || !activeControl.data) return;
       activeOpen = !activeOpen;
       if (activeOpen && !activePages) refreshActive();
       if (statsUi) statsUi.draw();
@@ -3845,7 +3845,7 @@ async function load(main, quiet, keepLive, preserveForms) {
     active: activeControl,
   };
   const previousSections = preserveForms && overviewSections && overviewSections.key === sectionKey ? overviewSections : null;
-  const withStats = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData;
+  const withStats = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeControl.data;
   if (withStats && previousSections && previousSections.statsUi) {
     statsUi = previousSections.statsUi;
     statsUi.rebind(statsArgs);
@@ -5540,6 +5540,15 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
     marks = next.marks;
   };
   return { panel, saw, refresh, rebind, formOpen: () => formOpen };
+}
+
+// The active endpoint answers 0 / 0 for a bucket that never sends page views, so "Active now" needs a
+// sign of $pv first: in the range, in the overview's daily series (a week or more), or right now.
+function showsActive(names, pv, active) {
+  if (!active) return false;
+  return names.some((n) => n.name === "$pv" && n.type !== "gauge")
+    || !!(pv && pv.type !== "gauge" && pv.points.some((p) => p.total > 0))
+    || active.pageviews > 0;
 }
 
 /**

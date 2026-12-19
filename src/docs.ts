@@ -540,7 +540,7 @@ counter.pageview({
 {"interval":"1d","points":[{"start":"…","total":1840,…,"uniques":312}, …],"summary":{"total":12040,…,"uniques":2105}}</code></pre>
 
 <h2 id="active">Active visitors</h2>
-<p>Besides historical counts, the dashboard shows a live <b>Active now</b> card: distinct visitors with at least one accepted <code>$pv</code> in the rolling window <code>(asOf - window, asOf]</code>, five minutes by default. It counts recent visits, not open sockets or tabs: a visitor opening several tabs or viewing pages twice counts once as a visitor and every event counts as a page view. The card refreshes every 20 seconds while its tab is visible and is independent of the historical range on screen.</p>
+<p>Besides historical counts, the dashboard shows a live <b>Active now</b> card: distinct visitors with at least one accepted <code>$pv</code> in the rolling window <code>(asOf - window, asOf]</code>, five minutes by default. It counts recent visits, not open sockets or tabs: a visitor opening several tabs or viewing pages twice counts once as a visitor and every event counts as a page view. The card refreshes every 20 seconds while its tab is visible and is independent of the historical range on screen. It is left out where there were no <code>$pv</code> events in the range or the last seven days.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/active?window=5m<span class="who">admin or API key</span></div>
 <table>
 <tr><th>Parameter</th><th>Default</th><th></th></tr>
