@@ -129,6 +129,47 @@ describe("merge optional series metrics", () => {
     expect(merged.points[0]).toMatchObject({ total: 4, submissionCount: 4, valueMin: 0, valueMax: 738 });
   });
 
+  it("merges an actual historical bucket with a fresh bucket as partial coverage", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const before = new Store(sql, tx);
+    expect(before.initialize("hash", T0)).toBe(true);
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.exec(`ALTER TABLE ${table} DROP COLUMN submissions`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_min`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_max`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN stats_complete`);
+      db.prepare(`INSERT INTO ${table} (name, slot, total, ok, fail, value_sum, value_count) VALUES ('m', ?, 2, 0, 0, 30, 2)`).run(T0);
+    }
+    const historical = new Store(sql, tx);
+    expect(historical.isReady()).toBe(true);
+    const fresh = readyStore();
+    fresh.insert(
+      [{ name: "m", ts: T0 + 1, ok: null, reason: null, value: 10, distinctId: null, props: null }],
+      T0,
+      false,
+    );
+    const q = { name: "m", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const include = ["submissionCount", "valueMin", "valueMax"] as const;
+    const merged = mergeSeries(
+      [historical.series({ ...q, include: [...include] }), fresh.series({ ...q, include: [...include] })],
+      FALLBACK,
+      [...include],
+    );
+    expect(merged.summary).toMatchObject({
+      total: 3,
+      valueSum: 40,
+      valueCount: 3,
+      submissionCount: 1,
+      valueMin: 10,
+      valueMax: 10,
+      coverage: "partial",
+    });
+    expect(merged.summary.valueAvg).toBeCloseTo(40 / 3);
+    expect(merged.points[0]).toMatchObject({ submissionCount: 1, valueMin: 10, valueMax: 10, coverage: "partial" });
+  });
+
   it("combines partial and unavailable coverage across buckets", () => {
     const a = readyStore();
     const b = readyStore();

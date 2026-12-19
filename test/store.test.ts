@@ -482,6 +482,52 @@ describe("Store", () => {
     expect(mixed.summary.valueAvg).toBe(90 / 4);
   });
 
+  it("keeps optional metrics in the rollup tiers that cover imported events", () => {
+    const store = readyStore();
+    const now = T0 + 10 * DAY;
+    const retention = { raw: null, "5m": 7, "1h": 400, "1d": null } as const;
+    const from = store.keptFrom(retention, now);
+    // Imported events older than the 5-minute tier still land in the hourly and daily tiers.
+    store.insert(
+      [
+        ev("imported", T0 + 1, { type: "counter", value: 738 }),
+        ev("imported", T0 + 2, { type: "counter", value: 616 }),
+      ],
+      now,
+      false,
+      [],
+      from,
+    );
+    const s = store.series({
+      name: "imported",
+      from: T0,
+      to: T0 + HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.resolution).toBe("1h");
+    expect(s.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    store.purge({ raw: 0, "5m": 7, "1h": 2, "1d": null }, now, 100);
+    const daily = store.series({
+      name: "imported",
+      from: T0,
+      to: T0 + HOUR,
+      interval: "1d",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(daily.resolution).toBe("1d");
+    expect(daily.summary).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+  });
+
   it("counts accepted entries after deduplication and keeps extrema across a restart", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
