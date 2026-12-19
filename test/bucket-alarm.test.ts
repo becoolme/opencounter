@@ -641,7 +641,8 @@ describe("raw coverage at the retention edge", () => {
       vi.setSystemTime(T0);
       const { bucket } = await bucketHarness();
       const workerNow = T0 + 200;
-      const from = workerNow - 90 * DAY;
+      const to = workerNow + 1;
+      const from = to - 90 * DAY;
       vi.setSystemTime(workerNow);
       // The worker reads its clock in the route; advancing it as the bucket method is entered
       // reproduces the Durable Object reading its own clock 37 ms later.
@@ -665,7 +666,7 @@ describe("raw coverage at the retention edge", () => {
         ARCHIVE: r2,
       };
       const handleRequest = await loadHandleRequest();
-      const res = await handleRequest(new Request(`http://test/v1/buckets/test-bucket/web/report?from=${from}&to=${workerNow}&interval=1d`), env, {
+      const res = await handleRequest(new Request("http://test/v1/buckets/test-bucket/web/report?range=90d&interval=1d"), env, {
         kind: "admin",
         tenancy: { kind: "system" },
       });
