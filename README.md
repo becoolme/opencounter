@@ -947,8 +947,8 @@ compares as unchanged and `previous` never counts an event in both windows. The 
 successRate (`unit` `percentage-points`, relative always `null` there), `favorable` (`null` for neutral or unmoved stats),
 `incomplete` when retention or rollup resolution cannot cover the current or every baseline window exactly — including when only a
 coarser tier whose slots do not line up with the window's ends covers a baseline, or when a formula's input cannot be counted — and
-the `windows` it read. An incomplete window has value `null` and `complete` false, a window partial history truncates, or one with
-nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
+the `windows` it read. An incomplete window has value `null` and `complete` false; partial history that truncates a window, or a
+window with nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
 and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. A share link's stats never carry a
 comparison, because the baseline would read before the shared range. Ratios combine numerators and denominators,
 so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample

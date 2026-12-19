@@ -1177,6 +1177,22 @@ describe("Store", () => {
     expect(store.countStatsExact([query], oldHour - DAY, oldHour)[0]).toMatchObject({ complete: true, value: 120 });
   });
 
+  it("marks exact windows incomplete when raw or rollup coverage is missing", () => {
+    const store = readyStore();
+    const MIN = 60_000;
+    const ts = T0 + 3 * DAY;
+    store.insert([ev("hit", ts + 15_000, { props: { plan: "pro" } }), ev("hit", ts + MIN + 15_000, { props: { plan: "pro" } })], T0, true);
+    const whereQuery = { name: "hit", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([whereQuery], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: true, value: 2 });
+    expect(store.countStatsExact([whereQuery], ts, ts + HOUR, ts + HOUR)[0]).toMatchObject({ complete: false });
+
+    const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([query], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: true, value: 2 });
+    const late = T0 + 500 * DAY;
+    store.purge({ raw: 0, "5m": 400, "1h": 400, "1d": 400 }, late, 1_000_000);
+    expect(store.countStatsExact([query], ts, ts + HOUR, ts)[0]).toMatchObject({ complete: false });
+  });
+
   it("aggregates each stat metric with combined ratios and null for missing data", () => {
     const store = readyStore();
     const MIN = 60_000;
