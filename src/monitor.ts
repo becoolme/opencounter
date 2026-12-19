@@ -10,7 +10,7 @@ export interface Freshness {
 
 export interface MonitorStatus extends Freshness {
   name: string;
-  type: "counter" | "gauge";
+  type: "counter" | "gauge" | "timing";
 }
 
 export const MAX_MONITOR_DURATION_MS = 3650 * 86_400_000;

@@ -9,6 +9,9 @@ account. One Worker, one Durable Object (with SQLite) per bucket.
 - **Counts** (total, ok, fail, value sum/count, failure reasons) are kept per 5 minutes, per hour and per day, so
   series keep working after raw events expire. By default the 5-minute counts last 90 days, the hourly ones 400 days
   and the daily ones forever; see [Data retention](#data-retention).
+- **Timings** (`counter.timing("request_duration", 350)`) record millisecond samples into a bounded, versioned
+  histogram; series, summaries and the dashboard expose count, mean and approximate P50/P95/P99, merged exactly from
+  bins across ranges and buckets. See [Timings and percentiles](#timings-and-percentiles).
 - **Page views** have a built-in event, [`$pv`](#page-views-pv): the dashboard shows page views and unique visitors
   side by side.
 
@@ -77,27 +80,93 @@ counter.success("export_run", { value: 1240 });          // value: e.g. duration
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
 counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // a reading, monitored for freshness
+counter.timing("request_duration", 350);                  // ms sample: count, mean, P50, P95, P99
 counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
+// From a server, pass the original visitor's context; the server's own UA and location are never used.
+counter.track("$pv", {
+  ip: req.ip,
+  web: {
+    url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
+    referrer: req.get("referer"),
+    language: req.get("accept-language"),
+    viewportWidth: 1366,
+    route: "/pricing/:plan",
+    userAgent: req.get("user-agent"),
+    country: req.get("cf-ipcountry"),
+    region: req.get("cf-region-code"),
+  },
+});
 
 await counter.shutdown(); // flush before a short-lived process exits
 ```
 
 Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx. `key` is
 required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
+Pass an `idempotencyKey` in the event options (`track`, `success`, `failure`, `result` or `gauge`) to collapse
+retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:
 
 ```json
 { "name": "export_run", "ok": false, "reason": "timeout", "value": 1240,
-  "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z" }
+  "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z",
+  "idempotencyKey": "export-7f3a" }
 ```
 
 `ip` (the visitor's address, from a server) is used only to count [unique visitors](#unique-visitors): it is hashed
 and never stored.
 
-Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
-index of each bad event.
+Only `name` is required. Returns `202 {"accepted": n, "duplicates": m}`; an invalid event rejects the whole batch with
+`400` and the index of each bad event.
+
+### Idempotency keys
+
+An event may carry an optional `idempotencyKey`: an opaque string of 1 to 200 characters. The key is scoped to the
+bucket and its current generation, and its acceptance is remembered for 24 hours from the first time it is stored
+(the default deduplication window). Within that window:
+
+- Retrying the same event with the same key and the same normalized content is collapsed. `accepted` counts the
+  events newly stored and `duplicates` counts the retries; a batch of retries answers `202 {"accepted": 0,
+  "duplicates": n}`. The duplicate adds no rollup, raw event, archive entry, live notification or usage receipt.
+- Reusing a key with different content is rejected with `400 invalid_events` and an indexed `details` entry for the
+  conflicting event; nothing in that batch is stored.
+- Content is compared after normalization: property key order, omitted versus null fields, and explicit `ts` formats
+  do not matter, while a server-assigned `ts` (an event sent without `ts`) is ignored so retries at different times
+  still match.
+- After the 24-hour window the key may be used again as a new event. Deleting a bucket removes its accepted keys and
+  recreating the name starts a new generation and window.
+
+Events without `idempotencyKey` are unchanged and count every time they are sent. Browser and server SDK calls
+accept `idempotencyKey` in their options. Imports (`POST /v1/buckets/:b/import`) follow the same key rules; an import
+without keys still counts every event each time it is sent. Existing buckets gain the deduplication table
+automatically the next time they are opened; no data rewrite or configuration is needed.
+
+### Counters and measurements
+
+Without `type`, every event counts once in `total`. Its `value` is then a measurement, such as a duration in ms, and is
+summed and averaged without changing the count. Send `"type": "counter"` when `value` itself is the amount to count:
+`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. This choice is per event, so one
+batch can hold counted events, explicit counters and gauges.
+
+`ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
+carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
+count.
+
+Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
+untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
+counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
+`value` as a measurement should omit `type`; one that wants the amount accumulated can keep sending it.
+A timing event uses the same wire format with `"type": "timing"`, a nonnegative finite `"value"` in milliseconds, and
+optional `"unit": "ms"` and `"histogram": "v1"` (both default to that when left out):
+
+```json
+{ "name": "request_duration", "type": "timing", "value": 350, "unit": "ms", "histogram": "v1" }
+```
+
+Only `name` is required (a timing also needs a nonnegative `value`). Returns `202 {"accepted": n}`; an invalid event
+rejects the whole batch with `400` and the index of each bad event. A name cannot change type: mixing counter, gauge and timing events under one name is rejected
+with `400 invalid_events` and nothing from the batch is stored.
 
 ### With or without an outcome
 
@@ -172,7 +241,60 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
+| `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
+| `idempotencyKey` | 1 to 200 characters; optional |
+
+### Timings and percentiles
+
+Numeric `track(name, { value: 350 })` events remain counter events: their `value` is summed and averaged as before.
+Use `counter.timing(name, milliseconds)` (or the wire format above) when you need the distribution of a name such as
+latency. Timing samples must be finite and nonnegative; negative, NaN and infinite samples are rejected. The SDK throws
+a `RangeError` before queueing them. A name is a timing for good: counter, gauge and timing events cannot share a name
+or switch type, and a stored name with another type rejects the whole batch with `400 invalid_events` and details by
+`index`.
+
+**Wire format and versioning.** `type: "timing"`, `value` in milliseconds, `unit: "ms"` and `histogram: "v1"`. Only
+`v1` in `ms` is accepted today; any other `unit` or `histogram` is rejected at ingest. The bucket remembers the
+version and unit per timing name, and an event asking for another version or unit is rejected rather than mixed into
+existing bins. Stored timing names with an unknown version or unit stay readable: their count, sum and mean still come
+from the rollups, while percentiles are withheld (`p50`, `p95`, `p99` null and `incompatible: true`). A project read
+combining buckets whose histogram versions or units differ does the same, never averaging or silently mixing bins.
+
+**Histogram v1 boundaries (milliseconds).** Bins are fixed and versioned. These are their inclusive lower edges; each
+bin runs up to the next edge, and the final edge is the overflow bin:
+
+```
+0, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12.5, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 150, 200, 250, 300,
+400, 500, 600, 800, 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12500, 15000, 20000, 25000,
+30000, 40000, 50000, 60000, 80000, 100000, 125000, 150000, 200000, 250000, 300000, 400000, 500000, 600000, 800000,
+1000000, 1250000, 1500000, 2000000, 2500000, 3000000, 3600000
+```
+
+- A sample equal to a boundary falls in the bin starting at that edge, so zero is exact in the first bin and exact
+  boundaries never spill into a lower bin.
+- P50/P95/P99 use nearest-rank percentiles over the merged bin counts (the 95th percentile of 100 samples is the 95th
+  value, 1-based) and report the **lower edge** of the bin holding that rank. The value is an estimate: exact on a
+  boundary and for zero, within 25% below the sample for samples of at least 1 ms, and within 1 ms for samples under
+  1 ms. Every non-empty timing summary sets `approximate: true`.
+- Samples at or above 3,600,000 ms (1 hour) are counted in the overflow bin instead of being discarded. Count, sum
+  and mean remain exact; a percentile that lands in overflow reports its lower edge 3,600,000 ms (a lower bound).
+- An interval with no timing samples has `timing.count: 0`, `sum: 0`, and `mean`, `p50`, `p95`, `p99` all `null`
+  (`approximate: false`). Counter and gauge points have `timing: null`.
+
+**Storage and cost.** No samples are kept for quantiles. Each event increments one sparse row in the timing bin table
+of each count tier that covers its time. The `v1` histogram has 68 bins (67 finite plus the overflow bin); a timing
+name costs at most 68 non-empty bin rows per name and 5-minute slot, plus the same per hourly and daily slot, while
+empty bins take no rows. Stored bins last as long as the tier's counts
+and are purged with them, so percentiles over older ranges read the hourly or daily bins. Each response's `timing`
+object carries the sparse bin counts in `bins` (bin index as a string -> count), so clients can merge or redraw them;
+at most one entry per non-empty bin per point and summary. Raw timing samples are kept as raw events only within raw
+retention (`raw` days) for event listing and property breakdowns; after raw retention expires, property filtering has
+no samples, while series percentiles continue from the rollups.
+
+**Reading.** See [Series](#query) below. Timing events add `timing` to every series point, summary and `names` row:
+`count`, `sum`, `mean`, `p50`, `p95`, `p99`, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`.
+Projects merge bins across their buckets before recomputing percentiles; they never average percentiles.
 
 ### Import past events
 
@@ -186,14 +308,16 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
   {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
   {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
 ]'
-# {"bucket":"myapp","accepted":2,"raw":0}
+# {"bucket":"myapp","accepted":2,"raw":0,"duplicates":0}
 ```
 
 - Each event goes into every tier of counts that still covers its time; charts of older ranges read the coarser tier.
 - It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
 - A `distinctId` counts as a unique visitor only within the last 7 days.
 - An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
-- Imports add to the counts: sending the same events twice counts them twice, so import each range once.
+- Imports add to the counts: without `idempotencyKey`, sending the same events twice counts them twice, so import
+  each range once. Keyed events are deduplicated across live ingest and imports within the same 24-hour window, and
+  `duplicates` reports the collapsed retries.
 
 ## Query
 
@@ -215,6 +339,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
+| `DELETE /v1/buckets/:b/events?name` | Deletes one exact event name's raw data, rollups, cached gauge reading and type in this bucket; needs manage access. Archive objects are not rewritten, but archive reads hide the deleted rows; usage accounting is unchanged |
 | `GET /v1/buckets/:b/archive?from&to` | [Archive](#archive-to-r2) objects per UTC day (default last 30 days) |
 | `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
@@ -226,7 +351,10 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueAvg`. The response's `type` is `gauge` or `counter`; for a gauge, `lastValue` is its reading.
+  `valueSum`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
+  `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
+  return null percentiles and mean, and non-timing series return `timing: null`.
   A series for one event also carries its freshness fields.
 - Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
@@ -261,13 +389,71 @@ gauges.
 ### Page views: `$pv`
 
 `$pv` is a built-in event for page views: send it once per page view. From a server it needs `ip`, the visitor's
-address, or the request is rejected with `400`; from a browser the request's own address is used. It is always a
-counter, never a gauge. Props such as `{"page": "pricing"}` work as on any event.
+address, or the request is rejected with `400`; from a browser the request's own address is used, and an `ip` field on
+a browser event is ignored. It is always a counter, never a gauge, and one `$pv` always adds one page view even when it
+carries a `value`. Legacy props such as `{"page": "pricing"}` work as on any event.
 
 ```bash
 curl -X POST https://<worker>/v1/events -H "authorization: Bearer $INGEST_KEY" \
   -d '{"name": "$pv", "ip": "203.0.113.7", "props": {"page": "home"}}'
 ```
+
+Add an optional `web` object to record normalized page, attribution and audience dimensions on a `$pv`:
+
+```bash
+curl -X POST https://<worker>/v1/events -H "authorization: Bearer $INGEST_KEY" \
+  -d '{"name": "$pv", "ip": "203.0.113.7",
+       "web": {"url": "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
+               "referrer": "https://news.example/", "language": "en-CA",
+               "viewportWidth": 1366, "route": "/pricing/:plan"},
+       "props": {"variant": "B"}}'
+```
+
+**Sources and precedence.** `host` is the lowercase hostname without userinfo or port, and `path` is the
+case-sensitive pathname. Only `utm_source`, `utm_medium`, `utm_campaign`, `utm_content` and `utm_term` are read from
+the page URL's query; every other parameter, click ID, fragment and credential is discarded. `route` is the
+configured canonical route (`web.route`, for dynamic paths such as `/pricing/:plan`), falling back to `path`.
+Attribution applies in this order: **campaign** (any UTM present; `source` is `utm_source` or `Unknown`, `channel` is
+`utm_medium` or `Unknown`), **external referral** (no UTM and a referrer on another host; `source` is the referrer
+host, `channel` is `referral`, and `referrerHost` keeps the host), **internal navigation** (referrer on the same host,
+kept out of `referrerHost` and treated as direct), then **direct** (`direct` / `direct`). Unavailable URL data gives
+`Unknown` / `Unknown`. A malformed URL is discarded rather than stored, and no URL, referrer, query, fragment or
+credential survives.
+
+**Audience.** For browser requests (with an `Origin` and the request's own address), `browser`, `os`, `device` and
+`bot` are derived from the request's User-Agent, while `country` and `region` come from Cloudflare's edge context when
+present. A server request never attributes the server's own User-Agent or geography: pass the original visitor's
+`web.userAgent`, `web.country` and `web.region` from the server SDK, and the user agent is reduced to the same bounded
+dimensions before storage. `viewportWidth` is bucketed into `sm` (<640), `md` (640–1023), `lg` (1024–1439) and `xl`
+(≥1440). `web` is accepted only on `$pv` and is stored separately from user `props`, so a property named `host` or
+`web` never collides with a built-in dimension.
+
+**Field dictionary.** Every `$pv` has a `web` object on `GET /v1/buckets/:b/events` and in the R2 archive (other
+events, and raw events stored before this field existed, have `web: null`; older archive lines may omit it). All fields
+are bounded; attribution `source` and `channel` are non-null strings and all other fields are nullable.
+
+| Field | Source | Nullable | Meaning |
+| --- | --- | --- | --- |
+| `host` | `web.url` | yes | Lowercase hostname without userinfo or port |
+| `path` | `web.url` | yes | Case-sensitive pathname without query or fragment |
+| `route` | `web.route`, else `path` | yes | Configured canonical route for dynamic paths |
+| `referrerHost` | `web.referrer` | yes | External referrer host, kept with campaigns too; null when there is no external referrer |
+| `source` | UTMs, referrer, URL | no | Campaign source, referrer host, `direct` or `Unknown` |
+| `channel` | UTMs, referrer, URL | no | Campaign medium, `referral`, `direct` or `Unknown` |
+| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters |
+| `language` | `web.language` | yes | First normalized language tag (e.g. `en-CA`) |
+| `viewport` | `web.viewportWidth` | yes | `sm`, `md`, `lg` or `xl` bucket |
+| `browser` | request UA or `web.userAgent` | yes | Bounded browser family (Chrome, Safari, Firefox, Edge, Opera, IE) |
+| `os` | request UA or `web.userAgent` | yes | Windows, macOS, iOS, Android, Linux, ChromeOS |
+| `device` | request UA or `web.userAgent` | yes | `desktop`, `mobile`, `tablet` or `bot` |
+| `bot` | request UA or `web.userAgent` | yes | `true` for crawler/automation agents, `false` otherwise, null without a UA |
+| `country` | edge context or `web.country` | yes | ISO 3166-1 alpha-2 code |
+| `region` | edge context or `web.region` | yes | Bounded region name or code |
+
+The dimensions are stored with the raw event: they last as long as raw events (90 days by default), and are written
+to the [R2 archive](#archive-to-r2) before removal when it is configured. Count tiers do not keep per-page dimensions.
+Migration is additive: opening a bucket adds the `web` column and leaves existing events with `web: null`. Raw IP
+addresses and user agents are still only hashed or reduced and never stored, and no persistent visitor ID is added.
 
 When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
 `uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day.
@@ -288,8 +474,8 @@ daily counts.
 
 API keys belong to one bucket and are read-only by default. A read key can call `names`, `series` and `breakdown` (from a
 browser too: CORS is open), and renders charts for an `<iframe>`. It cannot list raw events, read bucket info or manage
-keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention and keys (see
-[Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
+keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention, keys and
+deleting one event's data (see [Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -362,32 +548,54 @@ curl -X POST https://<worker>/v1/buckets/myapp/marks -H "authorization: Bearer o
 ```
 
 `title` is required; `at` (ms or ISO 8601, default now), `note`, `name` (the event it is about; leave out for
-everything) and `url` are optional. `GET /v1/buckets/:b/marks` lists them oldest first (`range` or `from`/`to`, default
-90 days; `name`; `limit`) with the admin token or an API key, together with the marks of every project that holds the
-bucket, each with the `project` it is pinned to; and `DELETE /v1/buckets/:b/marks/:id` removes one with the
-admin token. Projects have the same endpoints under `/v1/projects/:project/marks`; adding one needs the admin token, and
-listing returns the project's own marks plus those of its buckets, each with the `bucket` it is kept in. Up to 5000
-marks per bucket or project; retention never removes them.
+everything), `url` and `idempotencyKey` are optional. `idempotencyKey` is 1 to 200 visible ASCII characters without
+spaces and makes retries safe: posting the same key again in the same bucket or project with the same fields returns
+the existing mark with `200` and adds nothing, while reusing it with different fields answers `409 mark_conflict`.
+The key is scoped to its bucket or project, and deleting a mark frees its key; marks without one work as before.
+`GET /v1/buckets/:b/marks` lists them oldest first (`range` or `from`/`to`, default 90 days; `name`; `limit`) with the
+admin token or an API key, together with the marks of every project that holds the bucket, each with the `project` it
+is pinned to; and `DELETE /v1/buckets/:b/marks/:id` removes one with the admin token. Projects have the same endpoints
+under `/v1/projects/:project/marks`; adding one needs the admin token or a project manage key, and listing returns the
+project's own marks plus those of its buckets, each with the `bucket` it is kept in. Up to 5000 marks per bucket or
+project; retention never removes them. Older marks read with `idempotencyKey: null`; the nullable column and its
+partial unique index are added automatically when storage opens.
+
+For a complete deployment path, [examples/vibeploy](examples/vibeploy/README.md) is a runnable adapter that turns a
+successful Vibeploy deployment into a mark using a narrow bucket ingest key or project manage key, with explicit
+application-to-target mapping, completion-time placement and retry deduplication.
 
 ## Stats
 
-A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally
-only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
+A stat is a number pinned above a bucket's chart: an event of one name in the range on screen, optionally only those
+whose properties match and only those that succeeded or failed, and a `metric` under a label you pick. `metric` is
+`total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
+Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
+(empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
+and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
-project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. Each stat draws a small trend line of its count across
-the range under the number.
+project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. The panel's order menu
+sorts its cards by name or displayed value, ascending or descending, or returns them to their custom order; the browser remembers the
+choice for each project. In custom order, open a stat and use its keyboard-accessible Move left and Move right buttons. Cards without a
+reading sort after numbered cards in either direction. Each stat draws a small trend line of its metric across the range under the number.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
+curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "Average export size", "name": "export", "metric": "valueAvg"}'
 ```
 
 `label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
-`8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`. `GET /v1/buckets/:b/stats` (`range` or
-`from`/`to`, default 24 hours) returns each stat with its `value` and its `trend` (the same count in about 24 equal
-steps of `trendStep` ms from `from` on), with the admin token or an API key;
-`GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads them. A stat without
+`8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
+`metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
+`total`. `GET /v1/buckets/:b/stats` (`range` or
+`from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
+steps of `trendStep` ms from `from` on), with the admin token or an API key. Ratios combine numerators and denominators,
+so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample
+counts; missing values are `null`, distinct from zero, and a `where` stat's steps before raw events start are also
+`null`. `GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads
+them. A stat without
 `where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
 raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
@@ -398,9 +606,10 @@ the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per
 API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
 `manage`:
 
-- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, and deleting it;
+- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, deleting one event's
+  data, and deleting the bucket;
 - a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
-  retention and keys of its buckets, but does not create, delete or regroup them;
+  retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
 - an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
   what the admin token can, including creating buckets and projects and setting the global retention;
 - an all-scope key made with `projects` and/or `buckets` reaches only those. A listed project's buckets are resolved on
@@ -484,8 +693,9 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 | `1h` | 400 days | Series at `1h` and `1d` |
 | `1d` | forever | Series at `1d` |
 
-Every batch of events is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than
-a finer one; a shorter value is raised to match. Old data is removed every few hours.
+Every batch of events is counted into all three count tiers as it arrives. Timing histogram bins are kept and purged
+with the same tiers as their counts. A coarser tier is never kept shorter than a finer one; a shorter value is raised
+to match. Old data is removed every few hours.
 
 Settings apply in layers, each overriding only the tiers it sets: the defaults above, then the global setting, then
 the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.
@@ -510,14 +720,16 @@ The dashboard edits the same settings under **Settings → Data retention** and 
 ### Usage
 
 `GET /v1/usage` returns how many events were received in a UTC month, this one by default or `?month=2026-12`.
-Events are counted one by one, so a batch of 50 counts 50; imported events count too. Usage is **receipt-based**: an
+Events are counted one by one, so a batch of 50 counts 50; imported events count too, and each timing event counts
+once regardless of its histogram bins. Usage is **receipt-based**: an
 event counts on the UTC day and month the bucket receives it, not on its `ts`, so a late import of old events counts
 today. `buckets` lists each existing bucket's events, and `deleted` is the part of the queried month's events that
 belonged to buckets that have since been deleted, whenever the deletion happened. Deleted events stay included in
 `events`. It needs the admin token.
 
 Usage accounting is separate from raw events and the count tiers: a monthly total is written when events are received,
-so it survives even when raw retention is `0` or detailed data has since been removed. Deleting a bucket moves every
+so it survives even when raw retention is `0` or detailed data has since been removed. Deleting one event's data does
+not decrement it either: it is a count of receipts, not of currently stored events. Deleting a bucket moves every
 monthly total it still has into owner-level accounting before the bucket's storage is removed. Those totals are only
 accounting: they do not keep event names, times, properties or per-visitor data. Detailed history already discarded,
 and the contents of a deleted bucket, cannot be reconstructed from them later; use the R2 archive when raw history must
@@ -607,8 +819,14 @@ making another with the same name starts a new generation, so the new bucket can
 one's archive, even when a write is retried.
 
 To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (one event per line, with `distinctId`,
-`visitor` and `props`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
+`visitor`, `props` and `web`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
 Both read at most 1000 objects per request. Without the binding they answer `501 archive_not_configured`.
+
+Archive objects are immutable. [Deleting one event](#query) does not rewrite or erase objects that mix it with
+other events; instead the bucket remembers how far the deletion reached and every archive read hides that event's rows
+up to there. The object list still describes the immutable objects as written, including their original event counts.
+Rows ingested under the same name after the deletion have later raw-event ids, so they start a fresh history and remain
+visible.
 
 **Archive migration.** Versions before generations wrote at `<bucket>/<YYYY-MM-DD>/…`. On the first archive read or
 write after upgrading, a bucket copies legacy objects into its generation namespace when they can be attributed to that
@@ -632,7 +850,11 @@ restore it only if its owner is known outside OpenCounter, and delete the rest.
 browser's localStorage until you sign out; it calls the same API as any other client. Pick a project to see its
 buckets added up, or pick some of its buckets; the summary tiles at the top each carry a trend line over the range.
 Click an event in the table to break it down by property right under its row, and from there show only that event.
-Use it only on a device you trust: anyone with the browser profile can read the token.
+Focusing a timing event shows its sample count, mean and approximate P50/P95/P99 (ms) as tiles; the events table marks
+it as `timing` and its total tooltip carries the percentiles. Live pushes update timing bins and percentiles too.
+A focused event offers **delete data**, and right-clicking an event offers **Delete event data…**. The confirmation
+shows the project, bucket and exact event name (with a bucket choice when several are on screen) before removing that
+event's data. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed.
@@ -656,7 +878,8 @@ setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 ```
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
-epoch; `last` is the newest event time in it). The ticket only matters when connecting; an open socket stays open until
+epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
+`type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
 live sockets. Sockets use the Durable Object WebSocket hibernation API, so an idle bucket can be evicted while they stay
 open.

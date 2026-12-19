@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LiveBuffer, TICKET_TTL_MS, readTicket, signTicket, verifyTicket } from "../src/live";
+import { parseBatch } from "../src/validate";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -45,11 +46,74 @@ describe("LiveBuffer", () => {
     expect(buf.size).toBe(0);
   });
 
+  it("uses an explicit counter's value as its increment", () => {
+    const buf = new LiveBuffer();
+    const ev = (name: string, ts: number, value: number | null, type?: "counter") =>
+      ({ name, ts, ok: null, value, reason: null, distinctId: null, props: null, ...(type ? { type } : {}) });
+    buf.add([ev("jobs", NOW + 1, 738, "counter"), ev("jobs", NOW + 2, 0, "counter"), ev("jobs", NOW + 3, null, "counter")]);
+    buf.add([ev("jobs", NOW + 4, 616, "counter"), ev("latency", NOW + 5, 100), ev("latency", NOW + 6, 200)]);
+
+    expect(buf.take()).toEqual([
+      { name: "jobs", slot: NOW, total: 1355, ok: 0, fail: 0, valueSum: 1354, valueCount: 3, last: NOW + 4, lastValue: 616, lastValueTs: NOW + 4 },
+      { name: "latency", slot: NOW, total: 2, ok: 0, fail: 0, valueSum: 300, valueCount: 2, last: NOW + 6, lastValue: 200, lastValueTs: NOW + 6 },
+    ]);
+  });
+
   it("marks gauges and keeps the latest reading", () => {
     const buf = new LiveBuffer();
     const g = (ts: number, value: number) =>
       ({ name: "users", type: "gauge" as const, ts, ok: null, value, reason: null, distinctId: null, props: null });
     buf.add([g(NOW + 20, 12), g(NOW + 10, 11)]);
     expect(buf.take()).toEqual([expect.objectContaining({ name: "users", type: "gauge", lastValue: 12, lastValueTs: NOW + 20 })]);
+  });
+
+  it("broadcasts only aggregated counts, never props or web context", () => {
+    const parsed = parseBatch(
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        props: { secret: "do-not-broadcast" },
+        web: { url: "https://shop.example/pricing?token=secret", referrer: "https://news.example/" },
+      },
+      NOW,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const buf = new LiveBuffer();
+    buf.add(parsed.events);
+    const items = buf.take();
+    expect(items).toHaveLength(1);
+    expect(items[0]).not.toHaveProperty("props");
+    expect(items[0]).not.toHaveProperty("web");
+    expect(JSON.stringify(items)).not.toContain("secret");
+    expect(JSON.stringify(items)).not.toContain("news.example");
+  });
+
+  it("keeps timing bins and approximate percentiles on live items", () => {
+    const buf = new LiveBuffer();
+    const t = (ts: number, value: number) =>
+      ({ name: "lat", type: "timing" as const, histogram: "v1" as const, unit: "ms" as const, ts, ok: null, value, reason: null, distinctId: null, props: null });
+    buf.add([t(NOW + 10, 0), t(NOW + 20, 350), t(NOW + 30, 1000)]);
+    expect(buf.take()).toEqual([
+      expect.objectContaining({
+        name: "lat",
+        type: "timing",
+        total: 3,
+        valueSum: 1350,
+        valueCount: 3,
+        timing: expect.objectContaining({
+          count: 3,
+          sum: 1350,
+          mean: 450,
+          p50: 300,
+          p95: 1000,
+          p99: 1000,
+          unit: "ms",
+          histogram: "v1",
+          approximate: true,
+          incompatible: false,
+        }),
+      }),
+    ]);
   });
 });
