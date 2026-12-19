@@ -59,7 +59,6 @@ async function loadBucket(): Promise<{ Bucket: new (ctx: never, env: never) => B
   return (await import(BUCKET_MODULE)) as { Bucket: new (ctx: never, env: never) => BucketLike };
 }
 
-/** The worker entrypoint's types are Cloudflare-only too, so the node test project loads it the same way. */
 async function loadHandleRequest(): Promise<(request: Request, env: unknown, as?: unknown) => Promise<Response>> {
   return ((await import(INDEX_MODULE)) as { handleRequest: (request: Request, env: unknown, as?: unknown) => Promise<Response> }).handleRequest;
 }
@@ -628,9 +627,6 @@ describe("raw coverage at the retention edge", () => {
       await bucket.ingest("hash", [view(T0 + 4999)], [null]);
       await bucket.setRetention({ raw: 1 });
       vi.setSystemTime(T0 + DAY + 37);
-      // The current retention cutoff is only 37 ms into this exact-retention query, but the
-      // unrecorded event is evidence of a real gap five seconds into it. The clock edge must
-      // apply to the cutoff before that evidence is combined, not absorb the evidence afterwards.
       expect(await read(bucket, T0)).toMatchObject({ rawFrom: T0 + 5000, lostBefore: T0 + 5000 });
     } finally {
       vi.useRealTimers();
@@ -646,8 +642,6 @@ describe("raw coverage at the retention edge", () => {
       const to = workerNow + 1;
       const from = to - 90 * DAY;
       vi.setSystemTime(workerNow);
-      // The worker reads its clock in the route; advancing it as the bucket method is entered
-      // reproduces the Durable Object reading its own clock 37 ms later.
       const readRaw = bucket.webReportEvents.bind(bucket);
       bucket.webReportEvents = async (q) => {
         vi.setSystemTime(workerNow + 37);
