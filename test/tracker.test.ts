@@ -1034,6 +1034,7 @@ describe("browser tracker", () => {
 
   interface FakeElement {
     tag: string;
+    tagName: string;
     attrs: Record<string, string>;
     parent: FakeElement | null;
     getAttribute(name: string): string | null;
@@ -1044,6 +1045,7 @@ describe("browser tracker", () => {
   function fakeElement(tag: string, attrs: Record<string, string> = {}, parent: FakeElement | null = null): FakeElement {
     const element: FakeElement = {
       tag,
+      tagName: tag.toUpperCase(),
       attrs,
       parent,
       getAttribute(name) {
@@ -1059,7 +1061,9 @@ describe("browser tracker", () => {
                 ? current.tag === "a" && Object.prototype.hasOwnProperty.call(current.attrs, "href")
                 : selector === "form"
                   ? current.tag === "form"
-                  : false;
+                  : selector === "button,input"
+                    ? current.tag === "button" || current.tag === "input"
+                    : false;
           if (matched) return current;
           current = current.parent;
         }
@@ -1102,11 +1106,27 @@ describe("browser tracker", () => {
 
     t.track("server_side_event", { context: false });
     expect(f.outgoing[2]!.body).toEqual({ name: "server_side_event" });
+    t.track("proto_key", { props: JSON.parse('{"__proto__":"safe"}') });
+    expect(Object.prototype.hasOwnProperty.call(f.outgoing[3]!.body.props, "__proto__")).toBe(true);
+    expect(f.outgoing[3]!.body.props.__proto__).toBe("safe");
     for (const invalid of ["$pv", "has space", "", "évent"]) {
       const before = f.outgoing.length;
       t.track(invalid);
       expect(f.outgoing).toHaveLength(before);
     }
+  });
+
+  it("keeps sanitized landing-referrer attribution when a manual conversion is the first hit", () => {
+    const f = browserFixture({ url: "https://shop.example/offer?utm_source=newsletter", referrer: "https://news.example/article?secret=query" });
+    const t = tracker(f, { manual: true });
+    t.track("signup_completed");
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.outgoing[0]!.body.web).toMatchObject({
+      url: "https://shop.example/offer?utm_source=newsletter",
+      route: "/offer",
+      referrer: "https://news.example/",
+    });
+    expect(JSON.stringify(f.outgoing[0]!.body)).not.toContain("secret=query");
   });
 
   it("honors beforeSend drops, exclusions, consent and rate limits for custom events", () => {
@@ -1217,9 +1237,25 @@ describe("browser tracker", () => {
     tracker(f, { autocapture: { taggedElements: true, formSubmissions: true } });
     const form = fakeElement("form", { action: "/signup" });
     const button = fakeElement("button", { "data-oc-event": "signup_click", type: "submit" }, form);
+    const implicit = fakeElement("button", { "data-oc-event": "implicit_submit_click" }, form);
+    const taggedForm = fakeElement("form", { action: "/tagged", "data-oc-event": "tagged_form_click" });
+    const taggedFormButton = fakeElement("button", { type: "submit" }, taggedForm);
     f.dispatch("document", "click", { target: button });
+    f.dispatch("document", "click", { target: implicit });
+    f.dispatch("document", "click", { target: taggedFormButton });
     f.dispatch("document", "submit", { target: form });
     expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission"]);
+  });
+
+  it("still captures tagged non-submit controls inside forms", () => {
+    const f = browserFixture({ url: "https://shop.example/signup" });
+    tracker(f, { autocapture: { taggedElements: true, formSubmissions: true } });
+    const form = fakeElement("form", { action: "/signup" });
+    const button = fakeElement("button", { "data-oc-event": "preview_click", type: "button" }, form);
+    const input = fakeElement("input", { "data-oc-event": "input_button_click", type: "button" }, form);
+    f.dispatch("document", "click", { target: button });
+    f.dispatch("document", "click", { target: input });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "preview_click", "input_button_click"]);
   });
 
   it("does not autocapture a form whose native validation reports failure", () => {
@@ -1231,8 +1267,14 @@ describe("browser tracker", () => {
     valid.checkValidity = () => true;
     f.dispatch("document", "submit", { target: invalid });
     expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
+    f.dispatch("document", "submit", { target: valid, defaultPrevented: true });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
     f.dispatch("document", "submit", { target: valid });
     expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission"]);
+    const unvalidated = fakeElement("form", { action: "/signup", novalidate: "" });
+    unvalidated.checkValidity = () => false;
+    f.dispatch("document", "submit", { target: unvalidated });
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "form_submission", "form_submission"]);
   });
 
   it("autocaptures interactions in manual pageview mode and detaches listeners with consent", () => {
@@ -1241,6 +1283,8 @@ describe("browser tracker", () => {
     expect(f.outgoing).toHaveLength(0);
     expect(f.listenerCount("document", "click")).toBe(1);
     expect(f.listenerCount("document", "submit")).toBe(1);
+    expect(f.listenerOptions("document", "click").at(-1)).toEqual({ passive: true });
+    expect(f.listenerOptions("document", "submit").at(-1)).toEqual({ passive: true });
     const anchor = fakeElement("a", { href: "https://external.example/" });
     f.dispatch("document", "click", { target: anchor });
     expect(f.outgoing.map((r) => r.body.name)).toEqual(["outbound_link_click"]);
@@ -1299,9 +1343,9 @@ describe("browser tracker", () => {
     f.win.opencounter = queue as unknown;
     queue("track", "signup_completed", { props: { plan: "free" } });
     vm.runInNewContext(TRACKER_INTERACTIONS_JS, { window: f.win, URL, URLSearchParams, Blob, console: f.win.console });
-    expect(f.outgoing.map((r) => r.body.name)).toEqual(["signup_completed", "$pv"]);
-    expect(f.outgoing[0]!.body.props).toEqual({ plan: "free" });
-    expect(f.outgoing[0]!.body.web.route).toBe("/start");
+    expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "signup_completed"]);
+    expect(f.outgoing[1]!.body.props).toEqual({ plan: "free" });
+    expect(f.outgoing[1]!.body.web.route).toBe("/start");
     expect(f.listenerCount("document", "click")).toBe(1);
     expect(f.listenerCount("document", "submit")).toBe(1);
     const anchor = fakeElement("a", { href: "https://external.example/out?token=secret#frag" });

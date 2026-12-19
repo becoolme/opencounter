@@ -6,7 +6,10 @@ import {
   parseGoalCreate,
   parseGoalPatch,
   parseGoalReportQuery,
+  goalReportFields,
+  sortGoalReportRows,
   type ConversionGoal,
+  type GoalReportRow,
 } from "../src/goals";
 import type { GoalReportQuery } from "../src/goals";
 import { HOUR } from "../src/store";
@@ -49,7 +52,7 @@ function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): Nor
 }
 
 function row(id: number, ts: number, visitor: string, extra: Partial<WebReportEventRow> = {}): WebReportEventRow {
-  return { id, ts, distinctId: null, visitor, props: null, web: null, ...extra };
+  return { id, ts, name: "signup", distinctId: null, visitor, props: null, web: null, ...extra };
 }
 
 function session(visitorKey: string, id: number, startTs: number, eventIds: number[], extra: Partial<StoredVisitSession> = {}): StoredVisitSession {
@@ -115,6 +118,14 @@ describe("conversion goal definitions", () => {
     expect(parseGoalCreate({ name: "Bad", event: "$pv" })).toBe("event must be an ordinary event name, not $pv");
     expect(parseGoalCreate({ name: "Bad", event: "signup", route: "/x" })).toBe("pass exactly one of event or route");
     expect(parseGoalCreate({ name: "Bad", event: "signup", props: { nested: {} } })).toBe("props.nested must be a string, number, boolean or null");
+    const proto = parseGoalCreate({ name: "Proto", event: "signup", props: JSON.parse('{"__proto__":"safe"}') });
+    expect(typeof proto).not.toBe("string");
+    if (typeof proto !== "string") {
+      expect(Object.prototype.hasOwnProperty.call(proto.props, "__proto__")).toBe(true);
+      expect((proto.props as Record<string, unknown>).__proto__).toBe("safe");
+    }
+    const routeFields = goalReportFields(goal({ kind: "route", eventName: null, route: "/checkout/complete" }), { dimensions: [], filters: [] });
+    expect(routeFields.conversionWeb).toEqual(expect.arrayContaining(["route", "path"]));
     expect(parseGoalPatch({})).toBe("A goal update must change name, event, route or props");
     expect(query().metrics).toEqual([
       "conversions",
@@ -127,6 +138,9 @@ describe("conversion goal definitions", () => {
     ]);
     expect(query({ metrics: "conversions,visit_conversion_rate" }).metrics).toEqual(["conversions", "visit_conversion_rate"]);
     expect(parseGoalReportQuery(new URLSearchParams("metrics=pageviews"), T0)).toContain("Unknown conversion metric");
+    expect(parseGoalReportQuery(new URLSearchParams("source=archive"), T0)).toContain("conversion reports do not read archive");
+    expect(typeof parseGoalReportQuery(new URLSearchParams("source=raw"), T0)).not.toBe("string");
+
   });
 
   it("matches exact properties and treats null as missing", () => {
@@ -186,6 +200,21 @@ describe("conversion report aggregation", () => {
     expect(part.rows.find((row) => row.dimensions.device === "mobile")).toMatchObject({ conversions: 0, converted_visits: 0, visits: 1, visit_conversion_rate: 0 });
   });
 
+  it("attributes a converted visit to its visit-start point while conversion events keep event time", () => {
+    const visit = session("visitor-a", 1, T0, [1], { interactions: 1, lastTs: T0 + 20 * MIN, endTs: T0 + 50 * MIN });
+    const conversion = row(2, T0 + 20 * MIN, "visitor-a");
+    const q = query({ from: new Date(T0).toISOString(), to: new Date(T0 + HOUR).toISOString(), interval: "15m" }, T0 + HOUR);
+    const part = aggregateGoalReport(goal(), [conversion], [], [visit], new Map([[2, visit]]), q);
+    expect(part.points).toHaveLength(4);
+    expect(part.points.map((point) => [point.conversions, point.converted_visits, point.visits])).toEqual([
+      [0, 1, 1],
+      [1, 0, 0],
+      [0, 0, 0],
+      [0, 0, 0],
+    ]);
+    expect(part.summary).toMatchObject({ conversions: 1, converted_visits: 1, visits: 1, visit_conversion_rate: 1 });
+  });
+
   it("distinguishes orphan, cross-boundary and unfinalized conversion events", () => {
     const inWindow = session("visitor-a", 1, T0, [1], { endTs: T0 + 30 * MIN });
     const before = session("visitor-a", 2, T0 - 2 * HOUR, [], { endTs: T0 + 10 * MIN });
@@ -217,18 +246,44 @@ describe("conversion report aggregation", () => {
 
   it("matches route goals against canonical routes with goal property filters", () => {
     const g = goal({ kind: "route", eventName: null, route: "/pricing/:plan", props: { plan: "pro" } });
-    const matching = row(1, T0, "visitor-a", { web: web("/pricing/acme", { route: "/pricing/:plan" }), props: { plan: "pro" } });
-    const wrongPlan = row(2, T0 + MIN, "visitor-a", { web: web("/pricing/acme", { route: "/pricing/:plan" }), props: { plan: "free" } });
+    const matching = row(1, T0, "visitor-a", { name: "$pv", web: web("/pricing/acme", { route: "/pricing/:plan" }), props: { plan: "pro" } });
+    const wrongPlan = row(2, T0 + MIN, "visitor-a", { name: "$pv", web: web("/pricing/acme", { route: "/pricing/:plan" }), props: { plan: "free" } });
     expect(goalEventMatches(g, matching)).toBe(true);
     expect(goalEventMatches(g, wrongPlan)).toBe(false);
   });
 
-  it("does not count gauges, timings or monitored streams as conversion events", () => {
+  it("does not count gauges, timings, monitored streams or ambient events as conversion events", () => {
     const g = goal();
     expect(goalEventMatches(g, row(1, T0, "v", { type: "gauge" }))).toBe(false);
     expect(goalEventMatches(g, row(1, T0, "v", { type: "timing" }))).toBe(false);
     expect(goalEventMatches(g, row(1, T0, "v", { type: "counter", expectedIntervalMs: 60_000 }))).toBe(false);
     expect(goalEventMatches(g, row(1, T0, "v", { type: "counter", expectedIntervalMs: null }))).toBe(true);
+    expect(goalEventMatches(g, row(1, T0, "v", { name: "other", type: "counter" }))).toBe(false);
+    const ambient = goal({ eventName: "heartbeat_ping" });
+    expect(goalEventMatches(ambient, row(1, T0, "v", { name: "heartbeat_ping", type: "counter", expectedIntervalMs: null }))).toBe(false);
+  });
+
+  it("orders breakdown rows by the requested metric order", () => {
+    const counts = (conversions: number, rate: number): GoalReportRow => ({
+      key: String(conversions),
+      values: ["newsletter"],
+      dimensions: { source: "newsletter" },
+      conversions,
+      converted_visitors: conversions,
+      converted_visits: conversions,
+      visits: 10,
+      visit_conversion_rate: rate,
+      visit_conversion_rate_numerator: conversions,
+      visit_conversion_rate_denominator: 10,
+      orphaned_conversions: 0,
+      cross_boundary_conversions: 0,
+      unfinalized_visit_conversions: 0,
+    });
+    const many = { ...counts(10, 0.1), key: "many" };
+    const efficient = { ...counts(1, 0.9), key: "efficient" };
+    const q = query({ metrics: "visit_conversion_rate", by: "source" });
+    expect(sortGoalReportRows([many, efficient], q)[0]).toBe(efficient);
+    expect(sortGoalReportRows([efficient, many], query({ metrics: "conversions", by: "source" }))[0]).toBe(many);
   });
 });
 
@@ -260,10 +315,30 @@ describe("stored conversion goals and links", () => {
       name: "signup",
     });
     expect(scan.events).toHaveLength(1);
-    expect(scan.events[0]).toMatchObject({ props: { plan: "free" }, web: { route: "/offer", device: "desktop" }, type: "counter", expectedIntervalMs: null });
+    expect(scan.events[0]).toMatchObject({ name: "signup", props: { plan: "free" }, web: { route: "/offer", device: "desktop" }, type: "counter", expectedIntervalMs: null });
     const links = store.conversionLinks(scan.events.map((event) => event.id), 1024 * 1024);
     expect(links.truncated).toBe(false);
     expect(links.links).toHaveLength(1);
     expect(links.links[0]!.session).toMatchObject({ entryPath: "/offer", source: "newsletter", interactions: 1 });
+  });
+
+  it("chunks conversion-link lookups within the SQL binding limit", () => {
+    const store = memoryStore();
+    store.initialize("hash", T0 - HOUR);
+    const events = [ev("$pv", T0, { web: web("/offer") })];
+    for (let i = 0; i < 101; i++) events.push(ev("signup", T0 + i + 1, { web: web("/offer") }));
+    store.insert(events, T0 + 2 * MIN, true, events.map(() => "visitor-a"));
+    const scan = store.webReportEvents({
+      from: T0 - 1,
+      to: T0 + HOUR,
+      limit: 200,
+      maxBytes: 1024 * 1024,
+      fields: { web: [], props: [], visitors: true, eventMeta: true },
+      name: "signup",
+    });
+    expect(scan.events).toHaveLength(101);
+    const links = store.conversionLinks(scan.events.map((event) => event.id), 1024 * 1024);
+    expect(links.truncated).toBe(false);
+    expect(links.links).toHaveLength(101);
   });
 });

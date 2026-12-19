@@ -91,6 +91,12 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a", props: { "bad key": 1 } }, NOW).ok).toBe(false);
     expect(parseBatch({ name: "a", props: { nested: { x: 1 } } }, NOW).ok).toBe(false);
     expect(parseBatch({ name: "a", props: { s: "x".repeat(LIMITS.maxPropStringLength + 1) } }, NOW).ok).toBe(false);
+    const proto = parseBatch({ name: "a", props: JSON.parse('{"__proto__":"safe"}') }, NOW);
+    expect(proto.ok).toBe(true);
+    if (proto.ok) {
+      expect(Object.prototype.hasOwnProperty.call(proto.events[0]!.props, "__proto__")).toBe(true);
+      expect((proto.events[0]!.props as Record<string, unknown>).__proto__).toBe("safe");
+    }
   });
 
   it("limits the magnitude of value on ingest, imports and explicit counters", () => {

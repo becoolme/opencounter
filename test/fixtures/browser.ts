@@ -45,6 +45,7 @@ export interface BrowserFixture {
   setUrl(raw: string): void;
   dispatch(target: "window" | "document", type: string, event?: unknown): void;
   listenerCount(target: "window" | "document", type: string): number;
+  listenerOptions(target: "window" | "document", type: string): unknown[];
   pending: Promise<unknown>[];
 }
 
@@ -92,11 +93,16 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
   };
   const windowListeners = new Map<string, Set<(event: any) => void>>();
   const docListeners = new Map<string, Set<(event: any) => void>>();
-  const listen = (map: Map<string, Set<(event: any) => void>>) => ({
-    addEventListener(type: string, listener: (event: any) => void) {
+  const windowListenerOptions = new Map<string, unknown[]>();
+  const docListenerOptions = new Map<string, unknown[]>();
+  const listen = (map: Map<string, Set<(event: any) => void>>, listenerOptions: Map<string, unknown[]>) => ({
+    addEventListener(type: string, listener: (event: any) => void, options?: unknown) {
       let set = map.get(type);
       if (!set) map.set(type, (set = new Set()));
       set.add(listener);
+      let opts = listenerOptions.get(type);
+      if (!opts) listenerOptions.set(type, (opts = []));
+      opts.push(options);
     },
     removeEventListener(type: string, listener: (event: any) => void) {
       map.get(type)?.delete(listener);
@@ -148,7 +154,7 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
     prerendering: options.prerendering ?? false,
     currentScript: script,
     querySelector: (selector: string) => (script && selector.includes("script") ? script : null),
-    ...listen(docListeners),
+    ...listen(docListeners, docListenerOptions),
   };
   const navigator: TrackerNavigator = {
     language: options.language ?? "en-CA",
@@ -180,7 +186,7 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
       warn: (...args: unknown[]) => logs.push(args),
       log: (...args: unknown[]) => logs.push(args),
     },
-    ...listen(windowListeners),
+    ...listen(windowListeners, windowListenerOptions),
   };
   return {
     win,
@@ -208,6 +214,9 @@ export function browserFixture(options: FixtureOptions = {}): BrowserFixture {
     dispatch,
     listenerCount(target: "window" | "document", type: string) {
       return (target === "window" ? windowListeners : docListeners).get(type)?.size ?? 0;
+    },
+    listenerOptions(target: "window" | "document", type: string) {
+      return [...((target === "window" ? windowListenerOptions : docListenerOptions).get(type) ?? [])];
     },
     pending,
   };

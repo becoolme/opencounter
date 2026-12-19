@@ -4457,8 +4457,15 @@ describe("worker", () => {
       fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
     const readKey = ((await (await admin("/v1/buckets/conversions/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
     const manageKey = ((await (await admin("/v1/buckets/conversions/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const projectReadKey = ((await (await admin("/v1/projects/conversions/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const projectManageKey = ((await (await admin("/v1/projects/conversions/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
 
     expect((await asKey(readKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Signup", event: "signup" }) })).status).toBe(403);
+    expect((await asKey(projectReadKey, "/v1/buckets/conversions/web/goals")).status).toBe(200);
+    expect((await asKey(projectReadKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Scoped", event: "signup" }) })).status).toBe(403);
+    const projectCreated = await asKey(projectManageKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Scoped", event: "signup" }) });
+    expect(projectCreated.status).toBe(201);
+    expect((await asKey(projectManageKey, `/v1/buckets/conversions/web/goals/${((await projectCreated.json()) as any).goal.id}`, { method: "DELETE" })).status).toBe(200);
     expect((await asKey(manageKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Bad", event: "$pv" }) })).status).toBe(400);
     const createdRes = await asKey(manageKey, "/v1/buckets/conversions/web/goals", {
       method: "POST",
@@ -4541,6 +4548,7 @@ describe("worker", () => {
     expect(report.conversionModel.denominator).toContain("finalized visits");
     expect(JSON.stringify(report)).not.toContain("query-secret");
     expect(JSON.stringify(report)).not.toContain("fragment-secret");
+    expect(JSON.stringify(report)).not.toContain("visitorKey");
 
     let rpcId = 0;
     const rpc = async (token: string, name: string, args: Record<string, unknown>) =>

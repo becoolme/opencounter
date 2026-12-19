@@ -1242,7 +1242,7 @@ const TOOLS: Tool[] = [
     chart: true,
     target: "bucket",
     description:
-      "Reports one conversion goal over raw events: conversion events, distinct converted visitors, converted finalized visits, finalized-visit conversion rate with numerator and denominator, plus orphan, cross-boundary and unfinalized counts in a summary, aligned series and breakdown rows. Attribution uses the visit's first page acquisition and entry/exit; device, geography and audience dimensions use first-page context where available. Conversion events count at their own time, visits at their start time. Events without a visit, events in visits that began before the window and events in still-open visits are explicit rather than silently folded into the rate. The report is raw-event only and is bucket-scoped because goals belong to buckets.",
+      "Reports one conversion goal over raw events: conversion events, distinct converted visitors, converted finalized visits, finalized-visit conversion rate with numerator and denominator, plus orphan, cross-boundary and unfinalized counts in a summary, aligned series and breakdown rows. Attribution uses the visit's first page acquisition and entry/exit; device, geography and audience dimensions use first-page context where available. Conversion events count at their own time; denominator visits and converted visits count at visit start time. Events without a visit, events in visits that began before the window and events in still-open visits are explicit rather than silently folded into the rate. The report is raw-event only and is bucket-scoped because goals belong to buckets.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1258,18 +1258,18 @@ const TOOLS: Tool[] = [
           items: { type: "string", enum: ["conversions", "converted_visitors", "converted_visits", "visit_conversion_rate", "orphaned_conversions", "cross_boundary_conversions", "unfinalized_visit_conversions"] },
           minItems: 1,
           maxItems: 7,
-          default: ["conversions", "converted_visitors", "converted_visits", "visit_conversion_rate"],
+          default: ["conversions", "converted_visitors", "converted_visits", "visit_conversion_rate", "orphaned_conversions", "cross_boundary_conversions", "unfinalized_visit_conversions"],
         },
         by: {
           type: "array",
           items: { type: "string" },
           maxItems: 2,
-          description: "Breakdown dimensions such as source, utm_campaign, entry_path, device or pathname; pass up to two for a bounded secondary breakdown.",
+          description: "Breakdown dimensions such as source, utm_campaign, entry_path or device; pass up to two for a bounded secondary breakdown. Page-path and custom-property dimensions are not conversion-rate dimensions.",
         },
         filters: {
           type: "object",
           description: 'Exact dimension values, such as {"source":"google","entry_path":"/pricing"}; null matches missing values through Unknown. Up to 5 entries.',
-          additionalProperties: { type: ["string", "number", "boolean", "null"] },
+          additionalProperties: { type: ["string", "null"] },
           maxProperties: 5,
         },
         limit: { ...LIMIT(100), default: 20 },

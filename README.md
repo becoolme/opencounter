@@ -67,10 +67,10 @@ interaction tracker: it may then also send untyped ordinary custom events (never
 monitored streams). Use a separate private key without origins for servers.
 Existing keys with `origins: null` retain their behavior. Each restricted key accepts up to 120 requests a minute per IP and
 6,000 a minute per key; excess requests get `429 rate_limited` with `Retry-After: 60`. The list shows each key's label,
-origins, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
+origins, interaction opt-in, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
 revoked key gets `401` at once. A bucket with no keys left
-keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label` and
-`origins`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
+keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label`,
+`origins` and `interactions`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
 do not know which.
 
 ## Send events
@@ -310,7 +310,7 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); on live ingest an explicit counter's value is nonnegative (zero and fractions allowed), negative measurements and gauge readings are allowed, and imports keep historical negative counter increments; timing values are also nonnegative |
-| `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
+| `web` | normalized page, attribution and audience dimensions on `$pv` or ordinary counted custom events; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
 
@@ -609,16 +609,19 @@ or null property. A bucket keeps at most 100 goals. Manage keys create, edit and
 read them:
 
 ```bash
-curl -X POST "https://<worker>/v1/buckets/myapp/web/goals"   -H "authorization: Bearer $MANAGE_KEY"   -H "content-type: application/json"   -d '{"name":"Free signup","event":"signup_completed","props":{"plan":"free"}}'
+curl -X POST "https://<worker>/v1/buckets/myapp/web/goals" \
+  -H "authorization: Bearer $MANAGE_KEY" -H "content-type: application/json" \
+  -d '{"name":"Free signup","event":"signup_completed","props":{"plan":"free"}}'
 # {"goal":{"id":"gl_…","name":"Free signup","type":"event","event":"signup_completed","route":null,"props":{"plan":"free"},…}}
 
 curl "https://<worker>/v1/buckets/myapp/web/goals" -H "authorization: Bearer $KEY"
 curl "https://<worker>/v1/buckets/myapp/web/goals/gl_…" -H "authorization: Bearer $KEY"
-curl -X PATCH "https://<worker>/v1/buckets/myapp/web/goals/gl_…" -H "authorization: Bearer $MANAGE_KEY" -d '{"props":{}}'
+curl -X PATCH "https://<worker>/v1/buckets/myapp/web/goals/gl_…" \
+  -H "authorization: Bearer $MANAGE_KEY" -H "content-type: application/json" -d '{"props":{}}'
 curl -X DELETE "https://<worker>/v1/buckets/myapp/web/goals/gl_…" -H "authorization: Bearer $MANAGE_KEY"
 ```
 
-`GET /v1/buckets/:b/web/goals/report?id=gl_…` reads the goal. It uses the same time-window, interval, timezone,
+`GET /v1/buckets/:b/web/goals/report?id=gl_…` reads the goal's conversion report. It uses the same time-window, interval, timezone,
 row-limit, cursor, coverage and cost semantics as a web report, with these metrics:
 
 - `conversions`: matching conversion events at their own event time;
@@ -631,16 +634,20 @@ row-limit, cursor, coverage and cost semantics as a web report, with these metri
 - `unfinalized_visit_conversions`: conversions in visits still inside the 30-minute idle timeout at read time.
 
 Several matching events in one visit count as several conversion events but only one converted visit. Conversion
-events count at their own time; denominator visits count at their start time. Orphan, cross-boundary and unfinalized
+events count at their own time; denominator visits and converted visits count at visit start time, so a series rate remains a visit-start cohort rate even when the conversion happens in a later point. Orphan, cross-boundary and unfinalized
 conversions still count as conversion events and converted visitors, but are not numerator conversions. Gauges,
 timing samples, monitored streams and ambient heartbeat/ping/visibility/timer-style events do not extend or create
 visits. Acquisition dimensions (`source`, `channel`, referrer and UTM fields) plus `entry_path` and `exit_path` come
 from the visit; device, geography and audience fields use first-page context where available, then conversion-event
-context. `by` accepts the web-report dimensions and up to two dimensions for a bounded secondary breakdown; `filters`
-exact-matches those dimensions, so filters such as `device=mobile` apply to the denominator too.
+context. `by` accepts up to two conversion-report dimensions: acquisition (`source`, `channel`, referrer and UTM
+fields), `entry_path`, `exit_path`, `hostname`, geography, `device`, `browser`, `os`, `language` and `viewport`.
+Page-path and custom-property dimensions are deliberately absent because a denominator visit has no single conversion
+page or conversion-event property. `filters` exact-matches those dimensions, so filters such as `device=mobile` apply
+to the denominator too.
 
 ```bash
-curl "https://<worker>/v1/buckets/myapp/web/goals/report?id=gl_…&range=7d&interval=1d&by=source,utm_campaign&limit=20"   -H "authorization: Bearer $KEY"
+curl "https://<worker>/v1/buckets/myapp/web/goals/report?id=gl_…&range=7d&interval=1d&by=source,utm_campaign&limit=20" \
+  -H "authorization: Bearer $KEY"
 ```
 
 The report is intentionally raw-event only: archived objects do not carry the derived visit links needed for this
@@ -805,11 +812,12 @@ credential survives.
 present. A server request never attributes the server's own User-Agent or geography: pass the original visitor's
 `web.userAgent`, `web.country` and `web.region` from the server SDK, and the user agent is reduced to the same bounded
 dimensions before storage. `viewportWidth` is bucketed into `sm` (<640), `md` (640–1023), `lg` (1024–1439) and `xl`
-(≥1440). `web` is accepted only on `$pv` and is stored separately from user `props`, so a property named `host` or
-`web` never collides with a built-in dimension.
+(≥1440). `web` is accepted on `$pv` and ordinary counted custom events, and is stored separately from user `props`, so a
+property named `host` or `web` never collides with a built-in dimension.
 
-**Field dictionary.** Every `$pv` has a `web` object on `GET /v1/buckets/:b/events` and in the R2 archive (other
-events, and raw events stored before this field existed, have `web: null`; older archive lines may omit it). All fields
+**Field dictionary.** Every `$pv` and context-carrying ordinary interaction event has a `web` object on
+`GET /v1/buckets/:b/events` and in the R2 archive (other events, and raw events stored before this field existed, have
+`web: null`; older archive lines may omit it). All fields
 are bounded; attribution `source` and `channel` are non-null strings and all other fields are nullable.
 
 | Field | Source | Nullable | Meaning |
@@ -843,7 +851,7 @@ query these normalized dimensions and visit metrics directly.
 
 ### Browser tracker
 
-The Worker serves a small standalone tracker at `/tracker.js` (about 19 KB minified, about 7 KB gzip). Add the deferred
+The Worker serves a small standalone tracker at `/tracker.js` (under 20 KB minified, about 7 KB gzip). Add the deferred
 snippet to your pages; it sends the built-in `$pv` with the normalized `web` context. Interaction collection is a
 separate opt-in asset, `/tracker-interactions.js`, so sites that only count pages do not pay for its bytes:
 
@@ -895,7 +903,7 @@ adds the same sanitized current-page context as the page view (route template in
 The npm `opencounter/tracker` build includes the helper; the baseline standalone `/tracker.js` deliberately does not.
 `data-autocapture` enables all four categories, or opt into them individually as above: outbound links
 (`outbound_link_click`), recognized download files (`file_download`), elements explicitly tagged with
-`data-oc-event` and optional `data-oc-label`, and native-validation-passing form submissions (`form_submission`).
+`data-oc-event` and optional `data-oc-label`, and uncanceled native-validation-passing form submissions (`form_submission`).
 Destinations are normalized to host/path without query, fragment or credentials; tagged values use data attributes
 only. Autocapture never reads link or element inner text, form field values, cookies, localStorage or arbitrary DOM
 data, and a tagged submit control does not duplicate the form's own submission event. Public browser ingest keys

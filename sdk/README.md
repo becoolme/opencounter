@@ -125,7 +125,7 @@ Autocapture is off unless `autocapture` is set. It is category-based rather than
 `outboundLinks`, `downloads`, `taggedElements` and `formSubmissions` can be enabled together or individually. It
 records only normalized destination host/path metadata and explicit `data-oc-event`/`data-oc-label` attributes — never
 link or element inner text, form field values, queries, fragments, credentials, cookies, localStorage or arbitrary DOM
-data. Form capture fires only for submissions that pass native validation, listeners are passive and removed when
+data. Form capture fires only for uncanceled submissions that pass native validation, listeners are passive and removed when
 tracking is disabled, and a tagged submit control does not duplicate its form's submission event.
 
 The standalone baseline served at `/tracker.js` intentionally remains pageview-only and small. Use

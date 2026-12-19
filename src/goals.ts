@@ -1,6 +1,6 @@
 import { REPORT_LIMITS, ReportError, UNKNOWN_DIMENSION, parseReportTimeQuery, reportPointIndex, reportPointStarts, type ReportDimensionValue, type ReportTimeQuery, type WebReportEventRow } from "./report";
-import { VISIT_TIMEOUT_MS, type StoredVisitSession } from "./sessions";
-import { LIMITS, NAME_RE, PROP_KEY_RE, type PropValue } from "./validate";
+import { VISIT_TIMEOUT_MS, qualifyingInteraction, type StoredVisitSession } from "./sessions";
+import { LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, type PropValue } from "./validate";
 import type { WebContext } from "./web";
 
 export { GOAL_LIMITS } from "./goal-types";
@@ -34,7 +34,8 @@ function cleanGoalProps(raw: unknown): Record<string, PropValue> | string {
     } else if (typeof value !== "boolean" && value !== null) {
       return `props.${key} must be a string, number, boolean or null`;
     }
-    out[key] = value as PropValue;
+    // `__proto__` is a valid property key but a plain assignment would mutate the object's prototype.
+    Object.defineProperty(out, key, { value: value as PropValue, writable: true, enumerable: true, configurable: true });
   }
   return out;
 }
@@ -195,6 +196,8 @@ export function goalReportDimension(rawName: string): GoalDimensionRef | string 
 
 /** Parses a goal report query. There is no archive source: visit attribution is raw derived state. */
 export function parseGoalReportQuery(q: URLSearchParams, now: number): GoalReportQuery | string {
+  const source = q.get("source");
+  if (source !== null && source !== "raw") return 'source must be "raw"; conversion reports do not read archive objects';
   const time = parseReportTimeQuery(q, now);
   if (typeof time === "string") return time;
   const metrics: GoalReportMetric[] = [];
@@ -282,7 +285,10 @@ export function goalReportFields(goal: ConversionGoal, query: Pick<GoalReportQue
     conversionWeb.add(ref.field);
     if (!ref.acquisition) firstPageWeb.add(ref.field);
   }
-  if (goal.kind === "route") conversionWeb.add("route");
+  if (goal.kind === "route") {
+    conversionWeb.add("route");
+    conversionWeb.add("path");
+  }
   return { conversionWeb: [...conversionWeb], firstPageWeb: [...firstPageWeb], props: Object.keys(goal.props) };
 }
 
@@ -298,11 +304,17 @@ export function goalPropsMatch(props: Record<string, PropValue> | null, expected
 /** Whether one scanned candidate is an ordinary conversion event for this goal. */
 export function goalEventMatches(goal: ConversionGoal, event: WebReportEventRow): boolean {
   if (!goalPropsMatch(event.props, goal.props)) return false;
+  // Scans materialize the candidate name. If it is absent, fail closed rather than risking a
+  // match against an event the scan never intended to represent.
+  const name = event.name;
+  if (!name) return false;
   if (goal.kind === "event") {
-    if (event.type === "gauge" || event.type === "timing") return false;
-    if (event.expectedIntervalMs !== null && event.expectedIntervalMs !== undefined) return false;
-    return true;
+    if (name !== goal.eventName) return false;
+    // Conversion goals use the same person-initiated boundary as visit derivation: gauges,
+    // timing samples, monitored streams and ambient heartbeat/ping-style events never qualify.
+    return qualifyingInteraction({ name, type: event.type, expectedIntervalMs: event.expectedIntervalMs });
   }
+  if (name !== PAGE_VIEW) return false;
   const route = event.web?.route ?? event.web?.path ?? null;
   return route === goal.route;
 }
@@ -469,7 +481,7 @@ function filtersMatch(
 
 /**
  * Aggregates one bucket's conversion candidates, derived visits and conversion-to-visit links.
- * Events count by their own time. A visit conversion counts once, at its first matching event;
+ * Events count by their own time. A visit conversion counts once, in the visit's own start point;
  * it enters the rate only when the visit both starts inside the window and has finalized by asOf.
  */
 export function aggregateGoalReport(
@@ -543,7 +555,10 @@ export function aggregateGoalReport(
     const key = sessionKey(session);
     if (countedVisitConversions.has(key)) continue;
     countedVisitConversions.add(key);
-    for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) acc.convertedVisits.set(key, session);
+    // A converted visit belongs to the same time cohort as its denominator: the visit start.
+    // Conversion events themselves remain in the later point at which they happened.
+    const visitPoint = points[pointIndex(session.startTs)];
+    for (const acc of [summary, ...(visitPoint ? [visitPoint] : []), ...(group ? [group] : [])]) acc.convertedVisits.set(key, session);
   }
 
   return {
@@ -560,14 +575,17 @@ function compareDimensionValues(a: ReportDimensionValue, b: ReportDimensionValue
   return String(a) < String(b) ? -1 : 1;
 }
 
-/** Deterministic conversion-row order: conversions descending, then rate and dimensions. */
+/** Deterministic conversion-row order: the requested metrics in order, then dimensions. */
 export function sortGoalReportRows(rows: GoalReportRow[], query: GoalReportQuery): GoalReportRow[] {
   return [...rows].sort((a, b) => {
-    if (a.conversions !== b.conversions) return b.conversions - a.conversions;
-    if (a.visit_conversion_rate !== b.visit_conversion_rate) {
-      if (a.visit_conversion_rate === null) return 1;
-      if (b.visit_conversion_rate === null) return -1;
-      return b.visit_conversion_rate - a.visit_conversion_rate;
+    for (const metric of query.metrics) {
+      const av = a[metric];
+      const bv = b[metric];
+      if (av === null && bv === null) continue;
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      const diff = bv - av;
+      if (diff) return diff;
     }
     for (let i = 0; i < query.dimensions.length; i++) {
       const diff = compareDimensionValues(a.values[i] ?? UNKNOWN_DIMENSION, b.values[i] ?? UNKNOWN_DIMENSION);
@@ -650,7 +668,7 @@ export function decodeGoalReportCursor(raw: string | null, goal: ConversionGoal,
 }
 
 export const GOAL_REPORT_MODEL = {
-  window: "half-open [from,to): conversion events count at their event time; rate-denominator visits count at their start time",
+  window: "half-open [from,to): conversion events count at their event time; rate-denominator visits and converted visits count at their visit start time",
   conversion:
     "a conversion is a scanned ordinary counted event matching the goal exactly; multiple matching events in one visit count as conversion events but only one converted visit",
   attribution:

@@ -125,6 +125,8 @@ export interface WebReportQuery {
 export interface WebReportEventRow {
   id: number;
   ts: number;
+  /** The scanned event name, materialized when event metadata is requested. */
+  name?: string;
   distinctId: string | null;
   visitor: string | null;
   props: Record<string, PropValue> | null;

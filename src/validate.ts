@@ -338,7 +338,8 @@ export function normalizeEvent(
         } else if (typeof v !== "boolean" && v !== null) {
           return `props.${key} must be a string, number, boolean or null`;
         }
-        cleanProps[key] = v as PropValue;
+        // `__proto__` is a valid analytics property key but a plain assignment would mutate the object.
+        Object.defineProperty(cleanProps, key, { value: v as PropValue, writable: true, enumerable: true, configurable: true });
       }
     }
   }

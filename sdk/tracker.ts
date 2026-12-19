@@ -157,8 +157,8 @@ export interface TrackerDocument {
   querySelectorAll?(selector: string): ArrayLike<TrackerScript>;
   scripts?: ArrayLike<TrackerScript>;
   getElementsByTagName?(name: string): ArrayLike<TrackerScript>;
-  addEventListener?(type: string, listener: (event: any) => void): void;
-  removeEventListener?(type: string, listener: (event: any) => void): void;
+  addEventListener?(type: string, listener: (event: any) => void, options?: unknown): void;
+  removeEventListener?(type: string, listener: (event: any) => void, options?: unknown): void;
 }
 
 export interface TrackerNavigator {
@@ -348,16 +348,18 @@ function normalizeExclude(raw: unknown): string[] {
 }
 
 function sanitizeProps(raw: unknown, base?: PageviewProps): PageviewProps {
-  const out: PageviewProps = {};
+  // A null prototype keeps even `__proto__` as ordinary data instead of mutating the object.
+  const out: PageviewProps = Object.create(null);
   const add = (input: unknown) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) return;
     for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
       if (Object.keys(out).length >= MAX_PROPS) break;
       if (!PROP_KEY_RE.test(key)) continue;
-      if (typeof value === "string") out[key] = truncateText(value, MAX_PROP_STRING);
-      else if (typeof value === "number") {
-        if (Number.isFinite(value)) out[key] = value;
-      } else if (typeof value === "boolean" || value === null) out[key] = value;
+      const clean =
+        typeof value === "string" ? truncateText(value, MAX_PROP_STRING) :
+        typeof value === "number" && Number.isFinite(value) ? value :
+        typeof value === "boolean" || value === null ? value : undefined;
+      if (clean !== undefined || value === null) out[key] = clean as string | number | boolean | null;
     }
   };
   add(base);
@@ -693,31 +695,31 @@ function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPO
     out.engagement = { ...(typeof out.engagement === "object" ? out.engagement : {}), ...options };
   }
   if (TRACKER_INTERACTIONS) {
-  const capture = scriptAttr(script, "data-autocapture");
-  if (capture !== null || (script && hasAttr(script, "data-autocapture"))) {
-    const parsed = parseBoolean(capture, true);
-    if (parsed !== undefined) out.autocapture = parsed;
-  }
-  const captureOptions: AutocaptureOptions = out.autocapture === true
-    ? { outboundLinks: true, downloads: true, taggedElements: true, formSubmissions: true }
-    : { ...(typeof out.autocapture === "object" ? out.autocapture : {}) };
-  let captureParts = false;
-  for (const [attribute, key] of [
-    ["data-autocapture-outbound-links", "outboundLinks"],
-    ["data-autocapture-downloads", "downloads"],
-    ["data-autocapture-tagged-elements", "taggedElements"],
-    ["data-autocapture-form-submissions", "formSubmissions"],
-  ] as const) {
-    const raw = scriptAttr(script, attribute);
-    if (raw !== null || (script && hasAttr(script, attribute))) {
-      const parsed = parseBoolean(raw, true);
-      if (parsed !== undefined) {
-        captureOptions[key] = parsed;
-        captureParts = true;
+    const capture = scriptAttr(script, "data-autocapture");
+    if (capture !== null || (script && hasAttr(script, "data-autocapture"))) {
+      const parsed = parseBoolean(capture, true);
+      if (parsed !== undefined) out.autocapture = parsed;
+    }
+    const captureOptions: AutocaptureOptions = out.autocapture === true
+      ? { outboundLinks: true, downloads: true, taggedElements: true, formSubmissions: true }
+      : { ...(typeof out.autocapture === "object" ? out.autocapture : {}) };
+    let captureParts = false;
+    for (const [attribute, key] of [
+      ["data-autocapture-outbound-links", "outboundLinks"],
+      ["data-autocapture-downloads", "downloads"],
+      ["data-autocapture-tagged-elements", "taggedElements"],
+      ["data-autocapture-form-submissions", "formSubmissions"],
+    ] as const) {
+      const raw = scriptAttr(script, attribute);
+      if (raw !== null || (script && hasAttr(script, attribute))) {
+        const parsed = parseBoolean(raw, true);
+        if (parsed !== undefined) {
+          captureOptions[key] = parsed;
+          captureParts = true;
+        }
       }
     }
-  }
-  if (captureParts) out.autocapture = captureOptions;
+    if (captureParts) out.autocapture = captureOptions;
   }
   return out;
 }
@@ -1217,216 +1219,227 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   if (TRACKER_INTERACTIONS) {
     const capture = config.autocapture ?? { outboundLinks: false, downloads: false, taggedElements: false, formSubmissions: false };
     const createInteractions = () => {
-  const interactionContext = (): { web: PageviewWeb; path: string } | null => {
-    const ctx = contextFromLocation();
-    if (!ctx) return null;
-    const snap = locationSnapshot(loc);
-    const pageOrigin = snap?.origin ?? browsersOrigin(loc);
-    if (config.origins.length && (!pageOrigin || !originAllowed(config.origins, pageOrigin))) return null;
-    const pathname = snap?.pathname;
-    if (config.exclude.some((pattern) => globMatch(pattern, ctx.path) || (pathname && globMatch(pattern, pathname)))) return null;
+      const interactionContext = (): { web: PageviewWeb; path: string } | null => {
+        const ctx = contextFromLocation();
+        if (!ctx) return null;
+        const snap = locationSnapshot(loc);
+        const pageOrigin = snap?.origin ?? browsersOrigin(loc);
+        if (config.origins.length && (!pageOrigin || !originAllowed(config.origins, pageOrigin))) return null;
+        const pathname = snap?.pathname;
+        if (config.exclude.some((pattern) => globMatch(pattern, ctx.path) || (pathname && globMatch(pattern, pathname)))) return null;
 
-    const page: PageviewInfo = {
-      path: ctx.path,
-      route: ctx.path,
-      url: ctx.url,
-      referrer: null,
-      language: normalizeLanguage(nav?.languages?.[0] ?? nav?.language),
-      viewportWidth: coarseViewportWidth(viewportWidthInput),
-      props: { ...props },
-    };
-    if (beforeSend) {
-      try {
-        const result = beforeSend({ ...page, props: { ...page.props } });
-        if (result === false || result === null) return null;
-        if (typeof result === "string") {
-          const template = validRoute(result);
-          if (!template) return null;
-          page.route = template;
-        } else if (result && typeof result === "object" && result.route !== undefined) {
-          const template = validRoute(result.route);
-          if (template) page.route = template;
-          else if (result.route !== null) return null;
+        const page: PageviewInfo = {
+          path: ctx.path,
+          route: ctx.path,
+          url: ctx.url,
+          // A conversion can be the first observable hit in manual mode (or after its page view was
+          // rate-limited). Preserve the same sanitized landing-referrer attribution a page view would have.
+          referrer: !sentAny && doc ? safeReferrer(doc.referrer, ctx.host) : null,
+          language: normalizeLanguage(nav?.languages?.[0] ?? nav?.language),
+          viewportWidth: coarseViewportWidth(viewportWidthInput),
+          props: { ...props },
+        };
+        if (beforeSend) {
+          try {
+            const result = beforeSend({ ...page, props: { ...page.props } });
+            if (result === false || result === null) return null;
+            if (typeof result === "string") {
+              const template = validRoute(result);
+              if (!template) return null;
+              page.route = template;
+            } else if (result && typeof result === "object" && result.route !== undefined) {
+              const template = validRoute(result.route);
+              if (template) page.route = template;
+              else if (result.route !== null) return null;
+            }
+          } catch (err) {
+            warn("beforeSend failed", err);
+            return null;
+          }
         }
-      } catch (err) {
-        warn("beforeSend failed", err);
-        return null;
-      }
-    }
-    if (page.url && page.route !== page.path) {
-      try {
-        const safe = new URL(page.url);
-        safe.pathname = page.route;
-        const rewritten = safe.href;
-        page.url = safe.pathname.length <= MAX_PATH && rewritten.length <= MAX_URL ? rewritten : null;
-      } catch {
-        page.url = null;
-      }
-    }
-    if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
-      page.route = "";
-      page.url = null;
-    }
-    const web: PageviewWeb = {};
-    if (page.url) web.url = page.url;
-    if (page.route) web.route = page.route;
-    if (page.language) web.language = page.language;
-    if (page.viewportWidth !== null) web.viewportWidth = page.viewportWidth;
-    return { web, path: page.route || page.path };
-  };
-
-  const sendInteraction = (name: string, rawProps?: PageviewProps, context = true): boolean => {
-    if (!enabled || !EVENT_NAME_RE.test(name)) return false;
-    const base = interactionContext();
-    if (!base) return false;
-    const payload: Record<string, unknown> = { name };
-    const cleanProps = sanitizeProps(rawProps);
-    if (Object.keys(cleanProps).length) payload.props = cleanProps;
-    if (context && Object.keys(base.web).length) payload.web = base.web;
-    return send(payload);
-  };
-
-  interface ElementLike {
-    getAttribute?(name: string): string | null;
-    closest?(selector: string): unknown;
-  }
-
-  const elementLike = (value: unknown): ElementLike | null => {
-    if (!value || typeof value !== "object") return null;
-    const element = value as ElementLike;
-    return typeof element.getAttribute === "function" || typeof element.closest === "function" ? element : null;
-  };
-
-  const closestElement = (value: unknown, selector: string): ElementLike | null => {
-    const element = elementLike(value);
-    if (!element || typeof element.closest !== "function") return null;
-    return elementLike(element.closest(selector));
-  };
-
-  const attribute = (element: ElementLike | null, name: string): string | null => {
-    if (!element || typeof element.getAttribute !== "function") return null;
-    const value = element.getAttribute(name);
-    return typeof value === "string" ? value : null;
-  };
-
-  const addLabel = (out: PageviewProps, element: ElementLike | null): PageviewProps => {
-    const label = attribute(element, "data-oc-label");
-    if (label) {
-      const cleaned = truncateText(cleanText(label), MAX_LABEL);
-      if (cleaned) out.label = cleaned;
-    }
-    return out;
-  };
-
-  const destinationProps = (raw: string | null): PageviewProps | null => {
-    if (raw === null) return {};
-    try {
-      const snap = locationSnapshot(loc);
-      const base = snap?.origin ? `${snap.origin}${snap.pathname || "/"}` : undefined;
-      const parsed = new URL(raw.trim(), base);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-      const path = parsed.pathname || "/";
-      if (path.length > MAX_PATH || !ROUTE_RE.test(path)) return null;
-      const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
-      if (!hostname || hostname.length > 253) return null;
-      const port = parsed.port ? `:${parsed.port}` : "";
-      return { destination_host: `${hostname}${port}`, destination_path: path };
-    } catch {
-      return null;
-    }
-  };
-
-  const resolvedUrl = (raw: string): URL | null => {
-    try {
-      const snap = locationSnapshot(loc);
-      const base = snap?.origin ? `${snap.origin}${snap.pathname || "/"}` : undefined;
-      const parsed = new URL(raw.trim(), base);
-      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const onClick = (event: { target?: unknown }) => {
-    if (!enabled || (!capture.outboundLinks && !capture.downloads && !capture.taggedElements)) return;
-    try {
-      const tagged = closestElement(event.target, "[data-oc-event]");
-      if (tagged && capture.taggedElements) {
-        // A tagged submit control inside a form is represented by the validated form submission,
-        // not by a second click event for the same action.
-        if (!(capture.formSubmissions && closestElement(tagged, "form"))) {
-          const name = attribute(tagged, "data-oc-event");
-          if (name && EVENT_NAME_RE.test(name)) sendInteraction(name, addLabel({}, tagged));
+        if (page.url && page.route !== page.path) {
+          try {
+            const safe = new URL(page.url);
+            safe.pathname = page.route;
+            const rewritten = safe.href;
+            page.url = safe.pathname.length <= MAX_PATH && rewritten.length <= MAX_URL ? rewritten : null;
+          } catch {
+            page.url = null;
+          }
         }
-        return;
-      }
-      const anchor = closestElement(event.target, "a[href]");
-      const href = attribute(anchor, "href");
-      if (!anchor || !href) return;
-      const url = resolvedUrl(href);
-      if (!url) return;
-      const download = attribute(anchor, "download");
-      if (capture.downloads && (download !== null || DOWNLOAD_FILE_RE.test(url.pathname))) {
-        sendInteraction("file_download", addLabel(destinationProps(href) ?? {}, anchor));
-        return;
-      }
-      if (!capture.outboundLinks) return;
-      const snap = locationSnapshot(loc);
-      const pageOrigin = snap?.origin ?? browsersOrigin(loc);
-      if (!pageOrigin) return;
-      try {
-        if (new URL(pageOrigin).origin !== url.origin) {
-          sendInteraction("outbound_link_click", addLabel(destinationProps(href) ?? {}, anchor));
+        if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
+          page.route = "";
+          page.url = null;
         }
-      } catch {
-        // A malformed page origin denies comparison rather than blocking the click.
+        const web: PageviewWeb = {};
+        if (page.url) web.url = page.url;
+        if (page.route) web.route = page.route;
+        if (page.referrer) web.referrer = page.referrer;
+        if (page.language) web.language = page.language;
+        if (page.viewportWidth !== null) web.viewportWidth = page.viewportWidth;
+        return { web, path: page.route || page.path };
+      };
+
+      const sendInteraction = (name: string, rawProps?: PageviewProps, context = true): boolean => {
+        if (!enabled || !EVENT_NAME_RE.test(name)) return false;
+        const base = interactionContext();
+        if (!base) return false;
+        const payload: Record<string, unknown> = { name };
+        const cleanProps = sanitizeProps(rawProps);
+        if (Object.keys(cleanProps).length) payload.props = cleanProps;
+        if (context && Object.keys(base.web).length) payload.web = base.web;
+        return send(payload);
+      };
+
+      interface ElementLike {
+        getAttribute?(name: string): string | null;
+        closest?(selector: string): unknown;
       }
-    } catch {
-      // Event delegation must never affect navigation.
-    }
-  };
 
-  const onSubmit = (event: { target?: unknown }) => {
-    if (!enabled || !capture.formSubmissions) return;
-    try {
-      const form = closestElement(event.target, "form") ?? elementLike(event.target);
-      if (!form) return;
-      const validity = form as { checkValidity?: () => boolean };
-      if (typeof validity.checkValidity === "function" && !validity.checkValidity()) return;
-      const action = attribute(form, "action");
-      const props = action !== null ? (destinationProps(action) ?? {}) : {};
-      // The browser fires submit only after native constraint validation succeeds. The handler is
-      // passive and asynchronous; it never blocks or delays the submission itself.
-      sendInteraction("form_submission", addLabel(props, form));
-    } catch {
-      // ignore
-    }
-  };
+      const elementLike = (value: unknown): ElementLike | null => {
+        if (!value || typeof value !== "object") return null;
+        const element = value as ElementLike;
+        return typeof element.getAttribute === "function" || typeof element.closest === "function" ? element : null;
+      };
 
-  let interactionsAttached = false;
-  const attachInteractions = () => {
-    if (interactionsAttached) return;
-    interactionsAttached = true;
-    try {
-      if (capture.outboundLinks || capture.downloads || capture.taggedElements) {
-        doc?.addEventListener?.("click", onClick);
-      }
-      if (capture.formSubmissions) doc?.addEventListener?.("submit", onSubmit);
-    } catch {
-      // ignore
-    }
-  };
+      const closestElement = (value: unknown, selector: string): ElementLike | null => {
+        const element = elementLike(value);
+        if (!element || typeof element.closest !== "function") return null;
+        return elementLike(element.closest(selector));
+      };
 
-  const detachInteractions = () => {
-    if (!interactionsAttached) return;
-    interactionsAttached = false;
-    try {
-      doc?.removeEventListener?.("click", onClick);
-      doc?.removeEventListener?.("submit", onSubmit);
-    } catch {
-      // ignore
-    }
-  };
+      const attribute = (element: ElementLike | null, name: string): string | null => {
+        if (!element || typeof element.getAttribute !== "function") return null;
+        const value = element.getAttribute(name);
+        return typeof value === "string" ? value : null;
+      };
+
+      const addLabel = (out: PageviewProps, element: ElementLike | null): PageviewProps => {
+        const label = attribute(element, "data-oc-label");
+        if (label) {
+          const cleaned = truncateText(cleanText(label), MAX_LABEL);
+          if (cleaned) out.label = cleaned;
+        }
+        return out;
+      };
+
+      const destinationProps = (raw: string | null): PageviewProps | null => {
+        if (raw === null) return {};
+        try {
+          const snap = locationSnapshot(loc);
+          const base = snap?.origin ? `${snap.origin}${snap.pathname || "/"}` : undefined;
+          const parsed = new URL(raw.trim(), base);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+          const path = parsed.pathname || "/";
+          if (path.length > MAX_PATH || !ROUTE_RE.test(path)) return null;
+          const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+          if (!hostname || hostname.length > 253) return null;
+          const port = parsed.port ? `:${parsed.port}` : "";
+          return { destination_host: `${hostname}${port}`, destination_path: path };
+        } catch {
+          return null;
+        }
+      };
+
+      const resolvedUrl = (raw: string): URL | null => {
+        try {
+          const snap = locationSnapshot(loc);
+          const base = snap?.origin ? `${snap.origin}${snap.pathname || "/"}` : undefined;
+          const parsed = new URL(raw.trim(), base);
+          return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const onClick = (event: { target?: unknown }) => {
+        if (!enabled || (!capture.outboundLinks && !capture.downloads && !capture.taggedElements)) return;
+        try {
+          const tagged = closestElement(event.target, "[data-oc-event]");
+          if (tagged && capture.taggedElements) {
+            // A tagged submit control inside a form is represented by the validated form submission,
+            // not by a second click event for the same action. Non-submit controls inside forms still
+            // count as the tagged elements they explicitly declare themselves to be.
+            const control = closestElement(event.target, "button,input");
+            const controlTagValue = (control as { tagName?: unknown; tag?: unknown } | null)?.tagName ?? (control as { tag?: unknown } | null)?.tag;
+            const controlTag = typeof controlTagValue === "string" ? controlTagValue.toLowerCase() : "";
+            const controlType = (attribute(control, "type") ?? "").toLowerCase();
+            const submits =
+              controlTag === "button" ? controlType !== "button" && controlType !== "reset" :
+              controlTag === "input" ? controlType === "submit" || controlType === "image" : false;
+            if (!(capture.formSubmissions && control && submits && closestElement(control, "form"))) {
+              const name = attribute(tagged, "data-oc-event");
+              if (name && EVENT_NAME_RE.test(name)) sendInteraction(name, addLabel({}, tagged));
+            }
+            return;
+          }
+          const anchor = closestElement(event.target, "a[href]");
+          const href = attribute(anchor, "href");
+          if (!anchor || !href) return;
+          const url = resolvedUrl(href);
+          if (!url) return;
+          const download = attribute(anchor, "download");
+          if (capture.downloads && (download !== null || DOWNLOAD_FILE_RE.test(url.pathname))) {
+            sendInteraction("file_download", addLabel(destinationProps(href) ?? {}, anchor));
+            return;
+          }
+          if (!capture.outboundLinks) return;
+          const snap = locationSnapshot(loc);
+          const pageOrigin = snap?.origin ?? browsersOrigin(loc);
+          if (!pageOrigin) return;
+          try {
+            if (new URL(pageOrigin).origin !== url.origin) {
+              sendInteraction("outbound_link_click", addLabel(destinationProps(href) ?? {}, anchor));
+            }
+          } catch {
+            // A malformed page origin denies comparison rather than blocking the click.
+          }
+        } catch {
+          // Event delegation must never affect navigation.
+        }
+      };
+
+      const onSubmit = (event: { target?: unknown; defaultPrevented?: boolean }) => {
+        if (!enabled || !capture.formSubmissions || event.defaultPrevented === true) return;
+        try {
+          const form = closestElement(event.target, "form") ?? elementLike(event.target);
+          if (!form) return;
+          const validity = form as { checkValidity?: () => boolean };
+          if (attribute(form, "novalidate") === null && typeof validity.checkValidity === "function" && !validity.checkValidity()) return;
+          const action = attribute(form, "action");
+          const props = action !== null ? (destinationProps(action) ?? {}) : {};
+          // The browser fires submit only after native constraint validation succeeds. The handler is
+          // passive and asynchronous; it never blocks or delays the submission itself.
+          sendInteraction("form_submission", addLabel(props, form));
+        } catch {
+          // ignore
+        }
+      };
+
+      let interactionsAttached = false;
+      const attachInteractions = () => {
+        if (interactionsAttached) return;
+        interactionsAttached = true;
+        try {
+          if (capture.outboundLinks || capture.downloads || capture.taggedElements) {
+            doc?.addEventListener?.("click", onClick, { passive: true });
+          }
+          if (capture.formSubmissions) doc?.addEventListener?.("submit", onSubmit, { passive: true });
+        } catch {
+          // ignore
+        }
+      };
+
+      const detachInteractions = () => {
+        if (!interactionsAttached) return;
+        interactionsAttached = false;
+        try {
+          doc?.removeEventListener?.("click", onClick);
+          doc?.removeEventListener?.("submit", onSubmit);
+        } catch {
+          // ignore
+        }
+      };
 
 
       return { attach: attachInteractions, detach: detachInteractions, track: sendInteraction };
@@ -1846,7 +1859,12 @@ export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
     const command = call[0];
     try {
       if (command === "pageview" && i >= firstAllowed) tracker.pageview((call[1] as PageviewInput) ?? {});
-      else if (command === "track" && i >= firstAllowed) tracker.track(String(call[1] ?? ""), (call[2] as TrackEventOptions) ?? {});
+      else if (TRACKER_INTERACTIONS && command === "track" && i >= firstAllowed) {
+        // The load page view is the visit's first hit. Run it before a queued interaction so
+        // that conversion joins the visit instead of becoming an orphan.
+        if (!config.manual && tracker.enabled && !tracker.started) tracker.enable();
+        tracker.track(String(call[1] ?? ""), (call[2] as TrackEventOptions) ?? {});
+      }
       else if (command === "setProps" || command === "props") tracker.setProps((call[1] as PageviewProps) ?? {});
       else if (command === "setBeforeSend") tracker.setBeforeSend((call[1] as BeforeSend) ?? null);
     } catch {

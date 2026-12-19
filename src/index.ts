@@ -475,7 +475,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, web reports, marks, stats, alerts and comparisons only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, web and conversion reports, marks, stats, alerts and comparisons only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
@@ -963,11 +963,14 @@ async function scanWebReportRows(
     asOf: visits?.asOf ?? query.to,
     visits: visits !== undefined,
     visitLimit: Math.max(1, rawLimit),
+    visitEvidenceLimit: Math.max(1, rawLimit),
+    visitTotalLimit: Math.max(1, rawLimit),
   });
   if (!raw) return null;
   const rawBytes = raw.bytes + raw.visits.bytes;
-  if (raw.truncated || raw.visits.truncated || raw.events.length > scanCap.events || raw.events.length > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
-  budget.events -= raw.events.length;
+  const rawRows = raw.events.length + raw.visits.sessions.length + raw.visits.evidenceRows;
+  if (raw.truncated || raw.visits.truncated || rawRows > scanCap.events || rawRows > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
+  budget.events -= rawRows;
 
   let archiveUsed = false;
   let archiveCount = 0;
@@ -982,7 +985,7 @@ async function scanWebReportRows(
     if (objects !== null) archiveUsed = true;
     if (objects !== null && objects.length) {
       archiveStart = archiveCoverageStart(objects, query.from);
-      const archiveLimit = Math.min(scanCap.events - raw.events.length, budget.events);
+      const archiveLimit = Math.min(scanCap.events - rawRows, budget.events);
       const rows = await archivedReportEvents(
         r2,
         objects,
@@ -1230,12 +1233,15 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
       name: args.name,
       asOf: query.asOf,
       visits: args.visits,
-      visitLimit: REPORT_LIMITS.maxScanEventsPerBucket,
+      visitLimit: remainingEvents,
+      visitEvidenceLimit: Math.max(1, remainingEvents),
+      visitTotalLimit: Math.max(1, remainingEvents),
     });
     if (!result) return null;
     const bytes = result.bytes + result.visits.bytes;
-    if (result.truncated || result.visits.truncated || result.events.length > remainingEvents || bytes > remainingBytes) throw reportCostError();
-    scannedEvents += result.events.length;
+    const rows = result.events.length + result.visits.sessions.length + result.visits.evidenceRows;
+    if (result.truncated || result.visits.truncated || rows > remainingEvents || bytes > remainingBytes) throw reportCostError();
+    scannedEvents += rows;
     spentBytes += bytes;
     return result;
   };
@@ -1267,7 +1273,12 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
   const remainingLinkBytes = REPORT_LIMITS.maxScanBytesPerBucket - spentBytes;
   const linkedRows = eventIds.length ? await stub.conversionLinks({ eventIds, maxBytes: Math.max(1, remainingLinkBytes) }) : { links: [], bytes: 0, truncated: false };
   if (!linkedRows) return null;
-  if (linkedRows.truncated || spentBytes + linkedRows.bytes > REPORT_LIMITS.maxScanBytesPerBucket) throw reportCostError();
+  if (
+    linkedRows.truncated ||
+    scannedEvents + linkedRows.links.length > REPORT_LIMITS.maxScanEventsPerBucket ||
+    spentBytes + linkedRows.bytes > REPORT_LIMITS.maxScanBytesPerBucket
+  ) throw reportCostError();
+  scannedEvents += linkedRows.links.length;
   spentBytes += linkedRows.bytes;
   const links = new Map(linkedRows.links.map((link) => [link.eventId, link.session]));
   const part = aggregateGoalReport(goal, conversion.events, firstPages, visitScan.visits.sessions, links, query);
@@ -1327,7 +1338,7 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
         complete: visitsComplete,
         finalizedAt: iso(query.asOf),
         current: "reported_as_unfinalized_not_counted",
-        timeAttribution: "visit_start_for_denominator; conversion_event_time_for_conversions",
+        timeAttribution: "visit_start_for_denominator_and_converted_visits; conversion_event_time_for_conversion_events",
       },
     },
     truncated: { rows: nextCursor !== null },

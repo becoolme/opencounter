@@ -48,8 +48,8 @@ export function parseInterval(raw: string): Interval | null {
 
 /** The most bound parameters Durable Object SQLite accepts in one query. */
 export const MAX_BOUND_PARAMS = 100;
-/** Visits whose evidence one statement reads: two parameters for each, and two for the window. */
-const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 2) / 2);
+/** Visits whose evidence one statement reads: two parameters for each, two for the window and one row cap. */
+const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 3) / 2);
 
 /** The slice of Durable Object `ctx.storage.sql` the store uses, so tests can run it on node:sqlite. */
 export interface SqlLike {
@@ -922,7 +922,7 @@ export function counts(row: CountRow, lastValue: number | null = null): Counts {
 
 /** The most a row takes when serialized: two bytes per character, with room for keys and numbers. */
 export function webReportRowBytes(event: WebReportEventRow): number {
-  let chars = (event.distinctId?.length ?? 0) + (event.visitor?.length ?? 0);
+  let chars = (event.name?.length ?? 0) + (event.distinctId?.length ?? 0) + (event.visitor?.length ?? 0);
   for (const part of [event.web, event.props]) {
     for (const [key, value] of Object.entries(part ?? {})) chars += key.length + 8 + (typeof value === "string" ? value.length : 0);
   }
@@ -937,7 +937,7 @@ export function webReportScanSql(fields: WebReportFields): string {
   // One JSON path is bound per field. `->` gives JSON text, which keeps booleans apart from numbers.
   const columns = [...fields.web.map((_, i) => `web -> ? AS w${i}`), ...fields.props.map((_, i) => `props -> ? AS p${i}`)];
   const meta = fields.eventMeta
-    ? ["COALESCE(event_types.type, event_monitoring.type) AS event_type", "event_monitoring.expected_interval_ms AS expected_interval_ms"]
+    ? ["events.name", "COALESCE(event_types.type, event_monitoring.type) AS event_type", "event_monitoring.expected_interval_ms AS expected_interval_ms"]
     : [];
   const joins = fields.eventMeta
     ? " LEFT JOIN event_types ON event_types.name = events.name LEFT JOIN event_monitoring ON event_monitoring.name = events.name"
@@ -3712,6 +3712,7 @@ export class Store {
         web: web.length ? (read(r, "w", web) as Partial<WebContext>) : null,
         ...(q.fields.eventMeta
           ? {
+              name: String(r.name),
               type: eventType === "gauge" || eventType === "timing" || eventType === "counter" ? (eventType as "counter" | "gauge" | "timing") : null,
               expectedIntervalMs: r.expected_interval_ms === null || r.expected_interval_ms === undefined ? null : Number(r.expected_interval_ms),
             }
@@ -3729,8 +3730,10 @@ export class Store {
    * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
    * bounded reconciliation scan. No key, raw IP or persistent identifier is part of the result.
    */
-  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number }): {
+  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number; evidenceLimit?: number; totalLimit?: number }): {
     sessions: StoredVisitSession[];
+    /** Session-evidence link rows read while materializing `eventIds`. */
+    evidenceRows: number;
     bytes: number;
     truncated: boolean;
     since: number;
@@ -3810,30 +3813,43 @@ export class Store {
       });
     }
 
-    // Read evidence in small key chunks rather than one statement per session. The outer report
-    // budget bounds the number of sessions, and each visitor-day reconstruction is bounded too.
+    // Read evidence in small key chunks rather than one statement per session. `limit` remains
+    // the session-row cap callers used before evidence existed; `totalLimit`, when a report passes
+    // it, is the shared scan-row cap for sessions plus evidence. `evidenceLimit` is an additional
+    // bound on the evidence portion alone.
     const pairs = kept.map((row) => [row.visitor_key, Number(row.id)] as const);
-    for (let at = 0; at < pairs.length; at += VISIT_LINK_PAIRS) {
+    let evidenceRows = 0;
+    let evidenceBytes = 0;
+    let evidenceTruncated = false;
+    for (let at = 0; at < pairs.length && !evidenceTruncated; at += VISIT_LINK_PAIRS) {
       const chunk = pairs.slice(at, at + VISIT_LINK_PAIRS);
       const where = chunk.map(() => `(visitor_key = ? AND session_id = ?)`).join(" OR ");
       const bindings = chunk.flatMap(([visitorKey, id]) => [visitorKey, id]);
-      const links = this.sql
-        .exec<{ visitor_key: string; session_id: number; event_id: number }>(
-          `SELECT visitor_key, session_id, event_id FROM visit_links
-           WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
-          q.from,
-          q.to,
-          ...bindings,
-        )
-        .toArray();
-      for (const link of links) {
+      for (const link of this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
+        `SELECT visitor_key, session_id, event_id FROM visit_links
+         WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})
+         LIMIT ?`,
+        q.from,
+        q.to,
+        ...bindings,
+        Math.max(1, Math.min((q.totalLimit ?? Number.MAX_SAFE_INTEGER) - kept.length - evidenceRows, (q.evidenceLimit ?? 25_000) - evidenceRows) + 1),
+      )) {
+        evidenceRows += 1;
+        if (
+          kept.length + evidenceRows > (q.totalLimit ?? Number.MAX_SAFE_INTEGER) ||
+          evidenceRows > (q.evidenceLimit ?? 25_000) ||
+          bytes + evidenceBytes + 16 > q.maxBytes
+        ) {
+          truncated = true;
+          evidenceTruncated = true;
+          break;
+        }
+        evidenceBytes += 16;
         sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
       }
     }
-    for (const session of sessions.values()) {
-      session.eventIds.sort((a, b) => a - b);
-      bytes += session.eventIds.length * 16;
-    }
+    for (const session of sessions.values()) session.eventIds.sort((a, b) => a - b);
+    bytes += evidenceBytes;
     if (bytes > q.maxBytes) truncated = true;
 
     const incomplete = Number(
@@ -3845,7 +3861,7 @@ export class Store {
     // Where visit evidence actually survives: derivation start, or after the keys a purge removed.
     // Keys not yet purged are still there to answer, whatever the current retention would say.
     const purged = Number(this.getMeta("visits_purged") ?? 0);
-    return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
+    return { sessions: [...sessions.values()], evidenceRows, bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
   }
 
   /**
@@ -3882,8 +3898,8 @@ export class Store {
     const seen = new Set<number>();
     let bytes = 0;
     let truncated = false;
-    for (let at = 0; at < eventIds.length && !truncated; at += 500) {
-      const chunk = eventIds.slice(at, at + 500);
+    for (let at = 0; at < eventIds.length && !truncated; at += MAX_BOUND_PARAMS) {
+      const chunk = eventIds.slice(at, at + MAX_BOUND_PARAMS);
       const rows = this.sql
         .exec<LinkRow>(
           `SELECT l.event_id, s.* FROM visit_links l

@@ -2130,7 +2130,7 @@ function ingestPanel() {
   const panel = (...kids) => el("section", { class: "panel", "aria-label": "Ingest keys" }, ...kids);
   const head = (...right) => el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Ingest keys" }), count), ...right);
   const count = el("span", { class: "s", text: "" });
-  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once. Adding origins creates a public, pageview-only key." });
+  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once. Adding origins creates a public browser key; it is pageview-only unless ordinary interaction events are allowed." });
   if (!names.length) return panel(head(), el("p", { class: "empty", style: "padding:12px 18px", text: "No buckets yet." }), note);
 
   const pick = el("select", { "aria-label": "Bucket" }, names.map((n) => el("option", { value: n, text: projectOf.has(n) ? projectOf.get(n) + " / " + n : n })));
@@ -2141,6 +2141,7 @@ function ingestPanel() {
   const msg = el("span", { class: "msg" });
   const label = el("input", { type: "text", maxlength: "100", placeholder: "web, server, deploy script… (optional)" });
   const origins = el("textarea", { placeholder: "https://example.com, one per line (optional, for browser keys)" });
+  const interactions = el("input", { type: "checkbox" });
   const add = el("button", { class: "btn primary small", type: "submit", text: "Create ingest key" });
   const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
     e.preventDefault();
@@ -2152,11 +2153,13 @@ function ingestPanel() {
       if (label.value.trim()) body.label = label.value.trim();
       const os = origins.value.split(/[\\s,]+/).filter(Boolean);
       if (os.length) body.origins = os;
+      if (interactions.checked) body.interactions = true;
       const made = await api(url(), "POST", body);
       form.hidden = true;
       toggle.hidden = false;
       label.value = "";
       origins.value = "";
+      interactions.checked = false;
       msg.textContent = "";
       const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
         try { await navigator.clipboard.writeText(made.ingestKey); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
@@ -2176,6 +2179,7 @@ function ingestPanel() {
   } },
     el("label", {}, "Label", label),
     el("label", {}, "Allowed browser origins (optional)", origins),
+    el("label", { class: "chk", title: "Ordinary interaction events require at least one allowed browser origin" }, interactions, el("span", { text: "Allow ordinary interaction events (requires origins)" })),
     el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg));
   const toggle = el("button", { class: "btn small", type: "button", text: "New ingest key", onclick: () => { form.hidden = false; toggle.hidden = true; label.focus(); } });
 
@@ -2193,8 +2197,9 @@ function ingestPanel() {
           del.disabled = true;
           try { await api(url() + "/" + encodeURIComponent(k.id), "DELETE"); reload(); } catch (x) { if (!fail(x)) { del.disabled = false; notice(x.message); } }
         } });
+        const keyKind = k.origins ? (k.interactions ? "browser key · interactions" : "browser key · pageviews only") : "unrestricted key";
         return el("div", { class: "krow ik" },
-          el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: k.id === "ing_first" ? "made with the bucket" : "no label" })),
+          el("span", { class: "lb" }, k.label || el("span", { class: "msg", text: k.id === "ing_first" ? "made with the bucket" : "no label" }), el("span", { class: "or", text: keyKind })),
           el("span", { class: "px", text: k.prefix + "…" }),
           el("span", { class: "d", text: day(k.createdAt) }),
           el("span", { class: "d", text: day(k.lastUsedAt) }),
@@ -3076,6 +3081,8 @@ function webAnalyticsPage(v) {
     const bucketSelect = el("select", { "aria-label": "Conversion goal bucket", onchange: () => {
       state.bucket = bucketSelect.value;
       state.goal = null;
+      state.editing = null;
+      formOpen = false;
       readGoals();
     } }, buckets.map((bucket) => el("option", { value: bucket, text: bucket })));
     bucketSelect.value = state.bucket;
@@ -3205,7 +3212,7 @@ function webAnalyticsPage(v) {
 
     deleteButton.addEventListener("click", async () => {
       if (!state.editing) return;
-      if (!(await ask("Delete the conversion goal \\u201c" + state.editing.name + "\\u201d? Stored events and visits are unaffected.", "Delete"))) return;
+      if (!(await ask("Delete the conversion goal “" + state.editing.name + "”? Stored events and visits are unaffected.", "Delete"))) return;
       deleteButton.disabled = true;
       try {
         await api("/v1/buckets/" + encodeURIComponent(state.bucket) + "/web/goals/" + encodeURIComponent(state.editing.id), "DELETE");
@@ -3256,6 +3263,8 @@ function webAnalyticsPage(v) {
           el("label", {}, "Goal ", goalSelect),
           el("label", {}, "Breakdown ", dimensionSelect),
           edit));
+        const unsupported = Object.keys(filters).filter((dimension) => !supportedFilters.has(dimension));
+        if (unsupported.length) pieces.push(el("p", { class: "wfoot", text: "Conversion reports cannot break down or filter by " + unsupported.join(", ") + "; those traffic filters are not applied here." }));
         if (state.reportError) pieces.push(el("p", { class: "werror", text: state.reportError.message }));
         else if (!state.report) pieces.push(el("p", { class: "wempty", text: "Loading conversion report…" }));
         else {
@@ -3436,10 +3445,10 @@ function webAnalyticsPage(v) {
     head,
     el("section", { class: "panel kpis webkpis", "aria-label": "Web analytics summary" }, activeTile.node, visitorsTile.node, pageviewsTile.node),
     chartPanel,
-    conversionSection.node,
+    ...(buckets.length ? [conversionSection.node] : []),
     el("div", { class: "webgroups" }, panels.map((panel) => panel.node)));
   runLimited(jobs, 3, (job) => job());
-  conversionSection.readGoals();
+  if (buckets.length) conversionSection.readGoals();
   return box;
 }
 
