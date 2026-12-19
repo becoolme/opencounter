@@ -2,7 +2,24 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
-import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
+import { ALERT_DELIVERY_BACKSTOP_MS, ALERT_DELIVERY_BATCH, ALERT_TESTS_PER_WINDOW, ALERT_TEST_WINDOW_MS, AlertDeliveryStore } from "./alert-deliveries";
+import {
+  FORMULA_METRIC,
+  StatStore,
+  evaluateFormula,
+  formulaInputs,
+  formulaProblem,
+  parseFormula,
+  statProblem,
+  statQuery,
+  type FormulaNode,
+  type FormulaUnavailable,
+  type Stat,
+  type StatComparisonMode,
+  type StatInput,
+  type StatQuery,
+  statUsesRaw,
+} from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { DIAGNOSTICS_MAX_ENTRIES, DIAGNOSTICS_TTL_MS, RejectionDiagnostics, inspectStoredEvent, type RejectionInput } from "./inspection";
@@ -23,6 +40,8 @@ const ARCHIVE_BATCH = 5_000;
 const ARCHIVE_ROUNDS = 4;
 /** How soon a changed retention setting is applied. */
 const APPLY_SOON = 5_000;
+/** How far past the start of a stats range the raw cutoff may land and still count as covering it. */
+const RAW_EDGE_MS = 10_000;
 const LIVE_TAG = "live";
 /** Also on the sockets share links opened. */
 const SHARED_TAG = "shared";
@@ -42,6 +61,7 @@ export class Bucket extends DurableObject<Env> {
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
   private readonly alerts: AlertStore;
+  private readonly deliveries: AlertDeliveryStore;
   private readonly charts: ChartStore;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
@@ -76,7 +96,17 @@ export class Bucket extends DurableObject<Env> {
     this.store = new Store(sql, transaction);
     this.marks = new MarkStore(sql);
     this.stats = new StatStore(sql);
-    this.alerts = new AlertStore(ctx.storage.sql as unknown as SqlLike, transaction, this.store, (ruleId) => this.alertDashboardLink(ruleId));
+    const secretKeys = () => [this.env.ALERTS_SECRET_KEY, this.env.ADMIN_TOKEN].filter((x): x is string => typeof x === "string" && x.length > 0);
+    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys);
+    this.alerts = new AlertStore(
+      sql,
+      transaction,
+      this.store,
+      (ruleId) => this.alertDashboardLink(ruleId),
+      // Queue the notification in the same transaction as the incident transition. A restart can
+      // therefore never hold a committed transition whose delivery exists only in memory.
+      (event) => this.deliveries.enqueue([event], Date.now(), true),
+    );
     this.charts = new ChartStore(sql);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -545,16 +575,131 @@ export class Bucket extends DurableObject<Env> {
     return `/dashboard#b/${encodeURIComponent(name)}/alerts?rule=${encodeURIComponent(ruleId)}`;
   }
 
-  /** Moves the bucket alarm earlier when a new or changed alert needs evaluating sooner. */
+  /** Remembers the deployment origin seen on an alert management call for absolute notification links. */
+  private noteAlertOrigin(origin: string | null | undefined): void {
+    if (!origin || this.env.PUBLIC_BASE_URL) return;
+    try {
+      const url = new URL(origin);
+      if ((url.protocol !== "https:" && url.protocol !== "http:") || this.store.getMeta("public_origin") === url.origin) return;
+      this.store.setMeta("public_origin", url.origin);
+    } catch {
+      // A relative or malformed caller URL simply leaves notifications with relative links.
+    }
+  }
+
+  private absoluteDashboardLink(path: string): string {
+    const configured = this.env.PUBLIC_BASE_URL ?? this.store.getMeta("public_origin");
+    if (!configured) return path;
+    try {
+      return new URL(path, configured).toString();
+    } catch {
+      return path;
+    }
+  }
+
+  /** Project and link context added to every outbound notification. */
+  private async alertDeliveryContext() {
+    const id = this.ctx.id as unknown as { name?: string };
+    const bucket = this.store.getMeta("name") ?? id.name ?? this.ctx.id.toString();
+    let project: string | null = null;
+    try {
+      const registry = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("registry"));
+      project = await registry.projectOf(bucket);
+    } catch (err) {
+      console.error("alert project lookup failed");
+    }
+    return { bucket, project, dashboardLink: (path: string) => this.absoluteDashboardLink(path) };
+  }
+
+  /**
+   * Starts network delivery after the synchronous alarm work. `waitUntil` lets the notification
+   * finish without making rule evaluation wait for a webhook or Telegram; the queue and its stable
+   * delivery ids are already durable, so a crash only delays the attempt.
+   */
+  private startAlertDeliveries(): void {
+    if (!this.store.isReady()) return;
+    const due = this.deliveries.nextDeliveryAt();
+    if (due === null || due > Date.now()) return;
+    const reschedule = async () => {
+      try {
+        await this.scheduleAlertAlarm();
+      } catch (err) {
+        console.error("alert delivery scheduling failed");
+      }
+    };
+    const task = (async () => {
+      try {
+        await this.deliveries.processDue(Date.now(), ALERT_DELIVERY_BATCH, () => this.alertDeliveryContext(), reschedule);
+      } catch (err) {
+        console.error("alert delivery failed");
+        await reschedule();
+      }
+    })();
+    this.ctx.waitUntil(task);
+  }
+
+  /**
+   * When alerts next need the alarm: an evaluation, a delivery that can start, or, while attempts
+   * are in flight, a later look in case they were lost with the object. Attempts that finish
+   * schedule what follows them, so the alarm does not wait on them.
+   */
+  private nextAlertWake(now: number): number | null {
+    const times = [this.alerts.nextCheckAt(), this.deliveries.nextDeliveryAt(), this.deliveries.sending ? now + ALERT_DELIVERY_BACKSTOP_MS : null];
+    const known = times.filter((at): at is number => at !== null);
+    if (!known.length) return null;
+    const next = Math.min(...known);
+    return next <= now ? now + 1_000 : next;
+  }
+
+  /** Moves the bucket alarm earlier when an alert evaluation or delivery retry needs it sooner. */
   private async scheduleAlertAlarm(now: number = Date.now()): Promise<void> {
-    const next = this.alerts.nextCheckAt();
-    if (next === null) return;
-    const at = next <= now ? now + 1_000 : next;
+    const at = this.nextAlertWake(now);
+    if (at === null) return;
     const scheduled = await this.ctx.storage.getAlarm();
     if (scheduled === null || at < scheduled) {
       await this.ctx.storage.setAlarm(at);
       if (at <= now + HOUR) this.alarmSet = true;
     }
+  }
+
+  async listAlertDestinations() {
+    return this.store.isReady() ? this.deliveries.listDestinations() : null;
+  }
+
+  async createAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.createDestination(id, body, Date.now());
+  }
+
+  async updateAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.updateDestination(id, body, Date.now());
+  }
+
+  async deleteAlertDestination(id: string): Promise<boolean> {
+    return this.store.isReady() && this.deliveries.deleteDestination(id, Date.now());
+  }
+
+  async testAlertDestination(id: string, origin?: string) {
+    if (!this.store.isReady() || !this.deliveries.getDestination(id)) return null;
+    const retryAfterMs = this.countAlertTest(Date.now());
+    if (retryAfterMs !== null) return { rateLimited: true as const, retryAfterMs };
+    this.noteAlertOrigin(origin);
+    return this.deliveries.testDestination(id, await this.alertDeliveryContext(), Date.now());
+  }
+
+  /**
+   * Counts a test send, or returns how long to wait when the window is full. Kept in storage: an
+   * idle object leaves memory within seconds, which would make an in-memory limit easy to reset.
+   */
+  private countAlertTest(now: number): number | null {
+    const [start = 0, sent = 0] = (this.store.getMeta("alert_tests") ?? "").split(":").map(Number);
+    const open = now >= start && now - start < ALERT_TEST_WINDOW_MS;
+    if (open && sent >= ALERT_TESTS_PER_WINDOW) return start + ALERT_TEST_WINDOW_MS - now;
+    this.store.setMeta("alert_tests", open ? `${start}:${sent + 1}` : `${now}:1`);
+    return null;
   }
 
   async listAlerts() {
@@ -586,7 +731,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async deleteAlert(id: string): Promise<boolean> {
-    return this.store.isReady() && this.alerts.remove(id);
+    return this.store.isReady() && this.alerts.remove(id, () => this.deliveries.cancelRule(id, Date.now()));
   }
 
   async previewAlert(body: Record<string, unknown>) {
@@ -642,6 +787,15 @@ export class Bucket extends DurableObject<Env> {
     if (days === null) return from;
     if (days === 0) return to;
     return Math.min(to, Math.max(from, Date.now() - days * 24 * HOUR));
+  }
+
+  /**
+   * `rawFrom` for stats. A range as long as raw retention starts moments before the cutoff, because
+   * the request took its own time before this clock was read; that is full coverage, not a gap.
+   */
+  private statsRawFrom(from: number, to: number): number {
+    const at = this.rawFrom(from, to);
+    return at < to && at - from <= RAW_EDGE_MS ? from : at;
   }
 
   async recent(q: { name: string | null; before: number | null; limit: number }) {
@@ -735,25 +889,155 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
+  /**
+   * Evaluates every pinned stat over one range. Metric stats are passed to `countStats` in one
+   * batch, including the transitive metric inputs of every formula, so shared reads are reused.
+   * Formula headlines evaluate the whole-range input aggregates; trend points evaluate the aligned
+   * input points with that point's own duration in seconds.
+   */
+  private evaluateStats(stats: Stat[], from: number, to: number, rawFrom: number): {
+    value: number | null;
+    trend: (number | null)[];
+    step: number;
+    samples: number;
+    unavailable: FormulaUnavailable | null;
+    input?: string;
+    pointUnavailable: (FormulaUnavailable | null)[];
+  }[] {
+    type Evaluated = {
+      value: number | null;
+      trend: (number | null)[];
+      step: number;
+      samples: number;
+      unavailable: FormulaUnavailable | null;
+      input?: string;
+      pointUnavailable: (FormulaUnavailable | null)[];
+    };
+    const failed = (unavailable: FormulaUnavailable, input?: string): Evaluated => ({
+      value: null,
+      trend: [],
+      step: 0,
+      samples: 0,
+      unavailable,
+      ...(input ? { input } : {}),
+      pointUnavailable: [],
+    });
+    const byId = new Map(stats.map((s) => [s.id, s]));
+    const parsed = new Map<string, FormulaNode | string>();
+    const parseCached = (s: Stat): FormulaNode | string => {
+      if (!parsed.has(s.id)) parsed.set(s.id, s.formula ? parseFormula(s.formula) : "formula is required");
+      return parsed.get(s.id)!;
+    };
+
+    const queries: StatQuery[] = [];
+    const queryOwners: string[] = [];
+    const collected = new Set<string>();
+    const collect = (id: string, stack: string[]): void => {
+      const s = byId.get(id);
+      if (!s || collected.has(id) || stack.includes(id)) return;
+      if (!s.formula) {
+        collected.add(id);
+        queries.push(statQuery(s));
+        queryOwners.push(id);
+        return;
+      }
+      collected.add(id);
+      const ast = parseCached(s);
+      if (typeof ast === "string") return;
+      for (const input of formulaInputs(ast)) collect(input, [...stack, id]);
+    };
+    for (const s of stats) collect(s.id, []);
+
+    const shape = this.store.statTrendShape(from, to);
+    const counted = this.store.countStats(queries, from, to);
+    const base = new Map<string, Evaluated>();
+    queryOwners.forEach((id, i) => {
+      const s = byId.get(id)!;
+      const c = counted[i]!;
+      // A filtered stat itself keeps its partial count, marked by `since`. Within formulas, a headline
+      // or point that raw events cover only in part is unavailable, because it would be combined with
+      // inputs and a duration of the whole span. A latest reading stands for itself whenever there is one.
+      const raw = Object.keys(s.where).length > 0;
+      const covered = (start: number): FormulaUnavailable | null =>
+        raw && s.metric !== "lastValue" && rawFrom > start ? "input_unavailable" : null;
+      base.set(id, {
+        ...c,
+        trend: c.trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * c.step) <= rawFrom ? null : v)),
+        unavailable: covered(from),
+        pointUnavailable: c.trend.map((_, j) => covered(from + j * c.step)),
+      });
+    });
+
+    const memo = new Map<string, Evaluated>();
+    const evalOne = (id: string, stack: string[]): Evaluated => {
+      const s = byId.get(id);
+      if (!s) return failed("missing_input", id);
+      const direct = base.get(id);
+      if (direct) return direct;
+      if (memo.has(id)) return memo.get(id)!;
+      if (stack.includes(id)) return failed("cycle", id);
+      if (!s.formula) return failed("missing_input", id);
+      const ast = parseCached(s);
+      if (typeof ast === "string") return failed("invalid_formula", id);
+      const inputIds = formulaInputs(ast);
+      const inputStates = inputIds.map((input) => evalOne(input, [...stack, id]));
+      const resolveAt = (point: number | null) => (input: string) => {
+        if (!byId.has(input)) return { found: false, value: null };
+        const state = inputStates[inputIds.indexOf(input)];
+        if (!state) return { found: false, value: null };
+        return point === null
+          ? { found: true, value: state.value, unavailable: state.unavailable }
+          : { found: true, value: state.trend[point] ?? null, unavailable: state.pointUnavailable[point] ?? null };
+      };
+      const headline = evaluateFormula(ast, resolveAt(null), (to - from) / 1000);
+      // Missing inputs have no points of their own, but their dependents still answer every
+      // aligned point explicitly instead of losing the trend line.
+      const step = shape.step;
+      const length = shape.points;
+      const trend: (number | null)[] = [];
+      const pointUnavailable: (FormulaUnavailable | null)[] = [];
+      for (let i = 0; i < length; i++) {
+        const start = from + i * step;
+        const end = Math.min(to, start + step);
+        const result = evaluateFormula(ast, resolveAt(i), Math.max(0, end - start) / 1000);
+        trend.push(result.value);
+        pointUnavailable.push(result.unavailable);
+      }
+      const out: Evaluated = {
+        value: headline.value,
+        trend,
+        step,
+        samples: 0,
+        unavailable: headline.unavailable,
+        ...(headline.input ? { input: headline.input } : {}),
+        pointUnavailable,
+      };
+      memo.set(id, out);
+      return out;
+    };
+    return stats.map((s) => evalOne(s.id, []));
+  }
+
   private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
-    const queries = stats.map(statQuery);
-    const counts = this.store.countStats(queries, q.from, q.to);
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const byId = new Map(stats.map((s) => [s.id, s]));
+    const rawFrom = this.statsRawFrom(q.from, q.to);
+    const counts = this.evaluateStats(stats, q.from, q.to, rawFrom);
     const mode = q.comparison?.mode ?? "off";
-    // Every stat in a baseline window is read in one countStats call; the week average reuses the
-    // same batch for each of its seven windows rather than querying one stat at a time.
+    // Every stat in a baseline window is read in one batch; the week average reuses the same batch
+    // for each of its seven windows rather than querying one stat at a time.
     const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
+    const rawStarts = windows.map((w) => this.statsRawFrom(w.from, w.to));
     // A clock change can collapse or reverse a shifted wall-clock interval.
     // Do not turn an invalid baseline into a measured zero.
-    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const baseline = windows.map((w, j) => (w.to > w.from ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!) : null));
     const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
-    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
-        const { value, trend, step } = counts[i]!;
-        // A stat with property filters has no count for steps that end before raw events start.
-        const raw = Object.keys(s.where).length > 0;
+        const { value, trend, step, unavailable, input, pointUnavailable } = counts[i]!;
+        // A stat with property filters, or a formula using one, has no input for steps that end
+        // before raw events start.
+        const raw = statUsesRaw(s, byId);
         let comparison: StatComparison | null = null;
         if (mode !== "off") {
           const values = windows.map((w, j) => ({
@@ -763,7 +1047,9 @@ export class Bucket extends DurableObject<Env> {
           }));
           const compared = compareStatMetric({
             mode,
-            metric: s.metric,
+            // Formula values are plain numbers in whatever unit the owner wrote; the API does
+            // not infer rate semantics from the display unit.
+            metric: s.metric === FORMULA_METRIC ? "total" : s.metric,
             direction: s.direction,
             current: value,
             windows: values,
@@ -784,8 +1070,16 @@ export class Bucket extends DurableObject<Env> {
         return {
           ...s,
           value,
-          trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)),
+          trend,
           trendStep: step,
+          ...(s.formula
+            ? {
+                unavailable,
+                ...(input ? { unavailableInput: input } : {}),
+                pointUnavailable,
+                since: raw && rawFrom > q.from ? new Date(rawFrom).toISOString() : null,
+              }
+            : {}),
           ...(comparison ? { comparison } : {}),
         };
       }),
@@ -874,21 +1168,47 @@ export class Bucket extends DurableObject<Env> {
   /** Null when the bucket does not exist; "full" when it has as many stats as it may; an error for an unsupported combination. */
   async addStat(id: string, s: StatInput) {
     if (!this.store.isReady()) return null;
+    if (typeof s.formula === "string") {
+      if (s.name !== undefined || s.where !== undefined || s.status !== undefined || s.metric !== undefined) {
+        return { error: "a formula stat does not take name, where, status or metric" };
+      }
+      const problem = formulaProblem(s.formula, this.stats.list(), id);
+      if (problem) return { error: problem };
+      return this.stats.add(id, s, Date.now()) ?? "full";
+    }
+    if (s.unit !== undefined) return { error: "unit is only for formula stats" };
+    if (!s.name) return { error: "name must be a valid event name" };
     const metric = s.metric ?? "total";
-    const problem = statProblem(metric, s.status, this.store.typeOf(s.name) === "gauge");
+    const status = s.status ?? "all";
+    const problem = statProblem(metric, status, this.store.typeOf(s.name) === "gauge");
     if (problem) return { error: problem };
-    return this.stats.add(id, { ...s, metric }, Date.now()) ?? "full";
+    return this.stats.add(id, { ...s, status, metric }, Date.now()) ?? "full";
   }
 
   /** Null when the bucket or the stat does not exist; an error for an unsupported combination. */
   async updateStat(id: string, s: Partial<StatInput>) {
     if (!this.store.isReady()) return null;
-    const current = this.stats.list().find((x) => x.id === id);
+    const stats = this.stats.list();
+    const current = stats.find((x) => x.id === id);
     if (!current) return null;
+    if (current.formula) {
+      if (s.name !== undefined || s.where !== undefined || s.status !== undefined || s.metric !== undefined) {
+        return { error: "a formula stat does not take name, where, status or metric" };
+      }
+      // Validate a changed expression against the other cards. Renaming or changing the unit of a
+      // formula whose input was later deleted stays possible, so the broken card remains editable.
+      if (s.formula !== undefined) {
+        const problem = formulaProblem(s.formula, stats, id);
+        if (problem) return { error: problem };
+      }
+      return this.stats.update(id, s);
+    }
+    if (s.formula !== undefined) return { error: "a metric stat cannot become a formula stat; create a new stat" };
+    if (s.unit !== undefined) return { error: "unit is only for formula stats" };
     const problem = statProblem(
-      s.metric ?? current.metric,
+      s.metric ?? (current.metric === FORMULA_METRIC ? "total" : current.metric),
       s.status ?? current.status,
-      this.store.typeOf(s.name ?? current.name) === "gauge",
+      this.store.typeOf(s.name ?? current.name ?? "") === "gauge",
     );
     if (problem) return { error: problem };
     return this.stats.update(id, s);
@@ -1014,14 +1334,15 @@ export class Bucket extends DurableObject<Env> {
     // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
     const retentionNext = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     // Wake for the earliest alert check too, even on an idle bucket.
-    let alertNext: number | null = null;
+    // Deliveries start first, so the ones now in flight do not count as due.
+    let alertWake: number | null = null;
     try {
-      alertNext = this.alerts.nextCheckAt();
+      this.startAlertDeliveries();
+      alertWake = this.nextAlertWake(now);
     } catch (err) {
       console.error("alert schedule read failed", err);
-      alertNext = now + 60_000;
+      alertWake = now + 60_000;
     }
-    const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
     const next =
       retentionNext === null ? alertWake : alertWake === null ? retentionNext : Math.min(retentionNext, alertWake);
     if (next !== null) {

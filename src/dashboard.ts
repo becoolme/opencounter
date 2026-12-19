@@ -114,10 +114,15 @@ function statDelta(value, comparison, metric, direction) {
     return { cls: "none", text: "— no baseline", title: "Nothing was counted in " + vs + " to compare with yet." };
   }
   var rate = metric === "successRate";
+  var formula = metric === "formula";
   var compact = function (v) {
     // Formatters are costly enough to be worth keeping rather than rebuilding for every tile.
     compact.full = compact.full || new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
     compact.short = compact.short || new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+    if (formula && v && Math.abs(v) < 1) {
+      compact.small = compact.small || new Intl.NumberFormat("en", { maximumSignificantDigits: 3 });
+      return compact.small.format(v);
+    }
     return (Math.abs(v) >= 1e4 ? compact.short : compact.full).format(v);
   };
   var plain = function (v) {
@@ -127,6 +132,8 @@ function statDelta(value, comparison, metric, direction) {
     return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits);
   };
   var diff = value - comparison.baseline;
+  // Formula results carry rounding noise (0.1 + 0.2 against 0.3), which is not a movement.
+  if (formula && Math.abs(diff) < 1e-9 * Math.max(Math.abs(value), Math.abs(comparison.baseline))) diff = 0;
   var diffText = rate ? signedFixed(diff * 100, 1) + " pp" : (diff > 0 ? "+" : diff < 0 ? "−" : "±") + compact(Math.abs(diff));
   var relText = "";
   if (!rate && comparison.baseline !== 0) relText = " (" + signedFixed((diff / Math.abs(comparison.baseline)) * 100, 1) + "%)";
@@ -137,6 +144,245 @@ function statDelta(value, comparison, metric, direction) {
   var judge = favorable === null ? "" : favorable ? " That is the direction this stat calls better." : " That is against the direction this stat calls better.";
   var title = "Now " + plain(value) + " against " + plain(comparison.baseline) + " in " + vs + "." + judge;
   return { cls, text: arrow + " " + diffText + relText + " vs " + plain(comparison.baseline), title };
+}
+`;
+
+/**
+ * Formula stats in the browser: the same bounded arithmetic grammar as the server, as plain
+ * functions the tests can run without a DOM. The server still validates everything authoritative;
+ * this powers the editor preview and live updates without executing formula text as code.
+ */
+export const STATS_FORMULA_SCRIPT = `
+function parseStatFormula(source) {
+  const text = String(source || "").trim();
+  if (!text) return "formula is required";
+  if (text.length > 500) return "formula must be at most 500 characters";
+  let pos = 0;
+  const atEnd = () => pos >= text.length;
+  const skip = () => { while (pos < text.length && /\\s/.test(text[pos])) pos++; };
+  const unexpected = (what) => {
+    skip();
+    return atEnd() ? "formula ends unexpectedly; expected " + what : "formula expected " + what + " at position " + (pos + 1);
+  };
+  function expression() {
+    let left = term();
+    if (typeof left === "string") return left;
+    for (;;) {
+      skip();
+      if (text[pos] !== "+" && text[pos] !== "-") return left;
+      const op = text[pos];
+      pos++;
+      const right = term();
+      if (typeof right === "string") return right;
+      left = { type: "binary", op, left, right };
+    }
+  }
+  function term() {
+    let left = factor();
+    if (typeof left === "string") return left;
+    for (;;) {
+      skip();
+      if (text[pos] !== "*" && text[pos] !== "/") return left;
+      const op = text[pos];
+      pos++;
+      const right = factor();
+      if (typeof right === "string") return right;
+      left = { type: "binary", op, left, right };
+    }
+  }
+  function factor() {
+    skip();
+    if (text[pos] === "+" || text[pos] === "-") {
+      const op = text[pos];
+      pos++;
+      const inner = factor();
+      if (typeof inner === "string") return inner;
+      return { type: "unary", op, expr: inner };
+    }
+    return primary();
+  }
+  function primary() {
+    skip();
+    if (atEnd()) return unexpected("a number, stat input or parenthesis");
+    const rest = text.slice(pos);
+    const numMatch = /^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?/.exec(rest);
+    if (numMatch) {
+      pos += numMatch[0].length;
+      const value = Number(numMatch[0]);
+      if (!Number.isFinite(value)) return "formula numbers must be finite";
+      return { type: "number", value };
+    }
+    const identMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest);
+    if (identMatch) {
+      const ident = identMatch[0];
+      pos += ident.length;
+      return ident === "seconds" ? { type: "seconds" } : { type: "input", id: ident };
+    }
+    if (text[pos] === "(") {
+      pos++;
+      const inner = expression();
+      if (typeof inner === "string") return inner;
+      skip();
+      if (text[pos] !== ")") return unexpected('")"');
+      pos++;
+      return inner;
+    }
+    return "formula expected a number, stat input or parenthesis at position " + (pos + 1);
+  }
+  const parsed = expression();
+  if (typeof parsed === "string") return parsed;
+  skip();
+  if (!atEnd()) return "formula has an unexpected character \\"" + text[pos] + "\\" at position " + (pos + 1);
+  const shape = formulaShape(parsed);
+  if (shape.nodes > 80) return "formula must have at most 80 numbers, inputs and operations";
+  if (shape.depth > 16) return "formula must nest at most 16 levels";
+  if (new Set(shape.inputs).size > 12) return "formula must use at most 12 stat inputs";
+  return parsed;
+}
+function formulaShape(node) {
+  if (node.type === "number" || node.type === "seconds") return { nodes: 1, depth: 1, inputs: [] };
+  if (node.type === "input") return { nodes: 1, depth: 1, inputs: [node.id] };
+  if (node.type === "unary") {
+    const inner = formulaShape(node.expr);
+    return { nodes: inner.nodes + 1, depth: inner.depth + 1, inputs: inner.inputs };
+  }
+  const left = formulaShape(node.left);
+  const right = formulaShape(node.right);
+  return { nodes: left.nodes + right.nodes + 1, depth: Math.max(left.depth, right.depth) + 1, inputs: left.inputs.concat(right.inputs) };
+}
+function statFormulaInputs(node) {
+  return Array.from(new Set(formulaShape(node).inputs));
+}
+function evalStatFormula(node, resolve, seconds) {
+  const bad = (unavailable, input) => ({ ok: false, unavailable, input });
+  const walk = (n) => {
+    if (n.type === "number") return { ok: true, value: n.value };
+    if (n.type === "seconds") return { ok: true, value: seconds };
+    if (n.type === "input") {
+      const input = resolve(n.id);
+      if (!input.found) return bad("missing_input", n.id);
+      if (input.unavailable || input.value === null || input.value === undefined || !Number.isFinite(input.value)) return bad("input_unavailable", n.id);
+      return { ok: true, value: input.value };
+    }
+    if (n.type === "unary") {
+      const inner = walk(n.expr);
+      if (!inner.ok) return inner;
+      const value = n.op === "-" ? -inner.value : inner.value;
+      return Number.isFinite(value) ? { ok: true, value } : bad("non_finite");
+    }
+    const left = walk(n.left);
+    if (!left.ok) return left;
+    const right = walk(n.right);
+    if (!right.ok) return right;
+    if (n.op === "/" && right.value === 0) return bad("division_by_zero");
+    const value = n.op === "+" ? left.value + right.value : n.op === "-" ? left.value - right.value : n.op === "*" ? left.value * right.value : left.value / right.value;
+    return Number.isFinite(value) ? { ok: true, value } : bad("non_finite");
+  };
+  const out = walk(node);
+  return out.ok ? { value: out.value, unavailable: null } : { value: null, unavailable: out.unavailable, input: out.input };
+}
+/**
+ * Whether a metric stat is a count over only part of the range, because raw events do not reach back
+ * over all of it. Formulas do not use such a headline; a latest reading stands for itself.
+ */
+function statInputPartial(st) {
+  return !st.formula && !!st.since && st.metric !== "lastValue";
+}
+/**
+ * Evaluates source against the stats currently on screen of one bucket. A null point means the
+ * headline; a number means that aligned trend point. Nested formulas are followed with a cycle
+ * guard. The result uses the server's unavailable kinds, so zero stays a real zero.
+ */
+function evaluateStatFormula(source, stats, bucket, selfId, seconds, point) {
+  const ast = parseStatFormula(source);
+  if (typeof ast === "string") return { error: ast, value: null, unavailable: "invalid_formula" };
+  const refs = statFormulaInputs(ast);
+  if (!refs.length) return { error: "formula must reference at least one pinned stat", value: null, unavailable: "invalid_formula" };
+  const byId = new Map();
+  for (const st of stats) if ((st.bucket || "") === bucket) byId.set(st.id, st);
+  const memo = new Map();
+  const inputState = (id, stack) => {
+    const st = byId.get(id);
+    if (!st) return { found: false, value: null };
+    if (!st.formula) {
+      return point === null || point === undefined
+        ? { found: true, value: st.value === undefined ? null : st.value, unavailable: statInputPartial(st) ? "input_unavailable" : null }
+        : { found: true, value: st.trend && point < st.trend.length ? st.trend[point] : null, unavailable: st.pointUnavailable && st.pointUnavailable[point] };
+    }
+    if (id === selfId || stack.includes(id)) return { found: true, value: null, unavailable: "cycle" };
+    const key = id + ":" + (point === null || point === undefined ? "h" : point);
+    if (memo.has(key)) return memo.get(key);
+    const nested = parseStatFormula(st.formula);
+    if (typeof nested === "string") return { found: true, value: null, unavailable: "invalid_formula" };
+    const out = evalStatFormula(nested, (input) => inputState(input, stack.concat(id)), seconds);
+    const state = { found: true, value: out.value, unavailable: out.unavailable };
+    memo.set(key, state);
+    return state;
+  };
+  const reachesSelf = (id, seen) => {
+    if (id === selfId) return true;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    const st = byId.get(id);
+    if (!st || !st.formula) return false;
+    const nested = parseStatFormula(st.formula);
+    if (typeof nested === "string") return false;
+    return statFormulaInputs(nested).some((input) => reachesSelf(input, seen));
+  };
+  const walked = new Set();
+  if (refs.includes(selfId) || refs.some((ref) => reachesSelf(ref, walked))) return { error: "formula inputs must not form a cycle", value: null, unavailable: "cycle", input: selfId };
+  for (const ref of refs) if (!byId.has(ref)) return { error: "input \\"" + ref + "\\" is not a stat in this bucket", value: null, unavailable: "missing_input", input: ref };
+  const out = evalStatFormula(ast, (input) => inputState(input, []), seconds);
+  return { value: out.value, unavailable: out.unavailable, input: out.input, refs };
+}
+/**
+ * What a live push of the event name means for a stat: touched when it or a transitive input counts
+ * that event, exact when every transitive input is an unfiltered additive metric the push has already
+ * updated. Each formula is walked once per states map; one on a cycle never has a value to move.
+ */
+function liveFormulaState(st, stats, name, states) {
+  if (!st.formula) return { exact: !Object.keys(st.where).length && ["total", "ok", "fail", "valueSum"].includes(st.metric || "total"), touched: st.name === name };
+  if (states.has(st.id)) return states.get(st.id);
+  states.set(st.id, { exact: false, touched: false });
+  const ast = parseStatFormula(st.formula);
+  if (typeof ast === "string") return states.get(st.id);
+  const out = { exact: true, touched: false };
+  for (const id of statFormulaInputs(ast)) {
+    const input = stats.find((x) => x.id === id && (x.bucket || "") === (st.bucket || ""));
+    const state = input ? liveFormulaState(input, stats, name, states) : { exact: false, touched: false };
+    out.exact = out.exact && state.exact;
+    out.touched = out.touched || state.touched;
+  }
+  states.set(st.id, out);
+  return out;
+}
+/**
+ * Re-evaluates the formula cards of one bucket that use the pushed event, after their exactly-known
+ * inputs moved. Formulas over other events are left alone. More complex inputs ask the caller for
+ * one server refresh instead of guessing a ratio, average or gauge.
+ */
+function updateLiveFormulaStats(stats, name, bucket, project, seconds, pointSeconds) {
+  let moved = false, refreshNeeded = false;
+  const states = new Map();
+  for (const st of stats) {
+    if (!st.formula || (project && st.bucket !== bucket)) continue;
+    const live = liveFormulaState(st, stats, name, states);
+    if (!live.touched) continue;
+    if (!live.exact) { refreshNeeded = true; continue; }
+    const at = (point) => evaluateStatFormula(st.formula, stats, st.bucket || "", st.id, point === null ? seconds : pointSeconds(st, point), point);
+    const headline = at(null);
+    st.value = headline.value;
+    st.unavailable = headline.unavailable;
+    if (headline.input) st.unavailableInput = headline.input; else delete st.unavailableInput;
+    if (st.trend && st.trend.length) {
+      const point = st.trend.length - 1;
+      const atPoint = at(point);
+      st.trend[point] = atPoint.value;
+      if (st.pointUnavailable) st.pointUnavailable[point] = atPoint.unavailable;
+    }
+    moved = true;
+  }
+  return { moved, refreshNeeded };
 }
 `;
 
@@ -447,12 +693,19 @@ button.ev:hover{background:var(--sel)}
 .mform .whr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:10px;align-items:center}
 .mform .fl .wh{display:flex;flex-direction:column;gap:6px}
 .mform .fl .linkbtn{align-self:flex-start;font-size:12.5px}
+.mform textarea.fformula{font-family:"IBM Plex Mono",monospace;font-size:12.5px;line-height:1.5}
+.mform .ftools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.mform .ftools .dd.sel{width:auto;min-width:190px}
+.mform .ftools .dd-btn{font-size:12.5px}
+.mform .fpreview{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
+.mform .fpreview.bad{color:var(--fail-ink)}
 .st .q b{font-weight:500;color:var(--muted)}
 .st{display:flex;flex-direction:column;gap:2px;padding:12px 18px 14px;border:0;border-right:1px solid var(--line2);border-bottom:1px solid var(--line2);margin:0 -1px -1px 0;background:none;text-align:left;color:var(--ink);font:inherit;min-width:0;cursor:pointer}
 .st:hover{background:var(--sel)}
 .st[aria-pressed=true]{background:var(--sel);box-shadow:inset 0 -2px 0 var(--green)}
 .st .l{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st .v{font-weight:300;font-size:26px;line-height:1.2;letter-spacing:-.02em}
+.st .v .u{margin-left:4px;color:var(--muted);font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:0}
 .st .v.bad{color:var(--fail-ink)}
 .st .v.good{color:var(--green-ink)}
 .st .q .gq{color:var(--gauge)}
@@ -656,6 +909,7 @@ const HIDDEN_CLOSE_MS = 60000;
 const PREFS = "opencounter.dashboard";
 ${STATS_ORDER_SCRIPT}
 ${STATS_COMPARE_SCRIPT}
+${STATS_FORMULA_SCRIPT}
 const RANGES = { "1h": "5m", "24h": "15m", "7d": "1h", "30d": "1d", "90d": "1d" };
 const RANGE_DAYS = { "1h": 1 / 24, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
 const RANGE_NAMES = { "1h": "last hour", "24h": "last 24 hours", "7d": "last 7 days", "30d": "last 30 days", "90d": "last 90 days" };
@@ -1063,6 +1317,8 @@ function ago(t) {
 /** How one metric is written; shared by plain text and the animated numbers. */
 function numOpts(v, metric) {
   if (metric === "successRate") return { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 };
+  // Formulas often give small rates (completions per second), which one decimal would write as zero.
+  if (metric === "formula" && v && Math.abs(v) < 1) return { maximumSignificantDigits: 3 };
   return Math.abs(v) >= 1e4 ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: 1 };
 }
 function fmt(v, metric) {
@@ -1153,13 +1409,14 @@ const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
 
 /**
  * A small line of one value over the range; it stretches to its box. A relative line spans its own
- * lowest to highest value, for numbers such as a success rate that move little against zero.
+ * lowest to highest value, for numbers such as a success rate that move little against zero. Any
+ * other line has zero in its span, at the bottom unless a value is negative.
  */
 function spark(points, key, color, relative) {
   const vals = points.map((p) => p[key] ?? null);
   const real = vals.filter((v) => v !== null);
   if (real.length < 2) return el("span", { class: "spark" });
-  const low = relative ? Math.min(...real) : 0;
+  const low = relative ? Math.min(...real) : Math.min(...real, 0);
   const span = Math.max(...real, 0) - low;
   const n = vals.length;
   // A relative line that never moves sits in the middle rather than on the floor.
@@ -3234,7 +3491,11 @@ function alertsPage(v, main) {
   const seq = loadSeq;
   const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
   let rows = [];
+  let destinations = [];
+  /** Buckets whose destinations have loaded at least once, so the form shows all there are to choose from. */
+  const destinationsLoaded = new Set();
   let editing = null;
+  let editingDestination = null;
   let historyKey = "";
   let historyOpen = null;
   const count = el("span", { class: "s", text: "" });
@@ -3276,6 +3537,146 @@ function alertsPage(v, main) {
     el("option", { value: "ok", text: "Succeeded only" }),
     el("option", { value: "fail", text: "Failed only" }));
 
+  /* Destinations are managed beside the rules: only redacted targets ever reach this page. */
+  const destinationCount = el("span", { class: "s", text: "" });
+  const destinationRowsBox = el("div", {});
+  const dMsg = el("span", { class: "msg" });
+  const dBucketSelect = el("select", { "aria-label": "Destination bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
+  const dKindSel = el("select", {},
+    el("option", { value: "webhook", text: "HTTPS webhook" }),
+    el("option", { value: "telegram", text: "Telegram" }));
+  const dLabelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Operations" });
+  const dUrlInput = el("input", { type: "url", placeholder: "https://hooks.example.com/opencounter" });
+  const dSecretInput = el("input", { type: "password", autocomplete: "new-password", placeholder: "Signing secret" });
+  const dTokenInput = el("input", { type: "password", autocomplete: "off", placeholder: "123456:…" });
+  const dChatInput = el("input", { type: "text", placeholder: "-100… or @channel" });
+  const dUrlLabel = el("label", {}, "Webhook URL", dUrlInput);
+  const dSecretLabel = el("label", {}, "Signing secret", dSecretInput);
+  const dTokenLabel = el("label", {}, "Bot token", dTokenInput);
+  const dChatLabel = el("label", {}, "Chat or channel", dChatInput);
+  const syncDestinationFields = () => {
+    const telegram = dKindSel.value === "telegram";
+    dUrlLabel.hidden = telegram;
+    dSecretLabel.hidden = telegram;
+    dTokenLabel.hidden = !telegram;
+    dChatLabel.hidden = !telegram;
+  };
+  dKindSel.addEventListener("change", syncDestinationFields);
+  const buildDestinationBody = () => {
+    const label = dLabelInput.value.trim();
+    if (!label) return "Give the destination a label.";
+    const kind = dKindSel.value;
+    if (kind === "webhook") {
+      const url = dUrlInput.value.trim();
+      if (!url && !editingDestination) return "Enter the HTTPS webhook URL.";
+      const secret = dSecretInput.value;
+      if (!secret && !editingDestination) return "Enter the webhook signing secret.";
+      return { bucket: dBucketSelect.value, body: { kind, label, ...(url ? { url } : {}), ...(secret ? { secret } : {}) } };
+    }
+    const botToken = dTokenInput.value.trim();
+    const chatId = dChatInput.value.trim();
+    if (!botToken && !editingDestination) return "Enter the Telegram bot token.";
+    if (!chatId && !editingDestination) return "Enter the Telegram chat id or @channel username.";
+    return { bucket: dBucketSelect.value, body: { kind, label, ...(chatId ? { chatId } : {}), ...(botToken ? { botToken } : {}) } };
+  };
+  const closeDestinationForm = () => {
+    editingDestination = null;
+    destinationForm.hidden = true;
+    addDestinationBtn.hidden = false;
+    dMsg.className = "msg";
+    dMsg.textContent = "";
+  };
+  const fillDestinationForm = (d) => {
+    editingDestination = d && d.id ? d : null;
+    dBucketSelect.value = d && d.bucket ? d.bucket : buckets[0];
+    dBucketSelect.disabled = !!editingDestination;
+    dKindSel.value = d && d.kind ? d.kind : "webhook";
+    dKindSel.disabled = !!editingDestination;
+    dLabelInput.value = d && d.label ? d.label : "";
+    dUrlInput.value = "";
+    dSecretInput.value = "";
+    dTokenInput.value = "";
+    dChatInput.value = "";
+    syncDestinationFields();
+    destinationForm.hidden = false;
+    addDestinationBtn.hidden = true;
+    saveDestinationBtn.textContent = editingDestination ? "Save destination" : "Add destination";
+    dMsg.className = "msg";
+    dMsg.textContent = editingDestination ? "Secrets and targets are never shown. Leave those fields empty to keep the current values." : "";
+    dLabelInput.focus();
+  };
+  const saveDestinationBtn = el("button", { class: "btn primary small", type: "submit", text: "Add destination" });
+  const destinationForm = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    const built = buildDestinationBody();
+    if (typeof built === "string") { dMsg.className = "msg bad"; dMsg.textContent = built; return; }
+    saveDestinationBtn.disabled = true;
+    dMsg.className = "msg";
+    dMsg.textContent = "Saving…";
+    try {
+      if (editingDestination) await api("/v1/buckets/" + enc(editingDestination.bucket) + "/alerts/destinations/" + editingDestination.id, "PATCH", built.body);
+      else await api("/v1/buckets/" + enc(built.bucket) + "/alerts/destinations", "POST", built.body);
+      saveDestinationBtn.disabled = false;
+      closeDestinationForm();
+      await reload();
+    } catch (x) {
+      saveDestinationBtn.disabled = false;
+      if (fail(x)) return;
+      dMsg.className = "msg bad";
+      dMsg.textContent = x.message;
+    }
+  } },
+    el("div", { class: "two" }, el("label", {}, "Bucket", dBucketSelect), el("label", {}, "Kind", dKindSel)),
+    el("label", {}, "Label", dLabelInput),
+    el("div", { class: "two" }, dUrlLabel, dSecretLabel, dTokenLabel, dChatLabel),
+    el("div", { class: "row" }, saveDestinationBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeDestinationForm }), dMsg),
+    el("span", { class: "msg", text: "Webhook endpoints must be public HTTPS and redirects are not followed. Telegram content is escaped. Targets are shown here only redacted." }));
+
+  const destinationRow = (d) => {
+    const state = d.status === "never_used" ? "not used" : d.status;
+    const detail = [
+      d.kind + " · " + d.target,
+      d.lastSuccessAt ? "last success " + stamp(Date.parse(d.lastSuccessAt)) : null,
+      d.lastFailureAt ? "last failure " + stamp(Date.parse(d.lastFailureAt)) + (d.lastFailure ? " · " + d.lastFailure : "") : null,
+    ].filter(Boolean).join(" · ");
+    return el("div", { class: "arow" },
+      el("div", { class: "an" }, el("b", { text: d.label }), el("span", { text: (buckets.length > 1 ? d.bucket + " · " : "") + detail })),
+      el("span", { class: "astate " + (d.status === "failing" ? "firing" : d.status === "ok" ? "healthy" : ""), text: state }),
+      el("div", { class: "ad" }, el("span", { text: d.lastDeliveryId ? "delivery " + d.lastDeliveryId : "no delivery yet" })),
+      el("div", { class: "aacts" },
+        el("button", { class: "btn small", type: "button", text: "Test", onclick: async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const r = await api("/v1/buckets/" + enc(d.bucket) + "/alerts/destinations/" + d.id + "/test", "POST");
+            await notice(r.ok ? "Test notification delivered (" + r.deliveryId + ")." : "Test delivery failed: " + (r.error || "unknown error") + ".");
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+          btn.disabled = false;
+        } }),
+        el("button", { class: "btn small", type: "button", text: "Edit", onclick: () => fillDestinationForm(d) }),
+        el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
+          if (!(await ask('Delete the destination "' + d.label + '" and remove it from every alert?', "Delete"))) return;
+          try {
+            await api("/v1/buckets/" + enc(d.bucket) + "/alerts/destinations/" + d.id, "DELETE");
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+        } })));
+  };
+  const addDestinationBtn = el("button", { class: "btn small", type: "button", text: "Add destination", onclick: () => fillDestinationForm(null) });
+
+  const ruleDestBox = el("div", { class: "reach" });
+  const currentRuleDestinations = () => [...ruleDestBox.querySelectorAll("input")].filter((x) => x.checked).map((x) => x.value);
+  const renderRuleDestinations = (selected) => {
+    const chosen = new Set(selected === undefined ? currentRuleDestinations() : selected || []);
+    const list = destinations.filter((d) => d.bucket === bucketSelect.value);
+    ruleDestBox.replaceChildren(...(list.length ? list.map((d) => {
+      const input = el("input", { type: "checkbox", value: d.id });
+      input.checked = chosen.has(d.id);
+      return el("label", { class: "chk" }, input, el("span", { text: d.label + " · " + d.kind + " · " + d.target }));
+    }) : [el("small", { text: "No destinations on this bucket yet. Add one below; without a selection the alert only records history." })]));
+  };
+
   const fixedMetric = () => {
     const c = conditionSel.value;
     return c === "noData" ? "total" : c === "staleGauge" ? "lastValue" : c === "lowSuccessRate" ? "successRate" : null;
@@ -3296,7 +3697,7 @@ function alertsPage(v, main) {
   conditionSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
   metricSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
   conditionSel.value = "noData";
-  bucketSelect.addEventListener("change", () => { loadNames(); });
+  bucketSelect.addEventListener("change", () => { loadNames(); if (!editing) renderRuleDestinations([]); });
 
   const fmtAlert = (r, value) => {
     if (value === null || value === undefined) return "—";
@@ -3366,7 +3767,10 @@ function alertsPage(v, main) {
     }
     const metric = fixedMetric() || metricSel.value;
     const status = noThreshold || metric !== "total" ? "all" : statusSel.value;
-    return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status } };
+    const destinationIds = currentRuleDestinations();
+    // If the destination list has not loaded, keep existing selections rather than silently clearing them.
+    if (editing && !destinationsLoaded.has(editing.bucket)) destinationIds.push(...(editing.destinationIds || []));
+    return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status, destinationIds } };
   };
 
   const closeForm = () => {
@@ -3392,6 +3796,7 @@ function alertsPage(v, main) {
     cooldownInput.value = durationText(r.cooldownMs === undefined ? 5 * 60000 : r.cooldownMs);
     filterInput.value = r.where && Object.keys(r.where).length ? JSON.stringify(r.where) : "";
     statusSel.value = r.status || "all";
+    renderRuleDestinations(r.destinationIds || []);
     syncFields();
     previewBox.hidden = true;
     msg.className = "msg";
@@ -3461,6 +3866,7 @@ function alertsPage(v, main) {
     el("div", { class: "two" }, el("label", {}, "Minimum samples", minInput), el("label", {}, "Consecutive violations", consecutiveInput)),
     el("div", { class: "two" }, el("label", {}, "Cooldown", cooldownInput), el("label", {}, "Outcome filter", statusSel)),
     el("label", {}, "Property filter (optional JSON object)", filterInput),
+    el("div", { class: "fl" }, "Notify", ruleDestBox),
     previewBox,
     el("div", { class: "row" }, saveBtn, previewBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), msg),
     el("span", { class: "msg", text: "Condition noData watches silence for the event; staleGauge uses its freshness monitor. Thresholds use the metric's units, except lowSuccessRate and drop which take percentages. Property filters read raw events, so only as far back as raw events are kept." }));
@@ -3533,13 +3939,26 @@ function alertsPage(v, main) {
   const addBtn = el("button", { class: "btn small", type: "button", text: "Add alert", onclick: openNew });
   const reload = async () => {
     try {
-      const lists = await Promise.all(buckets.map((b) =>
-        api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; })));
+      const [lists, destinationLists] = await Promise.all([
+        Promise.all(buckets.map((b) =>
+          api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
+        Promise.all(buckets.map((b) =>
+          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => r.destinations.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return null; }))),
+      ]);
       if (seq !== loadSeq) return;
       rows = lists.flat();
+      // The open form only had a saved selection to show once its bucket's list is there.
+      const firstList = editing && !destinationsLoaded.has(editing.bucket);
+      // A list that fails to refresh keeps what was shown before.
+      destinations = destinationLists.flatMap((list, i) => list || destinations.filter((d) => d.bucket === buckets[i]));
+      destinationLists.forEach((list, i) => { if (list) destinationsLoaded.add(buckets[i]); });
       rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+      destinations.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       count.textContent = String(rows.length);
+      destinationCount.textContent = String(destinations.length);
+      destinationRowsBox.replaceChildren(...(destinations.length ? destinations.map(destinationRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No destinations yet. Add a webhook or Telegram destination, test it, then select it on alert rules." })]));
       rowsBox.replaceChildren(...(rows.length ? rows.map(alertRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No alerts yet. Add one to watch for silence, stale gauges, thresholds, drops or low success rates." })]));
+      if (!form.hidden) renderRuleDestinations(firstList ? editing.destinationIds : undefined);
       if (wanted && !historyKey && !historyOpen) {
         const hit = rows.find((r) => r.id === wanted);
         if (hit) showHistory(hit);
@@ -3554,7 +3973,10 @@ function alertsPage(v, main) {
     el("div", { style: "max-width:820px" },
       el("div", { class: "crumb", text: "Alerts" }),
       el("h1", { text: "Alerts" }),
-      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once. Delivery is separate; the REST history carries the delivery event fields." })),
+      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once, and selected destinations receive signed webhooks or Telegram messages with retries." })),
+    el("section", { class: "panel", "aria-label": "Alert destinations" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Destinations" }), destinationCount), addDestinationBtn),
+      destinationRowsBox, destinationForm),
     el("section", { class: "panel", "aria-label": "Alerts" },
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Alert rules" }), count), addBtn),
       rowsBox, form),
@@ -4136,7 +4558,31 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const zoneName = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const cmpParams = () => cmpMode === "off" ? {} : { compare: cmpMode, timeZone: zoneName() };
 
+  /** Formula sources store stable ids; cards and the editor show the labels those ids currently have. */
+  const formulaText = (st) => {
+    if (!st.formula) return "";
+    const labels = new Map();
+    for (const x of list) if ((x.bucket || "") === (st.bucket || "")) labels.set(x.id, x.label);
+    return st.formula.replace(/\\bst_[0-9a-f]+\\b/g, (id) => labels.has(id) ? "[" + labels.get(id) + "]" : id);
+  };
+  const inputName = (st, id) => {
+    const input = list.find((x) => x.id === id && (x.bucket || "") === (st.bucket || ""));
+    return input ? input.label : id || "input";
+  };
+  const unavailableText = (st) => {
+    if (!st.unavailable) return null;
+    if (st.unavailable === "missing_input") return "missing input " + inputName(st, st.unavailableInput);
+    if (st.unavailable === "input_unavailable") {
+      const input = list.find((x) => x.id === st.unavailableInput && (x.bucket || "") === (st.bucket || ""));
+      return inputName(st, st.unavailableInput) + (input && statInputPartial(input) ? " has only partial history" : " has no value");
+    }
+    if (st.unavailable === "division_by_zero") return "division by zero";
+    if (st.unavailable === "cycle") return "formula cycle";
+    if (st.unavailable === "non_finite") return "result is not finite";
+    return "invalid formula";
+  };
   const query = (st) => {
+    if (st.formula) return "formula · " + formulaText(st);
     const metric = st.metric || "total";
     return (metric === "total" ? [] : [METRIC_LABELS[metric] || metric])
       .concat([st.name], Object.entries(st.where).map(([k, x]) => k + "=" + propText(x)), st.status === "all" || metric !== "total" ? [] : [st.status]).join(" · ");
@@ -4191,12 +4637,14 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       const metric = st.metric || "total";
       const bad = metric === "fail" || (metric === "total" && st.status === "fail");
       const color = bad ? "var(--fail)" : metric === "lastValue" ? "var(--gauge)" : "var(--green)";
-      const delta = statDelta(st.value, st.comparison, metric, st.direction || "neutral");
+      const unavailable = unavailableText(st);
+      const delta = unavailable ? null : statDelta(st.value, st.comparison, metric, st.direction || "neutral");
       tiles.push({label:st.label,value:st.value,node:el("button", { type: "button", class: "st", "aria-pressed": readOnly ? null : String(same(editing, st)),
-        title: (project ? st.bucket + " · " : "") + query(st) + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (delta ? " · " + delta.title : "") + (readOnly ? "" : " · click to edit"),
+        title: (project ? st.bucket + " · " : "") + query(st) + (st.formula ? " · " + st.formula : "") + (st.unit ? " · unit " + st.unit : "") + (unavailable ? " · unavailable: " + unavailable : "") + (st.since ? " · raw events since " + stamp(Date.parse(st.since)) : "") + (delta ? " · " + delta.title : "") + (readOnly ? "" : " · click to edit"),
         onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
         el("span", { class: "l", text: st.label }),
-        el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric)),
+        el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric), st.unit ? el("span", { class: "u", text: st.unit }) : null),
+        unavailable ? el("span", { class: "cmp none", title: "This formula is unavailable in the selected range: " + unavailable, text: "— " + unavailable }) : null,
         delta ? el("span", { class: "cmp " + delta.cls, title: delta.title, text: delta.text }) : null,
         st.trend ? spark(st.trend.map((v) => ({ value: v })), "value", color, metric === "successRate") : null,
         el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : ""))) });
@@ -4235,9 +4683,51 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   // The form, for a new stat or the one being edited. The event, each property and each value are
   // picked from what the bucket has seen in the range on screen.
   const label = el("input", { type: "text", maxlength: "60", required: true, placeholder: "Webshare failures", oninput: () => { autoLabel = !label.value.trim(); if (editing) syncMove(); } });
-  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", direction = "neutral", propSeq = 0, bucket = multi ? multi[0] : "";
+  let autoLabel = true, ev = "", filters = [], status = "all", metric = "total", direction = "neutral", propSeq = 0, bucket = multi ? multi[0] : "", kind = "metric";
+  const formulaInput = el("textarea", { class: "fformula", maxlength: "500", spellcheck: "false", placeholder: "100 * st_successes / st_attempts", oninput: () => updatePreview() });
+  const unitInput = el("input", { type: "text", maxlength: "20", placeholder: "%, events/s, s…", oninput: () => updatePreview() });
+  const previewLine = el("span", { class: "fpreview", text: "Pick inputs to preview the range on screen." });
   const keyCache = new Map(), valCache = new Map();
   const fields = el("div", { class: "sfields" });
+  const formNote = el("span", { class: "msg" });
+  const rangeSeconds = () => Math.round((RANGE_DAYS[prefs.range] || 1) * 86400);
+  const unitText = (value, unit) => fmt(value, "formula") + (unit ? unit === "%" ? "%" : " " + unit : "");
+  const previewUnavailable = (r) => unavailableText({ unavailable: r.unavailable, unavailableInput: r.input, bucket });
+  const updatePreview = () => {
+    if (kind !== "formula") return;
+    const source = formulaInput.value.trim();
+    if (!source) {
+      previewLine.className = "fpreview";
+      previewLine.textContent = "Use +, -, *, /, parentheses, numbers, seconds, and stat ids inserted below.";
+      return;
+    }
+    const r = evaluateStatFormula(source, list, bucket, editing ? editing.id : "", rangeSeconds(), null);
+    if (r.error) {
+      previewLine.className = "fpreview bad";
+      previewLine.textContent = r.error;
+      return;
+    }
+    if (r.unavailable) {
+      previewLine.className = "fpreview";
+      previewLine.textContent = "Preview unavailable in this range: " + previewUnavailable(r) + ". It can still be saved; zero inputs stay real zeroes.";
+      return;
+    }
+    previewLine.className = "fpreview";
+    previewLine.textContent = "Preview: " + unitText(r.value, unitInput.value.trim()) + " over the " + RANGE_NAMES[prefs.range] + ".";
+  };
+  const insertFormulaInput = (id) => {
+    const text = formulaInput.value;
+    const at = formulaInput.selectionStart === null || formulaInput.selectionStart === undefined ? text.length : formulaInput.selectionStart;
+    const end = formulaInput.selectionEnd === null || formulaInput.selectionEnd === undefined ? at : formulaInput.selectionEnd;
+    const before = text.slice(0, at), after = text.slice(end);
+    const left = before && !/[\\s(+\\-*/]$/.test(before) ? " " : "";
+    const right = after && !/^[\\s)+\\-*/]/.test(after) ? " " : "";
+    formulaInput.value = before + left + id + right + after;
+    const caret = (before + left + id + right).length;
+    formulaInput.focus();
+    formulaInput.setSelectionRange(caret, caret);
+    updatePreview();
+  };
   const MAX_FILTERS = 3;
   const autoText = () => (metric === "total" ? [] : [METRIC_LABELS[metric] || metric])
     .concat([ev], filters.filter((f) => f.key && f.has).map((f) => propText(f.value)), status === "all" || metric !== "total" ? [] : [status === "ok" ? "succeeded" : "failed"]).join(" · ").slice(0, 60);
@@ -4286,8 +4776,43 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const bucketRow = project ? el("div", { class: "fl" }, el("span", { text: "Bucket" }),
       pickOne({ label: "Bucket", value: bucket, disabled: !!editing, title: editing ? "A stat stays in its bucket" : null, groups: [{ items: multi.map((b) => ({ value: b, text: b })) }],
         onChange: (val) => { bucket = val; keyCache.clear(); valCache.clear(); filters = []; syncLabel(); renderFields(); } })) : null;
+    const kindPick = pickOne({ label: "Kind", value: kind, disabled: !!editing, title: editing ? "A stat keeps its kind; create a new stat instead" : null,
+      groups: [{ items: [{ value: "metric", text: "Event metric" }, { value: "formula", text: "Formula from stats" }] }],
+      onChange: (val) => {
+        if (editing) return;
+        kind = val;
+        if (kind === "formula") {
+          if (autoLabel) label.value = "";
+          autoLabel = false;
+          direction = "neutral";
+        } else {
+          autoLabel = !label.value.trim();
+          direction = inferStatDirection(metric, status);
+        }
+        renderFields();
+      } });
+    const kindRow = el("div", { class: "fl" }, el("span", { text: "Kind" }), kindPick);
+    if (kind === "formula") {
+      const candidates = list.filter((st) => (st.bucket || "") === bucket && (!editing || st.id !== editing.id));
+      const inputPick = pickOne({ label: "Insert input", value: "", disabled: !candidates.length,
+        title: "Insert a stat of this bucket by its stable id. The card keeps working when the label is renamed.",
+        groups: [{ items: [{ value: "", text: candidates.length ? "Insert a stat…" : "No other stats in this bucket yet" }].concat(candidates.map((st) => ({
+          value: st.id,
+          text: st.label + " · " + (st.value === null || st.value === undefined ? "—" : fmt(st.value, st.metric)),
+        }))) }],
+        onChange: (val) => { if (val) insertFormulaInput(val); } });
+      const formulaField = el("div", { class: "fl" }, el("span", { text: "Formula" }), formulaInput,
+        el("div", { class: "ftools" }, inputPick, el("span", { class: "msg", text: "seconds is the range duration in seconds" })));
+      const unitAndBetter = el("div", { class: "two" }, el("label", {}, "Unit (optional)", unitInput), better);
+      const preview = el("div", { class: "fl" }, el("span", { text: "Preview" }), previewLine);
+      fields.replaceChildren(...[bucketRow, kindRow, formulaField, unitAndBetter, preview].filter(Boolean));
+      formNote.textContent = "Formulas combine stats of the same bucket only. The headline uses each input's aggregate over the selected range; trend points use the aligned input points and their own duration. Division by zero or a missing input shows — rather than pretending to be zero. Example estimated drain time: backlog * seconds / completed assumes no new arrivals.";
+      updatePreview();
+      return;
+    }
+    formNote.textContent = "The chosen metric over the range picked above. Ratios combine counts; a missing value shows —. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept.";
     const where = el("div", { class: "fl" }, el("span", { text: "Only where (optional)" }));
-    fields.replaceChildren(...[bucketRow, top, metric === "total" ? outcome : null, ev ? better : null, ev ? where : null].filter(Boolean));
+    fields.replaceChildren(...[bucketRow, kindRow, top, metric === "total" ? outcome : null, ev ? better : null, ev ? where : null].filter(Boolean));
     if (!ev) return;
     const known = await propKeys(ev);
     if (my !== propSeq) return;
@@ -4330,13 +4855,16 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const fill = (st) => {
     keyCache.clear(); valCache.clear();
     if (project) bucket = st.bucket && multi.includes(st.bucket) ? st.bucket : bucket && multi.includes(bucket) ? bucket : multi[0];
+    kind = st.formula ? "formula" : "metric";
+    formulaInput.value = st.formula || "";
+    unitInput.value = st.unit || "";
     ev = st.name || "";
     filters = (st.where || []).map((w) => ({ key: w.key, value: w.value, has: true }));
-    metric = st.metric || "total";
+    metric = st.metric && st.metric !== "formula" ? st.metric : "total";
     status = metric === "total" ? st.status || "all" : "all";
-    direction = st.direction || inferStatDirection(metric, status);
+    direction = st.direction || (kind === "formula" ? "neutral" : inferStatDirection(metric, status));
     label.value = st.label || "";
-    autoLabel = !st.id && (!label.value || label.value === autoText());
+    autoLabel = !st.id && kind === "metric" && (!label.value || label.value === autoText());
     syncLabel();
     renderFields();
   };
@@ -4407,17 +4935,27 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   };
   const form = el("form", { class: "mform", hidden: true, onsubmit: (e) => {
     e.preventDefault();
-    if (!ev) { msg.className = "msg bad"; msg.textContent = "Pick an event."; return; }
-    if (filters.some((f) => f.key && !f.has)) { msg.className = "msg bad"; msg.textContent = "Pick a value for each property, or remove the filter."; return; }
-    const where = {};
-    for (const f of filters) if (f.key) where[f.key] = f.value;
-    const body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric, direction };
+    let body;
+    if (kind === "formula") {
+      if (!formulaInput.value.trim()) { msg.className = "msg bad"; msg.textContent = "Write a formula."; return; }
+      body = { label: label.value.trim(), direction };
+      // Leave an unchanged broken expression out of a rename/unit edit, so its card remains editable.
+      if (!editing || formulaInput.value.trim() !== editing.formula) body.formula = formulaInput.value.trim();
+      const unit = unitInput.value.trim() || null;
+      if (!editing || unit !== (editing.unit || null)) body.unit = unit;
+    } else {
+      if (!ev) { msg.className = "msg bad"; msg.textContent = "Pick an event."; return; }
+      if (filters.some((f) => f.key && !f.has)) { msg.className = "msg bad"; msg.textContent = "Pick a value for each property, or remove the filter."; return; }
+      const where = {};
+      for (const f of filters) if (f.key) where[f.key] = f.value;
+      body = { label: label.value.trim(), name: ev, where, status: metric === "total" ? status : "all", metric, direction };
+    }
     send(() => editing ? api(home(editing.bucket) + "/stats/" + editing.id, "PATCH", body) : api(home(bucket) + "/stats", "POST", body));
   } },
     fields,
     el("label", {}, "Label", label),
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
-    el("span", { class: "msg", text: "The chosen metric over the range picked above. Ratios combine counts; a missing value shows —. Events, properties and values are those seen in that range. Filters on properties count raw events, so only as far back as raw events are kept." }));
+    formNote);
   const addBtn = readOnly ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
   let sortPick = null;
   const makeSortPick = () => dropdown({ cls: "ssort", label: "Sort stats", value: sortMode, align: "end", title: "Sort the Stats cards. Value sorting puts missing readings last.",
@@ -4460,15 +4998,16 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       refresh();
     } });
   cmpPick = PUB ? null : makeCmpPick();
-  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
+  const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, or a formula of other stats, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, cmpPick, sortPick, addBtn)),
     hint, grid, activeDetails, form);
   draw();
 
   // Live: a stat without property filters and with an additive metric adds the pushed counts up
-  // right away. Filtered stats and ratios, averages and latest readings need the server to combine
-  // them, so they are fetched again, at most every STATS_MS.
+  // right away. A formula whose transitive inputs are all such stats is re-evaluated from them;
+  // filtered stats, ratios, averages and latest readings need the server to combine them, so they
+  // are fetched again, at most every STATS_MS.
   let timer = 0, frame = 0;
   const saw = (it, bucket) => {
     let moved = false, refreshNeeded = false;
@@ -4487,6 +5026,9 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       if (st.trend && st.trend.length) st.trend[st.trend.length - 1] = (st.trend[st.trend.length - 1] ?? 0) + n;
       moved = true;
     }
+    const formulas = updateLiveFormulaStats(list, it.name, bucket, project, rangeSeconds(), (st) => (st.trendStep || 0) / 1000 || rangeSeconds() / st.trend.length);
+    moved = moved || formulas.moved;
+    refreshNeeded = refreshNeeded || formulas.refreshNeeded;
     if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
     if (refreshNeeded && !timer) timer = setTimeout(() => { timer = 0; if (current() && !holdWhileHidden()) refresh(); }, STATS_MS);
   };

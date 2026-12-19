@@ -4,6 +4,7 @@ import { renderDashboard, type DashboardSession, type PublicView } from "./dashb
 import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
 import {
+  accessAllowsAction,
   allKey,
   coversBucket,
   coversProject,
@@ -39,7 +40,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
-import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive, newArchiveGeneration } from "./archive";
+import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive } from "./archive";
 import { ACTIVE_EVENT, ACTIVE_WINDOW_MS, mergeActiveSummaries, parseActiveWindow } from "./active";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
@@ -61,6 +62,7 @@ import {
   type StatStatus,
 } from "./stats";
 import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "./compare";
+import { MAX_ALERT_DESTINATIONS } from "./alert-deliveries";
 import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
 import {
   authorizationServerMetadata,
@@ -82,12 +84,13 @@ import type { ConsentView } from "./oauth";
 import { identifyResources, resolveGrant } from "./grants";
 import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, defaultPublicRange, parsePublicRanges, type PublicRange } from "./projects";
 import { Registry } from "./registry";
-import { parseRetention, type Retention } from "./retention";
+import { parseRetention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
+import { createCheckedCore, createCore, type CoreError, type CoreEventBatchInput } from "./core";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -107,9 +110,6 @@ const READ_CORS: Record<string, string> = {
   "access-control-allow-headers": "authorization",
   "access-control-max-age": "86400",
 };
-
-/** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -188,12 +188,6 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   });
 }
 
-/** Resource generations identify OAuth consent internally; they are not part of the REST API. */
-const withoutGeneration = <T extends { generation: number }>(resource: T) => {
-  const { generation: _generation, ...out } = resource;
-  return out;
-};
-
 const FAVICON_ICO = Uint8Array.from(atob(FAVICON_ICO_BASE64), (c) => c.charCodeAt(0));
 const OG_PNG = Uint8Array.from(atob(OG_PNG_BASE64), (c) => c.charCodeAt(0));
 
@@ -207,6 +201,17 @@ function bearer(req: Request): string {
 
 function error(status: number, code: string, message: string, extra: object = {}, headers?: Record<string, string>) {
   return json(status, { error: { code, message, ...extra } }, headers);
+}
+
+/** Maps a typed Core failure onto the deployment's existing REST error contract. */
+function coreFailure(err: CoreError, headers?: Record<string, string>): Response {
+  const status =
+    err.code === "unauthorized" ? 401
+    : err.code === "forbidden" ? 403
+    : err.code === "bucket_not_found" || err.code === "project_not_found" || err.code === "monitoring_not_found" ? 404
+    : err.code === "bucket_taken" || err.code === "project_taken" || err.code === "project_full" || err.code === "bucket_exists" || err.code === "buckets_need_project" || err.code === "project_has_buckets" ? 409
+    : 400;
+  return error(status, err.code, err.message, { ...(err.details ? { details: err.details } : {}), ...(err.buckets ? { buckets: err.buckets } : {}) }, headers);
 }
 
 async function route(req: Request, env: Env, as?: Principal, options: HandleOptions = {}): Promise<Response> {
@@ -342,17 +347,18 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   if (path === "/v1/settings/retention") {
     const who = as ?? (await principal(bearer(req), env));
     if (who instanceof Response) return who;
-    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
     const retentionDenied = () => error(403, "forbidden", "Only the admin token or an all-scope key can use the global retention");
     if (permissionDecision(who, "global", "retention", "read") === "forbidden") return retentionDenied();
-    if (req.method === "GET") return json(200, await registry.getGlobalRetention(ownerForCreation(who)));
+    if (req.method === "GET") {
+      const retention = await createCore(env).manage.getGlobalRetention(who);
+      return retention.ok ? json(200, retention.value) : coreFailure(retention.error);
+    }
     if (req.method !== "PUT") return error(405, "method_not_allowed", "Use GET or PUT");
     const write = permissionDecision(who, "global", "retention", "write");
     if (write === "manage-required") return readOnly();
     if (write === "forbidden") return retentionDenied();
-    const { push, ...saved } = await registry.setGlobalRetention(await retentionBody(req), ownerForCreation(who));
-    await pushRetention(env, push);
-    return json(200, saved);
+    const retention = await createCore(env).manage.setGlobalRetention(who, await retentionBody(req));
+    return retention.ok ? json(200, retention.value) : coreFailure(retention.error);
   }
 
   if (path === "/v1/usage") return usage(req, env, url, as);
@@ -376,7 +382,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     const allowed = await stub.isIngestKey(await sha256Hex(token));
     if (allowed === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
     if (!allowed) return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-    return bucketAction(req, stub, registry, bucket, "POST /marks", url, env.ARCHIVE);
+    return bucketAction(req, stub, registry, bucket, "POST /marks", url, env, env.ARCHIVE);
   }
   if (!as && token?.startsWith(SHARE_PREFIX)) return sharedRecent(req, env, url, parts, token);
   const who = as ?? (await principal(token, env));
@@ -384,9 +390,9 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   if (bucket === undefined) {
     if (permissionDecision(who, "bucket", "list") !== "allow") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    const all = await registry.list(ownerConstraint(who) ?? undefined);
-    const visible = who.kind === "multi" ? all.filter((b) => who.buckets.includes(b.name)) : all;
-    return json(200, { buckets: visible.map(withoutGeneration) });
+    const listed = await createCore(env).manage.listBuckets(who);
+    if (!listed.ok) return coreFailure(listed.error);
+    return json(200, { buckets: listed.value });
   }
   if (!BUCKET_RE.test(bucket)) {
     return error(400, "invalid_bucket", "Bucket names are 1-63 lowercase letters, digits or dashes");
@@ -408,7 +414,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   const res =
     action === "GET /overview"
       ? await overviewRead(env, [bucket], url, { bucket }, overviewMode(who))
-      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE, owner, who);
+      : await bucketAction(req, stub, registry, bucket, action, url, env, env.ARCHIVE, who);
   if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
   return res;
 }
@@ -419,6 +425,7 @@ const readOnly = () => error(403, "forbidden", "This key is read-only; it can re
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
   if (action === "PUT /") return { operation: "create", retentionMode: "write" };
   if (action.endsWith(" /retention")) return { operation: "retention", retentionMode: action.startsWith("GET ") ? "read" : "write" };
+  if (action.includes("/alerts/destinations")) return { operation: "update", retentionMode: "write" };
   if (action.startsWith("GET ") || action === "POST /charts/data") return { operation: "read", retentionMode: "read" };
   if (action === "DELETE /") return { operation: "delete", retentionMode: "write" };
   // Deleting a child object, such as a stat or key, updates its bucket or project.
@@ -432,7 +439,7 @@ function bucketDenied(who: Principal, bucket: string, action: string): Response 
     if (who.kind === "project") return error(403, "forbidden", `Project "${who.name}" does not hold bucket "${bucket}"`, {}, READ_CORS);
     if (who.kind === "multi") return error(403, "forbidden", `This key does not cover bucket "${bucket}"`, {}, READ_CORS);
   }
-  if (who.kind !== "admin" && who.access === "read" && !API_KEY_ACTIONS.has(action)) return readOnly();
+  if (!accessAllowsAction(who, action)) return readOnly();
   const { operation, retentionMode } = actionOperation(action);
   const decision = permissionDecision(who, "bucket", operation, retentionMode);
   if (decision === "allow") return null;
@@ -451,7 +458,7 @@ function projectDenied(who: Principal, project: string, action: string): Respons
     if (who.kind === "project") return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
     if (who.kind === "multi") return error(403, "forbidden", `This key does not cover project "${project}"`, {}, READ_CORS);
   }
-  if (who.kind !== "admin" && who.access === "read" && !API_KEY_ACTIONS.has(action)) return readOnly();
+  if (!accessAllowsAction(who, action)) return readOnly();
   const { operation, retentionMode } = actionOperation(action);
   const decision = permissionDecision(who, "project", operation, retentionMode);
   if (decision === "allow") return null;
@@ -831,47 +838,8 @@ async function retentionBody(req: Request) {
   return parsed;
 }
 
-/** Tells each bucket what it keeps now. */
-async function pushRetention(env: Env, push: Record<string, Retention>): Promise<void> {
-  await Promise.all(Object.entries(push).map(([b, r]) => env.BUCKET.get(env.BUCKET.idFromName(b)).setRetention(r)));
-}
-
 type BucketStub = DurableObjectStub<Bucket>;
 type RegistryStub = DurableObjectStub<Registry>;
-
-/** Retries an idempotent Durable Object step when the call or its response was lost. */
-async function retryRpc<T>(call: () => T): Promise<Awaited<T>> {
-  let last: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      return (await call()) as Awaited<T>;
-    } catch (err) {
-      last = err;
-    }
-  }
-  throw last;
-}
-
-/**
- * Deletes a bucket as a retryable handoff: freeze and snapshot every monthly usage total in the
- * bucket, move that snapshot to the registry's owner-level accounting, then destroy local storage.
- * Until the transfer commits the bucket is counted directly; after it the transferred totals count,
- * so a pending deletion is counted exactly once.
- */
-async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: string): Promise<boolean> {
-  const pending = await retryRpc(() => registry.beginDeletion(bucket));
-  if (!pending) return false;
-  if (pending.usage === null) {
-    const prepared = await retryRpc(() => stub.prepareDestroy(pending.deletionId));
-    if (prepared === false || prepared === "conflict") throw new Error(`Could not prepare bucket "${bucket}" for deletion`);
-    if (!(await retryRpc(() => registry.transferDeletionUsage(bucket, pending.deletionId, prepared.usage, prepared.daily)))) {
-      throw new Error(`Could not transfer usage for bucket "${bucket}"`);
-    }
-  }
-  if (!(await retryRpc(() => stub.finishDestroy(pending.deletionId)))) throw new Error(`Could not destroy bucket "${bucket}"`);
-  if (!(await retryRpc(() => registry.finishDeletion(bucket, pending.deletionId)))) throw new Error(`Could not finish deleting bucket "${bucket}"`);
-  return true;
-}
 
 function monitorBad(message: string): HttpError {
   return new HttpError(400, "invalid_monitoring", message);
@@ -908,13 +876,14 @@ async function bucketAction(
   bucket: string,
   action: string,
   url: URL,
+  env: Env,
   archive: R2Bucket | undefined,
-  /** The caller's owner when it is confined to one; see `tenant`. */
-  owner: string | null = null,
   who: Principal | null = null,
 ): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
+  // The route checked the owner already, so Core does not ask the registry again.
+  const core = createCheckedCore(env, { caller: who, bucket });
   const missing = () => error(404, "bucket_not_found", `Bucket "${bucket}" does not exist`);
 
   const ingestMatch = /^DELETE \/ingest-keys\/([a-z0-9_]+)$/.exec(action);
@@ -939,6 +908,36 @@ async function bucketAction(
     if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
+  const destinationMatch = /^(PATCH|DELETE) \/alerts\/destinations\/([a-z0-9_]+)$/.exec(action);
+  if (destinationMatch) {
+    const id = destinationMatch[2]!;
+    if (destinationMatch[1] === "DELETE") {
+      return (await stub.deleteAlertDestination(id)) ? json(200, { deleted: id }) : error(404, "destination_not_found", "No such alert destination");
+    }
+    const updated = await stub.updateAlertDestination(id, await readJson(req), url.origin);
+    if (updated === "not_configured") return error(503, "alerts_not_configured", "ADMIN_TOKEN or ALERTS_SECRET_KEY must be set before destination secrets can be stored");
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_destination", updated.error);
+    return updated ? json(200, { bucket, ...updated }) : error(404, "destination_not_found", "No such alert destination");
+  }
+  const destinationTest = /^POST \/alerts\/destinations\/([a-z0-9_]+)\/test$/.exec(action);
+  if (destinationTest) {
+    const result = await stub.testAlertDestination(destinationTest[1]!, url.origin);
+    if (!result) return error(404, "destination_not_found", "No such alert destination");
+    if ("rateLimited" in result) {
+      return error(429, "rate_limited", "Too many test notifications for this bucket; retry shortly", {}, { "retry-after": String(Math.ceil(result.retryAfterMs / 1000)) });
+    }
+    return json(200, {
+      bucket,
+      destination: destinationTest[1],
+      deliveryId: result.deliveryId,
+      ok: result.ok,
+      responseStatus: result.responseStatus,
+      error: result.error,
+      retryable: result.retryable,
+      retryAfterMs: result.retryAfterMs,
+    });
+  }
+
   const alertMatch = /^(PATCH|DELETE) \/alerts\/([a-z0-9_]+)$/.exec(action);
   if (alertMatch) {
     const id = alertMatch[2]!;
@@ -974,51 +973,26 @@ async function bucketAction(
       if (named !== null && !BUCKET_RE.test(named)) {
         return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
       }
-      const project = named ?? undefined;
-      const own = owner ?? "";
-      const projectTaken = () => error(409, "project_taken", `The project name "${project ?? bucket}" is taken; pick another project`);
-      const holder = (await registry.ownerOf(project ?? bucket)).project;
-      if (holder !== null && holder !== own) return projectTaken();
-      if (project && (await registry.roomIn(project)) === "full") {
-        return error(409, "project_full", `Project "${project}" already holds ${MAX_PROJECT_BUCKETS} buckets`);
-      }
-      const key = generateIngestKey(bucket);
-      const generation = newArchiveGeneration();
-      if (!(await stub.create(await sha256Hex(key), bucket, generation, keyPrefix(key)))) {
-        // The bucket keeps its data even if the list lost it; asking again puts it back in the list.
-        // Only the admin token may claim a bucket the list does not have.
-        const existing = (await stub.generation()) ?? generation;
-        if (owner === null || (await registry.ownerOf(bucket)).bucket === owner) await registry.add(bucket, project, own, existing);
-        return error(409, "bucket_exists", `Bucket "${bucket}" already exists`);
-      }
-      const added = await registry.add(bucket, project, own, generation);
-      if ("taken" in added) {
-        // Someone else took the name meanwhile.
-        await stub.discard();
-        return added.taken === "project" ? projectTaken() : error(409, "bucket_taken", `The name "${bucket}" is taken; pick another`);
-      }
-      if (added.push[bucket]) await stub.setRetention(added.push[bucket]);
-      return json(201, { bucket, project: added.project, ingestKey: key });
+      const created = await core.manage.createBucket(who!, { name: bucket, ...(named !== null ? { project: named } : {}) });
+      if (!created.ok) return coreFailure(created.error);
+      return json(201, created.value);
     }
     case "GET /": {
-      const info = await stub.info();
-      return info ? json(200, { bucket, ...info }) : missing();
+      const info = await core.manage.getBucket(who!, bucket);
+      return info.ok ? json(200, info.value) : coreFailure(info.error);
     }
     case "GET /monitoring": {
-      const monitors = await stub.listMonitoring();
-      if (!monitors) return missing();
-      const name = q.get("name");
-      if (name !== null) {
-        if (!NAME_RE.test(name)) return error(400, "invalid_monitoring", "name must be an event name");
-        const monitor = monitors.find((m) => m.name === name);
-        return monitor ? json(200, { bucket, ...monitor }) : error(404, "monitoring_not_found", `No freshness monitor for "${name}"`);
-      }
-      return json(200, { bucket, monitors });
+      const name = q.get("name") ?? undefined;
+      const monitor = name === undefined
+        ? await core.manage.listMonitoring(who!, bucket)
+        : await core.manage.getMonitoring(who!, bucket, name);
+      if (!monitor.ok) return coreFailure(monitor.error);
+      return Array.isArray(monitor.value) ? json(200, { bucket, monitors: monitor.value }) : json(200, { bucket, ...monitor.value });
     }
     case "PUT /monitoring": {
       const input = await parseMonitorWrite(req, url);
-      const monitor = await stub.setMonitoring(input.name, input);
-      return monitor ? json(200, { bucket, ...monitor }) : missing();
+      const monitor = await core.manage.setMonitoring(who!, { bucket, ...input });
+      return monitor.ok ? json(200, { bucket, ...monitor.value }) : coreFailure(monitor.error);
     }
     case "DELETE /monitoring": {
       const body = await readJson(req);
@@ -1026,24 +1000,20 @@ async function bucketAction(
         if (key !== "name") throw monitorBad(`Unknown field "${key}"`);
       }
       const name = monitorName(body, url);
-      const cleared = await stub.clearMonitoring(name);
-      if (cleared === null) return missing();
-      return cleared ? json(200, { bucket, cleared: name }) : error(404, "monitoring_not_found", `No freshness monitor for "${name}"`);
+      const cleared = await core.manage.clearMonitoring(who!, bucket, name);
+      return cleared.ok ? json(200, { bucket, ...cleared.value }) : coreFailure(cleared.error);
     }
     case "DELETE /": {
-      if (!(await deleteBucket(stub, registry, bucket))) return missing();
-      return json(200, { deleted: bucket });
+      const deleted = await core.manage.deleteBucket(who!, bucket);
+      return deleted.ok ? json(200, deleted.value) : coreFailure(deleted.error);
     }
     case "GET /retention": {
-      const r = await registry.getBucketRetention(bucket);
-      return r ? json(200, { bucket, ...r }) : missing();
+      const retention = await core.manage.getBucketRetention(who!, bucket);
+      return retention.ok ? json(200, { bucket, ...retention.value }) : coreFailure(retention.error);
     }
     case "PUT /retention": {
-      const result = await registry.setBucketRetention(bucket, await retentionBody(req));
-      if (!result) return missing();
-      const { push, ...saved } = result;
-      if (push[bucket]) await stub.setRetention(push[bucket]);
-      return json(200, { bucket, ...saved });
+      const retention = await core.manage.setBucketRetention(who!, bucket, await retentionBody(req));
+      return retention.ok ? json(200, { bucket, ...retention.value }) : coreFailure(retention.error);
     }
     case "POST /rotate-key": {
       // Revokes every ingest key of the bucket; POST /ingest-keys adds one beside the others.
@@ -1080,12 +1050,13 @@ async function bucketAction(
     }
     case "GET /names": {
       const { from, to } = range(q, now, 7 * DAY);
-      const names = await stub.names({ from, to, limit: intParam(q, "limit", 100, 1, 1000) });
-      return names ? json(200, { from: iso(from), to: iso(to), names }) : missing();
+      const names = await core.query.summaries(who!, { bucket, from, to, limit: intParam(q, "limit", 100, 1, 1000) });
+      return names.ok ? json(200, names.value) : coreFailure(names.error);
     }
     case "GET /series": {
-      const series = await stub.series(seriesParams(q, now, false));
-      return series ? json(200, series) : missing();
+      const params = seriesParams(q, now, false);
+      const series = await core.query.series(who!, { bucket, ...params });
+      return series.ok ? json(200, series.value) : coreFailure(series.error);
     }
     case "GET /charts": {
       const charts = await stub.listCharts();
@@ -1139,8 +1110,8 @@ async function bucketAction(
       if (by === "reason") {
         if (q.has("where")) throw bad("where works with by=prop:<key> only");
         if (source === "archive") throw bad("source=archive works with by=prop:<key> only");
-        const rows = await stub.reasons({ name, from, to, limit });
-        return rows ? json(200, { name, by, from: iso(from), to: iso(to), rows }) : missing();
+        const rows = await core.query.breakdown(who!, { bucket, name, from, to, limit, by: "reason" });
+        return rows.ok ? json(200, rows.value) : coreFailure(rows.error);
       }
       const key = by.startsWith("prop:") ? by.slice(5) : "";
       if (!PROP_KEY_RE.test(key)) throw bad('by must be "reason" or "prop:<key>"');
@@ -1153,8 +1124,8 @@ async function bucketAction(
         const rows = await archiveBreakdown(r2, objects, { name, key, where, from, to, limit, deletedThrough: (await stub.eventDeletions()) ?? {} });
         return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source, objects: objects.length, rows });
       }
-      const r = await stub.byProp({ name, key, where, from, to, limit });
-      return r ? json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), uniquesFrom: r.uniquesFrom === null ? null : iso(r.uniquesFrom), rows: r.rows }) : missing();
+      const r = await core.query.breakdown(who!, { bucket, name, from, to, limit, by: { property: key, where } });
+      return r.ok ? json(200, r.value) : coreFailure(r.error);
     }
     case "GET /archive": {
       const r2 = needArchive(archive);
@@ -1178,8 +1149,8 @@ async function bucketAction(
       const name = nameParam(q, true)!;
       const { from, to } = range(q, now, 7 * DAY);
       const where = whereParam(q);
-      const r = await stub.propKeys({ name, where, from, to, limit: intParam(q, "limit", 25, 1, 100) });
-      return r ? json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), keys: r.keys }) : missing();
+      const r = await core.query.properties(who!, { bucket, name, where, from, to, limit: intParam(q, "limit", 25, 1, 100) });
+      return r.ok ? json(200, r.value) : coreFailure(r.error);
     }
     case "POST /import": {
       const body = await readImportBody(req, async (code) => {
@@ -1231,6 +1202,18 @@ async function bucketAction(
       ];
       marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
       return json(200, { marks: marks.slice(-mq.limit) });
+    }
+    case "GET /alerts/destinations": {
+      const destinations = await stub.listAlertDestinations();
+      return destinations ? json(200, { bucket, destinations }) : missing();
+    }
+    case "POST /alerts/destinations": {
+      const result = await stub.createAlertDestination(`ad_${randomHex(8)}`, await readJson(req), url.origin);
+      if (result === null) return missing();
+      if (result === "full") return error(409, "too_many_destinations", `A bucket can have at most ${MAX_ALERT_DESTINATIONS} alert destinations`);
+      if (result === "not_configured") return error(503, "alerts_not_configured", "ADMIN_TOKEN or ALERTS_SECRET_KEY must be set before destination secrets can be stored");
+      if ("error" in result) throw new HttpError(400, "invalid_destination", result.error);
+      return json(201, { bucket, ...result });
     }
     case "GET /alerts": {
       const alerts = await stub.listAlerts();
@@ -1312,7 +1295,9 @@ async function bucketAction(
       if (ok === null) return missing();
       if (!ok) return error(404, "stat_not_found", "No such stat");
       const r = await stub.listStats({ from: now, to: now });
-      return json(200, { stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, ...st }) => st) });
+      return json(200, {
+        stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, unavailable: _u, unavailableInput: _i, pointUnavailable: _p, since: _since, ...st }) => st),
+      });
     }
     case "DELETE /events": {
       if (q.getAll("name").length > 1) throw bad("Provide exactly one event name");
@@ -1355,8 +1340,8 @@ async function bucketAction(
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;
-      const events = await stub.recent({ name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
-      return events ? json(200, { events }) : missing();
+      const events = await core.query.recent(who!, { bucket, name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
+      return events.ok ? json(200, events.value) : coreFailure(events.error);
     }
     default:
       return error(404, "not_found", "No such route");
@@ -1467,9 +1452,9 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
   if (project === undefined) {
     if (permissionDecision(who, "project", "list") !== "allow") return error(403, "forbidden", "This key can only use its own bucket or project");
     if (req.method !== "GET") return error(405, "method_not_allowed", "Use GET");
-    const all = await registry.listProjects(ownerConstraint(who) ?? undefined);
-    const visible = who.kind === "multi" ? all.filter((p) => who.projects.includes(p.name)) : all;
-    return json(200, { projects: visible.map(withoutGeneration) });
+    const listed = await createCore(env).manage.listProjects(who);
+    if (!listed.ok) return coreFailure(listed.error);
+    return json(200, { projects: listed.value });
   }
   if (!BUCKET_RE.test(project)) {
     return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
@@ -1495,14 +1480,14 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, ownerForCreation(who));
+  if (who.kind === "admin" || who.access === "manage") return projectAction(req, env, registry, project, action, url, who);
   // Reads through a project key use the buckets it was looked up with.
   if (who.kind === "project") {
     const res = await projectRead(env, who.buckets, action, url, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
-  const res = await projectAction(req, env, registry, project, action, url);
+  const res = await projectAction(req, env, registry, project, action, url, who);
   for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
   return res;
 }
@@ -1514,9 +1499,10 @@ async function projectAction(
   project: string,
   action: string,
   url: URL,
-  /** Who a new project belongs to. */
-  owner = "",
+  who: Principal,
 ): Promise<Response> {
+  // The route checked the owner already, so Core does not ask the registry again.
+  const core = createCheckedCore(env, { caller: who, project });
   const missing = () => error(404, "project_not_found", `Project "${project}" does not exist`);
 
   const markMatch = /^DELETE \/marks\/([a-z0-9_]+)$/.exec(action);
@@ -1552,31 +1538,17 @@ async function projectAction(
       for (const b of raw) {
         if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
       }
-      const result = await registry.putProject(project, [...new Set(raw as string[])], owner);
-      if ("unknownBuckets" in result) {
-        return error(400, "unknown_buckets", "Some buckets do not exist", { buckets: result.unknownBuckets });
-      }
-      if ("orphanBuckets" in result) {
-        return error(409, "buckets_need_project", "Every bucket belongs to a project: move these into another project, or delete them, instead of dropping them", {
-          buckets: result.orphanBuckets,
-        });
-      }
-      if ("tooMany" in result) throw bad(`A project holds at most ${MAX_PROJECT_BUCKETS} buckets`);
-      await pushRetention(env, result.push);
-      return json(result.created ? 201 : 200, withoutGeneration(result.project));
+      const result = await core.manage.putProject(who, { name: project, buckets: [...new Set(raw as string[])] });
+      if (!result.ok) return coreFailure(result.error);
+      return json(result.value.created ? 201 : 200, result.value.project);
     }
     case "GET /": {
-      const p = await registry.getProject(project);
-      return p ? json(200, withoutGeneration(p)) : missing();
+      const found = await core.manage.getProject(who, project);
+      return found.ok ? json(200, found.value) : coreFailure(found.error);
     }
     case "DELETE /": {
-      const result = await registry.deleteProject(project);
-      if (!result) return missing();
-      if (result === "has_buckets") {
-        return error(409, "project_has_buckets", "Delete or move the project's buckets first; every bucket belongs to a project");
-      }
-      await pushRetention(env, result.push);
-      return json(200, { deleted: project });
+      const result = await core.manage.deleteProject(who, project);
+      return result.ok ? json(200, result.value) : coreFailure(result.error);
     }
     case "PUT /public": {
       const body = await readJson(req);
@@ -1587,19 +1559,16 @@ async function projectAction(
         if (typeof parsed === "string") throw bad(parsed);
         ranges = parsed;
       }
-      const p = await registry.setProjectPublic(project, body.public, ranges);
-      return p ? json(200, withoutGeneration(p)) : missing();
+      const p = await core.manage.setProjectPublic(who, project, body.public, ranges);
+      return p.ok ? json(200, p.value) : coreFailure(p.error);
     }
     case "GET /retention": {
-      const r = await registry.getProjectRetention(project);
-      return r ? json(200, { project, ...r }) : missing();
+      const r = await core.manage.getProjectRetention(who, project);
+      return r.ok ? json(200, { project, ...r.value }) : coreFailure(r.error);
     }
     case "PUT /retention": {
-      const result = await registry.setProjectRetention(project, await retentionBody(req));
-      if (!result) return missing();
-      const { push, ...saved } = result;
-      await pushRetention(env, push);
-      return json(200, { project, ...saved });
+      const result = await core.manage.setProjectRetention(who, project, await retentionBody(req));
+      return result.ok ? json(200, { project, ...result.value }) : coreFailure(result.error);
     }
     case "GET /shares": {
       const shares = await registry.listShareLinks(project);
@@ -1719,8 +1688,12 @@ async function shareBody(req: Request): Promise<ShareChange> {
 }
 
 /** Stats as the API gives them. One with property filters counts raw events, which are kept for a while only; `since` says from when. */
-function statRows<T extends { where: Record<string, unknown> }>(r: { stats: T[]; rawFrom: number }, from: number) {
-  return r.stats.map((st) => ({ ...st, since: Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null }));
+function statRows<T extends { where: Record<string, unknown>; since?: string | null }>(r: { stats: T[]; rawFrom: number }, from: number) {
+  return r.stats.map((st) => ({
+    ...st,
+    // Formula stats already carry `since` when any transitive input is filtered; metric stats derive it from their own filter.
+    since: st.since !== undefined ? st.since : Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null,
+  }));
 }
 
 /**
@@ -2065,41 +2038,25 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   // address and user agent, hashed in the bucket with a salt that changes daily. Server requests
   // do not: their IP address is the server's, so they name the visitor's in each event's ip.
   const ip = req.headers.get("cf-connecting-ip");
-  const isBrowser = Boolean(req.headers.get("origin") && ip);
-  const anon = isBrowser ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
-  // Browser user agent and edge geography belong to that visitor; a server's own never do.
-  const batch = parseBatch(body, Date.now(), "live", {
-    browser: isBrowser,
-    userAgent: isBrowser ? req.headers.get("user-agent") : null,
-    country: isBrowser ? edgeCountry(req) : null,
-    region: isBrowser ? edgeRegion(req) : null,
+  const result = await createCore(env).ingest.recordBatch(key, body as CoreEventBatchInput, {
+    origin: req.headers.get("origin"),
+    clientIp: ip,
+    userAgent: req.headers.get("user-agent"),
+    country: edgeCountry(req),
+    region: edgeRegion(req),
   });
-  if (!batch.ok) {
-    return diagnosed(
-      batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) })),
-      error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS),
-    );
-  }
-
-  const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(
-    keyHash,
-    batch.events,
-    anons,
-    parsed.bucket,
-    await eventFingerprints(batch.events),
-    req.headers.get("origin"),
-    ip,
-  );
-  if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
-  if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  if (result === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
-  if (result === "rate_limited") {
+  if (result.kind === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
+  if (result.kind === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if (result.kind === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
+  if (result.kind === "rate_limited") {
     return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
   }
-  if ("errors" in result) return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
-  if ("conflicts" in result) {
-    return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
+  if (result.kind === "invalid") {
+    return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: result.errors }, INGEST_CORS);
+  }
+  if (result.kind === "type_conflict") return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
+  if (result.kind === "idempotency_conflict") {
+    return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.errors }, INGEST_CORS);
   }
   return json(202, { accepted: result.accepted, duplicates: result.duplicates }, INGEST_CORS);
 }
