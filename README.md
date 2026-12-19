@@ -887,7 +887,7 @@ The dashboard updates its stat cards live: unfiltered counts, outcomes, value su
 count at once, while filtered stats, ratios, averages, latest gauge readings and formulas that need them fetch the stats again
 at most every 30 seconds. Whenever the selected range window moves forward by a point, the panel fetches the stats again with its
 hidden-tab hold, so values, trends, comparisons and formulas drop events that have left the range even when no new events arrive.
-A hidden tab does not poll and catches up when shown again, and a refresh keeps an open stat or formula form open.
+A hidden tab does not poll and catches up when shown again, and a refresh keeps open stat, chart and formula forms open.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \

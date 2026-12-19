@@ -4691,7 +4691,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     drawActiveDetails();
     if (panel.isConnected) flushNums();
   };
-  let busy = false, again = false, timer = 0, lastAt = 0;
+  let busy = false, again = false, againForce = false, timer = 0, lastAt = 0;
   /** Pushes received while one stats request is in flight; re-applied unless its snapshot includes them. */
   let inflight = null;
   const refresh = async (force) => {
@@ -4705,7 +4705,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
         return;
       }
     }
-    if (busy) { again = true; return; }
+    if (busy) { again = true; againForce = againForce || !!force; return; }
     if (timer) { clearTimeout(timer); timer = 0; }
     busy = true;
     lastAt = Date.now();
@@ -4724,10 +4724,15 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
         syncMove();
         draw();
       }
-    } catch (x) { soft(x); }
+    } catch (x) { if (!fail(x)) soft(x); }
     if (inflight === during) inflight = null;
     busy = false;
-    if (again) { again = false; refresh(); }
+    if (again) {
+      const forced = againForce;
+      again = false;
+      againForce = false;
+      refresh(forced);
+    }
   };
 
   // The form, for a new stat or the one being edited. The event, each property and each value are
