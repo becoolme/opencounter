@@ -320,8 +320,39 @@ describe("worker", () => {
     const created = await call(manageKey, "/v1/buckets/alerted/alerts", "POST", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
     expect(created.status).toBe(201);
     const rule = (await created.json()) as Record<string, unknown>;
-    expect(rule).toMatchObject({ id: expect.stringMatching(/^al_/), label: "Silent worker", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", paused: false, state: "healthy" });
+    expect(rule).toMatchObject({ id: expect.stringMatching(/^al_/), label: "Silent worker", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", destinationIds: [], paused: false, state: "healthy" });
     const id = rule.id as string;
+
+    // Destinations are manager-only, even for their redacted status. Secrets never come back.
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Denied", url: "https://hooks.example.com/denied", secret: "denied-secret" }).then((r) => r.status)).toBe(403);
+    const blocked = await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Local", url: "https://127.0.0.1/hook", secret: "12345678" });
+    expect([blocked.status, (await blocked.json()).error.code]).toEqual([400, "invalid_destination"]);
+    const destinationRes = await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Operations", url: "https://hooks.example.com/opencounter?tenant=a", secret: "webhook-secret" });
+    expect(destinationRes.status).toBe(201);
+    const destination = (await destinationRes.json()) as Record<string, unknown>;
+    expect(destination).toMatchObject({ id: expect.stringMatching(/^ad_/), kind: "webhook", target: "https://hooks.example.com/…", status: "never_used" });
+    expect(JSON.stringify(destination)).not.toContain("webhook-secret");
+    expect(JSON.stringify(destination)).not.toContain("tenant=a");
+    const destinationId = destination.id as string;
+    expect(await call(readKey, `/v1/buckets/alerted/alerts/destinations/${destinationId}/test`, "POST").then((r) => r.status)).toBe(403);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
+    expect(await call(manageKey, "/v1/buckets/alerted/alerts/destinations/ad_missing/test", "POST").then((r) => r.status)).toBe(404);
+
+    // The reserved .invalid name never resolves, so these tests fail without reaching anyone, but they count.
+    const unreachable = (await (await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Nowhere", url: "https://hooks.opencounter.invalid/", secret: "webhook-secret" })).json()) as { id: string };
+    const sendTest = () => call(manageKey, `/v1/buckets/alerted/alerts/destinations/${unreachable.id}/test`, "POST");
+    expect((await Promise.all(Array.from({ length: 10 }, sendTest))).map((r) => r.status)).toEqual(Array(10).fill(200));
+    const limited = await sendTest();
+    expect([limited.status, (await limited.json()).error.code]).toEqual([429, "rate_limited"]);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/destinations/${unreachable.id}`, "DELETE").then((r) => r.status)).toBe(200);
+
+    const withDestination = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { destinationIds: [destinationId] });
+    expect(withDestination.status).toBe(200);
+    expect(await withDestination.json()).toMatchObject({ destinationIds: [destinationId] });
+    const badSelection = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { destinationIds: ["ad_missing"] });
+    expect([badSelection.status, (await badSelection.json()).error.code]).toEqual([400, "invalid_alert"]);
 
     const preview = await call(manageKey, "/v1/buckets/alerted/alerts/preview", "POST", { label: "Low ready IPs", name: "ready_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" });
     expect(preview.status).toBe(200);
@@ -348,6 +379,13 @@ describe("worker", () => {
     // An event can be ingested normally and the rule's state stays readable; no delivery is required.
     expect(await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "heartbeat" }) }).then((r) => r.status)).toBe(202);
     expect(await call(readKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { paused: true }).then((r) => r.status)).toBe(403);
+
+    const destinations = (await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.json())) as { destinations: Record<string, unknown>[] };
+    expect(destinations.destinations).toHaveLength(1);
+    expect(destinations.destinations[0]).toMatchObject({ id: destinationId, target: "https://hooks.example.com/…" });
+    expect(JSON.stringify(destinations)).not.toContain("webhook-secret");
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/destinations/${destinationId}`, "DELETE").then((r) => r.status)).toBe(200);
+    expect((await call(readKey, "/v1/buckets/alerted/alerts", "GET").then((r) => r.json())).alerts[0].destinationIds).toEqual([]);
 
     expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "DELETE").then((r) => r.status)).toBe(200);
     const gone = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { label: "Gone" });
@@ -1333,7 +1371,11 @@ describe("worker", () => {
     });
     expect(note.status).toBe(202);
 
-    const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
+    const listedTools = ((await (await rpc("tools/list")).json()) as any).result.tools;
+    const tools = listedTools.map((t: { name: string }) => t.name);
+    for (const name of ["detect_anomalies", "get_metric_correlations", "compare_before_after_deploy"]) {
+      expect(listedTools.find((t: { name: string }) => t.name === name).annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+    }
     expect(tools).toEqual([
       "list_events",
       "query_series",
@@ -1347,6 +1389,9 @@ describe("worker", () => {
       "estimate_queue_completion",
       "find_stale_metrics",
       "compare_periods",
+      "detect_anomalies",
+      "get_metric_correlations",
+      "compare_before_after_deploy",
     ]);
 
     const events = await call("list_events", { range: "1h" });
@@ -1413,6 +1458,9 @@ describe("worker", () => {
     expect(byName.create_bucket).toBeUndefined();
     expect(byName.set_public).toBeUndefined();
     expect(byName.create_stat.inputSchema.properties.bucket).toBeUndefined();
+    // Formula stats reject metric/status, so those alternatives must not be silently prefilled as defaults.
+    expect(byName.create_stat.inputSchema.properties.metric.default).toBeUndefined();
+    expect(byName.create_stat.inputSchema.properties.status.default).toBeUndefined();
     const st = await call(bucketKey, "create_stat", { label: "Runs", name: "run", status: "fail" });
     expect(st.isError).toBeFalsy();
     const statId = st.structuredContent.id as string;
@@ -1775,6 +1823,72 @@ describe("worker", () => {
     expect(resumed.structuredContent.metrics).toEqual(page2.structuredContent.metrics);
     expect((await call(readKeyA, "find_stale_metrics", { cursor: btoa("0") })).isError).toBe(true);
     expect((await call(readKeyA, "find_stale_metrics", { name: "invalid name" })).isError).toBe(true);
+  });
+
+  it("reads filtered correlations and deployment evidence over MCP through the real APIs", async () => {
+    const created = (await (await admin("/v1/buckets/evidence", { method: "PUT" })).json()) as { ingestKey: string };
+    const slot = 300_000;
+    const last = Math.floor(Date.now() / slot) * slot;
+    const first = last - 12 * slot;
+    const events: Record<string, unknown>[] = [];
+    for (let i = 0; i < 12; i++) {
+      const ts = first + i * slot + 30_000;
+      const phase = i % 2;
+      events.push({ name: "ready_ips", type: "gauge", value: phase + 1, ts });
+      for (let n = 0; n < phase + 1; n++) events.push({ name: "fetch", ok: false, ts, props: { provider: "webshare", status: 403 } });
+      for (let n = 0; n < 2 - phase; n++) events.push({ name: "fetch", ok: true, ts, props: { provider: "webshare", status: 200 } });
+    }
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) })).status).toBe(202);
+    const readKey = ((await (await admin("/v1/buckets/evidence/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    let id = 0;
+    const call = async (name: string, args: unknown) => {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }),
+      });
+      return ((await res.json()) as any).result;
+    };
+
+    const correlated = await call("get_metric_correlations", {
+      range: "20m",
+      interval: "5m",
+      series: [
+        { name: "ready_ips", metric: "lastValue" },
+        { name: "fetch", metric: "fail", where: { provider: "webshare", status: 403 } },
+        { name: "fetch", metric: "ok", where: { provider: "webshare" } },
+      ],
+    });
+    expect(correlated.isError).toBeFalsy();
+    expect(correlated.structuredContent.status).toBe("ok");
+    expect(correlated.structuredContent.series).toMatchObject([
+      { name: "ready_ips", source: "rollup" },
+      { name: "fetch", metric: "fail", source: "raw" },
+      { name: "fetch", metric: "ok", source: "raw" },
+    ]);
+    const coefficients = correlated.structuredContent.correlations.map((c: any) => c.coefficient);
+    expect(coefficients[0]).toBeCloseTo(1);
+    expect(coefficients[1]).toBeCloseTo(-1);
+    expect(coefficients[2]).toBeCloseTo(-1);
+    expect(correlated.structuredContent.correlations.every((c: any) => c.pairedSampleCount >= 3)).toBe(true);
+
+    const deployAt = first + 10 * slot;
+    const made = (await (await admin("/v1/buckets/evidence/marks", { method: "POST", body: JSON.stringify({ title: "Deploy evidence", at: deployAt }) })).json()) as { id: string };
+    const compared = await call("compare_before_after_deploy", { id: made.id, name: "fetch", metric: "total", window: "10m", interval: "5m" });
+    expect(compared.isError).toBeFalsy();
+    expect(compared.structuredContent).toMatchObject({ status: "ok", causation: "not-established" });
+    expect(compared.structuredContent.windows.before.compared).toEqual({ from: new Date(deployAt - 2 * slot).toISOString(), to: new Date(deployAt).toISOString() });
+    expect(compared.structuredContent.windows.after.compared).toEqual({ from: new Date(deployAt).toISOString(), to: new Date(deployAt + 2 * slot).toISOString() });
+    expect(compared.structuredContent.coverage).toMatchObject({ requestedSlots: 2, comparedSlots: 2, wallClock: "complete", complete: true });
+    expect(compared.structuredContent.comparison.baseline).not.toBeNull();
+    expect(compared.structuredContent.before.samples).toBeGreaterThan(0);
+    expect(compared.structuredContent.after.samples).toBeGreaterThan(0);
+
+    await admin("/v1/buckets/evidence-other", { method: "PUT" });
+    const foreign = (await (await admin("/v1/buckets/evidence-other/marks", { method: "POST", body: JSON.stringify({ title: "Other deploy", at: deployAt }) })).json()) as { id: string };
+    const denied = await call("compare_before_after_deploy", { id: foreign.id, name: "fetch", metric: "total", window: "10m", interval: "5m" });
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toMatch(/No authorized mark/);
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {
@@ -2193,7 +2307,13 @@ describe("worker", () => {
     await admin("/v1/buckets/sh-other", { method: "PUT" });
     expect((await admin("/v1/projects/sh", { method: "PUT", body: JSON.stringify({ buckets: ["sh-web", "sh-api"] }) })).status).toBe(201);
     await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ events: [{ name: "signup" }] }) });
-    for (const b of ["sh-web", "sh-api"]) expect((await admin(`/v1/buckets/${b}/stats`, { method: "POST", body: JSON.stringify({ label: b === "sh-web" ? "Signups" : "API calls", name: "signup" }) })).status).toBe(201);
+    let signupStat = "";
+    for (const b of ["sh-web", "sh-api"]) {
+      const made = await admin(`/v1/buckets/${b}/stats`, { method: "POST", body: JSON.stringify({ label: b === "sh-web" ? "Signups" : "API calls", name: "signup" }) });
+      expect(made.status).toBe(201);
+      if (b === "sh-web") signupStat = ((await made.json()) as { id: string }).id;
+    }
+    expect((await admin("/v1/buckets/sh-web/stats", { method: "POST", body: JSON.stringify({ label: "Signups double", formula: `${signupStat} * 2` }) })).status).toBe(201);
 
     const create = (body: unknown) => admin("/v1/projects/sh/shares", { method: "POST", body: JSON.stringify(body) });
     expect((await create({ buckets: [] })).status).toBe(400);
@@ -2225,9 +2345,15 @@ describe("worker", () => {
     expect(ov.buckets).toEqual(["sh-web"]);
     expect(ov.prev).toBeNull();
     // The stats the owner pinned show too, for the link's buckets only.
-    expect(ov.stats.stats.map((st) => [st.bucket, st.label, st.value])).toEqual([["sh-web", "Signups", 1]]);
-    const stats = (await (await read("stats?range=1h")).json()) as { stats: { bucket: string; label: string }[] };
-    expect(stats.stats.map((st) => [st.bucket, st.label])).toEqual([["sh-web", "Signups"]]);
+    expect(ov.stats.stats.map((st) => [st.bucket, st.label, st.value])).toEqual([
+      ["sh-web", "Signups", 1],
+      ["sh-web", "Signups double", 2],
+    ]);
+    const stats = (await (await read("stats?range=1h")).json()) as { stats: { bucket: string; label: string; metric: string }[] };
+    expect(stats.stats.map((st) => [st.bucket, st.label, st.metric])).toEqual([
+      ["sh-web", "Signups", "total"],
+      ["sh-web", "Signups double", "formula"],
+    ]);
     // Comparisons read before the shared range, so a share link's stats never carry one.
     const compared = (await (await read("stats?range=1h&compare=yesterday")).json()) as { stats: { label: string; comparison?: unknown }[] };
     expect(compared.stats.every((st) => st.comparison === undefined)).toBe(true);
@@ -2677,6 +2803,312 @@ describe("worker", () => {
     expect(afterMcp.stats.find((st: { label: string }) => st.label === "MCP average")).toMatchObject({ metric: "valueSum", value: 1354 });
   });
 
+  it("derives pinned formula stats from other stats in the same bucket", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/formulas", { method: "PUT" })).json()) as { ingestKey: string };
+    const otherBucket = (await (await admin("/v1/buckets/formula-other", { method: "PUT" })).json()) as { ingestKey: string };
+    const minute = Math.floor(Date.now() / 60_000) * 60_000;
+    const at = minute - 30 * 60_000;
+    const events = [
+      { name: "whois_inserted", type: "counter", value: 7, ts: at },
+      { name: "whois_updated", type: "counter", value: 5, ts: at + 1000 },
+      { name: "completed", type: "counter", value: 36, ts: at + 2000 },
+      { name: "backlog", type: "gauge", value: 120, ts: at + 3000 },
+      // Successful and failed outcomes fall in different five-minute trend steps.
+      ...Array.from({ length: 8 }, (_, i) => ({ name: "attempt", ts: at + 4000 + i, ok: true })),
+      ...Array.from({ length: 2 }, (_, i) => ({ name: "attempt", ts: at + 10 * 60_000 + i, ok: false })),
+    ];
+    const ingest = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    expect(ingest.status).toBe(202);
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/formulas${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: Record<string, unknown>, bucket = "formulas") => {
+      const res = await admin(`/v1/buckets/${bucket}/stats`, { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string; metric: string };
+    };
+    const inserted = await add({ label: "Inserted", name: "whois_inserted" });
+    const updated = await add({ label: "Updated", name: "whois_updated" });
+    const completed = await add({ label: "Completed", name: "completed" });
+    const backlog = await add({ label: "Backlog", name: "backlog", metric: "lastValue" });
+    const attempts = await add({ label: "Attempts", name: "attempt" });
+    const ok = await add({ label: "Attempts ok", name: "attempt", metric: "ok" });
+    const noOutcomes = await add({ label: "No outcomes", name: "never_outcome", metric: "successRate" });
+    const empty = await add({ label: "Empty", name: "never_count" });
+    const foreign = await add({ label: "Foreign", name: "whois_inserted" }, "formula-other");
+    expect(otherBucket.ingestKey).toBeTruthy();
+
+    for (const bad of [
+      { label: "x", formula: "1 +" },
+      { label: "x", formula: "st_missing + 1" },
+      { label: "x", formula: `${foreign.id} + 1` },
+      { label: "x", formula: "1 + 2" },
+      { label: "x", formula: `${inserted.id}`, name: "whois_inserted" },
+      { label: "x", formula: `${inserted.id}`, status: "ok" },
+      { label: "x", formula: `${inserted.id}`, where: { provider: "x" } },
+      { label: "x", formula: `${inserted.id}`, metric: "total" },
+      { label: "x", formula: `${inserted.id}`, unit: "x".repeat(21) },
+      { label: "x", name: "whois_inserted", unit: "%" },
+    ]) {
+      const res = await send("POST", "/stats", bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect(((await res.json()) as { error: { code: string; message: string } }).error.code).toBe("invalid_stat");
+    }
+
+    const move = await add({ label: "Moves", formula: `${inserted.id} + ${updated.id}`, unit: "events" });
+    const nested = await add({ label: "Nested moves", formula: `${move.id} * 2` });
+    const precedence = await add({ label: "Precedence", formula: `2 * (${inserted.id} + 3) - 4 / 2` });
+    const successPct = await add({ label: "Success percent", formula: `100 * ${ok.id} / ${attempts.id}`, unit: "%", direction: "higher" });
+    const rate = await add({ label: "Completion rate", formula: `${completed.id} / seconds`, unit: "events/s" });
+    const drain = await add({ label: "Drain time", formula: `${backlog.id} * seconds / ${completed.id}`, unit: "s", direction: "lower" });
+    const zeroRate = await add({ label: "Zero rate", formula: `${empty.id} / seconds` });
+    const divZero = await add({ label: "Division by zero", formula: `${inserted.id} / ${empty.id}` });
+    const missingValue = await add({ label: "Missing value", formula: `${noOutcomes.id} + 1` });
+
+    type FormulaRow = {
+      id: string;
+      label: string;
+      metric: string;
+      formula: string | null;
+      inputs: string[];
+      unit: string | null;
+      direction: string;
+      value: number | null;
+      unavailable: string | null;
+      unavailableInput?: string;
+      trend: (number | null)[];
+      pointUnavailable: (string | null)[];
+      since: string | null;
+    };
+    const read = async (token = ADMIN) => {
+      const res = await fetch(`${base}/v1/buckets/formulas/stats?range=1h`, { headers: { authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { stats: FormulaRow[] };
+      return new Map(body.stats.map((st) => [st.label, st]));
+    };
+    let rows = await read();
+    expect(rows.get("Moves")).toMatchObject({ metric: "formula", value: 12, inputs: [inserted.id, updated.id], unit: "events", direction: "neutral", unavailable: null });
+    expect(rows.get("Nested moves")).toMatchObject({ value: 24, inputs: [move.id], unavailable: null });
+    expect(rows.get("Precedence")!.value).toBe(18);
+    expect(rows.get("Success percent")!.value).toBeCloseTo(80);
+    expect(rows.get("Completion rate")!.value).toBeCloseTo(0.01);
+    expect(rows.get("Drain time")).toMatchObject({ value: 12_000, direction: "lower", unit: "s" });
+    // A zero numerator is a real value, while a zero denominator is explicitly unavailable.
+    expect(rows.get("Zero rate")).toMatchObject({ value: 0, unavailable: null });
+    expect(rows.get("Division by zero")).toMatchObject({ value: null, unavailable: "division_by_zero" });
+    expect(rows.get("Missing value")).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: noOutcomes.id });
+    expect(rows.get("Moves")!.since).toBeNull();
+
+    // Trend formulas use each step's own inputs and duration. Empty steps remain real zeroes.
+    const rateTrend = rows.get("Completion rate")!.trend;
+    expect(rateTrend).toHaveLength(12);
+    expect(Math.max(...rateTrend.map((v) => v ?? -1))).toBeCloseTo(36 / 300);
+    expect(rateTrend).toContain(0);
+    expect(rows.get("Completion rate")!.pointUnavailable.every((v) => v === null)).toBe(true);
+    // The headline is the ratio of the whole-range totals, not the mean of the per-step ratios.
+    const pctTrend = rows.get("Success percent")!.trend.filter((v): v is number => v !== null);
+    expect(pctTrend).toEqual(expect.arrayContaining([100, 0]));
+    const meanPct = pctTrend.reduce((a, v) => a + v, 0) / pctTrend.length;
+    expect(rows.get("Success percent")!.value).not.toBeCloseTo(meanPct);
+    expect(rows.get("Success percent")!.value).toBeCloseTo(80);
+
+    // Reordering and reloading keep formula definitions and stable input identities intact.
+    const order = [move.id, successPct.id, inserted.id, updated.id, completed.id, backlog.id, attempts.id, ok.id, noOutcomes.id, empty.id, precedence.id, rate.id, drain.id, zeroRate.id, divZero.id, missingValue.id];
+    const reorder = await send("PUT", "/stats/order", { ids: order });
+    expect(reorder.status).toBe(200);
+    const ordered = ((await reorder.json()) as { stats: Record<string, unknown>[] }).stats;
+    expect(ordered[0]).toMatchObject({ id: move.id, metric: "formula", formula: `${inserted.id} + ${updated.id}` });
+    // Reorder answers definitions in their new order, not a zero-width evaluation.
+    for (const key of ["value", "trend", "trendStep", "unavailable", "unavailableInput", "pointUnavailable", "since"]) expect(ordered[0]).not.toHaveProperty(key);
+    expect((await send("PATCH", `/stats/${inserted.id}`, { label: "Inserted renamed" })).status).toBe(200);
+    rows = await read();
+    expect(rows.get("Inserted renamed")).toMatchObject({ id: inserted.id, value: 7 });
+    expect(rows.get("Moves")).toMatchObject({ value: 12, inputs: [inserted.id, updated.id] });
+
+    // New events are picked up on the next read; real zero remains distinct from unavailable.
+    const more = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([{ name: "whois_inserted", type: "counter", value: 3, ts: Date.now() - 1000 }]),
+    });
+    expect(more.status).toBe(202);
+    rows = await read();
+    expect(rows.get("Moves")!.value).toBe(15);
+    expect(rows.get("Zero rate")).toMatchObject({ value: 0, unavailable: null });
+
+    // Direct and indirect cycles, type conversion and metric selection are rejected on edit.
+    const first = await add({ label: "First formula", formula: `${inserted.id} + 1` });
+    const second = await add({ label: "Second formula", formula: `${first.id} + 1` });
+    for (const [id, body] of [
+      [first.id, { formula: `${second.id} + 1` }],
+      [first.id, { formula: `${first.id} + 1` }],
+      [inserted.id, { formula: `${updated.id} + 1` }],
+      [move.id, { name: "whois_inserted" }],
+      [move.id, { metric: "total" }],
+    ] as const) {
+      const res = await send("PATCH", `/stats/${id}`, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("invalid_stat");
+    }
+    expect((await send("PATCH", `/stats/${move.id}`, { formula: `${inserted.id} * 2`, unit: null })).status).toBe(200);
+    rows = await read();
+    expect(rows.get("Moves")).toMatchObject({ value: 20, inputs: [inserted.id], unit: null });
+    expect(rows.get("Nested moves")).toMatchObject({ value: 40, inputs: [move.id] });
+
+    // Deleting a referenced card turns dependents explicitly unavailable without hiding zeroes elsewhere.
+    expect((await admin(`/v1/buckets/formulas/stats/${empty.id}`, { method: "DELETE" })).status).toBe(200);
+    rows = await read();
+    expect(rows.get("Division by zero")).toMatchObject({ value: null, unavailable: "missing_input", unavailableInput: empty.id });
+    expect(rows.get("Zero rate")).toMatchObject({ value: null, unavailable: "missing_input", unavailableInput: empty.id });
+    // Even with no metric input left to infer a shape from, every aligned trend point is explicit.
+    expect(rows.get("Zero rate")!.trend).toHaveLength(rows.get("Completion rate")!.trend.length);
+    expect(rows.get("Zero rate")!.trend.every((v) => v === null)).toBe(true);
+    expect(rows.get("Zero rate")!.pointUnavailable.every((v) => v === "missing_input")).toBe(true);
+    expect(rows.get("Moves")!.value).toBe(20);
+
+    // Read-only keys see computed formulas but cannot change them; project reads use the same per-bucket rows.
+    const { key } = (await (await admin("/v1/buckets/formulas/keys", { method: "POST", body: "{}" })).json()) as { key: string };
+    const viaKey = await read(key);
+    expect(viaKey.get("Moves")).toMatchObject({ value: 20, metric: "formula" });
+    const denied = await fetch(`${base}/v1/buckets/formulas/stats`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}` },
+      body: JSON.stringify({ label: "x", formula: `${inserted.id}` }),
+    });
+    expect(denied.status).toBe(403);
+    // MCP manage calls create and edit the same formula cards through the scoped REST API.
+    const { key: manageKey } = (await (await admin("/v1/buckets/formulas/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
+    const mcpCall = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${manageKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as any).result.structuredContent;
+    };
+    const made = await mcpCall("create_stat", { label: "MCP double", formula: `${inserted.id} * 2`, unit: "events", direction: "higher" });
+    expect(made).toMatchObject({ label: "MCP double", metric: "formula", formula: `${inserted.id} * 2`, inputs: [inserted.id], unit: "events", direction: "higher" });
+    expect(await mcpCall("update_stat", { id: made.id, unit: null })).toMatchObject({ id: made.id, unit: null });
+    const listedByMcp = await mcpCall("list_stats", { range: "1h" });
+    expect(listedByMcp.stats.find((st: { id: string }) => st.id === made.id)).toMatchObject({ value: 20, metric: "formula", unit: null });
+
+    expect((await admin("/v1/projects/formulaproj", { method: "PUT", body: JSON.stringify({ buckets: ["formulas"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin("/v1/projects/formulaproj/stats?range=1h")).json()) as { stats: (FormulaRow & { bucket: string })[] };
+    expect(projected.stats.find((st) => st.label === "Moves")).toMatchObject({ bucket: "formulas", value: 20, metric: "formula" });
+  });
+
+  it("marks formula trend points unavailable when a filtered input is outside raw retention", async () => {
+    expect((await admin("/v1/buckets/formularet", { method: "PUT" })).status).toBe(201);
+    expect((await admin("/v1/buckets/formularet/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+    const at = Date.now() - 2 * 86_400_000;
+    const ts = new Date(at).toISOString();
+    const imported = await admin("/v1/buckets/formularet/import", {
+      method: "POST",
+      body: JSON.stringify([
+        { name: "job", ts, props: { plan: "pro" } },
+        { name: "job", ts: new Date(at + 1000).toISOString(), props: { plan: "pro" } },
+        { name: "job", ts: new Date(at + 2000).toISOString() },
+      ]),
+    });
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toMatchObject({ accepted: 3, raw: 0 });
+
+    const add = async (body: Record<string, unknown>) => {
+      const res = await admin("/v1/buckets/formularet/stats", { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string };
+    };
+    const filtered = await add({ label: "Pro jobs", name: "job", where: { plan: "pro" } });
+    const all = await add({ label: "All jobs", name: "job" });
+    const sum = await add({ label: "Filtered plus all", formula: `${filtered.id} * 1` });
+
+    const res = await admin("/v1/buckets/formularet/stats?range=7d");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      from: string;
+      stats: { id: string; value: number | null; trend: (number | null)[]; trendStep: number; since?: string | null; unavailable?: string | null; pointUnavailable?: (string | null)[] }[];
+    };
+    const rows = new Map(body.stats.map((st) => [st.id, st]));
+    const filteredRow = rows.get(filtered.id)!;
+    const formula = rows.get(sum.id)!;
+    expect(filteredRow.value).toBe(0);
+    expect(rows.get(all.id)!.value).toBe(3);
+    expect(filteredRow.since).toBeTruthy();
+    expect(formula.since).toBe(filteredRow.since);
+    // The filtered stat keeps its partial count; a formula does not turn it into a measured zero.
+    expect(formula).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: filtered.id });
+    expect(formula.trend).toHaveLength(24);
+    expect(formula.pointUnavailable).toHaveLength(24);
+
+    const from = Date.parse(body.from);
+    const rawFrom = Date.parse(filteredRow.since!);
+    let early = 0;
+    formula.trend.forEach((value, i) => {
+      const end = from + (i + 1) * formula.trendStep;
+      if (end <= rawFrom) {
+        early++;
+        expect(value).toBeNull();
+        expect(formula.pointUnavailable![i]).toBe("input_unavailable");
+        expect(filteredRow.trend[i]).toBeNull();
+      }
+    });
+    // Raw retention is disabled, so every aligned point of the filtered input is unavailable.
+    expect(early).toBe(formula.trend.length);
+  });
+
+  it("does not mix a partly kept filtered count with whole-range inputs in a formula headline", async () => {
+    const path = "/v1/buckets/formulapart";
+    expect((await admin(path, { method: "PUT" })).status).toBe(201);
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const rows = [1, 20].flatMap((days) => Array.from({ length: 5 }, (_, i) => ({ name: "job", ts: new Date(now - days * DAY + i * 1000).toISOString(), props: { plan: "pro" } })));
+    const gauge = { name: "depth", type: "gauge", value: 8, ts: new Date(now - DAY).toISOString(), props: { plan: "pro" } };
+    expect((await admin(`${path}/import`, { method: "POST", body: JSON.stringify([...rows, gauge]) })).status).toBe(200);
+    const add = async (body: Record<string, unknown>) => {
+      const res = await admin(`${path}/stats`, { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const pro = await add({ label: "Pro", name: "job", where: { plan: "pro" } });
+    const all = await add({ label: "All", name: "job" });
+    const depth = await add({ label: "Depth", name: "depth", where: { plan: "pro" }, metric: "lastValue" });
+    const pct = await add({ label: "Percent", formula: `100 * ${pro} / ${all}` });
+    const nested = await add({ label: "Nested", formula: `${pct} + 1` });
+    const perJob = await add({ label: "Per job", formula: `${depth} / ${all}` });
+    const read = async (query: string) => {
+      const res = await admin(`${path}/stats?${query}`);
+      expect(res.status).toBe(200);
+      return new Map(((await res.json()) as { stats: any[] }).stats.map((st) => [st.id as string, st]));
+    };
+    expect((await read("range=30d")).get(pct)).toMatchObject({ value: 100, unavailable: null, since: null });
+
+    expect((await admin(`${path}/retention`, { method: "PUT", body: JSON.stringify({ raw: 7 }) })).status).toBe(200);
+    const part = await read("range=30d");
+    expect(part.get(pro)!.since).toBeTruthy();
+    expect(part.get(pro)!.value).not.toBeNull();
+    expect(part.get(all)!.value).toBe(10);
+    expect(part.get(pct)).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: pro });
+    expect(part.get(nested)).toMatchObject({ value: null, unavailable: "input_unavailable", unavailableInput: pct });
+    // A latest reading does not depend on how much of the range raw events cover.
+    expect(part.get(perJob)).toMatchObject({ value: 0.8, unavailable: null });
+    // Every point that raw events cover only in part is unavailable, the one the cutoff falls in included.
+    const rawFrom = Date.parse(part.get(pro)!.since);
+    const row = part.get(pct)!;
+    row.pointUnavailable.forEach((why: string | null, i: number) => {
+      if (now - 30 * DAY + i * row.trendStep < rawFrom - 60_000) expect(why, String(i)).toBe("input_unavailable");
+    });
+    // A window wholly past raw retention is unavailable, not zero.
+    const old = await read(`from=${now - 25 * DAY}&to=${now - 15 * DAY}`);
+    expect(old.get(pct)).toMatchObject({ value: null, unavailable: "input_unavailable" });
+
+    // A range exactly as long as raw retention is covered, whatever the request itself took.
+    const exact = await read("range=7d&compare=previous");
+    expect(exact.get(pct)).toMatchObject({ value: 100, unavailable: null, since: null });
+    // Its baseline is wholly past raw retention, so there is none rather than a wrong one.
+    expect(exact.get(pct)!.comparison).toMatchObject({ baseline: null, incomplete: true });
+    expect(exact.get(pct)!.comparison.windows[0]).toMatchObject({ value: null, complete: false });
+  });
+
   it("compares stats with earlier windows and shows whether the change is favorable", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/statscmp", { method: "PUT" })).json()) as { ingestKey: string };
     // A one-hour current window ending now, and the matching hours yesterday and the day before.
@@ -2711,6 +3143,7 @@ describe("worker", () => {
     expect(fails.direction).toBe("lower");
     expect((await add({ label: "Rate", name: "outcome", metric: "successRate" })).direction).toBe("higher");
     await add({ label: "Silent rate", name: "signup", metric: "successRate" });
+    await add({ label: "Signups per hour", formula: `${signups.id} / seconds * 3600`, unit: "events/h", direction: "higher" });
     expect((await send("POST", "/stats", { label: "x", name: "signup", direction: "sideways" })).status).toBe(400);
 
     type Cmp = {
@@ -2752,6 +3185,8 @@ describe("worker", () => {
     expect(rateCmp.comparison).toMatchObject({ unit: "percentage-points", relative: null, favorable: true });
     // Signups carried no ok or fail in either window, so the rate has no baseline.
     expect(compared.get("Silent rate")!.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null });
+    // Formula baselines evaluate the same expression in the baseline window, with that window's seconds.
+    expect(compared.get("Signups per hour")).toMatchObject({ value: 5, comparison: { baseline: 4, difference: 1, unit: "percent", favorable: true } });
 
     // The previous equal period of this hour is the hour before it, which has nothing counted.
     const prev = byLabel(await read(`${span}&compare=previous`));

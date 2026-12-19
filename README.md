@@ -412,7 +412,8 @@ counts back from `to`.
 - Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
-  back hourly or daily).
+  back hourly or daily). `countsFrom` says from when aggregate counts are complete after retention removals (null when
+  none were removed); a zero before then is unknown history, not proof that nothing happened.
 - An hourly or daily interval reads the hourly or daily counts (daily ones only for UTC days; with another `tz`, the
   hourly ones), so 30 days of one event read 30 or 720 rows instead of 8640. The partial
   hours or days at either end of the range come from the finer counts, so totals match.
@@ -850,12 +851,23 @@ application-to-target mapping, completion-time placement and retry deduplication
 
 ## Stats
 
-A stat is a number pinned above a bucket's chart: an event of one name in the range on screen, optionally only those
-whose properties match and only those that succeeded or failed, and a `metric` under a label you pick. `metric` is
+A stat is a number pinned above a bucket's chart. A metric stat aggregates an event of one name in the range on screen,
+optionally only those whose properties match and only those that succeeded or failed, under a label you pick. `metric` is
 `total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
 Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
 (empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
-and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`. On the dashboard,
+and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`.
+
+A formula stat instead derives its number from other pinned stats of the same bucket. Its `formula` references them by
+their stable ids (shown as `st_…` in API responses; labels may be renamed without breaking the formula) and may use
+numeric constants, parentheses, `+`, `-`, `*`, `/` and `seconds`, the duration of the selected range or trend point in
+seconds. Expressions are parsed into a bounded tree (at most 500 characters, 80 nodes, 16 levels and 12 distinct inputs)
+and never executed as code. Missing inputs, references outside the bucket and direct or indirect cycles are rejected with
+`400 invalid_stat`. A formula stat takes no `name`, `where`, `status` or `metric` of its own; its response `metric` is
+`"formula"`, with `formula`, the distinct `inputs` in first-use order, and an optional display `unit` of up to 20
+characters. The unit is only written next to the number — no conversion is implied, so write `100 * …` yourself for a
+percent. The dashboard formula editor inserts inputs by label, previews the expression over the range on screen and
+shows validation and unavailable-result feedback. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
 project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. The panel's order menu
@@ -874,18 +886,38 @@ curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "Average export size", "name": "export", "metric": "valueAvg"}'
+# With stat ids st_inserted, st_updated, st_ok, st_attempts, st_completed and st_backlog:
+curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "Success percent", "formula": "100 * st_ok / st_attempts", "unit": "%", "direction": "higher"}'
 ```
 
-`label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
+Useful formulas include `st_inserted + st_updated`, `100 * st_successes / st_attempts`,
+`st_completed / seconds` (completions per second over the range), and `st_backlog * seconds / st_completed`
+(estimated drain seconds if no new work arrives; keep that assumption with the card, for example in its label). A formula
+headline evaluates the input aggregates for the whole selected range, so a ratio is the ratio of totals rather than the mean
+of the trend-point ratios. Each trend point evaluates the aligned input points with that point's own `seconds`. Division by
+zero, a missing input or an input without a value makes that headline or point explicitly unavailable: the value is `null`,
+`unavailable` says `division_by_zero`, `missing_input`, `input_unavailable`, `invalid_formula`, `cycle` or `non_finite`,
+`unavailableInput` names the input when there is one, and `pointUnavailable` is parallel to `trend`. A filtered input whose raw
+events do not reach back over the whole range (or trend point, or comparison window) is `input_unavailable` too, with `since`
+saying when they start: the filtered stat still shows its partial count, but a formula would set it against inputs and `seconds`
+of the full span. A latest gauge reading is used whenever there is one. A real zero input or result remains zero. The dashboard
+writes formula results between -1 and 1 with three significant digits, so a small rate does not read as zero. `PATCH` can change
+a formula and clear `unit` with `null`; deleting a referenced stat turns dependents into `missing_input` rather than breaking their stored definitions.
+
+For a metric stat, `label` (1 to 60 characters) and `name` are required; for a formula stat, `label` and `formula` are.
+`where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
 `metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
 `total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
 metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
-it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. `GET /v1/buckets/:b/stats` (`range` or
+it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. Formula
+source and units are nullable columns added in the same idempotent fashion; existing metric stats are unchanged and older clients
+simply do not create formulas. `GET /v1/buckets/:b/stats` (`range` or
 `from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
 steps of `trendStep` ms from `from` on), with the admin token or an API key.
 `compare` (`previous`, `yesterday`, `lastWeek` or `weekAverage`, default `off`) adds a `comparison` to each stat: the same metric,
-filters and status counted over the baseline window or windows, batched across all stats. `yesterday` and `lastWeek` are the same
+filters and status counted over the baseline window or windows, or the same formula evaluated from them, batched across all stats. `yesterday` and `lastWeek` are the same
 elapsed window one or seven calendar days before in `timeZone` (an IANA zone such as `Europe/Berlin`, default `UTC`), so a partial
 today compares with the same part of the earlier day and daylight-saving shifts move with the wall clock; `previous` is the equal
 period just before `from`; `weekAverage` averages the seven matching daily windows. The comparison carries the `baseline`, the signed
@@ -908,9 +940,10 @@ the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per
 
 Alerts watch one event of a bucket and evaluate on that bucket's alarm, including when no new requests reach it. A
 rule stores a `label`, event `name`, `condition`, optional `metric`, `threshold`, `window`, `minSamples`,
-`consecutiveViolations`, `cooldown`, property filter `where` and outcome filter `status`. A bucket keeps up to 50
-rules; readers inspect sanitized rule state and transition/incident history, while CRUD, pause/resume and preview
-need a manage key.
+`consecutiveViolations`, `cooldown`, property filter `where`, outcome filter `status` and up to 10 selected alert
+destinations in `destinationIds`. A bucket keeps up to 50 rules and 20 destinations; readers inspect sanitized rule
+state and transition/incident history, while CRUD, pause/resume and preview need a manage key. Destination setup,
+tests and even redacted destination status are manager-only.
 
 | `condition` | Violates when | `metric` / threshold |
 | --- | --- | --- |
@@ -942,9 +975,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer 
 
 Rules persist `healthy`, `pending`, `firing` and `recovered` states with a stable incident ID. Each transition has a
 stable event ID, timestamp, sanitized rule snapshot, observed value, threshold, sample count and a relative dashboard
-link (for example `/dashboard#b/myapp/alerts?rule=al_…`). One incident emits one firing transition and at most one
-recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. Delivery is separate:
-that transition shape is the internal delivery contract. History keeps the newest 5000 transitions and 2000 recovered
+link (for example `/dashboard#b/myapp/alerts?rule=al_…`), plus the UTC evaluation window. One incident emits one firing transition and at most one
+recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. History keeps the newest 5000 transitions and 2000 recovered
 incidents per bucket.
 
 ```bash
@@ -962,13 +994,69 @@ curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization:
 curl -X DELETE https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY"
 ```
 
-The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert deadline, so idle
-buckets detect silence and stale gauges. Alert evaluations are bounded per alarm; excess due rules continue on the
-next wake. The dashboard **Alerts** tab has the rule editor (label, event, metric, filter, window, condition,
-threshold, minimum sample count, consecutive violations and cooldown), preview, pause/resume, history and delete.
-Storage is additive: opening an existing bucket creates `alerts`, `alert_transitions` and `alert_incidents`
-automatically, and existing clients, counts, marks, stats, monitors and scoped access are unchanged. A runnable curl
-walkthrough lives in [examples/alerts](examples/alerts/README.md).
+### Alert destinations and delivery
+
+A destination is a public HTTPS webhook or a Telegram chat. Webhook endpoints must use HTTPS without credentials in
+the URL; loopback, private, link-local, local and single-label internal hostnames are rejected, and redirects are
+never followed. Create, test and inspect redacted status with a manage key:
+
+```bash
+# Generic signed webhook; the secret is write-only and never appears in responses
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"webhook","label":"Operations","url":"https://hooks.example.com/opencounter","secret":"use-a-long-random-secret"}'
+# Telegram; chatId can be a numeric chat id or @channel username
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"telegram","label":"Operations Telegram","botToken":"123456:…","chatId":"-1001234567890"}'
+
+DESTINATION_ID=ad_0123456789abcdef
+curl -X POST "https://<worker>/v1/buckets/myapp/alerts/destinations/$DESTINATION_ID/test" -H "authorization: Bearer $MANAGE_KEY"
+curl https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY"
+
+# Select the destination on a rule (create or patch)
+curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY" \
+  -d "{\"destinationIds\":[\"$DESTINATION_ID\"]}"
+```
+
+Destination responses show only a redacted target (the webhook origin, or the end of the Telegram chat id), status,
+last success, a sanitized failure code and last delivery ID. Secrets are sealed with `ALERTS_SECRET_KEY` when set,
+otherwise `ADMIN_TOKEN`. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
+minute, then answers `429 rate_limited` with `retry-after`.
+
+After introducing `ALERTS_SECRET_KEY`, secrets sealed with the admin token stay readable for as long as `ADMIN_TOKEN`
+is unchanged. A bucket reseals all of its destinations with the new key when it delivers with an old secret or sends a
+test. **Before rotating `ADMIN_TOKEN`, send one test in every bucket that has destinations**; it reseals even if the
+test notification itself fails. Without `ALERTS_SECRET_KEY`, rotating `ADMIN_TOKEN` makes the secrets unreadable until
+they are entered again, and so does changing `ALERTS_SECRET_KEY` itself.
+
+Keep Workers Traces disabled for alert delivery, as this repository's default configuration does: automatic fetch
+spans can record outbound URLs, including webhook query strings and Telegram's required bot-token path.
+
+Webhook payloads contain `project`, `bucket`, the sanitized `rule` snapshot, `observedValue`, `threshold`,
+`sampleCount`, UTC `window`, `incidentId`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
+Webhook requests carry `x-opencounter-timestamp` and `x-opencounter-signature` as
+`t=<unix seconds>,v1=<hex HMAC-SHA256>`; the signed string is `<timestamp>.<raw request body>`. Receivers should use
+the timestamp for replay tolerance and deduplicate retried attempts by `deliveryId`. Telegram messages carry the same
+details in escaped HTML.
+
+Firing and recovery notifications are queued atomically with their incident transitions, keyed by transition and
+destination, so restarts and duplicate alarms do not create another logical notification. A bucket sends to up to 5
+destinations at once, and to each destination one notification at a time, oldest due first; one waiting for a retry
+does not hold back later ones. Attempts time out after 10 seconds, retry 408/429/5xx/network failures with exponential
+backoff, or after `Retry-After` when that is longer (at most 24 hours), keep the same delivery ID, and stop after 8
+attempts; the queue is bounded to 500 rows per bucket. Redirects and invalid credentials are terminal.
+When recovery is queued, pending firing retries for that incident are cancelled so obsolete firing notifications do
+not arrive after it. Recovery goes to the destinations selected on the rule when it recovers: one removed during an
+incident gets no recovery, and one added gets a recovery without the firing. Rule cooldown still controls whether
+another incident can open. Set `PUBLIC_BASE_URL` to the deployment's public origin for reproducible absolute dashboard
+links; without it the origin seen on alert management requests is used, with a relative link as fallback.
+
+The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert or delivery deadline,
+so idle buckets detect silence and stale gauges. Alert evaluations and delivery batches are bounded per alarm; excess
+work continues on later wakes. The dashboard **Alerts** tab has destination setup and tests, per-rule destination
+selection, the rule editor, preview, pause/resume, history and delete. Storage is additive: opening an existing bucket
+creates or upgrades `alerts`, `alert_transitions`, `alert_incidents`, `alert_destinations` and `alert_deliveries`
+automatically; existing rules start with no destinations, and existing clients, counts, marks, stats, monitors and
+scoped access are unchanged. A runnable curl walkthrough lives in [examples/alerts](examples/alerts/README.md).
 
 ## Charts
 
@@ -993,7 +1081,7 @@ curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer 
 with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
 `ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
 series with property filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so
-in `limitedFrom`; one without reads the stored counts and covers any range.
+in `limitedFrom`; one without reads the stored counts, whose `countsFrom` says from when they are complete.
 
 ## Key access
 
@@ -1068,8 +1156,9 @@ project, or an all-scope key (`ocg_…`) for everything.
 
 Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
 `web_report`, `list_properties`, `list_stats`, `list_marks`, `compare_ranges` and `estimate_queue_completion`, plus `find_stale_metrics` (monitored events that
-stopped reporting or never reported, paged) and `compare_periods` (one event's metric against a baseline window, with
-both windows, deltas, units, coverage and caveats), plus `list_buckets` and `list_projects` for an
+stopped reporting or never reported, paged), `compare_periods` (one event's metric against a baseline window, with
+both windows, deltas, units, coverage and caveats), `detect_anomalies`, `get_metric_correlations` and
+`compare_before_after_deploy` (structured evidence with explicit uncertainty), plus `list_buckets` and `list_projects` for an
 all-scope key. A manage key also gets `create_stat`, `update_stat`, `delete_stat`, `reorder_stats`, `add_mark`,
 `delete_mark`, `get_retention`, `set_retention` and `set_public`, and with an all-scope key `create_bucket`,
 `create_project` and `update_project`. Deleting buckets or projects, rotating ingest keys and managing keys are not MCP
@@ -1098,6 +1187,70 @@ that used `counter.track(name, { value: amount })` for command volume should pas
   "arguments": { "backlog": "whois_pending", "completion": "whois_completed", "arrival": "whois_arrived", "lookback": "1h" }
 }
 ```
+
+**Evidence and uncertainty.** Three read-only tools use only the series, chart, comparison and mark reads the key may already call;
+filtered chart series can read raw events inside that authorization, and no tool bypasses the key's scope. Their answers are structured JSON: actual UTC windows, metric units, resolutions,
+sample counts, coverage and explicit limits are part of the evidence, and output lists have documented deterministic order.
+
+`detect_anomalies` inspects only completed slots of one event metric. A slot is compared with slots at the same UTC time of day in
+the preceding `history` window (default `7d`, at most `30d`); the current `range` defaults to `24h` and is at most `7d`. The baseline is
+the matched samples' median and their median absolute deviation (MAD), with robust z-score `0.6745 * (value - median) / MAD`.
+When the MAD is zero but the samples still vary, the score is `(value - median) / (1.253314 * mean absolute deviation)` instead; each
+baseline names its `scale`. `minHistory` (default 3, 2 to 30) is the minimum number of usable matched samples. `zThreshold` defaults to 3.5 and
+`minAbsoluteChange` defaults to 0 in the metric's unit, so tiny movements can be suppressed explicitly. Empty counter slots are real
+zero samples while aggregate coverage reaches them, but missing points, null rates or averages, slots in which a gauge reported nothing (its earlier reading is not carried over) and slots
+before `countsFrom` are excluded and explained. Slots before the event's first known activity are missing too, not zero. When the window
+starts quiet, one more daily read looks for activity up to 400 days earlier; only if it finds some are the quiet slots real zeros.
+`activity` reports this check. An event quiet for longer than that, or active earlier only on the day the window starts, is treated as new.
+An event with no activity at all answers `unavailable` with `no_recorded_activity`. Only when all matched samples are equal is
+`zeroVariance` true: no finite z-score exists, and a nonzero change meeting the absolute threshold is flagged with that explanation.
+Differences that are only floating-point noise count as equal.
+The open current slot and a partial first slot are never treated as complete. By default `points` holds only
+anomalous and unavailable slots, with normal ones counted in `summary`; `includeNormal: true` returns them too. At most 100 points are
+returned, anomalies before unavailable before normal slots and the newest of each; `truncated` and `omitted` say what was left out. Rows are
+ascending by start.
+
+`get_metric_correlations` aligns 2 to 5 explicitly selected series at one interval and resolution. Each selection is `name`, `metric`,
+optional `where` property filters and optional outcome `status` (`all`, `ok`, `fail` or `none`), following the saved-chart series
+contract. Selections without filters use the ordinary series API, also over projects. Any property- or outcome-filtered selection uses the aligned chart-data
+read of one bucket, so pass `bucket` under a project or all-scope key. The chart contract reads stored counts where they already represent
+the selection and raw events otherwise; raw-backed series are bounded by raw retention and `limitedFrom` says where they start. Pearson's coefficient is unitless and calculated only from non-partial slots where both sides have finite values; a slot without a gauge
+reading of its own has none. Every pair
+reports its input positions, paired sample count, slot count, coverage ratio, constant-input flags and coalesced `excludedGaps` (at most
+100 ranges, with a count when truncated). A pair is `unavailable` for a constant input or fewer than `minPairs` pairs (default 3); it never
+invents a coefficient. Series keep input order, pairs are in nested input-position order, and gaps are chronological. Correlation is not
+causation.
+
+For example, a Webshare operator can compare ready inventory, HTTP 403 failures and successes. Numeric and string property values are
+distinct, so `403` below is intentionally the number sent with the event:
+
+```json
+{
+  "name": "get_metric_correlations",
+  "arguments": {
+    "bucket": "myapp",
+    "range": "24h",
+    "interval": "1h",
+    "series": [
+      { "name": "ready_ips", "metric": "lastValue" },
+      { "name": "fetch", "metric": "fail", "where": { "provider": "webshare", "status": 403 } },
+      { "name": "fetch", "metric": "ok", "where": { "provider": "webshare" } }
+    ]
+  }
+}
+```
+
+`compare_before_after_deploy` resolves a mark by `id` through the marks visible to the key (`searchRange` default `90d`, at most `400d`
+and the newest 1000 marks), then compares equal aligned slots before and after it. `window` (default `24h`, at most `30d`) is the requested
+length on each side and `warmup` (default `0m`, at most `7d`) excludes time immediately after deployment. Window lengths round to the nearest
+whole slot (at least one), while warm-up rounds up because partial slots cannot be excluded. Rollup slots cannot be split at
+the exact mark timestamp, so a slot containing a non-boundary mark is excluded; requested, aligned and actually compared windows are all
+returned. If the after side has not finished, the completed slots after the mark are compared with an equal-length portion immediately before it and `coverage.wallClock` is `partial`.
+Missing slots and slots before `countsFrom` suppress the comparison baseline rather than becoming zero. A gauge with no reading inside a
+window has no value there, and `samples` of a count is null when only part of the stored rows recorded submissions. Other marks overlapping the before, boundary-exclusion, warm-up or after windows
+are listed in time order as possible confounders. The result always carries `causation: "not-established"`: timing near a deployment is
+evidence to investigate, never proof that the deployment caused the movement. A fuller walkthrough is in
+[examples/mcp-evidence](examples/mcp-evidence/README.md).
 
 **Charts.** Clients that support MCP Apps draw tool results as charts: the chart tools point at
 `ui://opencounter/chart.html`, a self-contained view with no network access. Other clients get the same data as JSON.
@@ -1276,7 +1429,7 @@ A focused event offers **delete data**, and right-clicking an event offers **Del
 shows the project, bucket and exact event name (with a bucket choice when several are on screen) before removing that
 event's data. The **Alerts** tab edits rules per bucket (metric, property/outcome filter, window, condition, threshold,
 minimum sample count, consecutive violations and cooldown), previews drafts, pauses/resumes and shows transition and
-incident history; alert dashboard links open the selected rule's history. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
+incident history; alert dashboard links open the selected rule's history. The same tab manages webhook and Telegram destinations, tests them and selects them per rule. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed. Its manager-only
@@ -1287,7 +1440,7 @@ sanitized payload, alongside bounded rejection diagnostics.
 ### Alerts examples
 
 See [examples/alerts](examples/alerts/README.md) for a short curl walkthrough covering silence, a low gauge, low
-success rate, preview, history, pause/resume and cleanup.
+success rate, destinations, delivery verification, preview, history, pause/resume and cleanup.
 
 ### Live updates
 
@@ -1320,6 +1473,8 @@ open.
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
+| `ALERTS_SECRET_KEY` | secret | — | Optional separate key sealing alert destination secrets; `ADMIN_TOKEN` is the fallback. [Reseal](#alert-destinations-and-delivery) before rotating `ADMIN_TOKEN` |
+| `PUBLIC_BASE_URL` | var | — | Optional public origin used for absolute dashboard links in alert notifications |
 | `RAW_RETENTION_DAYS` | var | `90` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 | `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
 
@@ -1330,7 +1485,163 @@ pnpm test        # unit tests on node:sqlite, plus an end-to-end test that runs 
 pnpm typecheck
 ```
 
-### Embedding the worker
+### Embedding the Core
+
+A Worker can run OpenCounter's engine in its own process instead of calling a separate OpenCounter HTTP service. The
+importable entry point is `opencounter/core`. It is separate from the browser/server ingest SDK: it does not parse HTTP
+requests, and it never calls OpenCounter over HTTP.
+
+Core is not published to npm. The npm package `opencounter` is the ingest SDK only and has no `opencounter/core`. Install
+Core from this repository instead, pinned to a commit. Under the name `opencounter`, the imports below work as written:
+
+```jsonc
+"dependencies": { "opencounter": "github:becoolme/opencounter#<commit>" }
+```
+
+A host that also uses the npm SDK needs a different name for one of them, for example
+`"opencounter-core": "github:becoolme/opencounter#<commit>"`, and then imports `opencounter-core/core` and
+`opencounter-core/core/objects`. Core ships as TypeScript source, so the host's bundler compiles it (Wrangler does) and
+type-checking it needs `@cloudflare/workers-types`.
+
+```ts
+import { createCore, systemAdmin, type CoreBindings } from "opencounter/core";
+export { Bucket, Registry } from "opencounter/core/objects";
+
+export default {
+  async fetch(request: Request, env: CoreBindings): Promise<Response> {
+    const core = createCore(env);
+    // The host authenticates first, then chooses the caller explicitly.
+    const caller = systemAdmin();             // the whole deployment
+    // const caller = ownerAdmin("tenant-1"); // one tenant's namespace
+
+    const created = await core.manage.createBucket(caller, { name: "shop", project: "storefront" });
+    if (!created.ok) return Response.json(created, { status: 409 });
+
+    const ingested = await core.ingest.recordBatch(created.value.ingestKey, [
+      { name: "checkout", ok: true, distinctId: "u_123", idempotencyKey: "checkout-u_123" },
+    ]);
+    if (ingested.kind !== "accepted") return Response.json(ingested, { status: 400 });
+
+    const now = Date.now();
+    const series = await core.query.series(caller, {
+      bucket: "shop",
+      name: "checkout",
+      from: now - 3_600_000,
+      to: now,
+      interval: "5m",
+    });
+    return Response.json(series);
+  },
+};
+```
+
+`CoreBindings` is exported from `opencounter/core` as a type. The host chooses how its own authentication maps to a
+caller; nothing in `manage` or `query` reads a bearer token, cookie or `Request`.
+
+#### Binding setup
+
+The Workers adapter uses the same SQLite Durable Object bindings as the standalone service. A host that owns the objects
+exports the binding entrypoint shown above and declares the same binding names, class names and SQLite migrations:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket" },
+      { "name": "REGISTRY", "class_name": "Registry" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Bucket", "Registry"] }]
+}
+```
+
+The snippet is for a host that owns the objects. `opencounter/core/objects` exists only so the runtime can construct the
+two classes. Their methods are not the Core API; call them through `createCore`. Storage tables, transactions, live sockets
+and retention alarms stay inside those classes. `RAW_RETENTION_DAYS` remains the optional raw-retention variable, and an
+`ARCHIVE` R2 binding with that exact name keeps archive-before-delete enabled; both are deployment configuration rather
+than Core method inputs. Because the class names, object ids and schemas are unchanged, upgrading the standalone Worker to
+this implementation does not reprovision, copy or move existing data.
+
+A differently named consumer can bind to existing objects with `script_name` pointing at the Worker that exports those
+classes:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket", "script_name": "opencounter" },
+      { "name": "REGISTRY", "class_name": "Registry", "script_name": "opencounter" }
+    ]
+  }
+}
+```
+
+That is a Durable Object storage binding, not an HTTP service call. In this topology the consumer does not export or
+migrate the classes; the Worker named by `script_name` remains their owner. To make the consumer the permanent owner, use
+Cloudflare's Durable Object transfer migration flow. Do not create fresh namespaces when existing data must be read.
+
+#### Caller authorization model
+
+Management and query methods take a `Principal` as their first argument. Construct the narrowest one the host means to
+allow:
+
+```ts
+systemAdmin();                                             // unrestricted, like the admin token
+ownerAdmin("tenant-1");                                    // admin of one owner's namespace
+allKey("read", systemTenancy());                           // read every owner's namespace
+allKey("manage", ownerTenancy("tenant-1"));                // manage one owner's namespace
+multiKey(["storefront"], ["shop"], "read", systemTenancy());
+```
+
+Owner-scoped callers cannot see other owners' buckets, projects, retention or usage; another owner's resource is reported
+as missing, while a conflicting create reports its name as taken. Bucket, project and limited multi-resource callers keep
+their existing membership rules. Read-only callers cannot mutate, and they read only what a read-only API key can: raw
+events (`query.recent`), `getBucket`, `getProject` and bucket or project retention need `manage`. The host is responsible
+for authenticating before it constructs one of these callers: possession of the `core` object is not itself
+authentication.
+
+The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
+ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
+`core.manage` or `core.query`.
+
+#### Typed API
+
+Methods return `CoreResult<T>` (`{ ok: true, value }` or `{ ok: false, error }`) rather than throwing for validation,
+authorization or not-found failures. Times in inputs are milliseconds since the epoch; stored timestamps in results use
+the same ISO strings as the standalone API. Ingest uses its own result union because retries are a successful outcome:
+
+| Group | Methods |
+| --- | --- |
+| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
+| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
+| `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
+
+`recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
+does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
+size before parsing it. Its result is:
+
+- `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
+- `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
+- `{ kind: "type_conflict" | "idempotency_conflict", errors }` — nothing in that batch was stored;
+- `{ kind: "unauthorized" | "forbidden" | "rate_limited" | "deleting" }`.
+
+`context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`) for a host that already has an inbound
+request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
+present. Event `ip` values are used only for visitor hashes and are never stored.
+
+`query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
+events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
+property keys. Raw-event results and raw breakdowns reach only as far as raw retention; their `rawFrom` fields expose that
+boundary. Series continue through the 5-minute, hourly and daily rollups according to their configured retention.
+Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
+pushed to existing buckets when changed.
+
+The standalone service uses this same Core implementation for ingest, bucket and project lifecycle, retention,
+monitoring, project visibility, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
+live sockets, charts, alerts, archive reads and other transport-specific features remain outside the Core contract.
+
+### Embedding the HTTP handler
 
 `handleRequest(request, env)` authenticates the bearer token itself. A downstream worker that has
 already authenticated the caller passes the caller as the third argument. Make the intended reach

@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "sdk", "test/tenant-worker.ts", "examples"]
+  "include": ["src", "sdk", "test/tenant-worker.ts", "test/embedded-worker.ts", "test/core.test.ts", "examples"]
 }

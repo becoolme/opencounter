@@ -6,6 +6,10 @@ export interface Env {
   REGISTRY: DurableObjectNamespace<Registry>;
   /** Bearer token for creating buckets and reading data. */
   ADMIN_TOKEN?: string;
+  /** Optional separate key encrypting alert destination secrets; ADMIN_TOKEN is the fallback. */
+  ALERTS_SECRET_KEY?: string;
+  /** Optional public origin used for absolute dashboard links in outbound notifications. */
+  PUBLIC_BASE_URL?: string;
   /** Days to keep raw events; hourly counts are kept forever. "0" keeps no raw events. */
   RAW_RETENTION_DAYS?: string;
   /** Optional R2 bucket: raw events are written here before retention removes them. */

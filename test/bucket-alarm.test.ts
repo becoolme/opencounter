@@ -42,6 +42,8 @@ type BucketLike = {
   setRetention(r: Record<string, number | null>): Promise<boolean>;
   setMonitoring(name: string, settings: Record<string, unknown>): Promise<unknown>;
   createAlert(id: string, body: Record<string, unknown>): Promise<AlertRule | "full" | { error: string } | null>;
+  createAlertDestination(id: string, body: Record<string, unknown>, origin?: string): Promise<Record<string, unknown> | "full" | "not_configured" | { error: string } | null>;
+  testAlertDestination(id: string, origin?: string): Promise<Record<string, unknown> | null>;
   listAlerts(): Promise<AlertRule[] | null>;
   setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
@@ -69,17 +71,21 @@ async function bucketHarness(rawRetention = "90") {
       alarmAt = null;
     },
   };
+  const tasks: Promise<unknown>[] = [];
   const ctx = {
     id: { name: "test-bucket", toString: () => "bucket-id" },
     storage,
     setWebSocketAutoResponse: () => {},
     getWebSockets: () => [],
     acceptWebSocket: () => {},
+    waitUntil: (task: Promise<unknown>) => {
+      tasks.push(task);
+    },
   };
-  const env = { RAW_RETENTION_DAYS: rawRetention };
+  const env = { RAW_RETENTION_DAYS: rawRetention, ADMIN_TOKEN: "test-admin-token", ALERTS_SECRET_KEY: "test-alert-secret" };
   const bucket = new Bucket(ctx as never, env as never);
   await bucket.create("hash", "test-bucket");
-  return { db, bucket, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
+  return { db, bucket, tasks, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
 }
 
 describe("bucket alarm with alerts", () => {
@@ -211,6 +217,198 @@ describe("bucket alarm with alerts", () => {
       expect(alarmNow()!).toBeGreaterThan(later);
     } finally {
       errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps delivery ids across a restart and cancels stale firing retries on recovery", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const first = await bucketHarness();
+      const destination = await first.bucket.createAlertDestination("ad_hook", {
+        kind: "webhook",
+        label: "Operations",
+        url: "https://hooks.example.com/opencounter",
+        secret: "webhook-secret",
+      });
+      expect(destination).toMatchObject({ id: "ad_hook", kind: "webhook" });
+      const created = await first.bucket.createAlert("al_delivery", {
+        label: "Silent worker",
+        name: "heartbeat",
+        condition: "noData",
+        window: "15m",
+        destinationIds: ["ad_hook"],
+      });
+      expect(created).toMatchObject({ id: "al_delivery" });
+      const queueRows = () => first.db.prepare(`SELECT * FROM alert_deliveries ORDER BY seq`).all() as Record<string, unknown>[];
+      expect(queueRows()).toEqual([]);
+
+      // Fire on an idle bucket. The first transport failure is queued for retry with the same id.
+      let status = 503;
+      const calls: { url: string; body: Record<string, unknown>; headers: Headers }[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown>, headers: new Headers(init?.headers) });
+        return new Response(null, { status });
+      });
+      vi.setSystemTime(T0 + 15 * MIN);
+      await first.bucket.alarm();
+      await Promise.all(first.tasks.splice(0));
+      const firingRows = queueRows();
+      expect(firingRows).toHaveLength(1);
+      expect(firingRows[0]).toMatchObject({ kind: "firing", status: "pending", attempts: 1, response_status: 503 });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.body).toMatchObject({ transition: "firing", bucket: "test-bucket" });
+
+      // Restart the Durable Object over the same storage; the retry reuses the stable delivery id.
+      const { Bucket } = await loadBucket();
+      let alarmAt: number | null = T0 + 15 * MIN + 30_000;
+      const restartedTasks: Promise<unknown>[] = [];
+      const restarted: BucketLike = new Bucket(
+        {
+          id: { name: "test-bucket", toString: () => "bucket-id" },
+          storage: {
+            sql: memorySql(first.db),
+            transactionSync: memoryTransaction(first.db),
+            getAlarm: async () => alarmAt,
+            setAlarm: async (at: number) => {
+              alarmAt = at;
+            },
+          },
+          setWebSocketAutoResponse: () => {},
+          getWebSockets: () => [],
+          waitUntil: (task: Promise<unknown>) => {
+            restartedTasks.push(task);
+          },
+        } as never,
+        { RAW_RETENTION_DAYS: "90", ADMIN_TOKEN: "test-admin-token", ALERTS_SECRET_KEY: "test-alert-secret" } as never,
+      );
+      vi.setSystemTime(T0 + 15 * MIN + 30_000);
+      await restarted.alarm();
+      await Promise.all(restartedTasks.splice(0));
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.body.deliveryId).toBe(calls[0]!.body.deliveryId);
+      expect(queueRows()[0]).toMatchObject({ kind: "firing", status: "pending", attempts: 2 });
+
+      // A heartbeat recovers the incident before the next firing retry. Recovery is delivered and
+      // the obsolete firing retry stays cancelled instead of arriving after it.
+      vi.setSystemTime(T0 + 15 * MIN + 31_000);
+      await restarted.ingest("hash", [ev("heartbeat", T0 + 15 * MIN + 31_000)], [], "test-bucket");
+      status = 200;
+      vi.setSystemTime(T0 + 15 * MIN + 60_000);
+      await restarted.alarm();
+      await Promise.all(restartedTasks.splice(0));
+      const rows = queueRows();
+      expect(rows).toHaveLength(2);
+      expect(rows.find((row) => row.kind === "firing")).toMatchObject({ status: "cancelled", error: "superseded_by_recovery", attempts: 2 });
+      expect(rows.find((row) => row.kind === "recovered")).toMatchObject({ status: "succeeded", attempts: 1, response_status: 200 });
+      expect(calls).toHaveLength(3);
+      expect(calls[2]!.body).toMatchObject({ transition: "recovered", incidentId: calls[0]!.body.incidentId });
+      expect(calls[2]!.body.deliveryId).not.toBe(calls[0]!.body.deliveryId);
+      expect(calls.filter((call) => call.body.transition === "firing")).toHaveLength(2);
+      expect(calls.filter((call) => call.body.transition === "recovered")).toHaveLength(1);
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+      vi.useRealTimers();
+    }
+  });
+
+  it("finishes alert evaluation without waiting for a slow notification transport", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, tasks, db } = await bucketHarness();
+      await bucket.createAlertDestination("ad_slow", {
+        kind: "webhook",
+        label: "Slow operations",
+        url: "https://hooks.example.com/slow",
+        secret: "webhook-secret",
+      });
+      await bucket.createAlert("al_slow", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m", destinationIds: ["ad_slow"] });
+      let release!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      vi.stubGlobal("fetch", () => pending);
+
+      vi.setSystemTime(T0 + 15 * MIN);
+      await bucket.alarm();
+      // The alarm is done and the delivery is only a background task while the transport is still open.
+      expect(tasks).toHaveLength(1);
+      expect(db.prepare(`SELECT status, attempts FROM alert_deliveries`).all()[0]).toMatchObject({ status: "pending", attempts: 0 });
+
+      release(new Response(null, { status: 200 }));
+      await Promise.all(tasks.splice(0));
+      expect(db.prepare(`SELECT status, attempts FROM alert_deliveries`).all()[0]).toMatchObject({ status: "succeeded", attempts: 1 });
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not wake again and again while a notification is in flight, and follows up when it ends", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, tasks, db, alarmNow } = await bucketHarness();
+      await bucket.createAlertDestination("ad_slow", { kind: "webhook", label: "Slow", url: "https://hooks.example.com/slow", secret: "webhook-secret" });
+      // Paused below, so only the delivery needs the alarm.
+      await bucket.createAlert("al_slow", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m", destinationIds: ["ad_slow"] });
+      const held: ((response: Response) => void)[] = [];
+      vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => held.push(resolve)));
+      const at = T0 + 15 * MIN;
+      vi.setSystemTime(at);
+      await bucket.alarm();
+      await bucket.setAlertPaused("al_slow", true);
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      // Not at + 1s: the next look is the one for attempts lost with the object.
+      expect(alarmNow()).toBe(at + MIN);
+
+      // Waking early does not send it twice or shorten the wait.
+      vi.setSystemTime(at + 1_000);
+      await bucket.alarm();
+      expect(held).toHaveLength(1);
+      expect(alarmNow()).toBe(at + 1_000 + MIN);
+
+      // A failure schedules its own retry as soon as it is known.
+      vi.setSystemTime(at + 2_000);
+      held[0]!(new Response(null, { status: 500 }));
+      await Promise.all(tasks.splice(0));
+      const row = db.prepare(`SELECT next_attempt_at FROM alert_deliveries`).all()[0] as { next_attempt_at: number };
+      expect(row.next_attempt_at).toBe(at + 32_000);
+      expect(alarmNow()).toBe(at + 32_000);
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+      vi.useRealTimers();
+    }
+  });
+
+  it("limits test notifications per bucket and says when to retry", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.createAlertDestination("ad_hook", { kind: "webhook", label: "Ops", url: "https://hooks.example.com/ops", secret: "webhook-secret" });
+      let sent = 0;
+      vi.stubGlobal("fetch", async () => {
+        sent++;
+        return new Response(null, { status: 200 });
+      });
+      // Unknown destinations send nothing, so they do not count.
+      for (let i = 0; i < 12; i++) expect(await bucket.testAlertDestination("ad_missing")).toBeNull();
+      const results = await Promise.all(Array.from({ length: 12 }, () => bucket.testAlertDestination("ad_hook")));
+      expect(results.filter((r) => r!.ok)).toHaveLength(10);
+      vi.setSystemTime(T0 + 15_000);
+      expect(await bucket.testAlertDestination("ad_hook")).toEqual({ rateLimited: true, retryAfterMs: 45_000 });
+      expect(sent).toBe(10);
+      vi.setSystemTime(T0 + MIN);
+      expect(await bucket.testAlertDestination("ad_hook")).toMatchObject({ ok: true });
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
       vi.useRealTimers();
     }
   });

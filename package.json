@@ -5,7 +5,9 @@
   "description": "Count events and success rates on Cloudflare Workers, one Durable Object per bucket.",
   "type": "module",
   "exports": {
-    "./sdk": "./sdk/index.ts"
+    "./sdk": "./sdk/index.ts",
+    "./core": "./src/core-entry.ts",
+    "./core/objects": "./src/core-objects.ts"
   },
   "packageManager": "pnpm@11.22.0",
   "scripts": {
