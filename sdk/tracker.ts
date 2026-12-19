@@ -605,7 +605,11 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   let attached = false;
   let beforeSend = config.beforeSend;
   let props = { ...config.props };
+  // `lastPath` deduplicates sends across automatic and manual page views, including virtual
+  // paths. `lastLocationPath` records only paths derived from the address bar, so automatic
+  // triggers (visibility, bfcache, history) do not mistake a manual virtual view for a new page.
   let lastPath: string | null = null;
+  let lastLocationPath: string | null = null;
   let sentAny = false;
   const sentAt: number[] = [];
 
@@ -726,6 +730,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     let path: string;
     let url: string | null;
     let host: string | null;
+    let pathFromLocation = false;
     if (!fromLocation && typeof options.url === "string" && options.url.trim()) {
       const parsed = hashInputUrl(options.url);
       if (!parsed) {
@@ -740,10 +745,12 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       path = ctx.path;
       url = ctx.url;
       host = ctx.host;
+      pathFromLocation = true;
       if (!fromLocation && typeof options.path === "string") {
         const custom = validPath(options.path);
         if (custom) {
           path = custom;
+          pathFromLocation = false;
           if (ctx.url && host) {
             const snap = locationSnapshot(loc);
             const origin = snap?.origin;
@@ -767,10 +774,13 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     const pathname = locationSnapshot(loc)?.pathname;
     if (config.exclude.some((pattern) => globMatch(pattern, path) || (pathname && globMatch(pattern, pathname)))) {
       lastPath = path;
+      if (pathFromLocation) lastLocationPath = path;
       log("excluded path", path);
       return false;
     }
-    if (!options.force && path === lastPath) {
+    const dedupePath = fromLocation ? lastLocationPath : lastPath;
+    if (pathFromLocation) lastLocationPath = path;
+    if (!options.force && path === dedupePath) {
       log("unchanged route", path);
       return false;
     }
