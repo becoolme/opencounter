@@ -65,7 +65,7 @@ its timezone and coverage metadata.
 The same data is available directly:
 
 ```bash
-curl "https://<worker>/v1/buckets/shop-web/web/report?range=24h&interval=1h&metrics=pageviews,visitors&by=source,pathname&limit=20" \
+curl "https://<worker>/v1/buckets/shop-web/web/report?range=24h&interval=1h&metrics=pageviews,visitors,visits,views_per_visit,bounce_rate&by=source,pathname&limit=20" \
   -H "authorization: Bearer $ADMIN_TOKEN"
 
 # Opt-in visible time and scroll-depth reach for the sampled browser views:
@@ -73,7 +73,8 @@ curl "https://<worker>/v1/buckets/shop-web/web/engagement?range=24h&interval=1h&
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
-The report aggregates the normalized `$pv` dimensions by page, source, campaign, device and geography; use
+The report aggregates the normalized `$pv` dimensions by page, source, campaign, device and geography, and finalized
+visits with entry/exit paths, pages per visit, duration and bounce rate. Use
 `GET /v1/buckets/shop-web/web/dimensions` for the catalog. The browser key is public in the page source:
 use a key made only for this site, narrow its `origins`, and revoke or rotate it if it leaks.
 Never put the admin token or a read key (`ocr_…`, `ocp_…`, `ocg_…`) in a page.

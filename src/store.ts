@@ -27,6 +27,7 @@ import {
 import type { WebContext } from "./web";
 import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
 import type { WebReportEventRow, WebReportFields } from "./report";
+import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -43,6 +44,11 @@ export function parseInterval(raw: string): Interval | null {
   const v = raw === "hour" ? "1h" : raw === "day" ? "1d" : raw;
   return v in INTERVALS ? (v as Interval) : null;
 }
+
+/** The most bound parameters Durable Object SQLite accepts in one query. */
+export const MAX_BOUND_PARAMS = 100;
+/** Visits whose evidence one statement reads: two parameters for each, and two for the window. */
+const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 2) / 2);
 
 /** The slice of Durable Object `ctx.storage.sql` the store uses, so tests can run it on node:sqlite. */
 export interface SqlLike {
@@ -628,7 +634,8 @@ const SCHEMA = [
     reason TEXT,
     value REAL,
     distinct_id TEXT,
-    props TEXT
+    props TEXT,
+    archived INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS events_name_ts ON events (name, ts)`,
   `CREATE INDEX IF NOT EXISTS events_ts ON events (ts)`,
@@ -679,6 +686,70 @@ const ACTIVE_SCHEMA = [
     expires_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS active_aliases_expires ON active_aliases (expires_at)`,
+];
+
+
+/**
+ * Derived page-view visit tables. They are idempotently ensured rather than counted in the fixed
+ * migration list: the evidence is additive, and older buckets upgrade in place when next opened.
+ */
+/** The columns of a stored visit after its key, in the order `rebuildVisitKey` lists their values. */
+const VISIT_SESSION_COLUMNS = [
+  "start_ts",
+  "last_ts",
+  "end_ts",
+  "pageviews",
+  "interactions",
+  "entry_path",
+  "exit_path",
+  "source",
+  "channel",
+  "referrer_host",
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_content",
+  "utm_term",
+] as const;
+
+const VISIT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS visit_state (
+    visitor_key TEXT PRIMARY KEY,
+    day INTEGER NOT NULL,
+    complete INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS visit_state_day ON visit_state (day)`,
+  `CREATE TABLE IF NOT EXISTS visit_sessions (
+    visitor_key TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    start_ts INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    pageviews INTEGER NOT NULL,
+    interactions INTEGER NOT NULL,
+    entry_path TEXT,
+    exit_path TEXT,
+    source TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    referrer_host TEXT,
+    utm_source TEXT,
+    utm_medium TEXT,
+    utm_campaign TEXT,
+    utm_content TEXT,
+    utm_term TEXT,
+    PRIMARY KEY (visitor_key, id)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS visit_sessions_start ON visit_sessions (start_ts, visitor_key, id)`,
+  `CREATE TABLE IF NOT EXISTS visit_links (
+    visitor_key TEXT NOT NULL,
+    session_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (visitor_key, session_id, kind, event_id)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS visit_links_event ON visit_links (event_id)`,
 ];
 
 /** Rollup rows of one tier in [lo, hi). */
@@ -1024,8 +1095,45 @@ export class Store {
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
     ensureAlertSchema(this.sql);
+    const archiveStateAdded = this.ensureEventArchiveState();
     this.ensureEventIdCounter();
     this.ensureRawGap(now);
+    if (archiveStateAdded) this.markLegacyArchiveUncertainty();
+    for (const statement of VISIT_SCHEMA) this.sql.exec(statement);
+    // Visits are derived only for writes after this version first opened the bucket. Earlier raw
+    // events are not backfilled. A bucket with no events or counts yet has no such gap at all.
+    if (this.getMeta("visits_since") === null) {
+      const hasEarlierEvidence =
+        this.sql.exec(`SELECT 1 AS x FROM events LIMIT 1`).toArray().length > 0 ||
+        this.sql.exec(`SELECT 1 AS x FROM rollups LIMIT 1`).toArray().length > 0 ||
+        this.sql.exec(`SELECT 1 AS x FROM rollups_1h LIMIT 1`).toArray().length > 0 ||
+        this.sql.exec(`SELECT 1 AS x FROM rollups_1d LIMIT 1`).toArray().length > 0;
+      this.setMeta("visits_since", hasEarlierEvidence ? String(now) : "0");
+    }
+  }
+
+  /**
+   * Per-row archive state, added after raw archiving first shipped. Existing rows start unarchived:
+   * rows below the old id watermark may have been skipped, so every one still present is written
+   * again and archive reads deduplicate it. True only when this open added the column.
+   */
+  private ensureEventArchiveState(): boolean {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(events)`).toArray();
+    if (!columns.length) return false;
+    const added = !columns.some((c) => c.name === "archived");
+    if (added) this.sql.exec(`ALTER TABLE events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS events_archived_ts_id ON events (archived, ts, id)`);
+    return added;
+  }
+
+  /**
+   * Raw rows purged before per-row archiving may or may not have reached R2: the old watermark
+   * cannot say. Once they are gone there is no way to prove either, so their range stays uncertain.
+   */
+  private markLegacyArchiveUncertainty(): void {
+    if (this.getMeta("archived_id") === null) return;
+    const purged = Number(this.getMeta("purged_raw") ?? 0);
+    if (purged > Number(this.getMeta("lost_raw") ?? 0)) this.setMeta("lost_raw", String(purged));
   }
 
   /**
@@ -1327,6 +1435,19 @@ export class Store {
         .exec<{ day: number }>(`SELECT DISTINCT day FROM uniques_seen WHERE name = ?`, name)
         .toArray()
         .map((r) => Number(r.day));
+      // Interactions already attributed to a visit can change its bounce and duration when their
+      // event is deleted. Rebuild exactly those visitor keys after the raw rows are gone.
+      const visitKeys = name === PAGE_VIEW
+        ? []
+        : this.sql
+            .exec<{ visitor_key: string; day: number }>(
+              `SELECT DISTINCT l.visitor_key, st.day FROM visit_links l
+               JOIN visit_state st ON st.visitor_key = l.visitor_key
+               WHERE l.event_id IN (SELECT id FROM events WHERE name = ?)`,
+              name,
+            )
+            .toArray()
+            .map((row) => ({ key: row.visitor_key, day: Number(row.day) }));
 
       this.sql.exec(
         `INSERT INTO event_deletions (name, deleted_at, through_id) VALUES (?, ?, ?)
@@ -1360,6 +1481,14 @@ export class Store {
       this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
       for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].bins} WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM event_types WHERE name = ?`, name);
+      if (name === PAGE_VIEW) {
+        this.sql.exec(`DELETE FROM visit_sessions`);
+        this.sql.exec(`DELETE FROM visit_links`);
+        this.sql.exec(`DELETE FROM visit_state`);
+        if (now > Number(this.getMeta("visits_purged") ?? 0)) this.setMeta("visits_purged", String(now));
+      } else {
+        for (const key of visitKeys) this.rebuildVisitKey(key.key, key.day, now);
+      }
       this.sql.exec(`DELETE FROM event_kinds WHERE name = ?`, name);
 
       // The bucket-wide visitor count overlaps other events, so rebuild it while who was seen is
@@ -1668,6 +1797,156 @@ export class Store {
     return salt;
   }
 
+  /** Removes one visitor key's derived visit rows; the key itself never leaves the bucket. */
+  private deleteVisitKey(visitorKey: string): void {
+    this.sql.exec(`DELETE FROM visit_sessions WHERE visitor_key = ?`, visitorKey);
+    this.sql.exec(`DELETE FROM visit_links WHERE visitor_key = ?`, visitorKey);
+    this.sql.exec(`DELETE FROM visit_state WHERE visitor_key = ?`, visitorKey);
+  }
+
+  /**
+   * Rebuilds every visit of one salted daily visitor key from the raw rows still stored for it.
+   * Only rows that differ from the stored derivation are written: every batch of a visitor rebuilds
+   * their day, and rewriting all of it would cost more with each page. The writes run inside the
+   * caller's transaction, so report reads see either the old derivation or the new one, never a
+   * partially rewritten key. Too much evidence is not sampled: the key is marked incomplete
+   * instead, and report coverage says visit data is partial.
+   */
+  private rebuildVisitKey(visitorKey: string, day: number, now: number): void {
+    interface VisitRow {
+      id: number;
+      ts: number;
+      name: string;
+      props: string | null;
+      web: string | null;
+      event_type: string | null;
+      expected_interval_ms: number | null;
+    }
+    const rows = this.sql
+      .exec<VisitRow>(
+        `SELECT events.id, events.ts, events.name, events.props, events.web,
+           COALESCE(event_types.type, event_monitoring.type) AS event_type,
+           event_monitoring.expected_interval_ms
+         FROM events
+         LEFT JOIN event_types ON event_types.name = events.name
+         LEFT JOIN event_monitoring ON event_monitoring.name = events.name
+         WHERE events.visitor = ? AND events.ts >= ? AND events.ts < ?
+           AND (events.name = ?
+             OR (COALESCE(event_types.type, event_monitoring.type) IS NOT 'gauge'
+               AND COALESCE(event_types.type, event_monitoring.type) IS NOT 'timing'
+               AND event_monitoring.expected_interval_ms IS NULL))
+         ORDER BY events.ts, events.id LIMIT ?`,
+        visitorKey,
+        day,
+        day + DAY,
+        PAGE_VIEW,
+        VISIT_REBUILD_MAX_EVENTS + 1,
+      )
+      .toArray();
+
+    if (!rows.length || rows.length > VISIT_REBUILD_MAX_EVENTS) {
+      const stored = this.sql.exec<{ complete: number }>(`SELECT complete FROM visit_state WHERE visitor_key = ?`, visitorKey).toArray()[0];
+      // Already marked incomplete: nothing of the key is left to remove or to write again.
+      if (rows.length && stored && Number(stored.complete) === 0) return;
+      if (stored) this.deleteVisitKey(visitorKey);
+      if (rows.length) {
+        this.sql.exec(`INSERT INTO visit_state (visitor_key, day, complete, updated_at) VALUES (?, ?, 0, ?)`, visitorKey, day, now);
+      }
+      return;
+    }
+
+    const events: VisitEventRow[] = rows.map((row) => ({
+      id: Number(row.id),
+      ts: Number(row.ts),
+      name: row.name,
+      type: row.event_type === "gauge" || row.event_type === "timing" ? row.event_type : "counter",
+      expectedIntervalMs: row.expected_interval_ms === null ? null : Number(row.expected_interval_ms),
+      props: row.props ? (JSON.parse(row.props) as Record<string, PropValue>) : null,
+      web: row.web ? (JSON.parse(row.web) as Partial<WebContext>) : null,
+    }));
+    const visits = reconstructVisits(events);
+    this.sql.exec(
+      `INSERT INTO visit_state (visitor_key, day, complete, updated_at) VALUES (?, ?, 1, ?)
+       ON CONFLICT (visitor_key) DO UPDATE SET day = excluded.day, complete = 1, updated_at = excluded.updated_at
+       WHERE visit_state.complete <> 1 OR visit_state.day <> excluded.day`,
+      visitorKey,
+      day,
+      now,
+    );
+
+    const storedSessions = new Map(
+      this.sql
+        .exec<Record<string, string | number | null>>(`SELECT * FROM visit_sessions WHERE visitor_key = ?`, visitorKey)
+        .toArray()
+        .map((row) => [Number(row.id), JSON.stringify(VISIT_SESSION_COLUMNS.map((column) => row[column]))] as const),
+    );
+    const linkKey = (session: number, kind: string, eventId: number) => `${session} ${kind} ${eventId}`;
+    const storedLinks = new Map(
+      this.sql
+        .exec<{ session_id: number; kind: string; event_id: number }>(`SELECT session_id, kind, event_id FROM visit_links WHERE visitor_key = ?`, visitorKey)
+        .toArray()
+        .map((row) => [linkKey(Number(row.session_id), row.kind, Number(row.event_id)), row] as const),
+    );
+    const rowsById = new Map(events.map((event) => [event.id, event]));
+    visits.forEach((visit, index) => {
+      const id = index + 1;
+      const values = [
+        visit.startTs,
+        visit.lastTs,
+        visit.endTs,
+        visit.pageviews,
+        visit.interactions,
+        visit.entryPath,
+        visit.exitPath,
+        visit.source,
+        visit.channel,
+        visit.referrerHost,
+        visit.utmSource,
+        visit.utmMedium,
+        visit.utmCampaign,
+        visit.utmContent,
+        visit.utmTerm,
+      ];
+      if (storedSessions.get(id) !== JSON.stringify(values)) {
+        this.sql.exec(
+          `INSERT INTO visit_sessions (visitor_key, id, ${VISIT_SESSION_COLUMNS.join(", ")})
+           VALUES (?, ?, ${VISIT_SESSION_COLUMNS.map(() => "?").join(", ")})
+           ON CONFLICT (visitor_key, id) DO UPDATE SET ${VISIT_SESSION_COLUMNS.map((column) => `${column} = excluded.${column}`).join(", ")}`,
+          visitorKey,
+          id,
+          ...values,
+        );
+      }
+      storedSessions.delete(id);
+      for (const eventId of visit.eventIds) {
+        const event = rowsById.get(eventId)!;
+        const kind = event.name === PAGE_VIEW ? "pv" : "interaction";
+        // What is left in `storedLinks` afterwards no longer belongs to any visit.
+        if (storedLinks.delete(linkKey(id, kind, eventId))) continue;
+        this.sql.exec(
+          `INSERT INTO visit_links (visitor_key, session_id, kind, event_id, ts) VALUES (?, ?, ?, ?, ?)`,
+          visitorKey,
+          id,
+          kind,
+          eventId,
+          event.ts,
+        );
+      }
+    });
+    for (const id of storedSessions.keys()) {
+      this.sql.exec(`DELETE FROM visit_sessions WHERE visitor_key = ? AND id = ?`, visitorKey, id);
+    }
+    for (const link of storedLinks.values()) {
+      this.sql.exec(
+        `DELETE FROM visit_links WHERE visitor_key = ? AND session_id = ? AND kind = ? AND event_id = ?`,
+        visitorKey,
+        link.session_id,
+        link.kind,
+        link.event_id,
+      );
+    }
+  }
+
   /**
    * Stores internal engagement updates as raw rows only. They deliberately bypass rollups,
    * unique-visitor state, monitoring, live notifications and active-visitor state: an update is
@@ -1917,6 +2196,7 @@ export class Store {
       const dropped = storedEvents.reduce((t, e) => (e.ts < rawFrom ? Math.max(t, e.ts) : t), -Infinity);
       // Counted but never stored raw, so never archived either.
       if (dropped !== -Infinity) this.recordRawGap(dropped + 1, true);
+      const visitKeys = new Map<string, number>();
       if (keepRaw) {
         let firstTs: number | null = null;
         const kept = storedEvents.reduce((n, e) => n + (e.ts >= rawFrom ? 1 : 0), 0);
@@ -1927,6 +2207,7 @@ export class Store {
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           const id = nextId++;
           rawIds[stored[i]!] = id;
+          if (h !== null && (e.name === PAGE_VIEW || qualifyingInteraction(e))) visitKeys.set(h, floorTo(e.ts, DAY));
           this.sql.exec(
             `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id,
@@ -2063,6 +2344,9 @@ export class Store {
       }
       this.recordEventKinds(storedEvents);
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
+      // Rebuild each touched visitor-day after the whole batch is stored. Because reconstruction
+      // sorts by event time rather than receipt order, late rows reconcile deterministically.
+      for (const [visitorKey, day] of visitKeys) this.rebuildVisitKey(visitorKey, day, receivedAt);
       return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored, rawIds };
     });
   }
@@ -3301,8 +3585,132 @@ export class Store {
     return { events, bytes, truncated: false };
   }
 
-  /** Raw events older than `before` that were not archived yet (id above `afterId`), oldest id first. */
-  archivable(before: number, afterId: number, limit: number): ArchivedEvent[] {
+  /**
+   * Finalized derived visits starting in [from, to), for report aggregation. `since` is when this
+   * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
+   * bounded reconciliation scan. No key, raw IP or persistent identifier is part of the result.
+   */
+  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number }): {
+    sessions: StoredVisitSession[];
+    bytes: number;
+    truncated: boolean;
+    since: number;
+    /** From when finalized visits are expected still to be available at `asOf`. */
+    availableFrom: number;
+    incomplete: boolean;
+  } {
+    interface SessionRow {
+      visitor_key: string;
+      id: number;
+      start_ts: number;
+      last_ts: number;
+      end_ts: number;
+      pageviews: number;
+      interactions: number;
+      entry_path: string | null;
+      exit_path: string | null;
+      source: string;
+      channel: string;
+      referrer_host: string | null;
+      utm_source: string | null;
+      utm_medium: string | null;
+      utm_campaign: string | null;
+      utm_content: string | null;
+      utm_term: string | null;
+    }
+    const rowBytes = (row: SessionRow) => {
+      let chars = row.visitor_key.length;
+      for (const value of [row.entry_path, row.exit_path, row.source, row.channel, row.referrer_host, row.utm_source, row.utm_medium, row.utm_campaign, row.utm_content, row.utm_term]) {
+        chars += value?.length ?? 0;
+      }
+      return 160 + 2 * chars;
+    };
+    const kept: SessionRow[] = [];
+    let bytes = 0;
+    let truncated = false;
+    for (const row of this.sql.exec<SessionRow>(
+      `SELECT * FROM visit_sessions
+       WHERE start_ts >= ? AND start_ts < ?
+       ORDER BY start_ts, visitor_key, id LIMIT ?`,
+      q.from,
+      q.to,
+      q.limit + 1,
+    )) {
+      const cost = rowBytes(row);
+      if (kept.length >= q.limit || bytes + cost > q.maxBytes) {
+        truncated = true;
+        break;
+      }
+      bytes += cost;
+      kept.push(row);
+    }
+    const sessions = new Map<string, StoredVisitSession>();
+    const keyOf = (visitorKey: string, id: number) => `${visitorKey}\u0000${id}`;
+    for (const row of kept) {
+      const visitorKey = row.visitor_key;
+      const id = Number(row.id);
+      sessions.set(keyOf(visitorKey, id), {
+        visitorKey,
+        id,
+        startTs: Number(row.start_ts),
+        lastTs: Number(row.last_ts),
+        endTs: Number(row.end_ts),
+        pageviews: Number(row.pageviews),
+        interactions: Number(row.interactions),
+        entryPath: row.entry_path,
+        exitPath: row.exit_path,
+        source: row.source,
+        channel: row.channel,
+        referrerHost: row.referrer_host,
+        utmSource: row.utm_source,
+        utmMedium: row.utm_medium,
+        utmCampaign: row.utm_campaign,
+        utmContent: row.utm_content,
+        utmTerm: row.utm_term,
+        eventIds: [],
+      });
+    }
+
+    // Read evidence in small key chunks rather than one statement per session. The outer report
+    // budget bounds the number of sessions, and each visitor-day reconstruction is bounded too.
+    const pairs = kept.map((row) => [row.visitor_key, Number(row.id)] as const);
+    for (let at = 0; at < pairs.length; at += VISIT_LINK_PAIRS) {
+      const chunk = pairs.slice(at, at + VISIT_LINK_PAIRS);
+      const where = chunk.map(() => `(visitor_key = ? AND session_id = ?)`).join(" OR ");
+      const bindings = chunk.flatMap(([visitorKey, id]) => [visitorKey, id]);
+      const links = this.sql
+        .exec<{ visitor_key: string; session_id: number; event_id: number }>(
+          `SELECT visitor_key, session_id, event_id FROM visit_links
+           WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
+          q.from,
+          q.to,
+          ...bindings,
+        )
+        .toArray();
+      for (const link of links) {
+        sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
+      }
+    }
+    for (const session of sessions.values()) {
+      session.eventIds.sort((a, b) => a - b);
+      bytes += session.eventIds.length * 16;
+    }
+    if (bytes > q.maxBytes) truncated = true;
+
+    const incomplete = Number(
+      this.sql
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM visit_state WHERE complete = 0 AND day < ? AND day + ? > ?`, q.to, DAY, q.from)
+        .toArray()[0]?.n ?? 0,
+    ) > 0;
+    const since = Number(this.getMeta("visits_since") ?? 0);
+    // Where visit evidence actually survives: derivation start, or after the keys a purge removed.
+    // Keys not yet purged are still there to answer, whatever the current retention would say.
+    const purged = Number(this.getMeta("visits_purged") ?? 0);
+    return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
+  }
+
+  /** Raw events older than `before` that were not archived yet, oldest event time first. */
+  archivable(before: number, limit: number): ArchivedEvent[] {
     return this.sql
       .exec<{
         id: number;
@@ -3319,9 +3727,8 @@ export class Store {
         web: string | null;
       }>(
         `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web FROM events
-         WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
+         WHERE ts < ? AND archived = 0 ORDER BY ts, id LIMIT ?`,
         before,
-        afterId,
         limit,
       )
       .toArray()
@@ -3339,6 +3746,20 @@ export class Store {
         props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
         web: r.web ? (JSON.parse(r.web) as WebContext) : null,
       }));
+  }
+
+  /**
+   * Marks exactly these rows as archived. The legacy `archived_id` watermark is deliberately not
+   * advanced: per-row marks are not contiguous, and its remaining migration uses would read it as one.
+   */
+  markArchived(ids: number[]): void {
+    if (!ids.length) return;
+    this.transaction(() => {
+      for (let at = 0; at < ids.length; at += MAX_BOUND_PARAMS) {
+        const chunk = ids.slice(at, at + MAX_BOUND_PARAMS);
+        this.sql.exec(`UPDATE events SET archived = 1 WHERE id IN (${chunk.map(() => "?").join(",")})`, ...chunk);
+      }
+    });
   }
 
   /** The property keys an event was sent with, most used first, from raw events. */
@@ -3459,14 +3880,14 @@ export class Store {
    * Removes up to `limit` rows per table that are past their tier's retention. Returns whether a
    * table had more to remove, and when the oldest row left in a tier with a limit runs out.
    */
-  purge(retention: Retention, now: number, limit: number, rawThroughId: number | null = null): { more: boolean; nextExpiry: number | null } {
+  purge(retention: Retention, now: number, limit: number, rawArchivedOnly = false): { more: boolean; nextExpiry: number | null } {
     let more = false;
     let nextExpiry: number | null = null;
     const soonest = (t: number) => {
       nextExpiry = nextExpiry === null ? t : Math.min(nextExpiry, t);
     };
-    const deleteSome = (table: string, key: string, column: string, cutoff: number, maxId: number | null = null) => {
-      const and = maxId === null ? "" : ` AND id <= ${Math.floor(maxId)}`;
+    const deleteSome = (table: string, key: string, column: string, cutoff: number, extra = "") => {
+      const and = extra;
       const n = Number(
         this.sql
           .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${table} WHERE ${column} < ?${and} LIMIT ?)`, cutoff, limit)
@@ -3490,16 +3911,14 @@ export class Store {
       const raw = retention.raw;
       if (raw !== null) {
         const cutoff = rawCutoff(raw, now);
+        const archived = rawArchivedOnly ? ` AND archived = 1` : "";
         const last = this.sql
-          .exec<{ ts: number }>(
-            `SELECT ts FROM events WHERE ts < ?${rawThroughId === null ? "" : ` AND id <= ${Math.floor(rawThroughId)}`} ORDER BY ts DESC LIMIT 1`,
-            cutoff,
-          )
+          .exec<{ ts: number }>(`SELECT ts FROM events WHERE ts < ?${archived} ORDER BY ts DESC LIMIT 1`, cutoff)
           .toArray()[0];
         // As for the counts, record the gap before opening it. Without an archive the events are gone.
-        if (last) this.recordRawGap(Number(last.ts) + 1, rawThroughId === null);
-        // When archiving, only what was archived goes.
-        deleteSome("events", "id", "ts", cutoff, rawThroughId);
+        if (last) this.recordRawGap(Number(last.ts) + 1, !rawArchivedOnly);
+        // When archiving, only rows whose object write succeeded go; the rest wait for a retry.
+        deleteSome("events", "id", "ts", cutoff, archived);
         const first = raw > 0 ? oldest("events", "ts") : null;
         if (first !== null) soonest(first + raw * DAY);
       }
@@ -3526,6 +3945,24 @@ export class Store {
       // Active state only serves rolling windows, never chart ranges.
       deleteSome("active_events", "id", "ts", now - MAX_ACTIVE_WINDOW_MS + 1);
       deleteSome("active_aliases", "hash", "expires_at", now);
+      // Derived visits join the events they were rebuilt from, so they live while those events
+      // can: the raw retention window, never shorter than the late-event reconciliation window.
+      // A bucket keeping raw events forever keeps their derived visits too.
+      const visitDays = raw === null ? null : Math.max(raw, UNIQUE_DAYS);
+      if (visitDays !== null) {
+        const visitCutoff = floorTo(now, DAY) - (visitDays - 1) * DAY;
+        const expiredVisits = this.sql
+          .exec<{ visitor_key: string }>(`SELECT visitor_key FROM visit_state WHERE day < ? LIMIT ?`, visitCutoff, limit)
+          .toArray();
+        if (expiredVisits.length) {
+          for (const row of expiredVisits) this.deleteVisitKey(row.visitor_key);
+          // Keys before the cutoff are gone even when a later setting would have kept them.
+          if (visitCutoff > Number(this.getMeta("visits_purged") ?? 0)) this.setMeta("visits_purged", String(visitCutoff));
+        }
+        if (expiredVisits.length === limit) more = true;
+        const firstVisitDay = oldest("visit_state", "day");
+        if (firstVisitDay !== null) soonest(firstVisitDay + visitDays * DAY);
+      }
       // Expired idempotency keys are forgotten, in bounded batches, once their window ends.
       const expiredKeys = Number(
         this.sql

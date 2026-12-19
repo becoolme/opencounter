@@ -8,6 +8,7 @@ import {
   encodeReportCursor,
   mergeWebReportParts,
   parseWebReportQuery,
+  reportMetrics,
   reportPointStarts,
   sortWebReportRows,
   webReportFields,
@@ -52,6 +53,10 @@ function pv(id: number, ts: number, visitor: string | null, extra: Partial<WebCo
   return { id, ts, distinctId, visitor, props, web: web(extra) };
 }
 
+function rowCounts<T extends { key: string; values: ("x" | "z" | "a")[] | string[]; dimensions: Record<string, string>; pageviews: number; visitors: number }>(row: T) {
+  return { visits: 0, visitPageviews: 0, visitDurationMs: 0, bouncedVisits: 0, views_per_visit: null, visit_duration: null, bounce_rate: null, ...row };
+}
+
 function query(input: Record<string, string>, now = T0 + 2 * 24 * HOUR): WebReportQuery {
   const parsed = parseWebReportQuery(new URLSearchParams(input), now);
   if (typeof parsed === "string") throw new Error(parsed);
@@ -71,7 +76,7 @@ describe("web report aggregation", () => {
   it("counts the acceptance fixture independently as views and visitors", () => {
     const q = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), interval: "1h", metrics: "pageviews,visitors", by: "source" });
     const part = aggregateWebReportEvents(fixture(), q);
-    expect(part.summary).toEqual({ pageviews: 3, visitors: 2 });
+    expect(part.summary).toMatchObject({ pageviews: 3, visitors: 2 });
     expect(part.points.map((p) => [p.pageviews, p.visitors])).toEqual([
       [0, 0],
       [3, 2],
@@ -83,7 +88,7 @@ describe("web report aggregation", () => {
 
     const pathQuery = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), interval: "1h", metrics: "pageviews,visitors", by: "pathname" });
     const byPath = aggregateWebReportEvents(fixture(), pathQuery);
-    expect(byPath.summary).toEqual({ pageviews: 3, visitors: 2 });
+    expect(byPath.summary).toMatchObject({ pageviews: 3, visitors: 2 });
     expect(sortWebReportRows(byPath.rows, pathQuery).map((r) => [r.dimensions.pathname, r.pageviews, r.visitors])).toEqual([
       ["/pricing", 2, 2],
       ["/docs", 1, 1],
@@ -103,14 +108,14 @@ describe("web report aggregation", () => {
       filters: JSON.stringify({ source: "google", utm_campaign: "launch" }),
     };
     const google = aggregateWebReportEvents(rows, query(params));
-    expect(google.summary).toEqual({ pageviews: 2, visitors: 1 });
+    expect(google.summary).toMatchObject({ pageviews: 2, visitors: 1 });
     expect(google.rows.map((r) => [r.dimensions.utm_campaign, r.dimensions.pathname, r.pageviews])).toEqual([
       ["launch", "/pricing", 1],
       ["launch", "/docs", 1],
     ]);
 
     const prop = aggregateWebReportEvents(rows, query({ ...params, by: "prop:variant", filters: JSON.stringify({ "prop:variant": "blue" }) }));
-    expect(prop.summary).toEqual({ pageviews: 1, visitors: 1 });
+    expect(prop.summary).toMatchObject({ pageviews: 1, visitors: 1 });
     expect(prop.rows[0]).toMatchObject({ dimensions: { "prop:variant": "blue" }, pageviews: 1, visitors: 1 });
 
     const landing = aggregateWebReportEvents(
@@ -189,22 +194,22 @@ describe("web report aggregation", () => {
 
     const tied = sortWebReportRows(
       [
-        { key: '["z"]', values: ["z"], dimensions: { source: "z" }, pageviews: 1, visitors: 1 },
-        { key: '["a"]', values: ["a"], dimensions: { source: "a" }, pageviews: 1, visitors: 1 },
+        rowCounts({ key: '["z"]', values: ["z"], dimensions: { source: "z" }, pageviews: 1, visitors: 1 }),
+        rowCounts({ key: '["a"]', values: ["a"], dimensions: { source: "a" }, pageviews: 1, visitors: 1 }),
       ],
       q,
     );
     expect(tied.map((r) => r.dimensions.source)).toEqual(["a", "z"]);
 
     const cursor = encodeReportCursor(1, q);
-    expect(decodeReportCursor(cursor, q)).toEqual({ offset: 1, from: q.from, to: q.to });
-    expect(decodeReportCursor(cursor, query({ from: String(T0), to: String(T0 + 2 * HOUR), by: "source", limit: "1" }))).toEqual({ offset: 1, from: q.from, to: q.to });
+    expect(decodeReportCursor(cursor, q)).toEqual({ offset: 1, from: q.from, to: q.to, asOf: q.asOf });
+    expect(decodeReportCursor(cursor, query({ from: String(T0), to: String(T0 + 2 * HOUR), by: "source", limit: "1" }))).toEqual({ offset: 1, from: q.from, to: q.to, asOf: q.asOf });
     expect(decodeReportCursor(cursor, query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), by: "source", limit: "2" }))).toBe(
       "cursor belongs to a different report query",
     );
     const numericFilter = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), by: "prop:value", filters: JSON.stringify({ "prop:value": 1 }) });
     const numericCursor = encodeReportCursor(1, numericFilter);
-    expect(decodeReportCursor(numericCursor, numericFilter)).toEqual({ offset: 1, from: numericFilter.from, to: numericFilter.to });
+    expect(decodeReportCursor(numericCursor, numericFilter)).toEqual({ offset: 1, from: numericFilter.from, to: numericFilter.to, asOf: numericFilter.asOf });
     expect(
       decodeReportCursor(
         numericCursor,
@@ -296,7 +301,7 @@ describe("web report aggregation", () => {
       q,
     );
     // Two different daily salts are two anonymous visitors; the identified person is one.
-    expect(part.summary).toEqual({ pageviews: 5, visitors: 3 });
+    expect(part.summary).toMatchObject({ pageviews: 5, visitors: 3 });
   });
 
   it("adds per-bucket visitor counts and rejects too many merged dimension combinations", () => {
@@ -304,7 +309,7 @@ describe("web report aggregation", () => {
     const a = aggregateWebReportEvents([pv(1, T0 + 1, "same-person", { path: "/a" })], q);
     const b = aggregateWebReportEvents([pv(1, T0 + 2, "same-person", { path: "/a" }), pv(2, T0 + 3, "other", { path: "/b" })], q);
     const merged = mergeWebReportParts([a, b]);
-    expect(merged.summary).toEqual({ pageviews: 3, visitors: 3 });
+    expect(merged.summary).toMatchObject({ pageviews: 3, visitors: 3 });
     expect(merged.rows.find((r) => r.dimensions.pathname === "/a")).toMatchObject({ pageviews: 2, visitors: 2 });
 
     const many = Array.from({ length: REPORT_LIMITS.maxGroups + 1 }, (_, i) => pv(i + 1, T0 + i, `v${i}`, { path: `/p${i}` }));
@@ -415,13 +420,34 @@ describe("raw web-report scan", () => {
   });
 });
 
+describe("web report rate output", () => {
+  it("returns null rates with explicit zero denominators when there are no finalized visits", () => {
+    const q = query({ metrics: "pageviews,visitors,visits,views_per_visit,visit_duration,bounce_rate" });
+    const part = aggregateWebReportEvents([], q);
+    expect(reportMetrics(q, part.summary)).toEqual({
+      pageviews: 0,
+      visitors: 0,
+      visits: 0,
+      views_per_visit: null,
+      views_per_visit_numerator: 0,
+      views_per_visit_denominator: 0,
+      visit_duration: null,
+      visit_duration_numerator: 0,
+      visit_duration_denominator: 0,
+      bounce_rate: null,
+      bounce_rate_numerator: 0,
+      bounce_rate_denominator: 0,
+    });
+  });
+});
+
 describe("web report input checks", () => {
   it("accepts only a cursor window the query could have had", () => {
     const now = T0 + 2 * 24 * HOUR;
-    const tamper = (q: WebReportQuery, change: { from?: number; to?: number }) => encodeReportCursor(20, q).replace(/_[^_]+_[^_]+$/, `_${(change.from ?? q.from).toString(36)}_${(change.to ?? q.to).toString(36)}`);
+    const tamper = (q: WebReportQuery, change: { from?: number; to?: number }) => encodeReportCursor(20, q).replace(/_[^_]+_[^_]+_[^_]+$/, `_${q.asOf.toString(36)}_${(change.from ?? q.from).toString(36)}_${(change.to ?? q.to).toString(36)}`);
     const relative = query({ range: "1h" }, now);
     const later = query({ range: "1h" }, now + HOUR);
-    expect(decodeReportCursor(encodeReportCursor(20, relative), later)).toEqual({ offset: 20, from: relative.from, to: relative.to });
+    expect(decodeReportCursor(encodeReportCursor(20, relative), later)).toEqual({ offset: 20, from: relative.from, to: relative.to, asOf: relative.asOf });
     expect(decodeReportCursor(tamper(relative, { from: relative.to - 80 * 24 * HOUR }), later)).toMatch(/does not match the report window/);
 
     const fixed = query({ from: String(T0), to: String(T0 + HOUR) }, now);

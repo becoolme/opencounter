@@ -30,6 +30,7 @@ import {
   forecastQueue,
   parseQueueLookback,
   queueInterval,
+  queueSeriesNeedsActivityLookback,
   type QueueCounterMetric,
   type QueueSeries,
 } from "./queue";
@@ -1160,7 +1161,7 @@ const TOOLS: Tool[] = [
     name: "web_report",
     chart: true,
     description:
-      "Page-view analytics over $pv events: pageviews and visitors in a summary, an aligned time series and breakdown rows. Dimensions: hostname, pathname, route, source, channel, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, country, region, browser, os, device, language, viewport, or prop:<key>; pass up to two in by for a bounded secondary breakdown. filters exact-match the same dimensions, custom properties keep their stored scalar type, and missing values are the Unknown group. Visitor semantics are explicit in visitorModel: anonymous visitors are daily-salted per UTC day, while a distinctId counts once in the report scope. coverage tells how far back raw events reach and whether archive objects filled older data; truncation and cost/cardinality errors mean the scope must be narrowed rather than partial aggregates trusted. In a project, per-bucket visitor counts add because visitor salts are bucket-scoped.",
+      "Page-view analytics over $pv events: pageviews, visitors, finalized visits, views per visit, mean visit duration in seconds and bounce rate in a summary, an aligned time series and breakdown rows. Rate objects include their numerators and denominators, and are null when the denominator is zero. Dimensions: hostname, pathname, route, entry_path, exit_path, source, channel, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, country, region, browser, os, device, language, viewport, or prop:<key>; pass up to two in by for a bounded secondary breakdown. filters exact-match the same dimensions, custom properties keep their stored scalar type, and missing values are the Unknown group. Visitor semantics are explicit in visitorModel: anonymous visitors are daily-salted per UTC day, while a distinctId counts once in the report scope. visitModel explains 30-minute finalization, start-time attribution, daily identity rotation and qualifying interactions. coverage tells how far back raw events reach and whether archive objects filled older data; truncation and cost/cardinality errors mean the scope must be narrowed rather than partial aggregates trusted. In a project, per-bucket visitor counts add because visitor salts are bucket-scoped.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1170,7 +1171,7 @@ const TOOLS: Tool[] = [
         interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
         tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
         timezone: { type: "string", description: "Alias of tz; pass one, not both." },
-        metrics: { type: "array", items: { type: "string", enum: ["pageviews", "visitors"] }, minItems: 1, maxItems: 2, default: ["pageviews", "visitors"] },
+        metrics: { type: "array", items: { type: "string", enum: ["pageviews", "visitors", "visits", "views_per_visit", "visit_duration", "bounce_rate"] }, minItems: 1, maxItems: 6, default: ["pageviews", "visitors"] },
         by: {
           type: "array",
           items: { type: "string" },
@@ -1215,7 +1216,7 @@ const TOOLS: Tool[] = [
           interval: str(args, "interval"),
           tz: str(args, "tz"),
           timezone: str(args, "timezone"),
-          metrics: list(args, "metrics", 2),
+          metrics: list(args, "metrics", 6),
           by: list(args, "by", 2),
           filters: filters && typeof filters === "object" && !Array.isArray(filters) && Object.keys(filters).length ? JSON.stringify(filters) : undefined,
           limit: int(args, "limit"),
@@ -1367,7 +1368,7 @@ const TOOLS: Tool[] = [
   {
     name: "estimate_queue_completion",
     description:
-      "Estimates when a gauge backlog will reach zero from a completion counter and an optional arrival counter. Reads the latest fresh backlog reading (fresh zero is valid, stale or missing is unavailable), derives average rates in units/second over the covered lookback window, and returns the net drain, remaining seconds and UTC completion timestamp. Without an arrival series the forecast assumes no new work arrives; when arrivals meet or exceed completions it reports non-draining. completionMetric and arrivalMetric select the numeric sum for each counter: \"total\" (default) sums explicit increments (type \"counter\", e.g. counter.increment; ordinary events count 1 each), while \"valueSum\" sums numeric value samples from legacy sample-style events.",
+      "Estimates when a gauge backlog will reach zero from a completion counter and an optional arrival counter. Reads the latest fresh backlog reading (fresh zero is valid, stale or missing is unavailable), derives average rates in units/second over the covered part of the lookback window, and returns the net drain, remaining seconds and UTC completion timestamp. Coverage starts at the later of the requested start, countsFrom and the event's first known activity, so time without data is not averaged as zero and coverage is marked partial when shortened; at least one series interval of covered history (or the whole lookback when shorter) is required. Without an arrival series the forecast assumes no new work arrives; when arrivals meet or exceed completions it reports non-draining. completionMetric and arrivalMetric select the numeric sum for each counter: \"total\" (default) sums explicit increments (type \"counter\", e.g. counter.increment; ordinary events count 1 each), while \"valueSum\" sums numeric value samples from legacy sample-style events.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1419,7 +1420,27 @@ const TOOLS: Tool[] = [
       const results = await Promise.all(
         names.map(async (name) => [name, await ok(ctx, "series", params({ name, from: new Date(from).toISOString(), to: new Date(to).toISOString(), interval }))] as const),
       );
-      const seriesByName = new Map(results);
+      const seriesByName = new Map<string, QueueSeries>(results.map(([name, body]) => [name, body as QueueSeries]));
+      // Quiet slots before a rate event's first activity are missing history, not zero throughput:
+      // check up to 400 earlier days once, as detect_anomalies does, before forecasting.
+      const rateNames = [...new Set([completionName, ...(arrivalName ? [arrivalName] : [])])];
+      await Promise.all(
+        rateNames.map(async (name) => {
+          const body = seriesByName.get(name);
+          if (!body || !queueSeriesNeedsActivityLookback(body)) return;
+          const before = Math.floor(from / DAY_MS) * DAY_MS;
+          const earlier = await ok(
+            ctx,
+            "series",
+            params({ name, from: iso(before - ACTIVITY_LOOKBACK_DAYS * DAY_MS), to: iso(before), interval: "1d" }),
+          );
+          const earlierCoverage = countsFromMs(earlier);
+          const activeBeforeWindow = seriesPoints(earlier).some(
+            (point) => coverageComplete(point.start, earlierCoverage) && activePoint(point),
+          );
+          seriesByName.set(name, { ...body, activeBeforeWindow });
+        }),
+      );
       const series = (name: string): QueueSeries => seriesByName.get(name) as QueueSeries;
       return forecastQueue({
         backlogName,

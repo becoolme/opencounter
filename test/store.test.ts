@@ -105,6 +105,26 @@ describe("Store", () => {
     expect(fresh[0]!.id).toBe(8);
   });
 
+  it("marks raw events purged under a legacy archive watermark as uncertain on upgrade", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => fn();
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    first.insert([ev("old", T0 - 20 * DAY), ev("newer", T0 - 2 * DAY)], T0 - 2 * DAY, true);
+    const purged = T0 - DAY;
+    first.setMeta("archived_id", "2");
+    first.setMeta("purged_raw", String(purged));
+    first.setMeta("lost_raw", "0");
+    db.exec(`DROP INDEX events_archived_ts_id`);
+    db.exec(`ALTER TABLE events DROP COLUMN archived`);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    expect(upgraded.rawGap()).toEqual({ purged, lost: purged });
+    expect(upgraded.archivable(T0 + DAY, 10).map((event) => event.id)).toEqual([1, 2]);
+  });
+
   it("keeps the generation immutable when storage is reopened", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
@@ -836,7 +856,7 @@ describe("Store", () => {
     expect(store.series(q).summary).toMatchObject({ total: -20, valueSum: -20, valueCount: 2 });
     expect(store.recentReceived({ name: "rows", limit: 10 }).map((e) => e.increment)).toEqual([-30, 10]);
     expect(store.recent({ name: "rows", before: null, limit: 10 }).map((e) => e.value)).toEqual([-30, 10]);
-    const archived = store.archivable(T0 + DAY, 0, 10);
+    const archived = store.archivable(T0 + DAY, 10);
     expect(archived.map((e) => [e.increment, e.value])).toEqual([[10, 10], [-30, -30]]);
   });
 
@@ -1050,15 +1070,17 @@ describe("Store", () => {
   it("only purges raw events that were archived, when archiving", () => {
     const store = readyStore();
     store.insert([ev("a", T0 + 1), ev("a", T0 + 2), ev("a", T0 + 3)], T0, true);
-    const old = store.archivable(T0 + 10, 0, 2);
+    const old = store.archivable(T0 + 10, 2);
     expect(old.map((e) => [e.id, e.name, e.visitor])).toEqual([
       [1, "a", null],
       [2, "a", null],
     ]);
     const retention = { raw: 1, "5m": null, "1h": null, "1d": null };
-    store.purge(retention, T0 + 2 * DAY, 100, old.at(-1)!.id);
+    store.markArchived(old.map((e) => e.id));
+    expect(store.getMeta("archived_id")).toBeNull();
+    store.purge(retention, T0 + 2 * DAY, 100, true);
     expect(store.recent({ name: null, before: null, limit: 10 }).map((e) => e.id)).toEqual([3]);
-    expect(store.archivable(T0 + 10, 2, 10).map((e) => e.id)).toEqual([3]);
+    expect(store.archivable(T0 + 10, 10).map((e) => e.id)).toEqual([3]);
   });
 
   it("reports when aggregate count coverage starts in series and chart data", () => {
@@ -2181,7 +2203,7 @@ describe("Store web dimensions", () => {
     expect(recent[0]!.props).toEqual({ host: "user-value", source: "user-value" });
     expect(JSON.stringify(recent)).not.toMatch(/secret|frag|click=drop|Shop\.Example|News\.Example/);
 
-    const archived = store.archivable(T0 + DAY, 0, 10);
+    const archived = store.archivable(T0 + DAY, 10);
     expect(archived[0]!.web).toEqual(recent[0]!.web);
     // Events without web context, and rows from before the column existed, read as null.
     store.insert([ev("signup", T0 + 1)], T0, true);
