@@ -318,6 +318,12 @@ describe("worker", () => {
     expect(bodies.reduce((n, b) => n + b.duplicates, 0)).toBe(2);
     expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
 
+    // The two collapsed retries are valid input that contributes nothing: diagnostics say so, by batch index.
+    const idemInspect = (await (await admin("/v1/buckets/idem/inspect")).json()) as { rejections: { index: number; code: string }[] };
+    const deduped = idemInspect.rejections.filter((r) => r.code === "deduplicated");
+    expect(deduped).toHaveLength(2);
+    expect(deduped.map((r) => r.index)).toEqual([0, 0]);
+
     expect((await send({ ...job, type: "counter" })).status).toBe(400);
     // Mixed new, duplicate and unkeyed events are reported separately.
     const mixed = await send({
@@ -2528,13 +2534,20 @@ describe("worker", () => {
       });
       const next = (test: (m: string) => boolean) =>
         new Promise<string>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error(`no message; got ${messages.join(" | ")}`)), 10_000);
+          // Consumed messages are dropped, so a later wait cannot match an earlier push again;
+          // the listener is removed when the wait ends, or it would keep consuming them.
+          const cleanup = () => { clearTimeout(timer); ws.removeEventListener("message", check); };
+          const timer = setTimeout(() => { cleanup(); reject(new Error(`no message; got ${messages.join(" | ")}`)); }, 10_000);
           const check = () => {
-            const hit = messages.find(test);
-            if (hit) { clearTimeout(timer); resolve(hit); return true; }
-            return false;
+            const at = messages.findIndex(test);
+            if (at < 0) return;
+            cleanup();
+            const hit = messages[at]!;
+            messages.splice(0, at + 1);
+            resolve(hit);
           };
-          if (!check()) ws.addEventListener("message", () => check());
+          ws.addEventListener("message", check);
+          check();
         });
       return { ws, next };
     };
@@ -2545,14 +2558,20 @@ describe("worker", () => {
     await owner.next((m) => m.includes('"ready"'));
     await shared.next((m) => m.includes('"ready"'));
 
+    // A rejection-only flush reaches the manager, and must not reach the share link at all:
+    // before detailed rows existed its sockets never saw a push without items.
+    const invalid = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "bad name" }) });
+    expect(invalid.status).toBe(400);
+    const rejectionPush = JSON.parse(await owner.next((m) => m.includes('"rejections"'))) as { items: unknown[]; rejections: { index: number; code: string }[] };
+    expect(rejectionPush.items).toHaveLength(0);
+    expect(rejectionPush.rejections).toEqual([expect.objectContaining({ index: 0, code: "invalid_name" })]);
+
     const valid = await fetch(`${base}/v1/events`, {
       method: "POST",
       headers: { authorization: `Bearer ${ingestKey}` },
       body: JSON.stringify({ name: "export_run", ok: true, value: 738, props: { plan: "pro", token: "supersecret" } }),
     });
     expect(valid.status).toBe(202);
-    const invalid = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "bad name" }) });
-    expect(invalid.status).toBe(400);
 
     const managerText = await owner.next((m) => m.includes('"events"'));
     const sharedText = await shared.next((m) => m.includes('"events"'));
@@ -2566,11 +2585,10 @@ describe("worker", () => {
     expect(manager.events[0]).toMatchObject({ name: "export_run", value: 738, contribution: { total: 1, valueSum: 738 } });
     expect(manager.events[0]!.id).toEqual(expect.any(Number));
     expect(manager.events[0]!.payload.props).toEqual({ plan: "pro", token: "[redacted]" });
-    expect(manager.rejections).toEqual([expect.objectContaining({ index: 0, code: "invalid_name" })]);
     expect(managerText).not.toContain("supersecret");
     expect(managerText).not.toContain(ingestKey);
 
-    const sharedPush = JSON.parse(sharedText) as Record<string, unknown>;
+    const sharedPush = JSON.parse(sharedText) as { items: unknown[] } & Record<string, unknown>;
     expect(sharedPush.items).toHaveLength(1);
     expect(sharedPush).not.toHaveProperty("events");
     expect(sharedPush).not.toHaveProperty("rejections");
