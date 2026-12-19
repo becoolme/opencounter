@@ -121,9 +121,11 @@ The SDK helpers keep the common paths explicit: `track` records an ordinary even
 explicit counter amount (`increment("whois_inserted", 618)`, default 1, zero preserved); `gauge` records a sample
 reading whose latest value wins; `heartbeat` records liveness with a freshness monitor (use one stable event name per
 service or worker role, never one per process ID); and `result(name, ok, options)` records an outcome and its optional
-failure reason. **Counts**, **sample values** and **success rates** are separate: `total` counts events or explicit
-increment amounts; an ordinary event's `value` is a sample that is summed and averaged without changing `total`; a
-gauge's value is its latest reading; and `successRate` is `ok / (ok + fail)` over only the events that carried `ok`.
+failure reason. An increment amount must be a finite nonnegative number: zero and fractions are allowed, while a
+negative amount throws a `TypeError`; use `gauge` for a number that goes up and down. **Counts**, **sample values** and
+**success rates** are separate: `total` counts events or explicit increment amounts; an ordinary event's `value` is a
+sample that is summed and averaged without changing `total`; a gauge's value is its latest reading; and `successRate`
+is `ok / (ok + fail)` over only the events that carried `ok`.
 A runnable example is in [`examples/metrics`](examples/metrics).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
@@ -172,9 +174,35 @@ summed and averaged without changing the count. Send `"type": "counter"` when `v
 a duration on an ordinary event is a sample value and does not inflate `total`. This choice is per event, so one
 batch can hold counted events, explicit counters and gauges.
 
+On live ingest, an explicit counter's `value` must be a finite nonnegative number: zero and fractions are allowed,
+while a negative value is rejected with `400 invalid_events` and the SDK's `increment()` throws a `TypeError`. For a
+number that can go up and down, such as queue depth or account balance, send a `gauge` instead. Negative values remain
+valid on untyped measurements and on gauge readings. Imports keep historical negative counter increments so existing
+data restores with its original totals.
+
 `ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
 carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
 count.
+
+Every `value` — an ordinary measurement, gauge reading, timing sample or explicit counter increment — has a magnitude
+of at most 1,000,000,000,000 (`1e12`), both live and on import. A stored value sum that is not finite (from older data
+written before this limit) saturates to ±`Number.MAX_VALUE` (`1.7976931348623157e308`) when updated and read, so
+responses remain valid JSON and new events can still be stored in that slot.
+
+When one name receives both an explicit counter (`type: "counter"`) and an untyped event with a `value`, `total`
+mixes increment amounts and counts; the bucket stays accepted and reports `mixed: true` on that event's `names` and
+`series` metadata (with the recorded `kinds`), and the dashboard marks its events-table row with a warning. Untyped events without a `value` next
+to explicit counters do not warn, and gauge/timing type conflicts are still rejected. Names stored before kinds were
+recorded stay unknown and are not warned about until new events show a mix. To fix the producer, use the name one way
+consistently: send `"type": "counter"` (or `counter.increment`) for amounts added to `total`, or omit `type` (or use
+`counter.track`) for measurements; `valueSum` remains the numeric sum of supplied values. Deleting an event name's
+data clears its recorded kinds, so it starts fresh.
+
+`total` is therefore a sum of increments, not a universal event count: one for an ordinary event, but the producer's own
+unit for an explicit counter. Across a whole bucket or project those units can mix, so the bucket-wide `total` is a
+weighted sum rather than the number of events. The series API can return the unweighted accepted-entry count as
+`submissionCount`; the dashboard's all-events **Events** number and the default all-events embedded chart use it. `ok`
+and `fail` remain event counts.
 
 Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
@@ -272,6 +300,7 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
+| `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); on live ingest an explicit counter's value is nonnegative (zero and fractions allowed), negative measurements and gauge readings are allowed, and imports keep historical negative counter increments; timing values are also nonnegative |
 | `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
@@ -346,6 +375,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
 - It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
 - A `distinctId` counts as a unique visitor only within the last 7 days.
 - An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
+- Imports accept historical explicit counters with negative values, so existing data restores with its original
+  totals instead of failing or being clamped; live ingest and the SDK still reject negative increments.
 - Imports add to the counts: without `idempotencyKey`, sending the same events twice counts them twice, so import
   each range once. Keyed events are deduplicated across live ingest and imports within the same 24-hour window, and
   `duplicates` reports the collapsed retries.
@@ -360,7 +391,7 @@ counts back from `to`.
 | --- | --- |
 | `GET /v1/buckets` | All buckets |
 | `GET /v1/buckets/:b` | Bucket info |
-| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors and freshness state, most frequent first (default last 7 days) |
+| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors, freshness state, `mixed` (true when both explicit counters and untyped values were received) and `kinds` (recorded uses), most frequent first (default last 7 days) |
 | `GET /v1/buckets/:b/monitoring` | Freshness monitors; read keys may list them |
 | `PUT /v1/buckets/:b/monitoring` | Create or replace a freshness monitor (manage key) |
 | `DELETE /v1/buckets/:b/monitoring?name` | Clear a freshness monitor (manage key) |
@@ -372,7 +403,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/alerts/transitions` · `/incidents` | Alert transition and incident history (read keys may inspect) |
 | `DELETE /v1/buckets/:b/alerts/:id` | Delete an alert rule and its history (manage key) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
-| `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
+| `GET /v1/buckets/:b/overview?range&interval&tz&name&include` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
@@ -396,7 +427,8 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  `valueSum`, `valueCount`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; `mixed` is true when the
+  named event received both explicit counters and untyped values, and `kinds` lists the recorded uses. For a gauge, `lastValue` is its
   reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
   `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
   return null percentiles and mean, and non-timing series return `timing: null`.
@@ -404,7 +436,8 @@ counts back from `to`.
 - `include=submissionCount,valueMin,valueMax,valueAvg` adds the selected optional metrics to every point and the
   `summary` (one token or several; an unknown token is a `400 invalid_query`). `submissionCount` counts accepted event
   entries after validation, filtering and deduplication, including zero and missing values (two entries in one batch
-  count twice), apart from the weighted `total` and from billing usage. `valueMin`, `valueMax` and `valueAvg` cover
+  count twice), apart from the weighted `total` and from billing usage. Use it when a bucket- or project-wide number of
+  events is needed; `total` adds explicit counter increments in their own units. `valueMin`, `valueMax` and `valueAvg` cover
   explicitly supplied numeric values only, including zero; `valueAvg` is always `valueSum / valueCount`, never divided
   by `total` or averaged across slots. An empty range has `submissionCount: 0` and null statistics; submissions with
   no numeric values keep their count and return null statistics. Gauges keep `lastValue`. Extrema and submission
@@ -471,9 +504,12 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
 The response carries `summary`, `series` (aligned points with empty intervals as zeros), `rows`, `paging`,
 `resolution` (`raw` because reports aggregate event rows rather than materialized cross-products), `timezone`,
 `offsetMinutes`, `coverage` and `truncated`. `coverage.start`, `coverage.complete`, `coverage.rawFrom` and
-`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. They follow what was actually
-removed, so raising raw retention later does not make a purged range complete; a bucket from before this was recorded
-may report less coverage than it has. Archived coverage counts from the start of the first archived UTC day.
+`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. A current-retention cutoff inside
+the requested range and no more than 10 seconds after its `from` counts as reaching `from`, because the request and bucket
+clocks are read moments apart; a recorded purge gap ending after `from` is not absorbed by that edge.
+Coverage follows what was actually removed, so raising raw retention later does not make a purged range complete; a bucket
+from before this was recorded may report less coverage than it has. Archived coverage counts from the start of the first
+archived UTC day.
 `truncated.rows` says whether more breakdown rows remain behind `nextCursor`.
 
 Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
@@ -678,7 +714,7 @@ are bounded; attribution `source` and `channel` are non-null strings and all oth
 | `referrerHost` | `web.referrer` | yes | External referrer host, kept with campaigns too; null when there is no external referrer |
 | `source` | UTMs, referrer, URL | no | Campaign source, referrer host, `direct` or `Unknown` |
 | `channel` | UTMs, referrer, URL | no | Campaign medium, `referral`, `direct` or `Unknown` |
-| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters |
+| `utmSource` … `utmTerm` | page URL query | yes | Only the five allowed UTM values, each up to 100 characters, shortened without splitting an emoji |
 | `language` | `web.language` | yes | First normalized language tag (e.g. `en-CA`) |
 | `viewport` | `web.viewportWidth` | yes | `sm`, `md`, `lg` or `xl` bucket |
 | `browser` | request UA or `web.userAgent` | yes | Bounded browser family (Chrome, Safari, Firefox, Edge, Opera, IE) |
@@ -728,7 +764,9 @@ update traffic; see [engagement reports](#engagement-reports). A duplicated scri
 another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
 re-enabling never counts a route twice.
 
-A template replaces the path in both the URL and route. A thrown hook or invalid template drops the view.
+A template replaces the path in both the URL and route. If the encoded template path would exceed the URL
+path limit, the URL is omitted and the view is sent under its route alone, never under the original path.
+A thrown hook or invalid template drops the view.
 
 Configure `beforeSend` and consent by queueing calls before the deferred script loads:
 
@@ -865,7 +903,7 @@ key per site so you can revoke one without the others.
 | Parameter | Default | |
 | --- | --- | --- |
 | `name` | all events | Event name |
-| `metric` | `total`, or `lastValue` for a gauge | `total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
+| `metric` | `submissionCount` for all events, `lastValue` for a gauge, `total` otherwise | `total`, `submissionCount`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum`, `lastValue` |
 | `range` | `24h` | Or `from` / `to` |
 | `interval` | from the range | `5m` … `1d`; by default the smallest that gives at most 200 points |
 | `tz` | `+00:00` | UTC offset for labels and boundaries |
@@ -938,7 +976,7 @@ application-to-target mapping, completion-time placement and retry deduplication
 
 A stat is a number pinned above a bucket's chart. A metric stat aggregates an event of one name in the range on screen,
 optionally only those whose properties match and only those that succeeded or failed, under a label you pick. `metric` is
-`total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
+`total` (the sum of increments, one for an ordinary event; the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
 Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
 (empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
 and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`.
@@ -1001,7 +1039,7 @@ a formula and clear `unit` with `null`; deleting a referenced stat turns depende
 For a metric stat, `label` (1 to 60 characters) and `name` are required; for a formula stat, `label` and `formula` are.
 `where` matches up to 3 properties exactly, by JSON value, so
 `8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
-`metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
+`metric` defaults to `total`; requests from before it existed keep their increment-total semantics, and stats stored without it load as
 `total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
 metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
 it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. Formula
@@ -1578,12 +1616,13 @@ curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_T
 const ws = new WebSocket("wss://<worker>/v1/buckets/myapp/live?ticket=olt_…");
 ws.onmessage = (e) => console.log(e.data);
 // {"type":"ready","at":…}
-// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
+// {"type":"events","at":…,"items":[{"name":"signup","slot":…,"total":2,"submissionCount":2,"ok":1,"fail":1,"valueSum":10,"valueCount":1,"last":…,"lastValue":10,"lastValueTs":…}]}
 setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 ```
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
-epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
+epoch; `last` is the newest event time in it). `total` sums explicit counter increments, while `submissionCount` is the
+unweighted number of accepted entries. Gauge items carry `type: "gauge"`; timing items carry
 `type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). Admin-ticket sockets also carry a bounded sample of detailed accepted
 rows and rejection diagnostics for the inspector; share-link sockets receive only the aggregate `items`. The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
@@ -1761,8 +1800,10 @@ for page views, not user events; its result is `{ kind: "accepted", accepted }`,
 
 `query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
 events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
-property keys. Raw-event results and raw breakdowns reach only as far as raw retention; their `rawFrom` fields expose that
-boundary. Series continue through the 5-minute, hourly and daily rollups according to their configured retention.
+property keys. Raw property breakdowns and property-key results reach only as far as raw retention; their `rawFrom`
+fields expose that boundary, with a current-retention cutoff inside the range and no more than 10 seconds after its
+start reported as the start because the request and bucket clocks are read moments apart. Series continue through the
+5-minute, hourly and daily rollups according to their configured retention.
 Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
 pushed to existing buckets when changed.
 

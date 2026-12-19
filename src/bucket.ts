@@ -802,13 +802,13 @@ export class Bucket extends DurableObject<Env> {
   /** Rows from raw events, with the time those start for this bucket: see `rawFrom`. */
   async byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
     if (!this.store.isReady()) return null;
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const rawFrom = this.rawCoverageFrom(q.from, q.to);
     const since = this.store.rawUniquesFrom(q.from, q.to);
     return { rows: this.store.byProp(q), rawFrom, uniquesFrom: since === null ? null : Math.max(since, rawFrom) };
   }
 
   async propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
-    return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
+    return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawCoverageFrom(q.from, q.to) } : null;
   }
 
   /**
@@ -820,20 +820,20 @@ export class Bucket extends DurableObject<Env> {
     if (!this.store.isReady()) return null;
     const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
     const gap = this.store.rawGap();
-    return { ...scanned, rawFrom: Math.min(q.to, Math.max(this.rawFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
+    return { ...scanned, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
 
-  /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
   /**
    * Visitors over exactly [from, to), or null when raw events do not cover the whole range. None
    * when no raw event ever recorded who sent it, as the daily counts would also have none.
    */
   private rangeUniques(from: number, to: number) {
-    if (this.rawFrom(from, to) > from) return null;
+    if (this.rawCoverageFrom(from, to) > from) return null;
     if (this.store.rawUniquesFrom(from, to) === null) return { total: 0, names: [] };
     return this.store.rangeUniques(from, to);
   }
 
+  /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
   private rawFrom(from: number, to: number): number {
     const days = this.retention().raw;
     if (days === null) return from;
@@ -842,10 +842,10 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * `rawFrom` for stats. A range as long as raw retention starts moments before the cutoff, because
-   * the request took its own time before this clock was read; that is full coverage, not a gap.
+   * `rawFrom` as range coverage. A range as long as raw retention starts moments before the cutoff,
+   * because the request took its own time before this clock was read; that is full coverage, not a gap.
    */
-  private statsRawFrom(from: number, to: number): number {
+  private rawCoverageFrom(from: number, to: number): number {
     const at = this.rawFrom(from, to);
     return at < to && at - from <= RAW_EDGE_MS ? from : at;
   }
@@ -1098,14 +1098,14 @@ export class Bucket extends DurableObject<Env> {
   private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
     const byId = new Map(stats.map((s) => [s.id, s]));
-    const rawFrom = this.statsRawFrom(q.from, q.to);
+    const rawFrom = this.rawCoverageFrom(q.from, q.to);
     const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
     const counts = this.evaluateStats(stats, q.from, q.to, rawFrom, { exactCompleteFrom: rawCompleteFrom });
     const mode = q.comparison?.mode ?? "off";
     // Every stat in a baseline window is read in one batch; the week average reuses the same batch
     // for each of its seven windows rather than querying one stat at a time.
     const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
-    const rawStarts = windows.map((w) => this.statsRawFrom(w.from, w.to));
+    const rawStarts = windows.map((w) => this.rawCoverageFrom(w.from, w.to));
     // A clock change can collapse or reverse a shifted wall-clock interval.
     // Do not turn an invalid baseline into a measured zero.
     const baseline = windows.map((w, j) =>
@@ -1230,7 +1230,7 @@ export class Bucket extends DurableObject<Env> {
       else missing.push(id);
     }
     chosen.push(...ask.charts);
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const rawFrom = this.rawCoverageFrom(q.from, q.to);
     return {
       missing,
       charts: chosen.map((c) => {

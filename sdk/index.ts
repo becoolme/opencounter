@@ -246,13 +246,14 @@ export class OpenCounter {
 
   /**
    * Counts an explicit amount, such as items processed or credits spent. Unlike `track`, the
-   * amount itself is added to the event's total. The amount defaults to 1 and is kept when 0.
-   * Forwards `ts`, `props` and `idempotencyKey`.
+   * amount itself is added to the event's total. The amount defaults to 1 and is kept when 0;
+   * zero and fractions are allowed, while negative amounts throw a `TypeError` (use `gauge` for
+   * a number that can go up and down). Forwards `ts`, `props` and `idempotencyKey`.
    */
   increment(name: string, amount = 1, options: IncrementOptions = {}): void {
     if (this.options.disabled) return;
-    if (typeof amount !== "number" || !Number.isFinite(amount)) {
-      throw new TypeError("[opencounter] increment amount must be a finite number");
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
+      throw new TypeError("[opencounter] increment amount must be a finite nonnegative number; use gauge() for a value that goes up and down");
     }
     this.push({ ...options, name, type: "counter", value: amount });
   }

@@ -41,9 +41,9 @@ describe("LiveBuffer", () => {
     expect(buf.size).toBe(3);
     const push = buf.take();
     const items = push.items;
-    expect(items).toContainEqual({ name: "a", slot: NOW, total: 2, ok: 1, fail: 1, valueSum: 5, valueCount: 1, last: NOW + 20, lastValue: 5, lastValueTs: NOW + 10 });
-    expect(items).toContainEqual({ name: "a", slot: NOW + 300_000, total: 1, ok: 0, fail: 0, valueSum: 1, valueCount: 1, last: NOW + 300_000, lastValue: 1, lastValueTs: NOW + 300_000 });
-    expect(items).toContainEqual({ name: "b", slot: NOW, total: 1, ok: 1, fail: 0, valueSum: 0, valueCount: 0, last: NOW, lastValue: null, lastValueTs: null });
+    expect(items).toContainEqual({ name: "a", slot: NOW, total: 2, submissionCount: 2, ok: 1, fail: 1, valueSum: 5, valueCount: 1, last: NOW + 20, lastValue: 5, lastValueTs: NOW + 10 });
+    expect(items).toContainEqual({ name: "a", slot: NOW + 300_000, total: 1, submissionCount: 1, ok: 0, fail: 0, valueSum: 1, valueCount: 1, last: NOW + 300_000, lastValue: 1, lastValueTs: NOW + 300_000 });
+    expect(items).toContainEqual({ name: "b", slot: NOW, total: 1, submissionCount: 1, ok: 1, fail: 0, valueSum: 0, valueCount: 0, last: NOW, lastValue: null, lastValueTs: null });
     expect(buf.size).toBe(0);
   });
 
@@ -55,8 +55,8 @@ describe("LiveBuffer", () => {
     buf.add([ev("jobs", NOW + 4, 616, "counter"), ev("latency", NOW + 5, 100), ev("latency", NOW + 6, 200)]);
 
     expect(buf.take().items).toEqual([
-      { name: "jobs", slot: NOW, total: 1355, ok: 0, fail: 0, valueSum: 1354, valueCount: 3, last: NOW + 4, lastValue: 616, lastValueTs: NOW + 4 },
-      { name: "latency", slot: NOW, total: 2, ok: 0, fail: 0, valueSum: 300, valueCount: 2, last: NOW + 6, lastValue: 200, lastValueTs: NOW + 6 },
+      { name: "jobs", slot: NOW, total: 1355, submissionCount: 4, ok: 0, fail: 0, valueSum: 1354, valueCount: 3, last: NOW + 4, lastValue: 616, lastValueTs: NOW + 4 },
+      { name: "latency", slot: NOW, total: 2, submissionCount: 2, ok: 0, fail: 0, valueSum: 300, valueCount: 2, last: NOW + 6, lastValue: 200, lastValueTs: NOW + 6 },
     ]);
   });
 
