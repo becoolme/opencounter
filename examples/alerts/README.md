@@ -98,7 +98,7 @@ function validSignature(secret, rawBody, header) {
 }
 ```
 
-Retries happen for 429, 5xx, 408 and network failures, honor `Retry-After` and keep the same `deliveryId`; redirects
+Retries happen for 429, 5xx, 408 and network failures, honor `Retry-After` on any of those responses and keep the same `deliveryId`; redirects
 and invalid credentials stop immediately. A recovery cancels pending firing retries for that incident, so stale
 firing notifications do not arrive after it.
 

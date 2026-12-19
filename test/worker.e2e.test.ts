@@ -339,6 +339,15 @@ describe("worker", () => {
     expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
     expect(await call(manageKey, "/v1/buckets/alerted/alerts/destinations/ad_missing/test", "POST").then((r) => r.status)).toBe(404);
 
+    // The reserved .invalid name never resolves, so these tests fail without reaching anyone, but they count.
+    const unreachable = (await (await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Nowhere", url: "https://hooks.opencounter.invalid/", secret: "webhook-secret" })).json()) as { id: string };
+    const sendTest = () => call(manageKey, `/v1/buckets/alerted/alerts/destinations/${unreachable.id}/test`, "POST");
+    expect((await Promise.all(Array.from({ length: 10 }, sendTest))).map((r) => r.status)).toEqual(Array(10).fill(200));
+    const limited = await sendTest();
+    expect([limited.status, (await limited.json()).error.code]).toEqual([429, "rate_limited"]);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/destinations/${unreachable.id}`, "DELETE").then((r) => r.status)).toBe(200);
+
     const withDestination = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { destinationIds: [destinationId] });
     expect(withDestination.status).toBe(200);
     expect(await withDestination.json()).toMatchObject({ destinationIds: [destinationId] });

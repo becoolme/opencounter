@@ -14,7 +14,14 @@ export type AlertDestinationKind = (typeof ALERT_DESTINATION_KINDS)[number];
 export const MAX_ALERT_DESTINATIONS = 20;
 export const MAX_ALERT_DELIVERIES = 500;
 export const ALERT_DELIVERY_BATCH = 10;
+/** Requests open at once per bucket. Workers allow six; one stays free for test sends and other work. */
+export const ALERT_DELIVERY_CONCURRENCY = 5;
 export const ALERT_DELIVERY_TIMEOUT_MS = 10_000;
+/** While an attempt is in flight the alarm looks again after this long, in case it died with the object. */
+export const ALERT_DELIVERY_BACKSTOP_MS = 60_000;
+/** Test notifications a bucket may send in one window: each is a request to a host the caller chose. */
+export const ALERT_TESTS_PER_WINDOW = 10;
+export const ALERT_TEST_WINDOW_MS = 60_000;
 export const ALERT_DELIVERY_MAX_ATTEMPTS = 8;
 const FIRST_RETRY_MS = 30_000;
 const MAX_BACKOFF_MS = 2 * 3_600_000;
@@ -73,6 +80,13 @@ export interface DeliveryAttemptOutcome {
   error: string | null;
   retryable: boolean;
   retryAfterMs: number | null;
+}
+
+interface DeliveryCounts {
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  retried: number;
 }
 
 export type DestinationWriteResult = AlertDestination | "full" | "not_configured" | { error: string };
@@ -150,17 +164,18 @@ async function encryptSecret(master: string, plaintext: string): Promise<string>
   return `v1.${base64url(iv)}.${base64url(ciphertext)}`;
 }
 
-async function decryptSecret(masters: string[], sealed: string): Promise<string | null> {
+/** The plaintext and the index of the master key that opened it; anything but 0 is a fallback key. */
+async function decryptSecret(masters: string[], sealed: string): Promise<{ plaintext: string; key: number } | null> {
   const parts = sealed.split(".");
   if (parts.length !== 3 || parts[0] !== "v1") return null;
-  for (const master of masters) {
+  for (const [key, master] of masters.entries()) {
     try {
       const plain = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: fromBase64url(parts[1]!) },
         await secretKey(master),
         fromBase64url(parts[2]!),
       );
-      return new TextDecoder().decode(plain);
+      return { plaintext: new TextDecoder().decode(plain), key };
     } catch {
       // Try the previous key: ALERTS_SECRET_KEY can be introduced after secrets were sealed with ADMIN_TOKEN.
     }
@@ -513,6 +528,12 @@ async function fetchWithTimeout(fetcher: AlertFetch, url: string, init: RequestI
 
 /** Stores and delivers alert notifications for one bucket. */
 export class AlertDeliveryStore {
+  /** Destinations with an attempt in flight; each is sent to by one attempt at a time. */
+  private readonly inFlight = new Set<string>();
+  /** When each destination last had an attempt, as a counter, so a long backlog cannot keep the others waiting. */
+  private readonly turns = new Map<string, number>();
+  private turn = 0;
+
   constructor(
     private readonly sql: SqlLike,
     private readonly transaction: Transaction,
@@ -639,12 +660,28 @@ export class AlertDeliveryStore {
       this.sql.exec(`DELETE FROM alert_deliveries WHERE destination_id = ?`, id);
       this.sql.exec(`DELETE FROM alert_destinations WHERE id = ?`, id);
     });
+    this.turns.delete(id);
     return true;
   }
 
   private async plaintext(row: DestinationRow): Promise<string | null> {
     const keys = this.secretKeys();
-    return keys.length ? decryptSecret(keys, row.secret_enc) : null;
+    const opened = keys.length ? await decryptSecret(keys, row.secret_enc) : null;
+    if (opened && opened.key > 0) await this.resealSecrets();
+    return opened?.plaintext ?? null;
+  }
+
+  /** Seals every secret that only a fallback key opens with the first key, so the fallback can be rotated. */
+  private async resealSecrets(): Promise<void> {
+    const keys = this.secretKeys();
+    if (keys.length < 2) return;
+    for (const row of this.sql.exec<{ id: string; secret_enc: string }>(`SELECT id, secret_enc FROM alert_destinations`).toArray()) {
+      const opened = await decryptSecret(keys, row.secret_enc);
+      if (!opened || opened.key === 0) continue;
+      const sealed = await encryptSecret(keys[0]!, opened.plaintext);
+      // Only over the value that was read: a secret changed during the awaits must win.
+      this.sql.exec(`UPDATE alert_destinations SET secret_enc = ? WHERE id = ? AND secret_enc = ?`, sealed, row.id, row.secret_enc);
+    }
   }
 
   /**
@@ -728,11 +765,45 @@ export class AlertDeliveryStore {
     );
   }
 
+  /** When each destination without an attempt in flight is next due. None while every slot is taken. */
+  private waiting(): { id: string; at: number }[] {
+    if (this.inFlight.size >= ALERT_DELIVERY_CONCURRENCY) return [];
+    return this.sql
+      .exec<{ id: string; at: number }>(
+        `SELECT destination_id AS id, MIN(next_attempt_at) AS at FROM alert_deliveries WHERE status = 'pending' AND next_attempt_at IS NOT NULL
+         GROUP BY destination_id ORDER BY at, MIN(seq)`,
+      )
+      .toArray()
+      .map((row) => ({ id: row.id, at: Number(row.at) }))
+      .filter((row) => !this.inFlight.has(row.id));
+  }
+
+  /** The next delivery that could start, leaving out those waiting for an attempt in flight. */
   nextDeliveryAt(): number | null {
+    return this.waiting()[0]?.at ?? null;
+  }
+
+  get sending(): boolean {
+    return this.inFlight.size > 0;
+  }
+
+  /** Takes the next due delivery and its destination's turn, synchronously, so no other attempt can take either. */
+  private claim(now: number): AlertDeliveryRow | null {
+    const turnOf = (id: string) => this.turns.get(id) ?? 0;
+    const next = this.waiting()
+      .filter((row) => row.at <= now)
+      .sort((a, b) => turnOf(a.id) - turnOf(b.id))[0];
+    if (!next) return null;
     const row = this.sql
-      .exec<{ at: number | null }>(`SELECT MIN(next_attempt_at) AS at FROM alert_deliveries WHERE status = 'pending' AND next_attempt_at IS NOT NULL`)
-      .toArray()[0];
-    return row && row.at !== null ? Number(row.at) : null;
+      .exec<QueueRow>(
+        `SELECT ${QUEUE_COLUMNS} FROM alert_deliveries WHERE destination_id = ? AND status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at, seq LIMIT 1`,
+        next.id,
+        now,
+      )
+      .toArray()[0]!;
+    this.inFlight.add(next.id);
+    this.turns.set(next.id, ++this.turn);
+    return toQueue(row);
   }
 
   /** All queue rows, oldest first. Exposed for tests and internal inspection, not as a public API shape. */
@@ -818,17 +889,14 @@ export class AlertDeliveryStore {
     if (status >= 200 && status < 300) return { ok: true, responseStatus: status, error: null, retryable: false, retryAfterMs: null };
     if ((response as { type: string }).type === "opaqueredirect" || (status >= 300 && status < 400)) return { ok: false, responseStatus: status, error: "redirect_blocked", retryable: false, retryAfterMs: null };
     if (status === 401 || status === 403) return { ok: false, responseStatus: status, error: "invalid_credentials", retryable: false, retryAfterMs: null };
-    if (status === 429) {
+    if (status === 429 || status === 408 || status >= 500) {
       return {
         ok: false,
         responseStatus: status,
-        error: "http_429",
+        error: `http_${status}`,
         retryable: true,
         retryAfterMs: retryAfterMs(response.headers.get("retry-after"), Date.now()),
       };
-    }
-    if (status === 408 || status >= 500) {
-      return { ok: false, responseStatus: status, error: `http_${status}`, retryable: true, retryAfterMs: null };
     }
     return { ok: false, responseStatus: status, error: `http_${status}`, retryable: false, retryAfterMs: null };
   }
@@ -839,6 +907,8 @@ export class AlertDeliveryStore {
     context: AlertDeliveryContext,
     now: number,
   ): Promise<({ deliveryId: string } & DeliveryAttemptOutcome) | null> {
+    // Always the whole bucket, so one test is enough to finish moving to a new ALERTS_SECRET_KEY.
+    await this.resealSecrets();
     const destination = this.destinationRow(id);
     if (!destination) return null;
     const secret = await this.plaintext(destination);
@@ -856,84 +926,109 @@ export class AlertDeliveryStore {
     return { deliveryId, ...outcome };
   }
 
-  /** Attempts up to `limit` due queued deliveries. Network latency is outside rule evaluation. */
-  async processDue(now: number, limit: number, context: AlertDeliveryContext): Promise<{ attempted: number; succeeded: number; failed: number; retried: number }> {
-    const rows = this.sql
-      .exec<QueueRow>(
-        `SELECT ${QUEUE_COLUMNS} FROM alert_deliveries WHERE status = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ? ORDER BY next_attempt_at, seq LIMIT ?`,
-        now,
-        Math.max(1, Math.min(ALERT_DELIVERY_BATCH, Math.floor(limit))),
-      )
-      .toArray()
-      .map(toQueue);
+  /**
+   * Starts up to `limit` due queued deliveries, several destinations at once and one attempt at a
+   * time per destination, oldest due first. Calls may overlap: the slots and turns are shared. The
+   * first deliveries are claimed before this returns its promise. `moved` runs whenever a slot has
+   * been handed on or given up, when the caller may want to look at `nextDeliveryAt` again.
+   */
+  async processDue(
+    now: number,
+    limit: number,
+    context: AlertDeliveryContext | (() => Promise<AlertDeliveryContext>),
+    moved?: () => Promise<void>,
+  ): Promise<DeliveryCounts> {
     const out = { attempted: 0, succeeded: 0, failed: 0, retried: 0 };
-    const fetcher = context.fetcher ?? ((url, init) => fetch(url, init));
-    for (const row of rows) {
-      const current = this.queueRow(row.deliveryId);
-      if (!current || current.status !== "pending") continue;
-      out.attempted++;
-      const destination = this.destinationRow(current.destinationId);
-      let outcome: DeliveryAttemptOutcome;
-      if (!destination) {
-        outcome = { ok: false, responseStatus: null, error: "destination_deleted", retryable: false, retryAfterMs: null };
-      } else {
-        const secret = await this.plaintext(destination);
-        outcome = secret === null
-          ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
-          : await this.send(
-              destination,
-              secret,
-              transitionWire(current, context),
-              context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS,
-              fetcher,
-              () => this.queueRow(current.deliveryId)?.status === "pending",
-            );
+    let left = Math.max(1, Math.min(ALERT_DELIVERY_BATCH, Math.floor(limit)));
+    const take = () => {
+      const row = left > 0 ? this.claim(now) : null;
+      if (row) left--;
+      return row;
+    };
+    let shared: Promise<AlertDeliveryContext> | null = null;
+    const resolved = () => (shared ??= typeof context === "function" ? context() : Promise.resolve(context));
+    const lane = async () => {
+      let row = take();
+      while (row) {
+        try {
+          await this.attempt(row, await resolved(), out);
+        } finally {
+          this.inFlight.delete(row.destinationId);
+        }
+        row = take();
+        await moved?.();
       }
-      const completedAt = Date.now();
-      const attempts = current.attempts + 1;
-      // `cancelled_before_send` means the preflight check stopped the request before it started.
-      // Otherwise a real transport outcome still counts for destination status even when a recovery
-      // cancelled the logical row while that request was in flight.
-      if (destination && outcome.error !== "cancelled_before_send") this.noteDestination(destination.id, outcome, current.deliveryId, completedAt);
-      // A recovery enqueued while this attempt was in flight may have cancelled the row. Never revive it.
-      const latest = this.queueRow(current.deliveryId);
-      if (!latest || latest.status !== "pending") continue;
-      if (outcome.ok) {
-        this.sql.exec(
-          `UPDATE alert_deliveries SET status = 'succeeded', attempts = ?, next_attempt_at = NULL, last_attempt_at = ?, updated_at = ?, response_status = ?, error = NULL WHERE delivery_id = ?`,
-          attempts,
-          completedAt,
-          completedAt,
-          outcome.responseStatus,
-          current.deliveryId,
-        );
-        out.succeeded++;
-      } else if (outcome.retryable && attempts < ALERT_DELIVERY_MAX_ATTEMPTS) {
-        const wait = Math.max(deliveryBackoffMs(attempts), outcome.retryAfterMs ?? 0);
-        this.sql.exec(
-          `UPDATE alert_deliveries SET attempts = ?, next_attempt_at = ?, last_attempt_at = ?, updated_at = ?, response_status = ?, error = ? WHERE delivery_id = ?`,
-          attempts,
-          completedAt + wait,
-          completedAt,
-          completedAt,
-          outcome.responseStatus,
-          outcome.error,
-          current.deliveryId,
-        );
-        out.retried++;
-      } else {
-        this.sql.exec(
-          `UPDATE alert_deliveries SET status = 'failed', attempts = ?, next_attempt_at = NULL, last_attempt_at = ?, updated_at = ?, response_status = ?, error = ? WHERE delivery_id = ?`,
-          attempts,
-          completedAt,
-          completedAt,
-          outcome.responseStatus,
-          outcome.error,
-          current.deliveryId,
-        );
-        out.failed++;
-      }
-    }
+    };
+    const lanes = await Promise.allSettled(Array.from({ length: ALERT_DELIVERY_CONCURRENCY }, lane));
+    for (const result of lanes) if (result.status === "rejected") throw result.reason;
     return out;
+  }
+
+  private async attempt(row: AlertDeliveryRow, context: AlertDeliveryContext, out: DeliveryCounts): Promise<void> {
+    const current = this.queueRow(row.deliveryId);
+    if (!current || current.status !== "pending") return;
+    const fetcher = context.fetcher ?? ((url, init) => fetch(url, init));
+    out.attempted++;
+    const destination = this.destinationRow(current.destinationId);
+    let outcome: DeliveryAttemptOutcome;
+    if (!destination) {
+      outcome = { ok: false, responseStatus: null, error: "destination_deleted", retryable: false, retryAfterMs: null };
+    } else {
+      const secret = await this.plaintext(destination);
+      outcome = secret === null
+        ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
+        : await this.send(
+            destination,
+            secret,
+            transitionWire(current, context),
+            context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS,
+            fetcher,
+            () => this.queueRow(current.deliveryId)?.status === "pending",
+          );
+    }
+    const completedAt = Date.now();
+    const attempts = current.attempts + 1;
+    // `cancelled_before_send` means the preflight check stopped the request before it started.
+    // Otherwise a real transport outcome still counts for destination status even when a recovery
+    // cancelled the logical row while that request was in flight.
+    if (destination && outcome.error !== "cancelled_before_send") this.noteDestination(destination.id, outcome, current.deliveryId, completedAt);
+    // A recovery enqueued while this attempt was in flight may have cancelled the row. Never revive it.
+    const latest = this.queueRow(current.deliveryId);
+    if (!latest || latest.status !== "pending") return;
+    if (outcome.ok) {
+      this.sql.exec(
+        `UPDATE alert_deliveries SET status = 'succeeded', attempts = ?, next_attempt_at = NULL, last_attempt_at = ?, updated_at = ?, response_status = ?, error = NULL WHERE delivery_id = ?`,
+        attempts,
+        completedAt,
+        completedAt,
+        outcome.responseStatus,
+        current.deliveryId,
+      );
+      out.succeeded++;
+    } else if (outcome.retryable && attempts < ALERT_DELIVERY_MAX_ATTEMPTS) {
+      const wait = Math.max(deliveryBackoffMs(attempts), outcome.retryAfterMs ?? 0);
+      this.sql.exec(
+        `UPDATE alert_deliveries SET attempts = ?, next_attempt_at = ?, last_attempt_at = ?, updated_at = ?, response_status = ?, error = ? WHERE delivery_id = ?`,
+        attempts,
+        completedAt + wait,
+        completedAt,
+        completedAt,
+        outcome.responseStatus,
+        outcome.error,
+        current.deliveryId,
+      );
+      out.retried++;
+    } else {
+      this.sql.exec(
+        `UPDATE alert_deliveries SET status = 'failed', attempts = ?, next_attempt_at = NULL, last_attempt_at = ?, updated_at = ?, response_status = ?, error = ? WHERE delivery_id = ?`,
+        attempts,
+        completedAt,
+        completedAt,
+        outcome.responseStatus,
+        outcome.error,
+        current.deliveryId,
+      );
+      out.failed++;
+    }
   }
 }

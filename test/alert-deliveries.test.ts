@@ -3,6 +3,7 @@ import { createHmac } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { AlertStore, type AlertDeliveryEvent, type AlertRuleSnapshot } from "../src/alerts";
 import {
+  ALERT_DELIVERY_CONCURRENCY,
   ALERT_DELIVERY_MAX_ATTEMPTS,
   MAX_ALERT_DELIVERIES,
   AlertDeliveryStore,
@@ -297,6 +298,19 @@ describe("alert delivery transport", () => {
     expect(row.nextAttemptAt! - row.lastAttemptAt!).toBe(120_000);
   });
 
+  it("honors Retry-After on 408 and 5xx as on 429", async () => {
+    for (const status of [408, 500, 503]) {
+      const { deliveries } = setup();
+      await createWebhook(deliveries);
+      const { fetcher } = transport(() => new Response(null, { status, headers: { "retry-after": "3600" } }));
+      deliveries.enqueue([deliveryEvent("firing")], T0);
+      await deliveries.processDue(T0, 10, context(fetcher));
+      const row = deliveries.listDeliveries()[0]!;
+      expect(row).toMatchObject({ status: "pending", responseStatus: status, error: `http_${status}`, attempts: 1 });
+      expect(row.nextAttemptAt! - row.lastAttemptAt!).toBe(3_600_000);
+    }
+  });
+
   it("marks timeouts retryable without exposing transport details", async () => {
     const { deliveries } = setup();
     await createWebhook(deliveries);
@@ -445,6 +459,99 @@ describe("alert delivery transport", () => {
     rotated.enqueue([deliveryEvent("firing")], T0);
     const result = await rotated.processDue(T0, 10, context(fetcher));
     expect(result.succeeded).toBe(1);
+  });
+
+  it("reseals every destination with the new key once an old secret is used", async () => {
+    for (const use of ["delivery", "test"] as const) {
+      const old = setup(["admin-token"]);
+      await createWebhook(old.deliveries);
+      await createWebhook(old.deliveries, "ad_idle");
+      const both = new AlertDeliveryStore(old.sql, old.transaction, () => ["alerts-key", "admin-token"]);
+      // The notification itself fails: resealing must not depend on the receiver.
+      const { fetcher } = transport(() => new Response(null, { status: 500 }));
+      if (use === "test") {
+        // Any destination will do, even one that was sealed with the new key from the start.
+        await createWebhook(both, "ad_new");
+        await both.testDestination("ad_new", context(fetcher), T0);
+      } else {
+        both.enqueue([deliveryEvent("firing")], T0);
+        await both.processDue(T0, 10, context(fetcher));
+      }
+      // The admin token is rotated: only the new key is left to open the secrets.
+      const rotated = new AlertDeliveryStore(old.sql, old.transaction, () => ["alerts-key", "admin-token-2"]);
+      const ok = transport(() => new Response(null, { status: 200 }));
+      for (const id of ["ad_hook", "ad_idle"]) {
+        expect(await rotated.testDestination(id, context(ok.fetcher), T0)).toMatchObject({ ok: true, error: null });
+      }
+      const headers = ok.calls[1]!.init.headers as Record<string, string>;
+      const [, timestamp, signature] = headers["x-opencounter-signature"]!.match(/^t=(\d+),v1=([0-9a-f]+)$/)!;
+      expect(signature).toBe(createHmac("sha256", "webhook-secret").update(`${timestamp}.${ok.calls[1]!.init.body}`).digest("hex"));
+    }
+  });
+
+  it("does not reseal over a secret changed in the meantime", async () => {
+    const old = setup(["admin-token"]);
+    await createWebhook(old.deliveries);
+    const sealed = () => old.sql.exec<{ secret_enc: string }>(`SELECT secret_enc FROM alert_destinations`).toArray()[0]!.secret_enc;
+    // The edit lands while the reseal is encrypting the value it read.
+    const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+    const spy = vi.spyOn(crypto.subtle, "encrypt").mockImplementationOnce(async (...args: Parameters<typeof encrypt>) => {
+      const out = await encrypt(...args);
+      old.sql.exec(`UPDATE alert_destinations SET secret_enc = 'v1.edited'`);
+      return out;
+    });
+    try {
+      const both = new AlertDeliveryStore(old.sql, old.transaction, () => ["alerts-key", "admin-token"]);
+      await both.testDestination("ad_hook", context(transport(() => new Response(null, { status: 200 })).fetcher), T0);
+      expect(spy).toHaveBeenCalled();
+      expect(sealed()).toBe("v1.edited");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("sends to several destinations at once, one at a time and in order for each", async () => {
+    const { deliveries } = setup();
+    const ids = Array.from({ length: ALERT_DELIVERY_CONCURRENCY + 1 }, (_, i) => `ad_${i}`);
+    for (const id of ids) await createWebhook(deliveries, id);
+    const held: { id: string; release: () => void }[] = [];
+    const open = new Map<string, number>();
+    let most = 0;
+    const sent: string[] = [];
+    const { fetcher } = transport(async (call) => {
+      const body = JSON.parse(String(call.init.body)) as { deliveryId: string };
+      const row = deliveries.listDeliveries().find((d) => d.deliveryId === body.deliveryId)!;
+      const id = row.destinationId;
+      sent.push(`${id}:${row.incidentId}`);
+      open.set(id, (open.get(id) ?? 0) + 1);
+      expect(open.get(id)).toBe(1);
+      most = Math.max(most, [...open.values()].reduce((a, b) => a + b, 0));
+      await new Promise<void>((release) => held.push({ id, release }));
+      open.set(id, 0);
+      return new Response(null, { status: 200 });
+    });
+    deliveries.enqueue([deliveryEvent("firing", ids, "inc_1")], T0);
+    deliveries.enqueue([deliveryEvent("firing", ["ad_0"], "inc_2")], T0 + 1);
+    const first = deliveries.processDue(T0 + 1, 10, context(fetcher));
+    // A second alarm during the batch shares the slots instead of doubling them.
+    const second = deliveries.processDue(T0 + 1, 10, context(fetcher));
+    await vi.waitFor(() => expect(held).toHaveLength(ALERT_DELIVERY_CONCURRENCY));
+    expect(deliveries.nextDeliveryAt()).toBeNull();
+
+    // ad_0 hangs; the others finish and the last destination is served without waiting for it.
+    for (const h of held.filter((h) => h.id !== "ad_0")) h.release();
+    await vi.waitFor(() => expect(held.at(-1)!.id).toBe(ids.at(-1)));
+    held.at(-1)!.release();
+    await vi.waitFor(() => expect(deliveries.listDeliveries().filter((d) => d.status === "succeeded")).toHaveLength(ids.length - 1));
+    expect(sent).not.toContain("ad_0:inc_2");
+
+    held.find((h) => h.id === "ad_0")!.release();
+    await vi.waitFor(() => expect(sent).toContain("ad_0:inc_2"));
+    held.at(-1)!.release();
+    const counts = await Promise.all([first, second]);
+    expect(counts[0].succeeded + counts[1].succeeded).toBe(ids.length + 1);
+    expect(sent).toHaveLength(ids.length + 1);
+    expect(most).toBe(ALERT_DELIVERY_CONCURRENCY);
   });
 
   it("bounds the persisted retry queue per bucket", async () => {

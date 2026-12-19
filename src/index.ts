@@ -956,6 +956,9 @@ async function bucketAction(
   if (destinationTest) {
     const result = await stub.testAlertDestination(destinationTest[1]!, url.origin);
     if (!result) return error(404, "destination_not_found", "No such alert destination");
+    if ("rateLimited" in result) {
+      return error(429, "rate_limited", "Too many test notifications for this bucket; retry shortly", {}, { "retry-after": String(Math.ceil(result.retryAfterMs / 1000)) });
+    }
     return json(200, {
       bucket,
       destination: destinationTest[1],

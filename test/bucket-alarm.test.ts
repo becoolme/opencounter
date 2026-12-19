@@ -41,6 +41,7 @@ type BucketLike = {
   setMonitoring(name: string, settings: Record<string, unknown>): Promise<unknown>;
   createAlert(id: string, body: Record<string, unknown>): Promise<AlertRule | "full" | { error: string } | null>;
   createAlertDestination(id: string, body: Record<string, unknown>, origin?: string): Promise<Record<string, unknown> | "full" | "not_configured" | { error: string } | null>;
+  testAlertDestination(id: string, origin?: string): Promise<Record<string, unknown> | null>;
   listAlerts(): Promise<AlertRule[] | null>;
   setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
@@ -339,6 +340,71 @@ describe("bucket alarm with alerts", () => {
       release(new Response(null, { status: 200 }));
       await Promise.all(tasks.splice(0));
       expect(db.prepare(`SELECT status, attempts FROM alert_deliveries`).all()[0]).toMatchObject({ status: "succeeded", attempts: 1 });
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not wake again and again while a notification is in flight, and follows up when it ends", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, tasks, db, alarmNow } = await bucketHarness();
+      await bucket.createAlertDestination("ad_slow", { kind: "webhook", label: "Slow", url: "https://hooks.example.com/slow", secret: "webhook-secret" });
+      // Paused below, so only the delivery needs the alarm.
+      await bucket.createAlert("al_slow", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m", destinationIds: ["ad_slow"] });
+      const held: ((response: Response) => void)[] = [];
+      vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => held.push(resolve)));
+      const at = T0 + 15 * MIN;
+      vi.setSystemTime(at);
+      await bucket.alarm();
+      await bucket.setAlertPaused("al_slow", true);
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      // Not at + 1s: the next look is the one for attempts lost with the object.
+      expect(alarmNow()).toBe(at + MIN);
+
+      // Waking early does not send it twice or shorten the wait.
+      vi.setSystemTime(at + 1_000);
+      await bucket.alarm();
+      expect(held).toHaveLength(1);
+      expect(alarmNow()).toBe(at + 1_000 + MIN);
+
+      // A failure schedules its own retry as soon as it is known.
+      vi.setSystemTime(at + 2_000);
+      held[0]!(new Response(null, { status: 500 }));
+      await Promise.all(tasks.splice(0));
+      const row = db.prepare(`SELECT next_attempt_at FROM alert_deliveries`).all()[0] as { next_attempt_at: number };
+      expect(row.next_attempt_at).toBe(at + 32_000);
+      expect(alarmNow()).toBe(at + 32_000);
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+      vi.useRealTimers();
+    }
+  });
+
+  it("limits test notifications per bucket and says when to retry", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.createAlertDestination("ad_hook", { kind: "webhook", label: "Ops", url: "https://hooks.example.com/ops", secret: "webhook-secret" });
+      let sent = 0;
+      vi.stubGlobal("fetch", async () => {
+        sent++;
+        return new Response(null, { status: 200 });
+      });
+      // Unknown destinations send nothing, so they do not count.
+      for (let i = 0; i < 12; i++) expect(await bucket.testAlertDestination("ad_missing")).toBeNull();
+      const results = await Promise.all(Array.from({ length: 12 }, () => bucket.testAlertDestination("ad_hook")));
+      expect(results.filter((r) => r!.ok)).toHaveLength(10);
+      vi.setSystemTime(T0 + 15_000);
+      expect(await bucket.testAlertDestination("ad_hook")).toEqual({ rateLimited: true, retryAfterMs: 45_000 });
+      expect(sent).toBe(10);
+      vi.setSystemTime(T0 + MIN);
+      expect(await bucket.testAlertDestination("ad_hook")).toMatchObject({ ok: true });
     } finally {
       vi.stubGlobal("fetch", originalFetch);
       vi.useRealTimers();

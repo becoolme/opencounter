@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
-import { ALERT_DELIVERY_BATCH, AlertDeliveryStore } from "./alert-deliveries";
+import { ALERT_DELIVERY_BACKSTOP_MS, ALERT_DELIVERY_BATCH, ALERT_TESTS_PER_WINDOW, ALERT_TEST_WINDOW_MS, AlertDeliveryStore } from "./alert-deliveries";
 import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
@@ -45,7 +45,6 @@ export class Bucket extends DurableObject<Env> {
   private readonly alerts: AlertStore;
   private readonly deliveries: AlertDeliveryStore;
   private readonly charts: ChartStore;
-  private alertDeliveriesRunning = false;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private readonly rejections = new RejectionDiagnostics();
@@ -600,37 +599,44 @@ export class Bucket extends DurableObject<Env> {
    * delivery ids are already durable, so a crash only delays the attempt.
    */
   private startAlertDeliveries(): void {
-    if (this.alertDeliveriesRunning || !this.store.isReady()) return;
+    if (!this.store.isReady()) return;
     const due = this.deliveries.nextDeliveryAt();
     if (due === null || due > Date.now()) return;
-    this.alertDeliveriesRunning = true;
+    const reschedule = async () => {
+      try {
+        await this.scheduleAlertAlarm();
+      } catch (err) {
+        console.error("alert delivery scheduling failed");
+      }
+    };
     const task = (async () => {
       try {
-        const context = await this.alertDeliveryContext();
-        await this.deliveries.processDue(Date.now(), ALERT_DELIVERY_BATCH, context);
+        await this.deliveries.processDue(Date.now(), ALERT_DELIVERY_BATCH, () => this.alertDeliveryContext(), reschedule);
       } catch (err) {
         console.error("alert delivery failed");
-      } finally {
-        this.alertDeliveriesRunning = false;
-        try {
-          // One alarm (or its waitUntil tail) attempts one bounded batch. If more rows are already
-          // due, scheduling moves the next wake close instead of multiplying network work here.
-          await this.scheduleAlertAlarm();
-        } catch (err) {
-          console.error("alert delivery scheduling failed");
-        }
+        await reschedule();
       }
     })();
     this.ctx.waitUntil(task);
   }
 
+  /**
+   * When alerts next need the alarm: an evaluation, a delivery that can start, or, while attempts
+   * are in flight, a later look in case they were lost with the object. Attempts that finish
+   * schedule what follows them, so the alarm does not wait on them.
+   */
+  private nextAlertWake(now: number): number | null {
+    const times = [this.alerts.nextCheckAt(), this.deliveries.nextDeliveryAt(), this.deliveries.sending ? now + ALERT_DELIVERY_BACKSTOP_MS : null];
+    const known = times.filter((at): at is number => at !== null);
+    if (!known.length) return null;
+    const next = Math.min(...known);
+    return next <= now ? now + 1_000 : next;
+  }
+
   /** Moves the bucket alarm earlier when an alert evaluation or delivery retry needs it sooner. */
   private async scheduleAlertAlarm(now: number = Date.now()): Promise<void> {
-    const evaluation = this.alerts.nextCheckAt();
-    const delivery = this.deliveries.nextDeliveryAt();
-    const next = evaluation === null ? delivery : delivery === null ? evaluation : Math.min(evaluation, delivery);
-    if (next === null) return;
-    const at = next <= now ? now + 1_000 : next;
+    const at = this.nextAlertWake(now);
+    if (at === null) return;
     const scheduled = await this.ctx.storage.getAlarm();
     if (scheduled === null || at < scheduled) {
       await this.ctx.storage.setAlarm(at);
@@ -659,9 +665,23 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async testAlertDestination(id: string, origin?: string) {
-    if (!this.store.isReady()) return null;
+    if (!this.store.isReady() || !this.deliveries.getDestination(id)) return null;
+    const retryAfterMs = this.countAlertTest(Date.now());
+    if (retryAfterMs !== null) return { rateLimited: true as const, retryAfterMs };
     this.noteAlertOrigin(origin);
     return this.deliveries.testDestination(id, await this.alertDeliveryContext(), Date.now());
+  }
+
+  /**
+   * Counts a test send, or returns how long to wait when the window is full. Kept in storage: an
+   * idle object leaves memory within seconds, which would make an in-memory limit easy to reset.
+   */
+  private countAlertTest(now: number): number | null {
+    const [start = 0, sent = 0] = (this.store.getMeta("alert_tests") ?? "").split(":").map(Number);
+    const open = now >= start && now - start < ALERT_TEST_WINDOW_MS;
+    if (open && sent >= ALERT_TESTS_PER_WINDOW) return start + ALERT_TEST_WINDOW_MS - now;
+    this.store.setMeta("alert_tests", open ? `${start}:${sent + 1}` : `${now}:1`);
+    return null;
   }
 
   async listAlerts() {
@@ -1121,23 +1141,21 @@ export class Bucket extends DurableObject<Env> {
     // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
     const retentionNext = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     // Wake for the earliest alert check too, even on an idle bucket.
-    let alertNext: number | null = null;
+    // Deliveries start first, so the ones now in flight do not count as due.
+    let alertWake: number | null = null;
     try {
-      const evaluation = this.alerts.nextCheckAt();
-      const delivery = this.deliveries.nextDeliveryAt();
-      alertNext = evaluation === null ? delivery : delivery === null ? evaluation : Math.min(evaluation, delivery);
+      this.startAlertDeliveries();
+      alertWake = this.nextAlertWake(now);
     } catch (err) {
       console.error("alert schedule read failed", err);
-      alertNext = now + 60_000;
+      alertWake = now + 60_000;
     }
-    const alertWake = alertNext === null ? null : alertNext <= now ? now + 1000 : alertNext;
     const next =
       retentionNext === null ? alertWake : alertWake === null ? retentionNext : Math.min(retentionNext, alertWake);
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);
       this.alarmSet = next <= now + HOUR;
     }
-    this.startAlertDeliveries();
   }
 }
 

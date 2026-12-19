@@ -3235,6 +3235,8 @@ function alertsPage(v, main) {
   const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
   let rows = [];
   let destinations = [];
+  /** Buckets whose destinations have loaded at least once, so the form shows all there are to choose from. */
+  const destinationsLoaded = new Set();
   let editing = null;
   let editingDestination = null;
   let historyKey = "";
@@ -3510,10 +3512,7 @@ function alertsPage(v, main) {
     const status = noThreshold || metric !== "total" ? "all" : statusSel.value;
     const destinationIds = currentRuleDestinations();
     // If the destination list has not loaded, keep existing selections rather than silently clearing them.
-    if (editing) {
-      const rendered = [...ruleDestBox.querySelectorAll("input")].map((x) => x.value);
-      for (const id of editing.destinationIds || []) if (!rendered.includes(id) && !destinationIds.includes(id)) destinationIds.push(id);
-    }
+    if (editing && !destinationsLoaded.has(editing.bucket)) destinationIds.push(...(editing.destinationIds || []));
     return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status, destinationIds } };
   };
 
@@ -3687,18 +3686,22 @@ function alertsPage(v, main) {
         Promise.all(buckets.map((b) =>
           api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
         Promise.all(buckets.map((b) =>
-          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => r.destinations.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
+          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => r.destinations.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return null; }))),
       ]);
       if (seq !== loadSeq) return;
       rows = lists.flat();
-      destinations = destinationLists.flat();
+      // The open form only had a saved selection to show once its bucket's list is there.
+      const firstList = editing && !destinationsLoaded.has(editing.bucket);
+      // A list that fails to refresh keeps what was shown before.
+      destinations = destinationLists.flatMap((list, i) => list || destinations.filter((d) => d.bucket === buckets[i]));
+      destinationLists.forEach((list, i) => { if (list) destinationsLoaded.add(buckets[i]); });
       rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       destinations.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       count.textContent = String(rows.length);
       destinationCount.textContent = String(destinations.length);
       destinationRowsBox.replaceChildren(...(destinations.length ? destinations.map(destinationRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No destinations yet. Add a webhook or Telegram destination, test it, then select it on alert rules." })]));
       rowsBox.replaceChildren(...(rows.length ? rows.map(alertRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No alerts yet. Add one to watch for silence, stale gauges, thresholds, drops or low success rates." })]));
-      if (!form.hidden) renderRuleDestinations();
+      if (!form.hidden) renderRuleDestinations(firstList ? editing.destinationIds : undefined);
       if (wanted && !historyKey && !historyOpen) {
         const hit = rows.find((r) => r.id === wanted);
         if (hit) showHistory(hit);

@@ -152,7 +152,91 @@ function inspectionResponse(events: unknown[] = [storedInspectionRow()], rejecti
   };
 }
 
+/** Runs the real alerts page against a fake DOM and API; `api` gets every request it makes. */
+function makeAlertsPage(api: (path: string, method?: string, body?: unknown) => Promise<unknown>): FakeElement {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("function alertsPage");
+  const end = script.indexOf("/* ---------------- Marks", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
+    const node = fakeEl(tag, attrs, ...children);
+    for (const child of node.children) if (typeof child !== "string") Object.assign(child, { parentNode: node });
+    return Object.assign(node, {
+      onclick: attrs.onclick,
+      onsubmit: attrs.onsubmit,
+      focus: () => {},
+      scrollIntoView: () => {},
+      querySelectorAll: (selector: string) => descendants(node).filter((n) => n.tagName === selector),
+    });
+  };
+  const env: Record<string, unknown> = {
+    el,
+    api,
+    shownBuckets: () => ["app"],
+    side: { buckets: [{ name: "app" }] },
+    location: { hash: "" },
+    loadSeq: 0,
+    soft: () => null,
+    fail: () => false,
+    notice: () => {},
+    ask: async () => true,
+    stamp: String,
+    fmt: String,
+    durationText: (ms: number) => `${ms / 60_000}m`,
+    durationValue: (text: string) => Number.parseInt(text, 10) * 60_000,
+  };
+  const main = new FakeElement("main");
+  new Function(...Object.keys(env), "main", `${script.slice(start, end)}; alertsPage({}, main);`)(...Object.values(env), main);
+  return main;
+}
+
 describe("dashboard", () => {
+  it("drops deleted destinations from an edited rule but keeps them while the list cannot load", async () => {
+    const rule = { id: "al_1", label: "Silent", name: "heartbeat", condition: "noData", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", destinationIds: ["ad_live", "ad_gone"], paused: false, state: "healthy", lastEvaluatedAt: null };
+    const live = { id: "ad_live", label: "Ops", kind: "webhook", target: "https://hooks.example.com/…", status: "ok" };
+    let listFails = false;
+    const saved: string[][] = [];
+    const open = async () => {
+      const main = makeAlertsPage(async (path, method, body) => {
+        if (method === "PATCH") saved.push((body as { destinationIds: string[] }).destinationIds);
+        if (path.endsWith("/alerts/destinations")) {
+          if (listFails) throw new Error("unavailable");
+          return { destinations: [live] };
+        }
+        if (path.endsWith("/alerts")) return { alerts: [rule] };
+        return { names: [] };
+      });
+      await flushPromises();
+      type Handlers = { onclick: () => Promise<void>; onsubmit: (e: unknown) => Promise<void> };
+      const button = (text: string) => descendants(main).filter((n) => n.tagName === "button" && n.text() === text).at(-1)! as unknown as Handlers;
+      const form = () => descendants(main).filter((n) => n.tagName === "form").at(-1)! as unknown as Handlers;
+      return { edit: () => button("Edit").onclick(), pause: () => button("Pause").onclick(), save: () => form().onsubmit({ preventDefault() {} }) };
+    };
+
+    const loaded = await open();
+    loaded.edit();
+    await loaded.save();
+    expect(saved.pop()).toEqual(["ad_live"]);
+    // A later refresh that fails keeps the list that was there.
+    loaded.edit();
+    listFails = true;
+    await loaded.pause();
+    await loaded.save();
+    expect(saved.pop()).toEqual(["ad_live"]);
+
+    const failing = await open();
+    failing.edit();
+    await failing.save();
+    expect(saved.pop()).toEqual(["ad_live", "ad_gone"]);
+    // The list arrives with the form open: the saved selection shows up checked.
+    failing.edit();
+    listFails = false;
+    await failing.pause();
+    await failing.save();
+    expect(saved.pop()).toEqual(["ad_live"]);
+  });
+
   it("ships an inline script that parses", () => {
     const html = renderDashboard("n");
     const scripts = [...html.matchAll(/<script nonce="n">([\s\S]*?)<\/script>/g)].map((m) => m[1]!);

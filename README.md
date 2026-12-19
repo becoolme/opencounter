@@ -908,9 +908,14 @@ curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization:
 
 Destination responses show only a redacted target (the webhook origin, or the end of the Telegram chat id), status,
 last success, a sanitized failure code and last delivery ID. Secrets are sealed with `ALERTS_SECRET_KEY` when set,
-otherwise `ADMIN_TOKEN`. Introducing `ALERTS_SECRET_KEY` later can still read secrets sealed with the admin token;
-changing the active sealing key makes older secrets unreadable until re-entered. Read-only keys cannot list
-destinations or send tests.
+otherwise `ADMIN_TOKEN`. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
+minute, then answers `429 rate_limited` with `retry-after`.
+
+After introducing `ALERTS_SECRET_KEY`, secrets sealed with the admin token stay readable for as long as `ADMIN_TOKEN`
+is unchanged. A bucket reseals all of its destinations with the new key when it delivers with an old secret or sends a
+test. **Before rotating `ADMIN_TOKEN`, send one test in every bucket that has destinations**; it reseals even if the
+test notification itself fails. Without `ALERTS_SECRET_KEY`, rotating `ADMIN_TOKEN` makes the secrets unreadable until
+they are entered again, and so does changing `ALERTS_SECRET_KEY` itself.
 
 Keep Workers Traces disabled for alert delivery, as this repository's default configuration does: automatic fetch
 spans can record outbound URLs, including webhook query strings and Telegram's required bot-token path.
@@ -923,13 +928,16 @@ the timestamp for replay tolerance and deduplicate retried attempts by `delivery
 details in escaped HTML.
 
 Firing and recovery notifications are queued atomically with their incident transitions, keyed by transition and
-destination, so restarts and duplicate alarms do not create another logical notification. Attempts time out after 10
-seconds, retry 429/5xx/network failures with exponential backoff and `Retry-After`, keep the same delivery ID, and
-stop after 8 attempts; the queue is bounded to 500 rows per bucket. Redirects and invalid credentials are terminal.
+destination, so restarts and duplicate alarms do not create another logical notification. A bucket sends to up to 5
+destinations at once, and to each destination one notification at a time, oldest due first; one waiting for a retry
+does not hold back later ones. Attempts time out after 10 seconds, retry 408/429/5xx/network failures with exponential
+backoff, or after `Retry-After` when that is longer (at most 24 hours), keep the same delivery ID, and stop after 8
+attempts; the queue is bounded to 500 rows per bucket. Redirects and invalid credentials are terminal.
 When recovery is queued, pending firing retries for that incident are cancelled so obsolete firing notifications do
-not arrive after it. Rule cooldown still controls whether another incident can open. Set `PUBLIC_BASE_URL` to the
-deployment's public origin for reproducible absolute dashboard links; without it the origin seen on alert management
-requests is used, with a relative link as fallback.
+not arrive after it. Recovery goes to the destinations selected on the rule when it recovers: one removed during an
+incident gets no recovery, and one added gets a recovery without the firing. Rule cooldown still controls whether
+another incident can open. Set `PUBLIC_BASE_URL` to the deployment's public origin for reproducible absolute dashboard
+links; without it the origin seen on alert management requests is used, with a relative link as fallback.
 
 The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert or delivery deadline,
 so idle buckets detect silence and stale gauges. Alert evaluations and delivery batches are bounded per alarm; excess
@@ -1289,7 +1297,7 @@ open.
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
-| `ALERTS_SECRET_KEY` | secret | — | Optional separate key sealing alert destination secrets; `ADMIN_TOKEN` is the fallback |
+| `ALERTS_SECRET_KEY` | secret | — | Optional separate key sealing alert destination secrets; `ADMIN_TOKEN` is the fallback. [Reseal](#alert-destinations-and-delivery) before rotating `ADMIN_TOKEN` |
 | `PUBLIC_BASE_URL` | var | — | Optional public origin used for absolute dashboard links in alert notifications |
 | `RAW_RETENTION_DAYS` | var | `90` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 | `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
