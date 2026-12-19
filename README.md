@@ -860,9 +860,10 @@ the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per
 
 Alerts watch one event of a bucket and evaluate on that bucket's alarm, including when no new requests reach it. A
 rule stores a `label`, event `name`, `condition`, optional `metric`, `threshold`, `window`, `minSamples`,
-`consecutiveViolations`, `cooldown`, property filter `where` and outcome filter `status`. A bucket keeps up to 50
-rules; readers inspect sanitized rule state and transition/incident history, while CRUD, pause/resume and preview
-need a manage key.
+`consecutiveViolations`, `cooldown`, property filter `where`, outcome filter `status` and up to 10 selected alert
+destinations in `destinationIds`. A bucket keeps up to 50 rules and 20 destinations; readers inspect sanitized rule
+state and transition/incident history, while CRUD, pause/resume and preview need a manage key. Destination setup,
+tests and even redacted destination status are manager-only.
 
 | `condition` | Violates when | `metric` / threshold |
 | --- | --- | --- |
@@ -894,9 +895,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer 
 
 Rules persist `healthy`, `pending`, `firing` and `recovered` states with a stable incident ID. Each transition has a
 stable event ID, timestamp, sanitized rule snapshot, observed value, threshold, sample count and a relative dashboard
-link (for example `/dashboard#b/myapp/alerts?rule=al_…`). One incident emits one firing transition and at most one
-recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. Delivery is separate:
-that transition shape is the internal delivery contract. History keeps the newest 5000 transitions and 2000 recovered
+link (for example `/dashboard#b/myapp/alerts?rule=al_…`), plus the UTC evaluation window. One incident emits one firing transition and at most one
+recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. History keeps the newest 5000 transitions and 2000 recovered
 incidents per bucket.
 
 ```bash
@@ -914,13 +914,69 @@ curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization:
 curl -X DELETE https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY"
 ```
 
-The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert deadline, so idle
-buckets detect silence and stale gauges. Alert evaluations are bounded per alarm; excess due rules continue on the
-next wake. The dashboard **Alerts** tab has the rule editor (label, event, metric, filter, window, condition,
-threshold, minimum sample count, consecutive violations and cooldown), preview, pause/resume, history and delete.
-Storage is additive: opening an existing bucket creates `alerts`, `alert_transitions` and `alert_incidents`
-automatically, and existing clients, counts, marks, stats, monitors and scoped access are unchanged. A runnable curl
-walkthrough lives in [examples/alerts](examples/alerts/README.md).
+### Alert destinations and delivery
+
+A destination is a public HTTPS webhook or a Telegram chat. Webhook endpoints must use HTTPS without credentials in
+the URL; loopback, private, link-local, local and single-label internal hostnames are rejected, and redirects are
+never followed. Create, test and inspect redacted status with a manage key:
+
+```bash
+# Generic signed webhook; the secret is write-only and never appears in responses
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"webhook","label":"Operations","url":"https://hooks.example.com/opencounter","secret":"use-a-long-random-secret"}'
+# Telegram; chatId can be a numeric chat id or @channel username
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"telegram","label":"Operations Telegram","botToken":"123456:…","chatId":"-1001234567890"}'
+
+DESTINATION_ID=ad_0123456789abcdef
+curl -X POST "https://<worker>/v1/buckets/myapp/alerts/destinations/$DESTINATION_ID/test" -H "authorization: Bearer $MANAGE_KEY"
+curl https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY"
+
+# Select the destination on a rule (create or patch)
+curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY" \
+  -d "{\"destinationIds\":[\"$DESTINATION_ID\"]}"
+```
+
+Destination responses show only a redacted target (the webhook origin, or the end of the Telegram chat id), status,
+last success, a sanitized failure code and last delivery ID. Secrets are sealed with `ALERTS_SECRET_KEY` when set,
+otherwise `ADMIN_TOKEN`. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
+minute, then answers `429 rate_limited` with `retry-after`.
+
+After introducing `ALERTS_SECRET_KEY`, secrets sealed with the admin token stay readable for as long as `ADMIN_TOKEN`
+is unchanged. A bucket reseals all of its destinations with the new key when it delivers with an old secret or sends a
+test. **Before rotating `ADMIN_TOKEN`, send one test in every bucket that has destinations**; it reseals even if the
+test notification itself fails. Without `ALERTS_SECRET_KEY`, rotating `ADMIN_TOKEN` makes the secrets unreadable until
+they are entered again, and so does changing `ALERTS_SECRET_KEY` itself.
+
+Keep Workers Traces disabled for alert delivery, as this repository's default configuration does: automatic fetch
+spans can record outbound URLs, including webhook query strings and Telegram's required bot-token path.
+
+Webhook payloads contain `project`, `bucket`, the sanitized `rule` snapshot, `observedValue`, `threshold`,
+`sampleCount`, UTC `window`, `incidentId`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
+Webhook requests carry `x-opencounter-timestamp` and `x-opencounter-signature` as
+`t=<unix seconds>,v1=<hex HMAC-SHA256>`; the signed string is `<timestamp>.<raw request body>`. Receivers should use
+the timestamp for replay tolerance and deduplicate retried attempts by `deliveryId`. Telegram messages carry the same
+details in escaped HTML.
+
+Firing and recovery notifications are queued atomically with their incident transitions, keyed by transition and
+destination, so restarts and duplicate alarms do not create another logical notification. A bucket sends to up to 5
+destinations at once, and to each destination one notification at a time, oldest due first; one waiting for a retry
+does not hold back later ones. Attempts time out after 10 seconds, retry 408/429/5xx/network failures with exponential
+backoff, or after `Retry-After` when that is longer (at most 24 hours), keep the same delivery ID, and stop after 8
+attempts; the queue is bounded to 500 rows per bucket. Redirects and invalid credentials are terminal.
+When recovery is queued, pending firing retries for that incident are cancelled so obsolete firing notifications do
+not arrive after it. Recovery goes to the destinations selected on the rule when it recovers: one removed during an
+incident gets no recovery, and one added gets a recovery without the firing. Rule cooldown still controls whether
+another incident can open. Set `PUBLIC_BASE_URL` to the deployment's public origin for reproducible absolute dashboard
+links; without it the origin seen on alert management requests is used, with a relative link as fallback.
+
+The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert or delivery deadline,
+so idle buckets detect silence and stale gauges. Alert evaluations and delivery batches are bounded per alarm; excess
+work continues on later wakes. The dashboard **Alerts** tab has destination setup and tests, per-rule destination
+selection, the rule editor, preview, pause/resume, history and delete. Storage is additive: opening an existing bucket
+creates or upgrades `alerts`, `alert_transitions`, `alert_incidents`, `alert_destinations` and `alert_deliveries`
+automatically; existing rules start with no destinations, and existing clients, counts, marks, stats, monitors and
+scoped access are unchanged. A runnable curl walkthrough lives in [examples/alerts](examples/alerts/README.md).
 
 ## Charts
 
@@ -1228,7 +1284,7 @@ A focused event offers **delete data**, and right-clicking an event offers **Del
 shows the project, bucket and exact event name (with a bucket choice when several are on screen) before removing that
 event's data. The **Alerts** tab edits rules per bucket (metric, property/outcome filter, window, condition, threshold,
 minimum sample count, consecutive violations and cooldown), previews drafts, pauses/resumes and shows transition and
-incident history; alert dashboard links open the selected rule's history. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
+incident history; alert dashboard links open the selected rule's history. The same tab manages webhook and Telegram destinations, tests them and selects them per rule. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed. Its manager-only
@@ -1239,7 +1295,7 @@ sanitized payload, alongside bounded rejection diagnostics.
 ### Alerts examples
 
 See [examples/alerts](examples/alerts/README.md) for a short curl walkthrough covering silence, a low gauge, low
-success rate, preview, history, pause/resume and cleanup.
+success rate, destinations, delivery verification, preview, history, pause/resume and cleanup.
 
 ### Live updates
 
@@ -1272,6 +1328,8 @@ open.
 | Name | Kind | Default | |
 | --- | --- | --- | --- |
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
+| `ALERTS_SECRET_KEY` | secret | — | Optional separate key sealing alert destination secrets; `ADMIN_TOKEN` is the fallback. [Reseal](#alert-destinations-and-delivery) before rotating `ADMIN_TOKEN` |
+| `PUBLIC_BASE_URL` | var | — | Optional public origin used for absolute dashboard links in alert notifications |
 | `RAW_RETENTION_DAYS` | var | `90` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 | `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
 
@@ -1282,7 +1340,163 @@ pnpm test        # unit tests on node:sqlite, plus an end-to-end test that runs 
 pnpm typecheck
 ```
 
-### Embedding the worker
+### Embedding the Core
+
+A Worker can run OpenCounter's engine in its own process instead of calling a separate OpenCounter HTTP service. The
+importable entry point is `opencounter/core`. It is separate from the browser/server ingest SDK: it does not parse HTTP
+requests, and it never calls OpenCounter over HTTP.
+
+Core is not published to npm. The npm package `opencounter` is the ingest SDK only and has no `opencounter/core`. Install
+Core from this repository instead, pinned to a commit. Under the name `opencounter`, the imports below work as written:
+
+```jsonc
+"dependencies": { "opencounter": "github:becoolme/opencounter#<commit>" }
+```
+
+A host that also uses the npm SDK needs a different name for one of them, for example
+`"opencounter-core": "github:becoolme/opencounter#<commit>"`, and then imports `opencounter-core/core` and
+`opencounter-core/core/objects`. Core ships as TypeScript source, so the host's bundler compiles it (Wrangler does) and
+type-checking it needs `@cloudflare/workers-types`.
+
+```ts
+import { createCore, systemAdmin, type CoreBindings } from "opencounter/core";
+export { Bucket, Registry } from "opencounter/core/objects";
+
+export default {
+  async fetch(request: Request, env: CoreBindings): Promise<Response> {
+    const core = createCore(env);
+    // The host authenticates first, then chooses the caller explicitly.
+    const caller = systemAdmin();             // the whole deployment
+    // const caller = ownerAdmin("tenant-1"); // one tenant's namespace
+
+    const created = await core.manage.createBucket(caller, { name: "shop", project: "storefront" });
+    if (!created.ok) return Response.json(created, { status: 409 });
+
+    const ingested = await core.ingest.recordBatch(created.value.ingestKey, [
+      { name: "checkout", ok: true, distinctId: "u_123", idempotencyKey: "checkout-u_123" },
+    ]);
+    if (ingested.kind !== "accepted") return Response.json(ingested, { status: 400 });
+
+    const now = Date.now();
+    const series = await core.query.series(caller, {
+      bucket: "shop",
+      name: "checkout",
+      from: now - 3_600_000,
+      to: now,
+      interval: "5m",
+    });
+    return Response.json(series);
+  },
+};
+```
+
+`CoreBindings` is exported from `opencounter/core` as a type. The host chooses how its own authentication maps to a
+caller; nothing in `manage` or `query` reads a bearer token, cookie or `Request`.
+
+#### Binding setup
+
+The Workers adapter uses the same SQLite Durable Object bindings as the standalone service. A host that owns the objects
+exports the binding entrypoint shown above and declares the same binding names, class names and SQLite migrations:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket" },
+      { "name": "REGISTRY", "class_name": "Registry" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Bucket", "Registry"] }]
+}
+```
+
+The snippet is for a host that owns the objects. `opencounter/core/objects` exists only so the runtime can construct the
+two classes. Their methods are not the Core API; call them through `createCore`. Storage tables, transactions, live sockets
+and retention alarms stay inside those classes. `RAW_RETENTION_DAYS` remains the optional raw-retention variable, and an
+`ARCHIVE` R2 binding with that exact name keeps archive-before-delete enabled; both are deployment configuration rather
+than Core method inputs. Because the class names, object ids and schemas are unchanged, upgrading the standalone Worker to
+this implementation does not reprovision, copy or move existing data.
+
+A differently named consumer can bind to existing objects with `script_name` pointing at the Worker that exports those
+classes:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket", "script_name": "opencounter" },
+      { "name": "REGISTRY", "class_name": "Registry", "script_name": "opencounter" }
+    ]
+  }
+}
+```
+
+That is a Durable Object storage binding, not an HTTP service call. In this topology the consumer does not export or
+migrate the classes; the Worker named by `script_name` remains their owner. To make the consumer the permanent owner, use
+Cloudflare's Durable Object transfer migration flow. Do not create fresh namespaces when existing data must be read.
+
+#### Caller authorization model
+
+Management and query methods take a `Principal` as their first argument. Construct the narrowest one the host means to
+allow:
+
+```ts
+systemAdmin();                                             // unrestricted, like the admin token
+ownerAdmin("tenant-1");                                    // admin of one owner's namespace
+allKey("read", systemTenancy());                           // read every owner's namespace
+allKey("manage", ownerTenancy("tenant-1"));                // manage one owner's namespace
+multiKey(["storefront"], ["shop"], "read", systemTenancy());
+```
+
+Owner-scoped callers cannot see other owners' buckets, projects, retention or usage; another owner's resource is reported
+as missing, while a conflicting create reports its name as taken. Bucket, project and limited multi-resource callers keep
+their existing membership rules. Read-only callers cannot mutate, and they read only what a read-only API key can: raw
+events (`query.recent`), `getBucket`, `getProject` and bucket or project retention need `manage`. The host is responsible
+for authenticating before it constructs one of these callers: possession of the `core` object is not itself
+authentication.
+
+The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
+ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
+`core.manage` or `core.query`.
+
+#### Typed API
+
+Methods return `CoreResult<T>` (`{ ok: true, value }` or `{ ok: false, error }`) rather than throwing for validation,
+authorization or not-found failures. Times in inputs are milliseconds since the epoch; stored timestamps in results use
+the same ISO strings as the standalone API. Ingest uses its own result union because retries are a successful outcome:
+
+| Group | Methods |
+| --- | --- |
+| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
+| `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)` |
+| `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
+
+`recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
+does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
+size before parsing it. Its result is:
+
+- `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
+- `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
+- `{ kind: "type_conflict" | "idempotency_conflict", errors }` — nothing in that batch was stored;
+- `{ kind: "unauthorized" | "forbidden" | "rate_limited" | "deleting" }`.
+
+`context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`) for a host that already has an inbound
+request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
+present. Event `ip` values are used only for visitor hashes and are never stored.
+
+`query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
+events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
+property keys. Raw-event results and raw breakdowns reach only as far as raw retention; their `rawFrom` fields expose that
+boundary. Series continue through the 5-minute, hourly and daily rollups according to their configured retention.
+Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
+pushed to existing buckets when changed.
+
+The standalone service uses this same Core implementation for ingest, bucket and project lifecycle, retention,
+monitoring, project visibility, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
+live sockets, charts, alerts, archive reads and other transport-specific features remain outside the Core contract.
+
+### Embedding the HTTP handler
 
 `handleRequest(request, env)` authenticates the bearer token itself. A downstream worker that has
 already authenticated the caller passes the caller as the third argument. Make the intended reach

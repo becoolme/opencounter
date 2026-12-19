@@ -62,6 +62,7 @@ export const ALERTS_SCHEMA = [
     last_observed_value REAL,
     last_error TEXT,
     next_eval_at INTEGER,
+    destination_ids TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -77,6 +78,8 @@ export const ALERTS_SCHEMA = [
     observed_value REAL,
     threshold REAL,
     sample_count INTEGER,
+    window_from INTEGER,
+    window_to INTEGER,
     dashboard_link TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS alert_transitions_rule ON alert_transitions (rule_id, timestamp)`,
@@ -95,7 +98,56 @@ export const ALERTS_SCHEMA = [
     dashboard_link TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS alert_incidents_rule ON alert_incidents (rule_id, started_at)`,
+  `CREATE TABLE IF NOT EXISTS alert_destinations (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    target TEXT NOT NULL,
+    secret_enc TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_success_at INTEGER,
+    last_failure_at INTEGER,
+    last_failure TEXT,
+    last_delivery_id TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS alert_deliveries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id TEXT NOT NULL UNIQUE,
+    event_id TEXT NOT NULL,
+    destination_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    incident_id TEXT,
+    event_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_attempt_at INTEGER,
+    response_status INTEGER,
+    error TEXT,
+    UNIQUE (event_id, destination_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS alert_deliveries_due ON alert_deliveries (status, next_attempt_at)`,
+  `CREATE INDEX IF NOT EXISTS alert_deliveries_incident ON alert_deliveries (incident_id)`,
 ];
+
+/**
+ * Creates alert tables added after the first release and adds columns to deployments that already
+ * had the first alert schema. Everything is additive: existing rules, incidents and transitions
+ * keep their rows and meaning.
+ */
+export function ensureAlertSchema(sql: SqlLike): void {
+  for (const statement of ALERTS_SCHEMA) sql.exec(statement);
+  const columns = (table: string) => new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
+  const rules = columns("alerts");
+  if (rules.size && !rules.has("destination_ids")) sql.exec(`ALTER TABLE alerts ADD COLUMN destination_ids TEXT NOT NULL DEFAULT '[]'`);
+  const transitions = columns("alert_transitions");
+  if (transitions.size && !transitions.has("window_from")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN window_from INTEGER`);
+  if (transitions.size && !transitions.has("window_to")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN window_to INTEGER`);
+}
 
 export interface AlertRule {
   id: string;
@@ -113,6 +165,8 @@ export interface AlertRule {
   where: Record<string, PropValue>;
   /** Outcome filter; only "all" is allowed except for metric total. */
   status: StatStatus;
+  /** Alert destination ids selected for firing and recovery notifications. */
+  destinationIds: string[];
   paused: boolean;
   state: AlertState;
   /** Violations seen in the current streak. */
@@ -144,6 +198,7 @@ export interface AlertRuleSnapshot {
   cooldownMs: number;
   where: Record<string, PropValue>;
   status: StatStatus;
+  destinationIds: string[];
   paused: boolean;
 }
 
@@ -159,6 +214,7 @@ export interface AlertInput {
   cooldownMs: number;
   where: Record<string, PropValue>;
   status: StatStatus;
+  destinationIds: string[];
   paused: boolean;
 }
 
@@ -186,6 +242,9 @@ export interface AlertTransition {
   observedValue: number | null;
   threshold: number | null;
   sampleCount: number | null;
+  /** UTC evaluation window that produced the transition, ISO 8601. Null only in rows written before it was stored. */
+  windowFrom: string | null;
+  windowTo: string | null;
   /** Relative dashboard link to the rule and its history. */
   dashboardLink: string;
 }
@@ -199,6 +258,9 @@ export interface AlertDeliveryEvent {
   incidentId: string | null;
   observedValue: number | null;
   threshold: number | null;
+  sampleCount: number | null;
+  windowFrom: string | null;
+  windowTo: string | null;
   dashboardLink: string;
 }
 
@@ -252,6 +314,7 @@ const INPUT_FIELDS = new Set([
   "cooldownMs",
   "where",
   "status",
+  "destinationIds",
   "paused",
 ]);
 
@@ -277,6 +340,7 @@ export function alertRuleSnapshot(rule: Pick<AlertRule, "id" | keyof AlertInput>
     cooldownMs: rule.cooldownMs,
     where: { ...rule.where },
     status: rule.status,
+    destinationIds: [...rule.destinationIds],
     paused: rule.paused,
   };
 }
@@ -415,6 +479,14 @@ export function parseAlertInput(body: Record<string, unknown>, existing: AlertRu
   if (cooldownRaw === undefined) return "cooldown must be a duration";
   const cooldownMs = cooldownRaw;
 
+  const destinationsRaw = has("destinationIds") ? body.destinationIds : existing?.destinationIds ?? [];
+  if (!Array.isArray(destinationsRaw) || destinationsRaw.length > 10) return "destinationIds must be a list of at most 10 destination ids";
+  const destinationIds: string[] = [];
+  for (const id of destinationsRaw) {
+    if (typeof id !== "string" || !/^[a-z0-9_]+$/.test(id)) return "destinationIds must contain destination ids";
+    if (!destinationIds.includes(id)) destinationIds.push(id);
+  }
+
   const pausedRaw = has("paused") ? body.paused : existing?.paused ?? false;
   if (typeof pausedRaw !== "boolean") return "paused must be true or false";
 
@@ -430,6 +502,7 @@ export function parseAlertInput(body: Record<string, unknown>, existing: AlertRu
     cooldownMs,
     where,
     status,
+    destinationIds,
     paused: pausedRaw,
   };
 }
@@ -449,7 +522,10 @@ function whereFilters(where: Record<string, PropValue>): PropFilter[] {
 export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: number): AlertEvaluation {
   const windowMs = rule.windowMs;
   const from = now - windowMs;
-  const to = now + 1;
+  // Event timestamps are whole milliseconds. Querying [from, now + 1) is the trailing window
+  // through `now`; the public window itself ends at `now`, not at that exclusive query bound.
+  const queryTo = now + 1;
+  const to = now;
 
   if (rule.condition === "noData") {
     const monitor = source.monitoring(rule.name, now);
@@ -493,7 +569,7 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
   }
 
   const query: StatQuery = { name: rule.name, where: whereFilters(rule.where), status: rule.status, metric: rule.metric as StatMetric };
-  const metrics = source.countStats([query], from, to);
+  const metrics = source.countStats([query], from, queryTo);
   const current = metrics[0];
   const sampleCount = current?.samples ?? 0;
   if (!current || current.value === null) {
@@ -552,6 +628,9 @@ export function alertDelivery(transition: AlertTransition): AlertDeliveryEvent {
     incidentId: transition.incidentId,
     observedValue: transition.observedValue,
     threshold: transition.threshold,
+    sampleCount: transition.sampleCount,
+    windowFrom: transition.windowFrom,
+    windowTo: transition.windowTo,
     dashboardLink: transition.dashboardLink,
   };
 }
@@ -580,6 +659,7 @@ interface AlertRow {
   last_observed_value: number | null;
   last_error: string | null;
   next_eval_at: number | null;
+  destination_ids: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -594,6 +674,8 @@ interface TransitionRow {
   observed_value: number | null;
   threshold: number | null;
   sample_count: number | null;
+  window_from: number | null;
+  window_to: number | null;
   dashboard_link: string;
 }
 
@@ -612,7 +694,7 @@ interface IncidentRow {
 }
 
 const ALERT_COLUMNS =
-  "id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, incident_id, incident_started_at, cooldown_until, last_evaluated_at, last_transition_at, last_observed_value, last_error, next_eval_at, created_at, updated_at";
+  "id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, incident_id, incident_started_at, cooldown_until, last_evaluated_at, last_transition_at, last_observed_value, last_error, next_eval_at, destination_ids, created_at, updated_at";
 
 function iso(t: number): string {
   return new Date(t).toISOString();
@@ -632,6 +714,16 @@ function parseFilter(raw: string): Record<string, PropValue> {
     // fall through
   }
   return {};
+}
+
+function parseIdList(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function toRule(row: AlertRow): AlertRule {
@@ -663,6 +755,7 @@ function toRule(row: AlertRow): AlertRule {
     lastObservedValue: row.last_observed_value === null ? null : Number(row.last_observed_value),
     lastError: row.last_error,
     nextEvaluationAt: row.next_eval_at === null ? null : iso(Number(row.next_eval_at)),
+    destinationIds: parseIdList(row.destination_ids),
     createdAt: iso(Number(row.created_at)),
     updatedAt: iso(Number(row.updated_at)),
   };
@@ -685,6 +778,7 @@ function parseSnapshot(raw: string, fallback: { ruleId: string }): AlertRuleSnap
         cooldownMs: typeof v.cooldownMs === "number" ? v.cooldownMs : 0,
         where: v.where && typeof v.where === "object" && !Array.isArray(v.where) ? parseFilter(JSON.stringify(v.where)) : {},
         status: v.status === "ok" || v.status === "fail" ? v.status : "all",
+        destinationIds: Array.isArray(v.destinationIds) ? v.destinationIds.filter((x): x is string => typeof x === "string").slice(0, 10) : [],
         paused: v.paused === true,
       });
     }
@@ -704,6 +798,7 @@ function parseSnapshot(raw: string, fallback: { ruleId: string }): AlertRuleSnap
     cooldownMs: 0,
     where: {},
     status: "all",
+    destinationIds: [],
     paused: false,
   };
 }
@@ -720,6 +815,8 @@ function toTransition(row: TransitionRow): AlertTransition {
     observedValue: row.observed_value === null ? null : Number(row.observed_value),
     threshold: row.threshold === null ? null : Number(row.threshold),
     sampleCount: row.sample_count === null ? null : Number(row.sample_count),
+    windowFrom: row.window_from === null ? null : iso(Number(row.window_from)),
+    windowTo: row.window_to === null ? null : iso(Number(row.window_to)),
     dashboardLink: row.dashboard_link,
   };
 }
@@ -783,7 +880,16 @@ export class AlertStore {
     private readonly transaction: Transaction,
     private readonly metrics: AlertMetricSource,
     private readonly dashboardLink: (ruleId: string) => string = (ruleId) => `/dashboard#alerts?rule=${encodeURIComponent(ruleId)}`,
+    /** Outbox hook invoked inside the transition's transaction by the bucket when delivery is configured. */
+    private readonly onTransition: ((event: AlertDeliveryEvent) => void) | null = null,
   ) {}
+
+  private missingDestinations(ids: string[]): string[] {
+    if (!ids.length) return [];
+    return ids.filter(
+      (id) => this.sql.exec(`SELECT 1 AS x FROM alert_destinations WHERE id = ?`, id).toArray().length === 0,
+    );
+  }
 
   list(): AlertRule[] {
     return this.sql
@@ -803,10 +909,12 @@ export class AlertStore {
     const count = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM alerts`).toArray()[0]?.n ?? 0);
     if (count >= MAX_ALERTS) return "full";
     if (this.get(id)) return { error: "An alert with this id already exists" };
+    const missing = this.missingDestinations(parsed.destinationIds);
+    if (missing.length) return { error: `Unknown alert destination: ${missing.join(", ")}` };
     const next = parsed.paused ? null : nextEvaluationAtFromInput(parsed, now);
     this.sql.exec(
-      `INSERT INTO alerts (id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, next_eval_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', 0, ?, ?, ?)`,
+      `INSERT INTO alerts (id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, next_eval_at, destination_ids, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', 0, ?, ?, ?, ?)`,
       id,
       parsed.label,
       parsed.name,
@@ -821,6 +929,7 @@ export class AlertStore {
       parsed.status,
       parsed.paused ? 1 : 0,
       next,
+      JSON.stringify(parsed.destinationIds),
       now,
       now,
     );
@@ -832,6 +941,8 @@ export class AlertStore {
     if (!existing) return null;
     const parsed = parseAlertInput(body, existing);
     if (typeof parsed === "string") return { error: parsed };
+    const missing = this.missingDestinations(parsed.destinationIds);
+    if (missing.length) return { error: `Unknown alert destination: ${missing.join(", ")}` };
     const defChanged = definitionChanged(parsed, existing);
     const pauseChanged = parsed.paused !== existing.paused;
     let state = existing.state;
@@ -848,7 +959,7 @@ export class AlertStore {
     if (parsed.paused) next = null;
     else if (defChanged || pauseChanged) next = now + ALERT_INITIAL_EVAL_MS;
     this.sql.exec(
-      `UPDATE alerts SET label = ?, name = ?, metric = ?, condition = ?, threshold = ?, window_ms = ?, min_samples = ?, consecutive_violations = ?, cooldown_ms = ?, filter = ?, outcome = ?, paused = ?, state = ?, consecutive = ?, last_error = NULL, next_eval_at = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE alerts SET label = ?, name = ?, metric = ?, condition = ?, threshold = ?, window_ms = ?, min_samples = ?, consecutive_violations = ?, cooldown_ms = ?, filter = ?, outcome = ?, paused = ?, state = ?, consecutive = ?, last_error = NULL, next_eval_at = ?, destination_ids = ?, updated_at = ? WHERE id = ?`,
       parsed.label,
       parsed.name,
       parsed.metric,
@@ -864,6 +975,7 @@ export class AlertStore {
       state,
       consecutive,
       next,
+      JSON.stringify(parsed.destinationIds),
       now,
       id,
     );
@@ -885,10 +997,11 @@ export class AlertStore {
     return this.get(id)!;
   }
 
-  remove(id: string): boolean {
+  remove(id: string, beforeDelete?: () => void): boolean {
     const found = this.get(id);
     if (!found) return false;
     this.transaction(() => {
+      beforeDelete?.();
       this.sql.exec(`DELETE FROM alert_transitions WHERE rule_id = ?`, id);
       this.sql.exec(`DELETE FROM alert_incidents WHERE rule_id = ?`, id);
       this.sql.exec(`DELETE FROM alerts WHERE id = ?`, id);
@@ -1059,12 +1172,14 @@ export class AlertStore {
           observedValue: evaluation.observedValue,
           threshold: evaluation.threshold,
           sampleCount: evaluation.sampleCount,
+          windowFrom: evaluation.from,
+          windowTo: evaluation.to,
           dashboardLink: this.dashboardLink(rule.id),
         };
         lastTransitionAt = atIso;
         this.sql.exec(
-          `INSERT INTO alert_transitions (event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, dashboard_link)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO alert_transitions (event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, window_from, window_to, dashboard_link)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           transition.eventId,
           transition.ruleId,
           transition.incidentId,
@@ -1074,6 +1189,8 @@ export class AlertStore {
           transition.observedValue,
           transition.threshold,
           transition.sampleCount,
+          Date.parse(evaluation.from),
+          Date.parse(evaluation.to),
           transition.dashboardLink,
         );
         this.sql.exec(
@@ -1107,6 +1224,7 @@ export class AlertStore {
             MAX_ALERT_INCIDENTS,
           );
         }
+        if ((transition.kind === "firing" || transition.kind === "recovered") && this.onTransition) this.onTransition(alertDelivery(transition));
       }
       this.sql.exec(
         `UPDATE alerts SET state = ?, consecutive = ?, incident_id = ?, incident_started_at = ?, cooldown_until = ?, last_evaluated_at = ?, last_transition_at = ?, last_observed_value = ?, last_error = ?, next_eval_at = ? WHERE id = ?`,
@@ -1181,7 +1299,7 @@ export class AlertStore {
     const filter = where.length ? `WHERE ${where.join(" AND ")}` : "";
     return this.sql
       .exec<TransitionRow>(
-        `SELECT event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, dashboard_link
+        `SELECT event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, window_from, window_to, dashboard_link
          FROM alert_transitions ${filter} ORDER BY seq DESC LIMIT ?`,
         ...bindings,
         Math.max(1, Math.min(1000, Math.floor(q.limit))),

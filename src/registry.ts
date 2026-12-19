@@ -121,6 +121,11 @@ export class Registry extends DurableObject<Env> {
     return this.store.getProject(name);
   }
 
+  /** The project currently holding a bucket, or null when it is in none. */
+  async projectOf(bucket: string) {
+    return this.store.projectOf(bucket);
+  }
+
   async getProjectRecord(name: string) {
     return this.store.getProjectRecord(name);
   }

@@ -46,6 +46,7 @@ describe("parseAlertInput", () => {
       cooldownMs: 0,
       where: {},
       status: "all",
+      destinationIds: [],
       paused: false,
     });
     expect(parseAlertInput({ label: "Low ready IPs", name: "ready_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" }, null)).toMatchObject({
@@ -141,6 +142,10 @@ describe("AlertStore evaluation", () => {
       alerts.create("al_missing", { label: "Missing ready", name: "missing_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" }, T0);
       const result = tick(alerts, T0 + MIN);
       expect(result.deliveries.map((d) => d.rule.id)).toEqual(["al_zero"]);
+      expect(result.deliveries[0]).toMatchObject({
+        windowFrom: new Date(T0 + MIN - 5 * MIN).toISOString(),
+        windowTo: new Date(T0 + MIN).toISOString(),
+      });
       expect(alerts.get("al_zero")).toMatchObject({ state: "firing", lastObservedValue: 0 });
       expect(alerts.get("al_missing")).toMatchObject({ state: "healthy", lastError: "no_value" });
 
@@ -570,6 +575,51 @@ describe("AlertStore evaluation", () => {
     const alerts = new AlertStore(sql, tx, reopened);
     expect(alerts.list()).toEqual([]);
     expect(alerts.create("al_up", { label: "Up", name: "old", condition: "noData", window: "5m" }, T0)).toMatchObject({ id: "al_up" });
+  });
+
+  it("upgrades the first alert schema with empty destination selections and nullable windows", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const first = new Store(sql, tx);
+    first.initialize("hash", T0);
+    db.exec(`DROP TABLE alert_deliveries; DROP TABLE alert_destinations; DROP TABLE alert_transitions; DROP TABLE alert_incidents; DROP TABLE alerts;`);
+    db.exec(`CREATE TABLE alerts (
+      id TEXT PRIMARY KEY, label TEXT NOT NULL, name TEXT NOT NULL, metric TEXT NOT NULL, condition TEXT NOT NULL,
+      threshold REAL, window_ms INTEGER NOT NULL, min_samples INTEGER NOT NULL, consecutive_violations INTEGER NOT NULL,
+      cooldown_ms INTEGER NOT NULL, filter TEXT NOT NULL, outcome TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL, consecutive INTEGER NOT NULL DEFAULT 0, incident_id TEXT, incident_started_at INTEGER,
+      cooldown_until INTEGER, last_evaluated_at INTEGER, last_transition_at INTEGER, last_observed_value REAL,
+      last_error TEXT, next_eval_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )`);
+    db.exec(`CREATE TABLE alert_transitions (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, rule_id TEXT NOT NULL, incident_id TEXT,
+      kind TEXT NOT NULL, timestamp INTEGER NOT NULL, rule_snapshot TEXT NOT NULL, observed_value REAL,
+      threshold REAL, sample_count INTEGER, dashboard_link TEXT NOT NULL
+    )`);
+    db.exec(`CREATE TABLE alert_incidents (
+      id TEXT PRIMARY KEY, rule_id TEXT NOT NULL, rule_snapshot TEXT NOT NULL, status TEXT NOT NULL,
+      started_at INTEGER NOT NULL, recovered_at INTEGER, firing_event_id TEXT NOT NULL, recovery_event_id TEXT,
+      observed_value REAL, threshold REAL, dashboard_link TEXT NOT NULL
+    )`);
+    db.prepare(`INSERT INTO alerts (id, label, name, metric, condition, threshold, window_ms, min_samples, consecutive_violations, cooldown_ms, filter, outcome, paused, state, consecutive, next_eval_at, created_at, updated_at)
+      VALUES ('al_old', 'Old rule', 'old', 'total', 'noData', NULL, 300000, 0, 1, 0, '{}', 'all', 0, 'healthy', 0, NULL, ?, ?)`).run(T0, T0);
+    const oldSnapshot = JSON.stringify({
+      id: "al_old", label: "Old rule", name: "old", metric: "total", condition: "noData", threshold: null,
+      windowMs: 300000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", paused: false,
+    });
+    db.prepare(`INSERT INTO alert_transitions (event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, dashboard_link)
+      VALUES ('ale_old', 'al_old', NULL, 'healthy', ?, ?, NULL, NULL, NULL, '/dashboard#b/test/alerts?rule=al_old')`).run(T0, oldSnapshot);
+    db.exec(`DELETE FROM meta WHERE k = 'alerts_schema'`);
+
+    const reopened = new Store(sql, tx);
+    expect(reopened.isReady()).toBe(true);
+    const alerts = new AlertStore(sql, tx, reopened);
+    expect(alerts.get("al_old")).toMatchObject({ id: "al_old", destinationIds: [] });
+    expect(alerts.transitions({ limit: 10 })[0]).toMatchObject({ eventId: "ale_old", windowFrom: null, windowTo: null, rule: { destinationIds: [] } });
+    expect(alerts.create("al_new", { label: "New", name: "old", condition: "noData", window: "5m" }, T0)).toMatchObject({ id: "al_new" });
+    const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('alert_destinations', 'alert_deliveries') ORDER BY name`).all().map((row) => row.name);
+    expect(tables).toEqual(["alert_deliveries", "alert_destinations"]);
   });
 });
 
