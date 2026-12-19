@@ -29,7 +29,15 @@ const MAX_RETRY_AFTER_MS = 24 * 3_600_000;
 const SLACK_HOSTS = new Set(["hooks.slack.com", "hooks.slack-gov.com"]);
 const SLACK_PATH = /^\/services\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/;
 const EMAIL_ADDRESS = /^[^\s@<>(),;:\\[\]"'\x00-\x20\x7f]+@[^\s@<>(),;:\\[\]"'\x00-\x20\x7f]+\.[^\s@<>(),;:\\[\]"'\x00-\x20\x7f]+$/;
-const EMAIL_TRANSIENT = /(?:RATE_LIMIT|QUOTA|UNAVAILABLE|TIMEOUT|INTERNAL)/;
+// Email Service codes the provider documents as worth trying again later: rate and daily quotas,
+// onboarding still in progress, temporary internal failures and downstream SMTP delivery failures.
+const EMAIL_TRANSIENT_CODES = new Set([
+  "E_RATE_LIMIT_EXCEEDED",
+  "E_DAILY_LIMIT_EXCEEDED",
+  "E_EMAIL_SENDING_NOT_READY",
+  "E_INTERNAL_SERVER_ERROR",
+  "E_DELIVERY_FAILED",
+]);
 
 export type AlertFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -774,7 +782,7 @@ function emailFailure(err: unknown): DeliveryAttemptOutcome {
   const timeout = typeof err === "object" && err !== null && "name" in err && /(abort|timeout)/i.test(String((err as { name?: unknown }).name));
   if (timeout) return { ok: false, responseStatus: null, error: "email_timeout", retryable: true, retryAfterMs: null };
   const code = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-  if (EMAIL_TRANSIENT.test(code.toUpperCase())) return { ok: false, responseStatus: null, error: "email_unavailable", retryable: true, retryAfterMs: null };
+  if (EMAIL_TRANSIENT_CODES.has(code)) return { ok: false, responseStatus: null, error: "email_unavailable", retryable: true, retryAfterMs: null };
   if (code) return { ok: false, responseStatus: null, error: "email_rejected", retryable: false, retryAfterMs: null };
   return { ok: false, responseStatus: null, error: "email_send_failed", retryable: true, retryAfterMs: null };
 }

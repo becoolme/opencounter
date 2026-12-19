@@ -444,7 +444,10 @@ describe("alert delivery transport", () => {
   it("sanitizes email provider failures and retries transient provider errors", async () => {
     for (const [code, expected, status] of [
       ["E_VALIDATION_ERROR", "email_rejected", "failed"],
+      ["E_SENDER_DOMAIN_NOT_AVAILABLE", "email_rejected", "failed"],
       ["E_RATE_LIMIT_EXCEEDED", "email_unavailable", "pending"],
+      ["E_EMAIL_SENDING_NOT_READY", "email_unavailable", "pending"],
+      ["E_DELIVERY_FAILED", "email_unavailable", "pending"],
     ] as const) {
       const { deliveries } = setup();
       await createEmail(deliveries);
