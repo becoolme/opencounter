@@ -1429,6 +1429,17 @@ describe("worker", () => {
     const denied = await rpc(main.key, "estimate_queue_completion", { backlog: "whois_pending", completion: "whois_completed", lookback: "10m" }, "queue-zero");
     expect(denied.isError).toBe(true);
     expect(denied.content[0].text).toMatch(/only/i);
+
+    // A project key can forecast over its moved buckets without naming one.
+    expect((await admin("/v1/projects/queue-proj", { method: "PUT", body: JSON.stringify({ buckets: ["queue-main"] }) })).status).toBeLessThan(300);
+    const projectKey = ((await (await admin("/v1/projects/queue-proj/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const projectForecast = await rpc(projectKey, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "whois_completed",
+      arrival: "whois_arrived",
+      lookback: "10m",
+    });
+    expect(projectForecast.structuredContent).toMatchObject({ status: "ok", backlog: 900, completionRate: 2, arrivalRate: 0.5, estimatedRemainingSeconds: 600 });
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {
