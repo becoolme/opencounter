@@ -2905,7 +2905,7 @@ export class Store {
       };
     };
     const addRollup = (name: string, lo: number, hi: number): Totals => {
-      const src = this.rollupRows(this.spans(lo, hi, DAY, 0), name, "submissions");
+      const src = this.rollupRows(this.spans(lo, hi, DAY, 0), name, "submissions, stats_complete");
       const row = this.sql
         .exec<{
           submissions: number | null;
@@ -2915,7 +2915,9 @@ export class Store {
           value_sum: number | null;
           value_count: number | null;
         }>(
-          `SELECT SUM(submissions) AS submissions, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail,
+          // Estimate unknown or partial legacy submission counts with total, as countStats does.
+          `SELECT SUM(CASE WHEN stats_complete = 1 THEN COALESCE(submissions, 0) ELSE total END) AS submissions,
+             SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail,
              SUM(value_sum) AS value_sum, SUM(value_count) AS value_count
            FROM ${src.sql}`,
           ...src.bindings,

@@ -522,14 +522,17 @@ describe("Store", () => {
       true,
     );
 
-    const stat = (name: string, from: number, to: number) =>
-      store.countStats([{ name, where: [], status: "all", metric: "total" }], from, to)[0]!;
+    const query = (name: string) => [{ name, where: [], status: "all" as const, metric: "total" as const }];
+    const stat = (name: string, from: number, to: number) => store.countStats(query(name), from, to)[0]!;
+    const exact = (name: string, from: number, to: number) => store.countStatsExact(query(name), from, to)[0]!;
     // Legacy (60) + partial (30 old + 1 new) + fresh (80): total and estimated samples agree.
-    expect(stat("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
-    expect(stat("jobs", T0, T0 + 10 * MIN)).toMatchObject({ value: 91, samples: 91 });
-    // Data written entirely after the upgrade keeps its recorded submission count.
-    expect(stat("jobs", T0 + 10 * MIN, now)).toMatchObject({ value: 80, samples: 80 });
-    expect(stat("typed", T0, now)).toMatchObject({ value: 100, samples: 1 });
+    for (const read of [stat, exact]) {
+      expect(read("jobs", T0, now)).toMatchObject({ value: 171, samples: 171 });
+      expect(read("jobs", T0, T0 + 10 * MIN)).toMatchObject({ value: 91, samples: 91 });
+      // Data written entirely after the upgrade keeps its recorded submission count.
+      expect(read("jobs", T0 + 10 * MIN, now)).toMatchObject({ value: 80, samples: 80 });
+      expect(read("typed", T0, now)).toMatchObject({ value: 100, samples: 1 });
+    }
   });
 
   it("keeps optional metrics in the rollup tiers that cover imported events", () => {

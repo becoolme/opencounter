@@ -1069,6 +1069,8 @@ describe("exact alert windows", () => {
       to: new Date(alignedTo).toISOString(),
     });
   });
+});
+
 it("does not silence minSamples on legacy rollup rows or a legacy drop baseline", () => {
   const FIVE_MIN = 5 * MIN;
   const now = T0 + 20 * MIN;
@@ -1100,8 +1102,8 @@ it("does not silence minSamples on legacy rollup rows or a legacy drop baseline"
     [
       // The second legacy slot also receives a new event, so its row is only partly covered.
       ev("jobs", T0 + FIVE_MIN + 1000),
-      ...Array.from({ length: 30 }, (_, i) => ev("jobs", T0 + 10 * MIN + i)),
-      ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * MIN + i)),
+      ...Array.from({ length: 30 }, (_, i) => ev("jobs", T0 + 10 * MIN + 1000 + i)),
+      ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * MIN + 1000 + i)),
     ],
     now,
     true,
@@ -1112,7 +1114,7 @@ it("does not silence minSamples on legacy rollup rows or a legacy drop baseline"
   expect(
     alerts.preview(
       { label: "Old jobs", name: "jobs", condition: "above", metric: "total", threshold: 50, window: "10m", minSamples: 80 },
-      T0 + 10 * MIN - 1,
+      T0 + 10 * MIN,
     ),
   ).toMatchObject({ evaluation: { outcome: "violation", violated: true, observedValue: 91, sampleCount: 91 } });
 
