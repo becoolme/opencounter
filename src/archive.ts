@@ -6,8 +6,9 @@ import type { PropValue } from "./validate";
 /**
  * Raw events past retention can be written to an R2 bucket before they are removed: one gzipped
  * NDJSON object per bucket generation, UTC day and batch, at
- * `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`. Each line is one
- * `ArchivedEvent`. Reading them back happens in the worker, never in the bucket.
+ * `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>-<batch hash>.ndjson.gz`. Each line is one
+ * `ArchivedEvent`. Objects written before batch hashes, and objects migrated from the legacy layout,
+ * omit the hash. Reading them back happens in the worker, never in the bucket.
  */
 
 /** The part of an R2 bucket the archive uses; an R2 binding fits it. */
@@ -41,9 +42,21 @@ export const ARCHIVE_QUARANTINE_PREFIX = "_quarantine/";
 const DAY = 86_400_000;
 const LEGACY_KEY_RE = /^(\d{4}-\d{2}-\d{2})\/(\d{12})-(\d{12})\.ndjson\.gz$/;
 
-export function archiveKey(bucket: string, generation: string, day: string, firstId: number, lastId: number): string {
+export function archiveKey(bucket: string, generation: string, day: string, firstId: number, lastId: number, batch?: string): string {
   const pad = (n: number) => String(n).padStart(12, "0");
-  return `${bucket}/${generation}/${day}/${pad(firstId)}-${pad(lastId)}.ndjson.gz`;
+  return `${bucket}/${generation}/${day}/${pad(firstId)}-${pad(lastId)}${batch ? `-${batch}` : ""}.ndjson.gz`;
+}
+
+/**
+ * The object key for one batch of rows. The hash covers the exact id set, so a retry of the same
+ * rows converges on the same object while a batch whose membership changed can never overwrite it.
+ */
+export async function archiveKeyForEvents(bucket: string, generation: string, day: string, events: ArchivedEvent[]): Promise<string> {
+  const ids = events.map((event) => event.id).sort((a, b) => a - b);
+  if (!ids.length) throw new Error("An archive batch has no events");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ids.join(",")));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return archiveKey(bucket, generation, day, ids[0]!, ids.at(-1)!, hex.slice(0, 32));
 }
 
 export async function gzipLines(lines: string[]): Promise<Uint8Array> {
@@ -222,12 +235,46 @@ function matches(e: ArchivedEvent, f: ArchiveFilter): boolean {
   return f.where.every((w) => (e.props?.[w.key] ?? null) === w.value);
 }
 
-/** Calls `each` for every archived event in `objects` that passes `filter`, one object at a time. Return false to stop early. */
+/** Compact positive-id set for deduplicating overlapping archive objects. */
+class ArchiveIdSet {
+  private readonly chunks = new Map<number, Uint32Array>();
+  private readonly irregular = new Set<number>();
+
+  /** True when `id` was already seen; otherwise records it. */
+  seen(id: number): boolean {
+    if (!Number.isSafeInteger(id) || id < 1) {
+      if (this.irregular.has(id)) return true;
+      this.irregular.add(id);
+      return false;
+    }
+    const bit = id - 1;
+    const chunkIndex = bit >>> 15;
+    const within = bit & 0x7fff;
+    let chunk = this.chunks.get(chunkIndex);
+    if (!chunk) {
+      chunk = new Uint32Array(1024);
+      this.chunks.set(chunkIndex, chunk);
+    }
+    const word = within >>> 5;
+    const mask = 1 << (within & 31);
+    if ((chunk[word]! & mask) !== 0) return true;
+    chunk[word]! |= mask;
+    return false;
+  }
+}
+
+/**
+ * Calls `each` for every archived event in `objects` that passes `filter`, one object at a time.
+ * A raw-event id repeats when an archive write was retried or a pre-fix row had to be written
+ * again; within one generation it names the same event, so only its first copy is read. Return
+ * false to stop early.
+ */
 export async function eachArchived(
   r2: ArchiveBucket,
   objects: ArchiveObject[],
   filter: ArchiveFilter,
   each: (e: ArchivedEvent) => void | boolean,
+  seen: ArchiveIdSet = new ArchiveIdSet(),
 ): Promise<void> {
   for (const o of objects) {
     const obj = await r2.get(o.key);
@@ -236,7 +283,8 @@ export async function eachArchived(
     for (const line of text.split("\n")) {
       if (!line) continue;
       const e = JSON.parse(line) as ArchivedEvent;
-      if (matches(e, filter) && each(e) === false) return;
+      if (!matches(e, filter) || seen.seen(e.id)) continue;
+      if (each(e) === false) return;
     }
   }
 }
@@ -310,15 +358,20 @@ export async function archivedReportEvents(
 /** The archived events that pass `filter`, as NDJSON, streamed object by object. */
 export function archivedNdjson(r2: ArchiveBucket, objects: ArchiveObject[], filter: ArchiveFilter): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
+  const seen = new ArchiveIdSet();
   let i = 0;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (i >= objects.length) return controller.close();
-      const lines: string[] = [];
-      await eachArchived(r2, [objects[i++]!], filter, (e) => {
-        lines.push(JSON.stringify(e));
-      });
-      if (lines.length) controller.enqueue(enc.encode(lines.join("\n") + "\n"));
+      // An object can be entirely filtered out, or entirely repeat earlier rows. Keep moving:
+      // returning without enqueueing or closing would leave the reader waiting forever.
+      for (;;) {
+        if (i >= objects.length) return controller.close();
+        const lines: string[] = [];
+        await eachArchived(r2, [objects[i++]!], filter, (e) => {
+          lines.push(JSON.stringify(e));
+        }, seen);
+        if (lines.length) return controller.enqueue(enc.encode(lines.join("\n") + "\n"));
+      }
     },
   });
 }

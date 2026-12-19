@@ -97,6 +97,34 @@ describe("archive", () => {
     expect(text.trim().split("\n").map((l) => JSON.parse(l).id)).toEqual([3, 4]);
   });
 
+  it("deduplicates an event repeated in overlapping objects", async () => {
+    const { r2 } = fakeR2();
+    await put(r2, "site", GEN_A, "2026-11-01", [
+      ev(1, "2026-11-01T10:00:00.000Z", { variant: "A" }, { visitor: "a" }),
+      ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }, { visitor: "a" }),
+    ]);
+    await put(r2, "site", GEN_A, "2026-11-01", [
+      ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }, { visitor: "a" }),
+      ev(3, "2026-11-01T12:00:00.000Z", { variant: "B" }, { visitor: "b" }),
+    ]);
+
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    expect(objects).toHaveLength(2);
+    const text = await new Response(archivedNdjson(r2, objects, { name: null, where: [], from, to })).text();
+    expect(text.trim().split("\n").map((line) => JSON.parse(line).id)).toEqual([1, 2, 3]);
+
+    const rows = await archiveBreakdown(r2, objects, { name: "checkout", key: "variant", where: [], from, to, limit: 10 });
+    expect(rows.map((r) => [r.key, r.total, r.uniques])).toEqual([
+      ["A", 2, 1],
+      ["B", 1, 1],
+    ]);
+
+    const report = await archivedReportEvents(r2, objects, { name: "checkout", where: [], from, to }, FIELDS, { ...BUDGET, limit: 10 });
+    expect(report.events.map((event) => event.id)).toEqual([1, 2, 3]);
+  });
+
   it("hides archived rows a deletion covers while keeping unrelated and later rows", async () => {
     const { r2 } = fakeR2();
     const other = { ...ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }), name: "other" };

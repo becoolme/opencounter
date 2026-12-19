@@ -599,7 +599,8 @@ const SCHEMA = [
     reason TEXT,
     value REAL,
     distinct_id TEXT,
-    props TEXT
+    props TEXT,
+    archived INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS events_name_ts ON events (name, ts)`,
   `CREATE INDEX IF NOT EXISTS events_ts ON events (ts)`,
@@ -949,8 +950,34 @@ export class Store {
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
     ensureAlertSchema(this.sql);
+    const archiveStateAdded = this.ensureEventArchiveState();
     this.ensureEventIdCounter();
     this.ensureRawGap(now);
+    if (archiveStateAdded) this.markLegacyArchiveUncertainty();
+  }
+
+  /**
+   * Per-row archive state, added after raw archiving first shipped. Existing rows start unarchived:
+   * rows below the old id watermark may have been skipped, so every one still present is written
+   * again and archive reads deduplicate it. True only when this open added the column.
+   */
+  private ensureEventArchiveState(): boolean {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(events)`).toArray();
+    if (!columns.length) return false;
+    const added = !columns.some((c) => c.name === "archived");
+    if (added) this.sql.exec(`ALTER TABLE events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS events_archived_ts_id ON events (archived, ts, id)`);
+    return added;
+  }
+
+  /**
+   * Raw rows purged before per-row archiving may or may not have reached R2: the old watermark
+   * cannot say. Once they are gone there is no way to prove either, so their range stays uncertain.
+   */
+  private markLegacyArchiveUncertainty(): void {
+    if (this.getMeta("archived_id") === null) return;
+    const purged = Number(this.getMeta("purged_raw") ?? 0);
+    if (purged > Number(this.getMeta("lost_raw") ?? 0)) this.setMeta("lost_raw", String(purged));
   }
 
   /**
@@ -2899,8 +2926,8 @@ export class Store {
     return { events, bytes, truncated: false };
   }
 
-  /** Raw events older than `before` that were not archived yet (id above `afterId`), oldest id first. */
-  archivable(before: number, afterId: number, limit: number): ArchivedEvent[] {
+  /** Raw events older than `before` that were not archived yet, oldest event time first. */
+  archivable(before: number, limit: number): ArchivedEvent[] {
     return this.sql
       .exec<{
         id: number;
@@ -2917,9 +2944,8 @@ export class Store {
         web: string | null;
       }>(
         `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web FROM events
-         WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
+         WHERE ts < ? AND archived = 0 ORDER BY ts, id LIMIT ?`,
         before,
-        afterId,
         limit,
       )
       .toArray()
@@ -2937,6 +2963,19 @@ export class Store {
         props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
         web: r.web ? (JSON.parse(r.web) as WebContext) : null,
       }));
+  }
+
+  /** Marks exactly these rows as archived, and remembers the highest archived id for legacy metadata. */
+  markArchived(ids: number[]): void {
+    if (!ids.length) return;
+    this.transaction(() => {
+      for (let at = 0; at < ids.length; at += 500) {
+        const chunk = ids.slice(at, at + 500);
+        this.sql.exec(`UPDATE events SET archived = 1 WHERE id IN (${chunk.map(() => "?").join(",")})`, ...chunk);
+      }
+      const highest = Math.max(...ids);
+      if (highest > Number(this.getMeta("archived_id") ?? 0)) this.setMeta("archived_id", String(highest));
+    });
   }
 
   /** The property keys an event was sent with, most used first, from raw events. */
@@ -3053,14 +3092,14 @@ export class Store {
    * Removes up to `limit` rows per table that are past their tier's retention. Returns whether a
    * table had more to remove, and when the oldest row left in a tier with a limit runs out.
    */
-  purge(retention: Retention, now: number, limit: number, rawThroughId: number | null = null): { more: boolean; nextExpiry: number | null } {
+  purge(retention: Retention, now: number, limit: number, rawArchivedOnly = false): { more: boolean; nextExpiry: number | null } {
     let more = false;
     let nextExpiry: number | null = null;
     const soonest = (t: number) => {
       nextExpiry = nextExpiry === null ? t : Math.min(nextExpiry, t);
     };
-    const deleteSome = (table: string, key: string, column: string, cutoff: number, maxId: number | null = null) => {
-      const and = maxId === null ? "" : ` AND id <= ${Math.floor(maxId)}`;
+    const deleteSome = (table: string, key: string, column: string, cutoff: number, extra = "") => {
+      const and = extra;
       const n = Number(
         this.sql
           .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${table} WHERE ${column} < ?${and} LIMIT ?)`, cutoff, limit)
@@ -3084,16 +3123,14 @@ export class Store {
       const raw = retention.raw;
       if (raw !== null) {
         const cutoff = rawCutoff(raw, now);
+        const archived = rawArchivedOnly ? ` AND archived = 1` : "";
         const last = this.sql
-          .exec<{ ts: number }>(
-            `SELECT ts FROM events WHERE ts < ?${rawThroughId === null ? "" : ` AND id <= ${Math.floor(rawThroughId)}`} ORDER BY ts DESC LIMIT 1`,
-            cutoff,
-          )
+          .exec<{ ts: number }>(`SELECT ts FROM events WHERE ts < ?${archived} ORDER BY ts DESC LIMIT 1`, cutoff)
           .toArray()[0];
         // As for the counts, record the gap before opening it. Without an archive the events are gone.
-        if (last) this.recordRawGap(Number(last.ts) + 1, rawThroughId === null);
-        // When archiving, only what was archived goes.
-        deleteSome("events", "id", "ts", cutoff, rawThroughId);
+        if (last) this.recordRawGap(Number(last.ts) + 1, !rawArchivedOnly);
+        // When archiving, only rows whose object write succeeded go; the rest wait for a retry.
+        deleteSome("events", "id", "ts", cutoff, archived);
         const first = raw > 0 ? oldest("events", "ts") : null;
         if (first !== null) soonest(first + raw * DAY);
       }
