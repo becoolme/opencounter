@@ -545,13 +545,13 @@ that is at most two periodic requests per minute until the cap, and never more t
 view; a sample rate of `0.1` reduces the expected volume to one tenth. Updates are not retried offline: a lost final leaves earlier
 updates explicitly partial, and a view with no updates is missing measurement data rather than a measured zero.
 Finals use `sendBeacon` when available. Updates contain only the token, canonical path, sequence number,
-`startedAt`, `ts`, cumulative `visibleMs`, maximum depth and final flag — never element text, form contents, a raw
+cumulative `visibleMs`, maximum depth and final flag — never element text, form contents, a raw
 URL query or fragment, an IP address or a visitor id.
 
 `POST /v1/engagement` is the ingest endpoint the tracker uses. It accepts one update, an array, or
 `{"updates": [...]}` with the same write-only ingest key as `/v1/events` (Bearer, or `?key=` for a beacon), including
-origin-restricted browser keys. Unknown fields, malformed canonical paths, non-positive sequence numbers, negative
-or over-lifetime visible time and depths outside 0–100 reject the whole batch.
+origin-restricted browser keys. Unknown fields, malformed canonical paths, sequence numbers outside 1–10,000,
+negative or over-lifetime visible time and depths outside 0–100 reject the whole batch.
 
 ```bash
 curl "https://<worker>/v1/buckets/myapp/web/engagement?range=24h&interval=1h&limit=20" \

@@ -177,7 +177,7 @@ describe("archive", () => {
     const day = "2026-11-01";
     const page = { ...ev(1, `${day}T10:00:00.000Z`, null), name: "$pv" };
     const internal = {
-      ...ev(2, `${day}T10:01:00.000Z`, { token: `pv_${"a".repeat(32)}`, path: "/pricing", seq: 1, startedAt: `${day}T10:00:00.000Z`, visibleMs: 1_000, maxDepth: 50, final: true }),
+      ...ev(2, `${day}T10:01:00.000Z`, { token: `pv_${"a".repeat(32)}`, path: "/pricing", seq: 1, visibleMs: 1_000, maxDepth: 50, final: true }),
       name: "$engagement",
     };
     await put(r2, "site", GEN_A, day, [page, internal]);
@@ -189,7 +189,7 @@ describe("archive", () => {
     expect(text).not.toContain('"$engagement"');
     expect(text).not.toContain("pv_aaaa");
 
-    const scan = await archivedReportEvents(r2, objects, { name: "$engagement", where: [], from, to }, { web: [], props: ["token", "path", "seq", "startedAt", "visibleMs", "maxDepth", "final"], visitors: false }, BUDGET);
+    const scan = await archivedReportEvents(r2, objects, { name: "$engagement", where: [], from, to }, { web: [], props: ["token", "path", "seq", "visibleMs", "maxDepth", "final"], visitors: false }, BUDGET);
     expect(scan.events).toHaveLength(1);
     expect(scan.events[0]!.props).toMatchObject({ token: `pv_${"a".repeat(32)}`, visibleMs: 1_000, final: true });
   });

@@ -4084,7 +4084,6 @@ describe("worker", () => {
       token: tokenValue,
       path,
       seq,
-      startedAt: ts - visibleMs,
       ts,
       visibleMs,
       maxDepth,
@@ -4147,6 +4146,16 @@ describe("worker", () => {
     expect((await scopedPost(null)).status).toBe(403);
     expect((await scopedPost("https://shop.example")).status).toBe(202);
 
+    // Invalid measurement input is rejected atomically at the endpoint, including attempted extra fields.
+    const invalid = await fetch(`${base}/v1/engagement`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${a.ingestKey}` },
+      body: JSON.stringify({ token: token("8"), path: "/a", seq: 1, visibleMs: 0, maxDepth: 0, text: "element text" }),
+    });
+    expect(invalid.status).toBe(400);
+    expect((await invalid.json()).error.code).toBe("invalid_engagement");
+    expect(((await (await admin("/v1/buckets/engage-a/web/engagement?range=1h")).json()) as any).summary.measuredViews).toBe(2);
+
     // Read-only keys can read the report; missing buckets and malformed input keep normal semantics.
     expect((await fetch(`${base}/v1/buckets/engage-a/web/engagement?range=1h`, { headers: { authorization: `Bearer ${readKey}` } })).status).toBe(200);
     expect((await admin("/v1/buckets/nope/web/engagement?range=1h")).status).toBe(404);
@@ -4167,6 +4176,16 @@ describe("worker", () => {
     });
     expect(project.buckets).toEqual(["engage-a", "engage-b"]);
 
+    // Cursor paging keeps the first window and walks deterministic path rows without repeats.
+    const pageOne = (await (await admin("/v1/buckets/engage-a/web/engagement?range=1h&interval=1h&limit=1")).json()) as any;
+    expect(pageOne.rows.map((row: any) => row.path)).toEqual(["/a"]);
+    expect(pageOne.paging).toMatchObject({ limit: 1, returned: 1, totalRows: 2 });
+    expect(pageOne.paging.nextCursor).toBeTruthy();
+    const pageTwo = (await (await admin(`/v1/buckets/engage-a/web/engagement?range=1h&interval=1h&limit=1&cursor=${encodeURIComponent(pageOne.paging.nextCursor)}`)).json()) as any;
+    expect(pageTwo.rows.map((row: any) => row.path)).toEqual(["/b"]);
+    expect(pageTwo.paging.nextCursor).toBeNull();
+    expect((await admin(`/v1/buckets/engage-a/web/engagement?range=2h&interval=1h&limit=1&cursor=${encodeURIComponent(pageOne.paging.nextCursor)}`)).status).toBe(400);
+
     const rpc = await fetch(`${base}/mcp`, {
       method: "POST",
       headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -4182,6 +4201,25 @@ describe("worker", () => {
       body: JSON.stringify(upd(now, token("0"), "/beacon", 1, 0, 0, true)),
     });
     expect(beacon.status).toBe(202);
+
+    // A final can cross the exact ten-minute lookahead through transport delay or tolerated clock skew.
+    const edgeStart = now - 20 * 60_000;
+    const edgeEnd = edgeStart + 60_000;
+    expect((await postEvents(a.ingestKey, [view(edgeEnd - 1_000, "/edge", token("f"))])).status).toBe(202);
+    expect((await postEngagement(a.ingestKey, [
+      {
+        token: token("f"),
+        path: "/edge",
+        seq: 1,
+        ts: edgeEnd + 600_001,
+        visibleMs: 599_000,
+        maxDepth: 60,
+        final: true,
+      },
+    ])).status).toBe(202);
+    const edge = (await (await admin(`/v1/buckets/engage-a/web/engagement?from=${edgeStart}&to=${edgeEnd}`)).json()) as any;
+    expect(edge.summary).toMatchObject({ pageviews: 1, instrumentedViews: 1, measuredViews: 1, averageVisibleMs: 599_000 });
+    expect(edge.rows).toEqual([expect.objectContaining({ path: "/edge", measuredViews: 1 })]);
   });
 
   it("fills web reports from the archive and makes raw-only retention gaps explicit", async () => {
@@ -4195,7 +4233,7 @@ describe("worker", () => {
     const engagementSent = await fetch(`${base}/v1/engagement`, {
       method: "POST",
       headers: { authorization: `Bearer ${created.ingestKey}` },
-      body: JSON.stringify({ token: `pv_${"f".repeat(32)}`, path: "/landing", seq: 1, startedAt: Date.now() - 5_000, visibleMs: 5_000, maxDepth: 75, final: true }),
+      body: JSON.stringify({ token: `pv_${"f".repeat(32)}`, path: "/landing", seq: 1, visibleMs: 5_000, maxDepth: 75, final: true }),
     });
     expect(engagementSent.status).toBe(202);
     expect((await admin("/v1/buckets/webarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
@@ -4556,6 +4594,8 @@ describe("worker", () => {
     const content = ((await (await rpc("resources/read", { uri }, t1.access_token)).json()) as any).result.contents[0];
     expect(content.mimeType).toBe("text/html;profile=mcp-app");
     expect(content.text).toContain("ui/notifications/tool-result");
+    expect(content.text).toContain("Engagement by path");
+    expect(content.text).toContain('s.measurement && s.dimension === "path"');
     expect(((await (await rpc("resources/read", { uri: "ui://nope" }, t1.access_token)).json()) as any).error.code).toBe(-32002);
 
     // Refresh tokens rotate and work once.

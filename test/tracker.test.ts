@@ -748,9 +748,36 @@ describe("browser tracker", () => {
       final: true,
     });
     expect(updates[0]!.body.visibleMs).not.toBe(75_000);
+    expect(updates[0]!.body).not.toHaveProperty("ts");
+    expect(updates[0]!.body).not.toHaveProperty("startedAt");
     expect(f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/events`)).toHaveLength(2);
     expect(f.outgoing[2]!.body.web.engagementToken).toMatch(/^pv_[0-9a-f]{32}$/);
     expect(f.outgoing[2]!.body.web.engagementToken).not.toBe(token);
+  });
+
+  it("sends bounded cumulative periodic updates with sequence numbers", () => {
+    vi.useFakeTimers();
+    try {
+      const f = browserFixture({ url: "https://shop.example/periodic", scrollHeight: 800, innerHeight: 800 });
+      tracker(f, { engagement: { intervalMs: 5_000 } });
+      for (let i = 0; i < 20; i++) {
+        f.clock.advance(5_000);
+        vi.advanceTimersByTime(5_000);
+      }
+      const updates = () => f.outgoing.filter((r) => r.url === `${ENDPOINT}/v1/engagement`);
+      expect(updates()).toHaveLength(20);
+      expect(updates()[0]!.body).toMatchObject({ seq: 1, visibleMs: 5_000, final: false });
+      expect(updates()[19]!.body).toMatchObject({ seq: 20, visibleMs: 100_000, final: false });
+
+      f.clock.advance(5_000);
+      vi.advanceTimersByTime(5_000);
+      expect(updates()).toHaveLength(20);
+      f.history.pushState({}, "", "/next");
+      expect(updates()).toHaveLength(21);
+      expect(updates()[20]!.body).toMatchObject({ seq: 21, visibleMs: 105_000, final: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps maximum scroll depth through upward scrolls, resize and dynamic content", () => {
@@ -768,6 +795,14 @@ describe("browser tracker", () => {
     tracker(short, { engagement: { intervalMs: 60_000 } });
     short.history.pushState({}, "", "/next");
     expect(short.outgoing.find((r) => r.url === `${ENDPOINT}/v1/engagement`)?.body.maxDepth).toBe(100);
+
+    const dynamic = browserFixture({ url: "https://shop.example/dynamic", innerHeight: 800, scrollHeight: 4_000, scrollY: 400 });
+    tracker(dynamic, { engagement: { intervalMs: 60_000 } });
+    dynamic.setScroll(400, 2_000);
+    dynamic.win.innerHeight = 1_600;
+    dynamic.dispatch("window", "resize");
+    dynamic.history.pushState({}, "", "/next");
+    expect(dynamic.outgoing.find((r) => r.url === `${ENDPOINT}/v1/engagement`)?.body.maxDepth).toBe(100);
   });
 
   it("ends a measurement when its ephemeral token reaches the ten-minute lifetime", () => {

@@ -115,7 +115,7 @@ import {
   decodeEngagementCursor,
   encodeEngagementCursor,
   engagementMetrics,
-  ENGAGEMENT_TOKEN_TTL_MS,
+  ENGAGEMENT_REPORT_LOOKAHEAD_MS,
   mergeEngagementParts,
   parseEngagementReportQuery,
   sortEngagementRows,
@@ -1150,7 +1150,7 @@ async function engagementReportRead(
   const pageFields: WebReportFields = { web: ["engagementToken", "route", "path"], props: ["page"], visitors: false };
   const updateFields: WebReportFields = {
     web: [],
-    props: ["token", "path", "seq", "startedAt", "visibleMs", "maxDepth", "final"],
+    props: ["token", "path", "seq", "visibleMs", "maxDepth", "final"],
     visitors: false,
   };
   const budget = { events: REPORT_LIMITS.maxScanEvents, archiveEvents: REPORT_LIMITS.maxArchiveEvents, archiveBytes: REPORT_LIMITS.maxArchiveBytes };
@@ -1171,13 +1171,13 @@ async function engagementReportRead(
     if (!pages) continue;
     cap.events -= pages.scanned;
     cap.bytes -= pages.bytes;
-    // A view near the report end can finish after it. Tokens live at most ten minutes, so scan
-    // only that bounded lookahead; page-view attribution itself still uses the unextended window.
+    // A view near the report end can finish after it. Scan only the bounded token lookahead;
+    // page-view attribution itself still uses the unextended window.
     const updates = await scanWebReportRows(
       archive,
       registry,
       target,
-      { ...query, to: query.to + ENGAGEMENT_TOKEN_TTL_MS },
+      { ...query, to: query.to + ENGAGEMENT_REPORT_LOOKAHEAD_MS },
       updateFields,
       budget,
       cap,

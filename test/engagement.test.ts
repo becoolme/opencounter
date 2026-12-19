@@ -43,7 +43,7 @@ function update(id: number, ts: number, token: string, path: string, seq: number
     distinctId: null,
     visitor: null,
     web: null,
-    props: { token, path, seq, startedAt: ts - visibleMs, visibleMs, maxDepth, final },
+    props: { token, path, seq, visibleMs, maxDepth, final },
   };
 }
 
@@ -51,26 +51,27 @@ describe("engagement update validation", () => {
   it("accepts bounded cumulative updates and rejects unsafe or malformed fields", () => {
     const now = T0;
     const valid = parseEngagementBatch(
-      { updates: [{ token: `pv_${"a".repeat(32)}`, path: "/pricing/:id", seq: 2, startedAt: now - 10_000, ts: now, visibleMs: 8_000, maxDepth: 80, final: true }] },
+      { updates: [{ token: `pv_${"a".repeat(32)}`, path: "/pricing/:id", seq: 2, ts: now, visibleMs: 8_000, maxDepth: 80, final: true }] },
       now,
     );
     expect(valid).toEqual({
       ok: true,
-      updates: [{ token: `pv_${"a".repeat(32)}`, path: "/pricing/:id", seq: 2, startedAt: now - 10_000, ts: now, visibleMs: 8_000, maxDepth: 80, final: true }],
+      updates: [{ token: `pv_${"a".repeat(32)}`, path: "/pricing/:id", seq: 2, ts: now, visibleMs: 8_000, maxDepth: 80, final: true }],
     });
 
     for (const bad of [
-      { token: "short", path: "/x", seq: 1, startedAt: now, visibleMs: 0, maxDepth: 0 },
-      { token: `pv_${"a".repeat(32)}`, path: "/x?secret=1", seq: 1, startedAt: now, visibleMs: 0, maxDepth: 0 },
-      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 0, startedAt: now, visibleMs: 0, maxDepth: 0 },
-      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, startedAt: now, visibleMs: -1, maxDepth: 0 },
-      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, startedAt: now, visibleMs: 600_001, maxDepth: 0 },
-      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, startedAt: now, visibleMs: 0, maxDepth: 101 },
-      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, startedAt: now, visibleMs: 0, maxDepth: 0, text: "element text" },
+      { token: "short", path: "/x", seq: 1, visibleMs: 0, maxDepth: 0 },
+      { token: `pv_${"a".repeat(32)}`, path: "/x?secret=1", seq: 1, visibleMs: 0, maxDepth: 0 },
+      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 0, visibleMs: 0, maxDepth: 0 },
+      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, visibleMs: -1, maxDepth: 0 },
+      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, visibleMs: 600_001, maxDepth: 0 },
+      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, visibleMs: 0, maxDepth: 101 },
+      { token: `pv_${"a".repeat(32)}`, path: "/x", seq: 1, visibleMs: 0, maxDepth: 0, text: "element text" },
     ]) {
       const parsed = parseEngagementBatch([bad], now);
       expect(parsed.ok).toBe(false);
     }
+    expect(parseEngagementBatch({ updates: [], extra: "not measurement data" }, now).ok).toBe(false);
   });
 });
 
@@ -179,7 +180,7 @@ describe("engagement report aggregation", () => {
 
   it("binds cursors to the query and scope and preserves the first page window", () => {
     const now = T0 + 2 * HOUR;
-    const parsed = parseEngagementReportQuery(new URLSearchParams({ range: "2h", interval: "1h", limit: "10" }), now);
+    const parsed = parseEngagementReportQuery(new URLSearchParams({ range: "1000h", interval: "1h", limit: "10" }), now);
     if (typeof parsed === "string") throw new Error(parsed);
     const cursor = encodeEngagementCursor(20, parsed, '["site"]');
     expect(decodeEngagementCursor(cursor, parsed, '["site"]')).toEqual({ offset: 20, from: parsed.from, to: parsed.to });

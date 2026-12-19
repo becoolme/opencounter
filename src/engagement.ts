@@ -18,8 +18,11 @@ import { floorTo, INTERVALS } from "./store";
 import { LIMITS, type ValidationError } from "./validate";
 import { ENGAGEMENT_TOKEN_RE } from "./web";
 
-/** The browser measurement window a token can represent; reports look this far ahead for its final. */
+/** The browser measurement window a token can represent. */
 export const ENGAGEMENT_TOKEN_TTL_MS = 10 * 60 * 1000;
+
+/** Bounded lookahead for finals: the token lifetime plus ingest's small future/skew tolerance. */
+export const ENGAGEMENT_REPORT_LOOKAHEAD_MS = ENGAGEMENT_TOKEN_TTL_MS + LIMITS.maxFutureMs;
 
 export const ENGAGEMENT_LIMITS = {
   maxVisibleMs: ENGAGEMENT_TOKEN_TTL_MS,
@@ -32,7 +35,6 @@ export interface EngagementUpdate {
   token: string;
   path: string;
   seq: number;
-  startedAt: number;
   ts: number;
   visibleMs: number;
   maxDepth: number;
@@ -45,10 +47,10 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-const UPDATE_FIELDS = new Set(["token", "path", "seq", "startedAt", "ts", "visibleMs", "maxDepth", "final"]);
+const UPDATE_FIELDS = new Set(["token", "path", "seq", "ts", "visibleMs", "maxDepth", "final"]);
 
-function timeField(raw: unknown, key: string, now: number, required: boolean): number | string | null {
-  if (raw === undefined || raw === null) return required ? `${key} is required` : null;
+function timeField(raw: unknown, key: string, now: number): number | string | null {
+  if (raw === undefined || raw === null) return null;
   let time: number;
   if (typeof raw === "number") time = raw;
   else if (typeof raw === "string") time = Date.parse(raw);
@@ -65,7 +67,7 @@ export function normalizeEngagementUpdate(raw: unknown, now: number): Engagement
   for (const key of Object.keys(raw)) {
     if (!UPDATE_FIELDS.has(key)) return `Unknown field "${key}"`;
   }
-  const { token, path, seq, startedAt, ts, visibleMs, maxDepth, final } = raw;
+  const { token, path, seq, ts, visibleMs, maxDepth, final } = raw;
   if (typeof token !== "string" || !ENGAGEMENT_TOKEN_RE.test(token)) return "token must be 16-100 letters, digits, _ or -";
   if (typeof path !== "string" || path.length === 0 || path.length > 300 || !/^\/[^\s?#\\\u0000-\u001f\u007f]*$/.test(path)) {
     return "path must be a canonical path starting with / without a query, fragment or whitespace";
@@ -73,9 +75,7 @@ export function normalizeEngagementUpdate(raw: unknown, now: number): Engagement
   if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1 || seq > ENGAGEMENT_LIMITS.maxSeq) {
     return `seq must be an integer from 1 to ${ENGAGEMENT_LIMITS.maxSeq}`;
   }
-  const started = timeField(startedAt, "startedAt", now, true);
-  if (typeof started !== "number") return started ?? "startedAt is required";
-  const at = timeField(ts, "ts", now, false) ?? now;
+  const at = timeField(ts, "ts", now) ?? now;
   if (typeof at === "string") return at;
   if (typeof visibleMs !== "number" || !Number.isFinite(visibleMs) || visibleMs < 0 || visibleMs > ENGAGEMENT_LIMITS.maxVisibleMs) {
     return `visibleMs must be a finite number from 0 to ${ENGAGEMENT_LIMITS.maxVisibleMs}`;
@@ -88,7 +88,6 @@ export function normalizeEngagementUpdate(raw: unknown, now: number): Engagement
     token,
     path,
     seq,
-    startedAt: started,
     ts: at,
     visibleMs,
     maxDepth,
@@ -100,8 +99,12 @@ export function normalizeEngagementUpdate(raw: unknown, now: number): Engagement
 export function parseEngagementBatch(body: unknown, now: number): EngagementBatchResult {
   let list: unknown[];
   if (Array.isArray(body)) list = body;
-  else if (isObject(body) && Array.isArray(body.updates)) list = body.updates;
-  else if (isObject(body) && "token" in body) list = [body];
+  else if (isObject(body) && Array.isArray(body.updates)) {
+    for (const key of Object.keys(body)) {
+      if (key !== "updates") return { ok: false, errors: [{ index: -1, message: `Unknown field "${key}"` }] };
+    }
+    list = body.updates;
+  } else if (isObject(body) && "token" in body) list = [body];
   else return { ok: false, errors: [{ index: -1, message: 'Send an engagement update, an array of updates, or {"updates": [...]}' }] };
   if (list.length === 0) return { ok: false, errors: [{ index: -1, message: "The batch is empty" }] };
   if (list.length > LIMITS.maxBatch) return { ok: false, errors: [{ index: -1, message: `At most ${LIMITS.maxBatch} updates per request` }] };
@@ -125,7 +128,7 @@ export function engagementErrorCode(message: string): string {
   if (message.startsWith("token must")) return "invalid_token";
   if (message.startsWith("path must")) return "invalid_path";
   if (message.startsWith("seq must")) return "invalid_seq";
-  if (message.startsWith("startedAt") || message.startsWith("ts")) return "invalid_ts";
+  if (message.startsWith("ts")) return "invalid_ts";
   if (message.startsWith("visibleMs must")) return "invalid_visible_ms";
   if (message.startsWith("maxDepth must")) return "invalid_max_depth";
   if (message.startsWith("final must")) return "invalid_final";
@@ -161,7 +164,6 @@ export interface EngagementSample {
   token: string;
   path: string;
   seq: number;
-  startedAt: number;
   ts: number;
   visibleMs: number;
   maxDepth: number;
@@ -185,12 +187,11 @@ function stringProp(row: WebReportEventRow, key: string): string | null {
  * are maxima so a late lower sequence cannot erase a newer one. A missing final is explicit.
  */
 export function reconstructEngagementSamples(rows: WebReportEventRow[]): Map<string, EngagementSample> {
-  const grouped = new Map<string, { token: string; path: string; rows: { seq: number; ts: number; startedAt: number; visibleMs: number; maxDepth: number; final: boolean }[] }>();
+  const grouped = new Map<string, { token: string; path: string; rows: { seq: number; ts: number; visibleMs: number; maxDepth: number; final: boolean }[] }>();
   for (const row of rows) {
     const token = stringProp(row, "token");
     const path = stringProp(row, "path");
     const seq = numberProp(row, "seq");
-    const startedAt = numberProp(row, "startedAt");
     const visibleMs = numberProp(row, "visibleMs");
     const maxDepth = numberProp(row, "maxDepth");
     if (
@@ -198,7 +199,6 @@ export function reconstructEngagementSamples(rows: WebReportEventRow[]): Map<str
       !ENGAGEMENT_TOKEN_RE.test(token) ||
       path === null ||
       seq === null ||
-      startedAt === null ||
       visibleMs === null ||
       maxDepth === null
     ) {
@@ -208,7 +208,6 @@ export function reconstructEngagementSamples(rows: WebReportEventRow[]): Map<str
     const item = {
       seq,
       ts: row.ts,
-      startedAt,
       visibleMs,
       maxDepth,
       final: row.props?.final === true,
@@ -239,18 +238,16 @@ export function reconstructEngagementSamples(rows: WebReportEventRow[]): Map<str
     const best = relevant.reduce(
       (acc, row) => ({
         seq: Math.max(acc.seq, row.seq),
-        startedAt: Math.min(acc.startedAt, row.startedAt),
         ts: Math.max(acc.ts, row.ts),
         visibleMs: Math.max(acc.visibleMs, row.visibleMs),
         maxDepth: Math.max(acc.maxDepth, row.maxDepth),
       }),
-      { seq: 0, startedAt: Infinity, ts: 0, visibleMs: 0, maxDepth: 0 },
+      { seq: 0, ts: 0, visibleMs: 0, maxDepth: 0 },
     );
     out.set(group.token, {
       token: group.token,
       path: group.path,
       seq: best.seq,
-      startedAt: best.startedAt,
       ts: best.ts,
       visibleMs: best.visibleMs,
       maxDepth: best.maxDepth,
@@ -521,6 +518,6 @@ export function decodeEngagementCursor(raw: string | null, query: EngagementRepo
   ) {
     return "cursor does not match the report window of this query";
   }
-  if (reportPointStarts({ ...query, from, to }).length > 500) return "cursor report window has too many points";
+  if (reportPointStarts({ ...query, from, to }).length > REPORT_LIMITS.maxPoints) return `At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`;
   return { offset, from, to };
 }

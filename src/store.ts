@@ -1566,7 +1566,6 @@ export class Store {
             token: update.token,
             path: update.path,
             seq: update.seq,
-            startedAt: update.startedAt,
             visibleMs: update.visibleMs,
             maxDepth: update.maxDepth,
             final: update.final,
@@ -3092,18 +3091,18 @@ export class Store {
   }
 
   /**
-   * Distinct visitors in [from, to), per event name and for the bucket as a whole, read from raw
-   * events. A distinctId counts once over the range; a visitor without one once per UTC day, since
+   * Distinct visitors in [from, to), per user event name and for the bucket as a whole, read from
+   * raw events. A distinctId counts once over the range; a visitor without one once per UTC day, since
    * their hash changes daily. Gauges are not counted. It reads every raw event in the range, so it
    * is meant for short ranges; longer ones add up the daily counts.
    */
   rangeUniques(from: number, to: number): { total: number; names: { name: string; uniques: number }[] } {
-    const where = `ts >= ? AND ts < ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
+    const where = `ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
     const names = this.sql
-      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to)
+      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to, ENGAGEMENT_EVENT)
       .toArray()
       .map((r) => ({ name: r.name, uniques: Number(r.n) }));
-    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to).toArray()[0]?.n ?? 0);
+    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to, ENGAGEMENT_EVENT).toArray()[0]?.n ?? 0);
     return { total, names };
   }
 
@@ -3114,7 +3113,7 @@ export class Store {
   }
 
   /**
-   * Up to `limit` raw `$pv` rows in [from, to) and `maxBytes` of their `fields`, for a web report.
+   * Up to `limit` raw rows of one event name in [from, to) and `maxBytes` of their `fields`.
    * `truncated` means there was at least one further row, so the caller must refuse or widen the
    * budget rather than answer partial aggregates as if they were complete.
    */

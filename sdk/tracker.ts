@@ -773,7 +773,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     path: string;
     /** Untemplated page path used for navigation/deduplication. */
     sourcePath: string;
-    startedAt: number;
     visibleMs: number;
     visibleSince: number | null;
     maxDepth: number;
@@ -839,8 +838,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
         token: state.token,
         path: state.path,
         seq: state.seq,
-        startedAt: state.startedAt,
-        ts: Date.now(),
         visibleMs: Math.min(ENGAGEMENT_TOKEN_TTL_MS, Math.round(state.visibleMs)),
         maxDepth: state.maxDepth,
         final,
@@ -915,7 +912,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       token,
       path: page.route,
       sourcePath,
-      startedAt: Date.now(),
       visibleMs: 0,
       visibleSince: isVisible() ? monotonicNow() : null,
       maxDepth: scrollDepth(),
