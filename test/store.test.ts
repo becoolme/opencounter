@@ -717,7 +717,7 @@ describe("Store", () => {
 
   it("keeps existing negative increments readable and archivable without changing totals", () => {
     const store = readyStore();
-    // Rows stored before live ingest rejected negative counters bypass parseBatch, as older data does.
+    // Rows stored before this rule bypass parseBatch, as older data does.
     store.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { type: "counter", value: -30 })], T0, true);
     const q = { name: "rows", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
     expect(store.series(q).summary).toMatchObject({ total: -20, valueSum: -20, valueCount: 2 });

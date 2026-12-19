@@ -174,10 +174,11 @@ summed and averaged without changing the count. Send `"type": "counter"` when `v
 a duration on an ordinary event is a sample value and does not inflate `total`. This choice is per event, so one
 batch can hold counted events, explicit counters and gauges.
 
-An explicit counter's `value` must be a finite nonnegative number: zero and fractions are allowed, while a negative
-value is rejected with `400 invalid_events` and the SDK's `increment()` throws a `TypeError`. For a number that can go
-up and down, such as queue depth or account balance, send a `gauge` instead. Negative values remain valid on untyped
-measurements and on gauge readings.
+On live ingest, an explicit counter's `value` must be a finite nonnegative number: zero and fractions are allowed,
+while a negative value is rejected with `400 invalid_events` and the SDK's `increment()` throws a `TypeError`. For a
+number that can go up and down, such as queue depth or account balance, send a `gauge` instead. Negative values remain
+valid on untyped measurements and on gauge readings. Imports keep historical negative counter increments so existing
+data restores with its original totals.
 
 `ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
 carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
