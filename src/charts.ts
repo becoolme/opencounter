@@ -13,7 +13,7 @@ export type ChartMetric = (typeof CHART_METRICS)[number];
 export type ChartStatus = "all" | "ok" | "fail" | "none";
 export type ChartAxis = "left" | "right";
 export type ChartKind = "line" | "bar";
-export type ChartUnit = "events" | "rate" | "valueAvg" | "valueSum" | "lastValue";
+export type ChartUnit = "events" | "rate" | "total" | "valueAvg" | "valueSum" | "lastValue";
 
 export interface ChartSeriesConfig {
   name: string;
@@ -82,7 +82,7 @@ export interface ExecutedChart extends ChartConfig {
 }
 
 export function metricUnit(metric: ChartMetric): ChartUnit {
-  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "ok" || metric === "fail") return "events";
   if (metric === "successRate") return "rate";
   return metric;
 }

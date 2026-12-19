@@ -341,6 +341,30 @@ describe("Store", () => {
     expect(daily.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
   });
 
+  it("keeps bucket-wide event counts unweighted beside mixed explicit counters", () => {
+    const store = readyStore();
+    const parsed = parseBatch(
+      [
+        { name: "bytes_exported", type: "counter", value: 5_000_000, ts: T0 + 1 },
+        { name: "signup", ts: T0 + 2 },
+        { name: "signup", ts: T0 + 3 },
+      ],
+      T0 + 10,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    store.insert(parsed.events, T0 + 10, false);
+
+    const s = store.series({ name: null, from: T0, to: T0 + 5 * 60_000, interval: "5m", offsetMinutes: 0, include: ["submissionCount"] });
+    expect(s.summary).toMatchObject({ total: 5_000_002, submissionCount: 3 });
+    expect(s.summary).not.toHaveProperty("coverage");
+    expect(s.points[0]).toMatchObject({ total: 5_000_002, submissionCount: 3 });
+
+    const plain = store.series({ name: null, from: T0, to: T0 + 5 * 60_000, interval: "5m", offsetMinutes: 0 });
+    expect(plain.summary.total).toBe(5_000_002);
+    expect(plain.summary).not.toHaveProperty("submissionCount");
+  });
+
   it("averages unequal sample counts per slot from the summed values and counts", () => {
     const store = readyStore();
     store.insert(

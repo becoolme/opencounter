@@ -347,7 +347,8 @@ function automaticDeploymentInterval(windowMs: number, warmupMs: number): Interv
 }
 
 function metricUnit(metric: StatMetric, series?: { summary?: { timing?: { unit?: string | null } | null } }): string {
-  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "ok" || metric === "fail") return "events";
+  if (metric === "total") return "total";
   if (metric === "successRate") return "ratio";
   if (metric === "lastValue") return "gauge-reading";
   return series?.summary?.timing?.unit ?? "event-value";
@@ -1631,7 +1632,7 @@ const TOOLS: Tool[] = [
     target: "bucket",
     manage: true,
     description:
-      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default event count), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
+      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default; the sum of increments, one for an ordinary event), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1639,7 +1640,7 @@ const TOOLS: Tool[] = [
         name: NAME,
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"], description: "Outcome filter for a metric stat; total defaults to all." },
-        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total event count (the default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
+        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total, the default sum of increments (one for an ordinary event); valueSum; valueAvg; lastValue for gauges; successRate from 0 to 1; ok or fail." },
         formula: {
           type: "string",
           maxLength: 500,

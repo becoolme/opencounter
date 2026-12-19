@@ -69,6 +69,27 @@ interface InspectorHarness {
   refresh: () => Promise<void>;
 }
 
+interface SeriesAggregateHarness {
+  refreshSubmissionSummary: (series: Record<string, any>) => void;
+  mix: (target: Record<string, any>, item: Record<string, any>, sign: number) => void;
+  emptyPoint: (time: number, timing: unknown) => Record<string, any>;
+  slideTo: (series: Record<string, any>, time: number, step: number) => number;
+  addToSeries: (series: Record<string, any>, item: Record<string, any>, step: number) => number;
+}
+
+function seriesAggregateSource(): string {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("/** Combines the submission-count coverage");
+  const end = script.indexOf("\n\n/** The last minute", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return script.slice(start, end);
+}
+
+function makeSeriesAggregates(): SeriesAggregateHarness {
+  return new Function(`${seriesAggregateSource()}; return { refreshSubmissionSummary, mix, emptyPoint, slideTo, addToSeries };`)() as SeriesAggregateHarness;
+}
+
 function inspectorSource(): string {
   const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
   const start = script.indexOf("const INSPECTOR_ROWS");
@@ -627,6 +648,57 @@ describe("dashboard", () => {
     expect(script).toContain('text: "mixed"');
     expect(html).toContain(".ev .name .mixed{");
     expect(script).toContain('class: "nm"');
+  it("keeps all-events counts unweighted as live updates merge and windows slide", () => {
+    const aggregates = makeSeriesAggregates();
+    const at = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const point = (start: number, total: number, submissionCount: number | null, extra: Record<string, unknown> = {}) => ({
+      start: new Date(start).toISOString(),
+      total,
+      submissionCount,
+      ok: 0,
+      fail: 0,
+      successRate: null,
+      valueSum: 0,
+      valueCount: 0,
+      valueAvg: null,
+      ...extra,
+    });
+    const item = (slot: number, total: number, submissionCount: number) => ({ slot, total, submissionCount, ok: 0, fail: 0, valueSum: 0, valueCount: 0 });
+
+    const series = {
+      type: "counter",
+      points: [point(at, 5_000_000, 2)],
+      summary: point(at, 5_000_000, 2),
+    };
+    aggregates.addToSeries(series, item(at, 5_000, 1), 300_000);
+    expect(series.summary.total).toBe(5_005_000);
+    expect(series.summary.submissionCount).toBe(3);
+    expect(series.summary).not.toHaveProperty("coverage");
+
+    const legacy = {
+      type: "counter",
+      points: [point(at, 10, null, { coverage: "unavailable" }), point(at + 300_000, 0, 0)],
+      summary: point(at, 10, null, { coverage: "unavailable" }),
+    };
+    aggregates.addToSeries(legacy, item(at, 5_000, 1), 300_000);
+    expect(legacy.points[0]).toMatchObject({ total: 5010, submissionCount: 1, coverage: "partial" });
+    expect(legacy.summary).toMatchObject({ submissionCount: 1, coverage: "partial" });
+
+    // Once the partly unknown point leaves the window, the count is exact again rather than
+    // keeping a stale lower-bound marker.
+    aggregates.slideTo(legacy, at + 600_000, 300_000);
+    expect(legacy.summary).toMatchObject({ submissionCount: 0 });
+    expect(legacy.summary).not.toHaveProperty("coverage");
+  });
+
+  it("requests submission counts for the overview and labels weighted totals neutrally", () => {
+    const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+    expect(script).toContain('include: "submissionCount"');
+    expect(script).toContain('k(allEvents ? "Events" : "Total"');
+    expect(script).toContain('const countKey = allEvents ? "submissionCount" : "total"');
+    expect(script).toContain('["total", "Total"]');
+    expect(script).not.toContain('["total", "Events"]');
+    expect(script).not.toContain('text: "Event count"');
   });
 
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {
