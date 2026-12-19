@@ -638,8 +638,9 @@ events count at their own time; denominator visits and converted visits count at
 conversions still count as conversion events and converted visitors, but are not numerator conversions. Gauges,
 timing samples, monitored streams and ambient heartbeat/ping/visibility/timer-style events do not extend or create
 visits. Acquisition dimensions (`source`, `channel`, referrer and UTM fields) plus `entry_path` and `exit_path` come
-from the visit; device, geography and audience fields use first-page context where available, then conversion-event
-context. `by` accepts up to two conversion-report dimensions: acquisition (`source`, `channel`, referrer and UTM
+from the visit; device, geography and audience fields use first-page context. A field the first page lacks is
+`Unknown` for the visit and its conversions alike; only a conversion without a visit in the report window uses its own
+event context. `by` accepts up to two conversion-report dimensions: acquisition (`source`, `channel`, referrer and UTM
 fields), `entry_path`, `exit_path`, `hostname`, geography, `device`, `browser`, `os`, `language` and `viewport`.
 Page-path and custom-property dimensions are deliberately absent because a denominator visit has no single conversion
 page or conversion-event property. `filters` exact-matches those dimensions, so filters such as `device=mobile` apply

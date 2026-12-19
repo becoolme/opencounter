@@ -3730,10 +3730,8 @@ export class Store {
    * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
    * bounded reconciliation scan. No key, raw IP or persistent identifier is part of the result.
    */
-  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number; evidenceLimit?: number; totalLimit?: number }): {
+  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number }): {
     sessions: StoredVisitSession[];
-    /** Session-evidence link rows read while materializing `eventIds`. */
-    evidenceRows: number;
     bytes: number;
     truncated: boolean;
     since: number;
@@ -3813,13 +3811,9 @@ export class Store {
       });
     }
 
-    // Read evidence in small key chunks rather than one statement per session. `limit` remains
-    // the session-row cap callers used before evidence existed; `totalLimit`, when a report passes
-    // it, is the shared scan-row cap for sessions plus evidence. `evidenceLimit` is an additional
-    // bound on the evidence portion alone.
+    // Read evidence in small key chunks rather than one statement per session. The caller bounds the
+    // number of sessions; the byte cap stops the scan before too much evidence is materialized.
     const pairs = kept.map((row) => [row.visitor_key, Number(row.id)] as const);
-    let evidenceRows = 0;
-    let evidenceBytes = 0;
     let evidenceTruncated = false;
     for (let at = 0; at < pairs.length && !evidenceTruncated; at += VISIT_LINK_PAIRS) {
       const chunk = pairs.slice(at, at + VISIT_LINK_PAIRS);
@@ -3827,30 +3821,21 @@ export class Store {
       const bindings = chunk.flatMap(([visitorKey, id]) => [visitorKey, id]);
       for (const link of this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
         `SELECT visitor_key, session_id, event_id FROM visit_links
-         WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})
-         LIMIT ?`,
+         WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
         q.from,
         q.to,
         ...bindings,
-        Math.max(1, Math.min((q.totalLimit ?? Number.MAX_SAFE_INTEGER) - kept.length - evidenceRows, (q.evidenceLimit ?? 25_000) - evidenceRows) + 1),
       )) {
-        evidenceRows += 1;
-        if (
-          kept.length + evidenceRows > (q.totalLimit ?? Number.MAX_SAFE_INTEGER) ||
-          evidenceRows > (q.evidenceLimit ?? 25_000) ||
-          bytes + evidenceBytes + 16 > q.maxBytes
-        ) {
+        if (bytes + 16 > q.maxBytes) {
           truncated = true;
           evidenceTruncated = true;
           break;
         }
-        evidenceBytes += 16;
+        bytes += 16;
         sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
       }
     }
     for (const session of sessions.values()) session.eventIds.sort((a, b) => a - b);
-    bytes += evidenceBytes;
-    if (bytes > q.maxBytes) truncated = true;
 
     const incomplete = Number(
       this.sql
@@ -3861,7 +3846,7 @@ export class Store {
     // Where visit evidence actually survives: derivation start, or after the keys a purge removed.
     // Keys not yet purged are still there to answer, whatever the current retention would say.
     const purged = Number(this.getMeta("visits_purged") ?? 0);
-    return { sessions: [...sessions.values()], evidenceRows, bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
+    return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
   }
 
   /**

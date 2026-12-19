@@ -963,12 +963,11 @@ async function scanWebReportRows(
     asOf: visits?.asOf ?? query.to,
     visits: visits !== undefined,
     visitLimit: Math.max(1, rawLimit),
-    visitEvidenceLimit: Math.max(1, rawLimit),
-    visitTotalLimit: Math.max(1, rawLimit),
   });
   if (!raw) return null;
   const rawBytes = raw.bytes + raw.visits.bytes;
-  const rawRows = raw.events.length + raw.visits.sessions.length + raw.visits.evidenceRows;
+  // Visits and their evidence rows are bounded by the visit limit and the byte cap, not charged as event rows.
+  const rawRows = raw.events.length;
   if (raw.truncated || raw.visits.truncated || rawRows > scanCap.events || rawRows > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
   budget.events -= rawRows;
 
@@ -1234,12 +1233,10 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
       asOf: query.asOf,
       visits: args.visits,
       visitLimit: remainingEvents,
-      visitEvidenceLimit: Math.max(1, remainingEvents),
-      visitTotalLimit: Math.max(1, remainingEvents),
     });
     if (!result) return null;
     const bytes = result.bytes + result.visits.bytes;
-    const rows = result.events.length + result.visits.sessions.length + result.visits.evidenceRows;
+    const rows = result.events.length;
     if (result.truncated || result.visits.truncated || rows > remainingEvents || bytes > remainingBytes) throw reportCostError();
     scannedEvents += rows;
     spentBytes += bytes;
@@ -1275,11 +1272,8 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
   if (!linkedRows) return null;
   if (
     linkedRows.truncated ||
-    scannedEvents + linkedRows.links.length > REPORT_LIMITS.maxScanEventsPerBucket ||
     spentBytes + linkedRows.bytes > REPORT_LIMITS.maxScanBytesPerBucket
   ) throw reportCostError();
-  scannedEvents += linkedRows.links.length;
-  spentBytes += linkedRows.bytes;
   const links = new Map(linkedRows.links.map((link) => [link.eventId, link.session]));
   const part = aggregateGoalReport(goal, conversion.events, firstPages, visitScan.visits.sessions, links, query);
   const sorted = sortGoalReportRows(part.rows, query);

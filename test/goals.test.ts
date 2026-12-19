@@ -200,6 +200,24 @@ describe("conversion report aggregation", () => {
     expect(part.rows.find((row) => row.dimensions.device === "mobile")).toMatchObject({ conversions: 0, converted_visits: 0, visits: 1, visit_conversion_rate: 0 });
   });
 
+  it("puts a converted visit in the group and filter its denominator visit uses", () => {
+    // The first page carries no country, the conversion event does.
+    const visit = session("visitor-a", 1, T0, [1], { interactions: 1, lastTs: T0 + MIN, endTs: T0 + 31 * MIN });
+    const firstPage = row(1, T0, "visitor-a", { name: "$pv", web: web("/offer", { country: null }) });
+    const conversion = row(2, T0 + MIN, "visitor-a", { web: web("/offer", { country: "US" }) });
+    const links = new Map([[2, visit]]);
+    const report = (input: Record<string, string>) => aggregateGoalReport(goal(), [conversion], [firstPage], [visit], links, query(input));
+
+    const grouped = report({ by: "country" });
+    expect(grouped.rows).toHaveLength(1);
+    expect(grouped.rows[0]).toMatchObject({ dimensions: { country: "Unknown" }, conversions: 1, converted_visits: 1, visits: 1, visit_conversion_rate: 1 });
+    expect(report({ filters: JSON.stringify({ country: "US" }) }).summary).toMatchObject({ conversions: 0, converted_visits: 0, visits: 0, visit_conversion_rate: null });
+
+    // Without a visit in the window there is no denominator to agree with, so the event's own context is used.
+    const orphan = aggregateGoalReport(goal(), [conversion], [], [], new Map(), query({ by: "country" }));
+    expect(orphan.rows[0]).toMatchObject({ dimensions: { country: "US" }, conversions: 1, orphaned_conversions: 1, visits: 0 });
+  });
+
   it("attributes a converted visit to its visit-start point while conversion events keep event time", () => {
     const visit = session("visitor-a", 1, T0, [1], { interactions: 1, lastTs: T0 + 20 * MIN, endTs: T0 + 50 * MIN });
     const conversion = row(2, T0 + 20 * MIN, "visitor-a");

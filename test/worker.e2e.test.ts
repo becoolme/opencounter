@@ -4626,6 +4626,26 @@ describe("worker", () => {
     expect((await asKey(readKey, `/v1/buckets/conversions/web/goals/report?id=${routeGoal.id}&${query}`)).status).toBe(404);
   });
 
+  it("charges page views, not their visit evidence, against the web report scan budget", async () => {
+    expect((await admin("/v1/buckets/visitbudget", { method: "PUT" })).status).toBe(201);
+    const start = Date.now() - 50 * 60_000;
+    const total = 13_000; // Within the per-bucket limit alone, above it once each view's evidence row is added.
+    const events = Array.from({ length: total }, (_, i) => ({
+      name: "$pv",
+      ts: start + i,
+      distinctId: `user-${i % 130}`,
+      ip: `203.0.113.${(i % 130) + 1}`,
+      web: { url: "https://shop.example/a" },
+    }));
+    for (let at = 0; at < total; at += 500) {
+      const res = await admin("/v1/buckets/visitbudget/import", { method: "POST", body: JSON.stringify(events.slice(at, at + 500)) });
+      expect(res.status).toBe(200);
+    }
+    const res = await admin("/v1/buckets/visitbudget/web/report?range=1h&interval=1h&metrics=pageviews,visits&by=pathname");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).summary).toMatchObject({ pageviews: total, visits: 130 });
+  }, 60_000);
+
   it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
     const a = (await (await admin("/v1/buckets/engage-a", { method: "PUT" })).json()) as { ingestKey: string };
     const b = (await (await admin("/v1/buckets/engage-b", { method: "PUT" })).json()) as { ingestKey: string };

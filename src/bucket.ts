@@ -828,15 +828,13 @@ export class Bucket extends DurableObject<Env> {
     asOf: number;
     visits: boolean;
     visitLimit: number;
-    visitEvidenceLimit?: number;
-    visitTotalLimit?: number;
     name?: string;
   }) {
     if (!this.store.isReady()) return null;
     const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
     const visits = q.visits
-      ? this.store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: q.visitLimit, maxBytes: Math.max(1, q.maxBytes - scanned.bytes), evidenceLimit: q.visitEvidenceLimit, totalLimit: q.visitTotalLimit })
-      : { sessions: [], evidenceRows: 0, bytes: 0, truncated: false, since: 0, availableFrom: q.from, incomplete: false };
+      ? this.store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: q.visitLimit, maxBytes: Math.max(1, q.maxBytes - scanned.bytes) })
+      : { sessions: [], bytes: 0, truncated: false, since: 0, availableFrom: q.from, incomplete: false };
     const gap = this.store.rawGap();
     return { ...scanned, visits, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }

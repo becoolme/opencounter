@@ -453,17 +453,9 @@ function mergeAccumulatorDimensions(
   return group;
 }
 
-function dimensionValuesForSession(
-  session: StoredVisitSession,
+function goalDimensionValues(
   dimensions: GoalDimensionRef[],
-  firstPage: WebReportEventRow | undefined,
-): ReportDimensionValue[] {
-  return dimensions.map((dimension) => goalDimensionValue(dimension, null, session, firstPage));
-}
-
-function dimensionValuesForConversion(
-  event: WebReportEventRow,
-  dimensions: GoalDimensionRef[],
+  event: WebReportEventRow | null,
   session: StoredVisitSession | undefined,
   firstPage: WebReportEventRow | undefined,
 ): ReportDimensionValue[] {
@@ -514,7 +506,7 @@ export function aggregateGoalReport(
   for (const session of sessions) {
     if (session.endTs > query.asOf) continue;
     const firstPage = firstPageFor(session);
-    const values = dimensionValuesForSession(session, query.dimensions, firstPage);
+    const values = goalDimensionValues(query.dimensions, null, session, firstPage);
     if (!filtersMatch(null, session, firstPage, query.filters)) continue;
     addDenominator(session, summary);
     const point = points[pointIndex(session.startTs)];
@@ -530,8 +522,12 @@ export function aggregateGoalReport(
     const canonical = linked ? sessionByKey.get(sessionKey(linked)) : undefined;
     const session = canonical ?? linked;
     const firstPage = session ? firstPageFor(session) : undefined;
-    const values = dimensionValuesForConversion(event, query.dimensions, session, firstPage);
-    if (!filtersMatch(event, session, firstPage, query.filters)) continue;
+    // A visit in the window has exactly one set of dimension values, the one its denominator uses.
+    // Borrowing the event's own context would put the numerator in another group than its visit.
+    const inWindow = session !== undefined && session.startTs >= query.from && session.startTs < query.to;
+    const context = inWindow ? null : event;
+    const values = goalDimensionValues(query.dimensions, context, session, firstPage);
+    if (!filtersMatch(context, session, firstPage, query.filters)) continue;
     const visitor = visitorOf(event);
     const index = pointIndex(event.ts);
     const point = points[index];
@@ -544,7 +540,7 @@ export function aggregateGoalReport(
       for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) acc.orphaned += 1;
       continue;
     }
-    if (session.startTs < query.from || session.startTs >= query.to) {
+    if (!inWindow) {
       for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) acc.crossBoundary += 1;
       continue;
     }
