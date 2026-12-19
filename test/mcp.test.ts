@@ -268,8 +268,13 @@ describe("estimate_queue_completion MCP tool", () => {
         const firstNeeded = Math.floor((now - 60 * minute) / slot) * slot;
         const events = [];
         for (let at = firstNeeded; at < now; at += slot) {
-          const seconds = Math.min(slot, now - at) / 1000;
-          events.push(event("done", "counter", seconds * 2, at + 1_000), event("arrived", "counter", seconds, at + 1_000));
+          if (at + slot <= now) {
+            events.push(event("done", "counter", 600, at + slot - 1_000), event("arrived", "counter", 300, at + slot - 1_000));
+          } else {
+            for (let ts = at; ts < now; ts += 1_000) {
+              events.push(event("done", "counter", 2, ts), event("arrived", "counter", 1, ts));
+            }
+          }
         }
         events.push(event("pending", "gauge", 600, now));
         store.insert(events, now, false);

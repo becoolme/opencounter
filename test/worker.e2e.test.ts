@@ -1805,14 +1805,22 @@ describe("worker", () => {
     // Series counts are whole 5 minute slots. These events put a steady per-second amount in each
     // slot, including the partial current one, so the forecast is independent of where now falls.
     const slot = 300_000;
-    const steadyAggregates = (name: string, perSecond: number, explicitCounter: boolean) => {
-      const first = Math.floor((now - 20 * 60_000) / slot) * slot;
+    const steadyAggregates = (name: string, perSecond: number) => {
+      const first = Math.floor((now - 16 * 60_000) / slot) * slot;
       const events: Record<string, unknown>[] = [];
       for (let at = first; at < now; at += slot) {
-        const seconds = Math.min(slot, now - at) / 1000;
-        if (seconds <= 0) continue;
-        events.push({ name, ...(explicitCounter ? { type: "counter" } : {}), value: perSecond * seconds, ts: at + 1_000 });
+        if (at + slot <= now) {
+          events.push({ name, type: "counter", value: perSecond * 300, ts: at + slot - 1_000 });
+        } else {
+          for (let ts = at; ts < now; ts += 1_000) events.push({ name, type: "counter", value: perSecond, ts });
+        }
       }
+      return events;
+    };
+    const steadySamples = (name: string, value: number) => {
+      const first = Math.floor((now - 16 * 60_000) / slot) * slot;
+      const events: Record<string, unknown>[] = [];
+      for (let ts = first; ts < now; ts += 1_000) events.push({ name, value, ts });
       return events;
     };
     const expectNear = (actual: number, expected: number, tolerance: number) => {
@@ -1824,9 +1832,9 @@ describe("worker", () => {
     const main = await makeBucket("queue-main");
     await main.sendAll([
       { name: "whois_pending", type: "gauge", value: 900, expectedInterval: "5m", ts: now },
-      ...steadyAggregates("whois_completed", 2, true),
-      ...steadyAggregates("whois_arrived", 0.5, true),
-      ...steadyAggregates("legacy_completed", 2, false),
+      ...steadyAggregates("whois_completed", 2),
+      ...steadyAggregates("whois_arrived", 0.5),
+      ...steadySamples("legacy_completed", 2),
     ]);
     const forecast = await rpc(main.key, "estimate_queue_completion", {
       backlog: "whois_pending",
@@ -1880,8 +1888,7 @@ describe("worker", () => {
       completionMetric: "total",
       lookback: "10m",
     });
-    expect(legacyTotal.structuredContent.completionRate).toBeGreaterThan(0);
-    expect(legacyTotal.structuredContent.completionRate).toBeLessThan(0.02);
+    expectNear(legacyTotal.structuredContent.completionRate, 1, 0.02);
 
     // A fresh zero backlog is complete, not missing data.
     const zero = await makeBucket("queue-zero");
@@ -1917,8 +1924,8 @@ describe("worker", () => {
     const rising = await makeBucket("queue-rising");
     await rising.sendAll([
       { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
-      ...steadyAggregates("whois_completed", 1, true),
-      ...steadyAggregates("whois_arrived", 2, true),
+      ...steadyAggregates("whois_completed", 1),
+      ...steadyAggregates("whois_arrived", 2),
     ]);
     const risingForecast = await rpc(rising.key, "estimate_queue_completion", {
       backlog: "whois_pending",
@@ -1989,7 +1996,7 @@ describe("worker", () => {
     const solo = await makeBucket("queue-solo-fresh");
     await solo.sendAll([
       { name: "whois_pending", type: "gauge", value: 50, expectedInterval: "5m", ts: now },
-      ...steadyAggregates("whois_completed", 1, true),
+      ...steadyAggregates("whois_completed", 1),
     ]);
     await makeBucket("queue-never-reporting");
     expect(
