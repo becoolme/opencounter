@@ -240,8 +240,7 @@ export interface MetricComparison {
   unit: "percent" | "percentage-points";
   /** True when the movement is in the direction the stat calls better; null for neutral or no movement. */
   favorable: boolean | null;
-  /** False when retention does not cover the current or every baseline window. */
-  complete: boolean;
+  /** True when retention does not cover the current or every baseline window. */
   incomplete: boolean;
 }
 
@@ -275,7 +274,7 @@ export function compareStatMetric(q: {
       : q.direction === "higher"
         ? difference > 0
         : difference < 0;
-  return { baseline, difference, relative, unit, favorable, complete, incomplete: !complete };
+  return { baseline, difference, relative, unit, favorable, incomplete: !complete };
 }
 
 /** A baseline window as the stats API returns it, with ISO times. */
@@ -373,17 +372,25 @@ function utcFromZoned(format: Intl.DateTimeFormat, target: WallClock): number {
   return first.utc;
 }
 
+/** One formatter per zone per isolate: building one for every shifted window costs measurable CPU. */
+const zoneFormats = new Map<string, Intl.DateTimeFormat>();
+
 function zoneFormat(timeZone: string): Intl.DateTimeFormat {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  let format = zoneFormats.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    zoneFormats.set(timeZone, format);
+  }
+  return format;
 }
 
 /**

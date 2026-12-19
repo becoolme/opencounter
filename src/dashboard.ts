@@ -133,7 +133,7 @@ function statDelta(value, comparison, metric, direction) {
   var arrow = diff > 0 ? "▲" : diff < 0 ? "▼" : "•";
   var judge = favorable === null ? "" : favorable ? " That is the direction this stat calls better." : " That is against the direction this stat calls better.";
   var title = "Now " + plain(value) + " against " + plain(comparison.baseline) + " in " + vs + "." + judge;
-  return { cls, text: arrow + " " + diffText + relText, title };
+  return { cls, text: arrow + " " + diffText + relText + " vs " + plain(comparison.baseline), title };
 }
 `;
 
@@ -2252,7 +2252,8 @@ async function load(main, quiet, keepLive) {
   const q = new URLSearchParams({ range: prefs.range, interval, tz: tz() });
   if (v.event) q.set("name", v.event);
   // Stats compare in the dashboard's own time zone, so "yesterday" means the viewer's yesterday.
-  const cmp = normalizeStatsCompare(read(statsCompareStorageKey(v.name)));
+  // Public and share pages read nothing outside their range, and their baselines would.
+  const cmp = PUB ? "off" : normalizeStatsCompare(read(statsCompareStorageKey(v.name)));
   if (cmp !== "off") {
     q.set("compare", cmp);
     q.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
@@ -3061,9 +3062,12 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       onChange: (val) => {
         ev = val;
         filters = [];
+        // Direction follows the metric and outcome only when one of them actually changes here;
+        // picking another event keeps a direction the owner chose by hand.
+        const before = metric + " " + status;
         if (metric === "lastValue" && !isGauge(val)) metric = "total";
         if (metric !== "total") status = "all";
-        direction = inferStatDirection(metric, status);
+        if (metric + " " + status !== before) direction = inferStatDirection(metric, status);
         syncLabel();
         renderFields();
       } });
@@ -3255,7 +3259,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       if (btn) btn.focus();
       refresh();
     } });
-  cmpPick = makeCmpPick();
+  cmpPick = PUB ? null : makeCmpPick();
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, cmpPick, sortPick, addBtn)),

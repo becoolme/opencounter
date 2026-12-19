@@ -1728,6 +1728,11 @@ describe("worker", () => {
     expect(ov.stats.stats.map((st) => [st.bucket, st.label, st.value])).toEqual([["sh-web", "Signups", 1]]);
     const stats = (await (await read("stats?range=1h")).json()) as { stats: { bucket: string; label: string }[] };
     expect(stats.stats.map((st) => [st.bucket, st.label])).toEqual([["sh-web", "Signups"]]);
+    // Comparisons read before the shared range, so a share link's stats never carry one.
+    const compared = (await (await read("stats?range=1h&compare=yesterday")).json()) as { stats: { label: string; comparison?: unknown }[] };
+    expect(compared.stats.every((st) => st.comparison === undefined)).toBe(true);
+    const comparedOv = (await (await read("overview?range=1h&compare=lastWeek")).json()) as { stats: { stats: { comparison?: unknown }[] } };
+    expect(comparedOv.stats.stats.every((st) => st.comparison === undefined)).toBe(true);
     expect((await read("stats?range=24h")).status).toBe(403);
     expect((await fetch(`${base}/v1/projects/sh/stats`, { method: "POST", headers: bearer, body: "{}" })).status).toBe(403);
     expect(((await (await read("names?range=7d&buckets=sh-web,sh-api")).json()) as { buckets: string[] }).buckets).toEqual(["sh-web"]);

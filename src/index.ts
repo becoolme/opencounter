@@ -1297,10 +1297,14 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     }
     const refused = limitPublicRange(url.searchParams, use.ranges);
     if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
+    // A comparison's baseline windows reach before the shared range, so share links do not compare.
+    const shared = new URL(url);
+    shared.searchParams.delete("compare");
+    shared.searchParams.delete("timeZone");
     const res =
       action === "GET /overview"
-        ? await overviewRead(env, use.buckets, url, { project }, "share")
-        : await projectRead(env, use.buckets, action, url, project);
+        ? await overviewRead(env, use.buckets, shared, { project }, "share")
+        : await projectRead(env, use.buckets, action, shared, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
@@ -1715,7 +1719,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     ...(span <= DAY ? { uvRange: { from, to } } : {}),
     marks: mq,
     ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
-    ...(mode !== "public" ? { stats: { from, to, comparison: comparisonParam(q) } } : {}),
+    // Public pages have no stats, and a share link's stats do not compare: baselines read outside its ranges.
+    ...(mode !== "public" ? { stats: { from, to, comparison: mode === "share" ? undefined : comparisonParam(q) } } : {}),
     ...(one ? { top: { count: OVERVIEW_EVENT_CHARTS, reasons: OVERVIEW_REASONS } } : {}),
   };
   // Marks pinned to a project are about each of its buckets, so a bucket shows its projects' too.

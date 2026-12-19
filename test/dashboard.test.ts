@@ -132,7 +132,7 @@ describe("Stat comparisons", () => {
 
   it("writes 100 to 125 as +25 with the relative change behind it", () => {
     const d = cmp.statDelta(125, comparison(), "total", "higher")!;
-    expect(d.text).toBe("▲ +25 (+25.0%)");
+    expect(d.text).toBe("▲ +25 (+25.0%) vs 100");
     expect(d.cls).toBe("good");
     expect(d.title).toContain("100");
     expect(d.title).toContain("125");
@@ -141,7 +141,7 @@ describe("Stat comparisons", () => {
 
   it("writes a rate's move in percentage points without a relative percentage", () => {
     const d = cmp.statDelta(0.78, comparison({ baseline: 0.75 }), "successRate", "higher")!;
-    expect(d.text).toBe("▲ +3.0 pp");
+    expect(d.text).toBe("▲ +3.0 pp vs 75.0%");
     expect(d.cls).toBe("good");
     expect(d.title).toContain("78.0%");
     expect(d.title).toContain("75.0%");
@@ -149,7 +149,7 @@ describe("Stat comparisons", () => {
 
   it("calls a falling backlog good news when lower is better, and colors neutral moves flat", () => {
     expect(cmp.statDelta(80, comparison(), "total", "lower")!.cls).toBe("good");
-    expect(cmp.statDelta(80, comparison(), "total", "lower")!.text).toBe("▼ −20 (−20.0%)");
+    expect(cmp.statDelta(80, comparison(), "total", "lower")!.text).toBe("▼ −20 (−20.0%) vs 100");
     expect(cmp.statDelta(120, comparison(), "total", "lower")!.cls).toBe("worse");
     expect(cmp.statDelta(125, comparison(), "total", "neutral")!.cls).toBe("flat");
     expect(cmp.statDelta(100, comparison(), "total", "higher")!.cls).toBe("flat");
@@ -165,7 +165,7 @@ describe("Stat comparisons", () => {
 
   it("suppresses the relative percentage for a zero baseline", () => {
     const d = cmp.statDelta(40, comparison({ baseline: 0 }), "total", "higher")!;
-    expect(d.text).toBe("▲ +40");
+    expect(d.text).toBe("▲ +40 vs 0");
     expect(d.text).not.toContain("%");
   });
 

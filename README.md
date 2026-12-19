@@ -761,7 +761,7 @@ curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $
 `metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
 `total`. `direction` is `higher`, `lower` or `neutral` — which movement a comparison calls better — and is inferred from the
 metric and outcome when omitted (failures better falling, successes better rising, everything else neutral); stats stored before
-it existed are backfilled the same way. `GET /v1/buckets/:b/stats` (`range` or
+it existed are backfilled the same way when the `direction` column is added, a one-time upgrade of the bucket's database. `GET /v1/buckets/:b/stats` (`range` or
 `from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
 steps of `trendStep` ms from `from` on), with the admin token or an API key.
 `compare` (`previous`, `yesterday`, `lastWeek` or `weekAverage`, default `off`) adds a `comparison` to each stat: the same metric,
@@ -773,11 +773,12 @@ period just before `from`; `weekAverage` averages the seven matching daily windo
 successRate (`unit` `percentage-points`, relative always `null` there), `favorable` (`null` for neutral or unmoved stats),
 `incomplete` when retention does not cover the current or every baseline window, and the `windows` it read. A window partial history
 truncates, or one with nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
-and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. Ratios combine numerators and denominators,
+and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. A share link's stats never carry a
+comparison, because the baseline would read before the shared range. Ratios combine numerators and denominators,
 so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample
 counts; missing values are `null`, distinct from zero, and a `where` stat's steps before raw events start are also
-`null`. `GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads
-them. A stat without
+`null`. The project endpoint lists the stats of each of the project's buckets, marked with their bucket, and the MCP tool
+`list_stats` reads them. A stat without
 `where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
 raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
