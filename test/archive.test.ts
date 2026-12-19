@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ARCHIVE_QUARANTINE_PREFIX, archiveBreakdown, archiveCoverageStart, archiveKey, archivedNdjson, archivedReportEvents, gzipLines, listArchive, migrateLegacyArchive } from "../src/archive";
+import { ARCHIVE_QUARANTINE_PREFIX, archiveBreakdown, archiveCoverageStart, archiveKey, archiveKeyForEvents, archivedNdjson, archivedReportEvents, gzipLines, listArchive, migrateLegacyArchive } from "../src/archive";
 import type { ArchiveBucket } from "../src/archive";
 import type { WebReportFields } from "../src/report";
 import type { ArchivedEvent } from "../src/store";
@@ -97,6 +97,17 @@ describe("archive", () => {
     expect(text.trim().split("\n").map((l) => JSON.parse(l).id)).toEqual([3, 4]);
   });
 
+  it("keys objects by their exact id set, not only their first and last id", async () => {
+    const day = "2026-11-01";
+    const one = ev(1, "2026-11-01T10:00:00.000Z", null);
+    const two = ev(2, "2026-11-01T11:00:00.000Z", null);
+    const three = ev(3, "2026-11-01T12:00:00.000Z", null);
+    const first = await archiveKeyForEvents("site", GEN_A, day, [one, three]);
+    expect(first).toBe(await archiveKeyForEvents("site", GEN_A, day, [three, one]));
+    expect(first).not.toBe(await archiveKeyForEvents("site", GEN_A, day, [one, two, three]));
+    expect(first).toMatch(/000000000001-000000000003-[0-9a-f]{32}\.ndjson\.gz$/);
+  });
+
   it("deduplicates an event repeated in overlapping objects", async () => {
     const { r2 } = fakeR2();
     await put(r2, "site", GEN_A, "2026-11-01", [
@@ -123,6 +134,19 @@ describe("archive", () => {
 
     const report = await archivedReportEvents(r2, objects, { name: "checkout", where: [], from, to }, FIELDS, { ...BUDGET, limit: 10 });
     expect(report.events.map((event) => event.id)).toEqual([1, 2, 3]);
+  });
+
+  it("deduplicates ids beyond the 32-bit range without aliasing small ids", async () => {
+    const { r2 } = fakeR2();
+    const high = 2 ** 32 + 1;
+    await put(r2, "site", GEN_A, "2026-11-01", [ev(1, "2026-11-01T10:00:00.000Z", { variant: "A" })]);
+    await put(r2, "site", GEN_A, "2026-11-01", [ev(high, "2026-11-01T11:00:00.000Z", { variant: "B" })]);
+
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const text = await new Response(archivedNdjson(r2, objects, { name: null, where: [], from, to })).text();
+    expect(text.trim().split("\n").map((line) => JSON.parse(line).id).sort((a, b) => a - b)).toEqual([1, high]);
   });
 
   it("hides archived rows a deletion covers while keeping unrelated and later rows", async () => {

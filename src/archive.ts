@@ -248,15 +248,15 @@ class ArchiveIdSet {
       return false;
     }
     const bit = id - 1;
-    const chunkIndex = bit >>> 15;
-    const within = bit & 0x7fff;
+    const chunkIndex = Math.floor(bit / 32768);
+    const within = bit % 32768;
     let chunk = this.chunks.get(chunkIndex);
     if (!chunk) {
       chunk = new Uint32Array(1024);
       this.chunks.set(chunkIndex, chunk);
     }
-    const word = within >>> 5;
-    const mask = 1 << (within & 31);
+    const word = Math.floor(within / 32);
+    const mask = 1 << (within % 32);
     if ((chunk[word]! & mask) !== 0) return true;
     chunk[word]! |= mask;
     return false;

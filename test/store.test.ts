@@ -104,6 +104,26 @@ describe("Store", () => {
     expect(fresh[0]!.id).toBe(8);
   });
 
+  it("marks raw events purged under a legacy archive watermark as uncertain on upgrade", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => fn();
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    first.insert([ev("old", T0 - 20 * DAY), ev("newer", T0 - 2 * DAY)], T0 - 2 * DAY, true);
+    const purged = T0 - DAY;
+    first.setMeta("archived_id", "2");
+    first.setMeta("purged_raw", String(purged));
+    first.setMeta("lost_raw", "0");
+    db.exec(`DROP INDEX events_archived_ts_id`);
+    db.exec(`ALTER TABLE events DROP COLUMN archived`);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    expect(upgraded.rawGap()).toEqual({ purged, lost: purged });
+    expect(upgraded.archivable(T0 + DAY, 10).map((event) => event.id)).toEqual([1, 2]);
+  });
+
   it("keeps the generation immutable when storage is reopened", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);

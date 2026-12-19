@@ -223,6 +223,46 @@ describe("bucket alarm archiving", () => {
       expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
       // Rows of a day whose object write succeeded are not written again when a later day's put fails.
       expect(new Set(archive.writtenKeys).size).toBe(archive.writtenKeys.length);
+      expect(archive.writtenKeys.every((key) => /-[0-9a-f]{32}\.ndjson\.gz$/.test(key))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("deduplicates overlapping objects when an ambiguously successful put is retried", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.setSystemTime(T0);
+      const archive = fakeArchiveR2();
+      const { db, bucket } = await bucketHarness("10", archive);
+      await bucket.importEvents([ev("first", T0 - 2 * DAY), ev("second", T0 - 2 * DAY + 1)]);
+      vi.setSystemTime(T0 + 11 * DAY);
+
+      // The object reached R2 but the write outcome did not, so neither row may be marked yet.
+      archive.failPut("after");
+      await bucket.alarm();
+      expect(archive.objects.size).toBe(1);
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(2);
+
+      // Another expired row joins the retry, so its object overlaps the first without replacing it.
+      db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'third')`).run(T0 - 2 * DAY + 2, T0 + 11 * DAY);
+      await bucket.alarm();
+      expect(archive.objects.size).toBe(2);
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n).toBe(0);
+
+      const generation = (db.prepare(`SELECT v FROM meta WHERE k = 'generation'`).get() as { v: string }).v;
+      const from = T0 - 3 * DAY;
+      const to = T0 + 12 * DAY;
+      const objects = await listArchive(archive.r2, "test-bucket", generation, from, to);
+      const text = await new Response(archivedNdjson(archive.r2, objects, { name: null, where: [], from, to })).text();
+      const ids = text
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { id: number }).id);
+      expect(ids).toEqual([1, 2, 3]);
     } finally {
       errorSpy.mockRestore();
       vi.useRealTimers();

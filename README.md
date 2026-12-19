@@ -1397,15 +1397,19 @@ Raw events past retention can go to R2 instead of being lost. Create a bucket an
 ```
 
 Every few hours each bucket writes the events about to be removed as gzipped NDJSON, one object per UTC day and batch,
-at `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>.ndjson.gz`, and removes only what was written. A failed
-write leaves the events for the next run. Buckets that keep raw events forever write nothing. `generation` is an
-immutable `gen_` identity with 32 lowercase hex characters, stored when the bucket is created. Deleting a bucket and
-making another with the same name starts a new generation, so the new bucket can neither read nor overwrite the old
-one's archive, even when a write is retried.
+at `<bucket>/<generation>/<YYYY-MM-DD>/<first id>-<last id>-<batch hash>.ndjson.gz`. The hash covers the exact raw-event
+ids in the batch, so retrying the same rows converges on the same object while a changed batch can never overwrite an
+earlier one; objects written before batch hashes omit it. A row is marked archived only after its own object's write
+succeeds, and only marked rows are removed. A failed or uncertain write leaves the events for the next run. Buckets that
+keep raw events forever write nothing. `generation` is an immutable `gen_` identity with 32 lowercase hex characters,
+stored when the bucket is created. Deleting a bucket and making another with the same name starts a new generation, so
+the new bucket can neither read nor overwrite the old one's archive, even when a write is retried.
 
 To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (one event per line, with `distinctId`,
 `visitor`, `props` and `web`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
-Both read at most 1000 objects per request. Without the binding they answer `501 archive_not_configured`.
+Both read at most 1000 objects per request. When a retried write or an upgrade leaves the same row in overlapping
+objects, reads keep only the first copy of each generation-scoped raw-event id. Without the binding they answer
+`501 archive_not_configured`.
 
 Archive objects are immutable. [Deleting one event](#query) does not rewrite or erase objects that mix it with
 other events; instead the bucket remembers how far the deletion reached and every archive read hides that event's rows
