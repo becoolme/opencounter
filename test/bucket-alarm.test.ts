@@ -1,0 +1,261 @@
+import { describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import type { AlertIncident, AlertRule, AlertTransition } from "../src/alerts";
+import type { NormalizedEvent } from "../src/validate";
+import { memorySql, memoryTransaction } from "./memory-store";
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {
+    ctx: unknown;
+    env: unknown;
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx;
+      this.env = env;
+    }
+  },
+}));
+
+// Workers' keep-alive pair type is only used in the Bucket constructor; node has no global one.
+(globalThis as { WebSocketRequestResponsePair?: unknown }).WebSocketRequestResponsePair = class {
+  constructor(
+    readonly request: string,
+    readonly response: string,
+  ) {}
+};
+
+const T0 = Date.UTC(2026, 11, 9, 12, 0, 0);
+const MIN = 60_000;
+
+function ev(name: string, ts: number, extra: Partial<NormalizedEvent> = {}): NormalizedEvent {
+  return { name, ts, ok: null, reason: null, value: null, distinctId: null, props: null, ...extra };
+}
+
+/** The worker class imports Cloudflare-only globals, which the node test project does not type. */
+const BUCKET_MODULE: string = "../src/bucket";
+type BucketLike = {
+  create(keyHash: string, name?: string | null): Promise<boolean>;
+  alarm(): Promise<void>;
+  ingest(keyHash: string, events: NormalizedEvent[], anons?: (string | null)[], name?: string | null): Promise<unknown>;
+  recent(q: { name: string | null; before: number | null; limit: number }): Promise<unknown>;
+  setRetention(r: Record<string, number | null>): Promise<boolean>;
+  setMonitoring(name: string, settings: Record<string, unknown>): Promise<unknown>;
+  createAlert(id: string, body: Record<string, unknown>): Promise<AlertRule | "full" | { error: string } | null>;
+  listAlerts(): Promise<AlertRule[] | null>;
+  setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;
+  listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
+  listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
+};
+async function loadBucket(): Promise<{ Bucket: new (ctx: never, env: never) => BucketLike }> {
+  return (await import(BUCKET_MODULE)) as { Bucket: new (ctx: never, env: never) => BucketLike };
+}
+
+/** Runs the real Bucket class against node:sqlite and an in-memory alarm slot. */
+async function bucketHarness(rawRetention = "90") {
+  const { Bucket } = await loadBucket();
+  const db = new DatabaseSync(":memory:");
+  const sql = memorySql(db);
+  const transaction = memoryTransaction(db);
+  let alarmAt: number | null = null;
+  const storage = {
+    sql,
+    transactionSync: transaction,
+    getAlarm: async () => alarmAt,
+    setAlarm: async (at: number) => {
+      alarmAt = at;
+    },
+    deleteAlarm: async () => {
+      alarmAt = null;
+    },
+  };
+  const ctx = {
+    id: { name: "test-bucket", toString: () => "bucket-id" },
+    storage,
+    setWebSocketAutoResponse: () => {},
+    getWebSockets: () => [],
+    acceptWebSocket: () => {},
+  };
+  const env = { RAW_RETENTION_DAYS: rawRetention };
+  const bucket = new Bucket(ctx as never, env as never);
+  await bucket.create("hash", "test-bucket");
+  return { db, bucket, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
+}
+
+describe("bucket alarm with alerts", () => {
+  it("wakes an idle bucket at the earliest alert deadline and fires once", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, alarmNow } = await bucketHarness();
+      const created = await bucket.createAlert("al_idle", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
+      expect(created).toMatchObject({ id: "al_idle", state: "healthy" });
+      expect(alarmNow()).toBe(T0 + 1000);
+
+      // The prompt first check sees silence shorter than the window and schedules the exact deadline.
+      vi.setSystemTime(T0 + 1000);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({ state: "healthy", nextEvaluationAt: new Date(T0 + 15 * MIN).toISOString() });
+      expect(alarmNow()).toBe(T0 + 15 * MIN);
+
+      // No events ever arrived; the idle alarm still fires the rule.
+      vi.setSystemTime(T0 + 15 * MIN);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({ state: "firing" });
+      expect((await bucket.listAlertTransitions({ ruleId: "al_idle", limit: 10 }))!.map((t) => t.kind)).toEqual(["firing"]);
+      expect(alarmNow()).toBe(T0 + 15 * MIN + MIN);
+
+      // Running the same alarm again at the same time is a duplicate and adds nothing.
+      await bucket.alarm();
+      expect((await bucket.listAlertTransitions({ ruleId: "al_idle", limit: 10 }))).toHaveLength(1);
+      expect((await bucket.listAlertIncidents({ ruleId: "al_idle", limit: 10 }))).toHaveLength(1);
+
+      // Pausing leaves no alert deadline; the bucket has nothing else in a hurry to do.
+      await bucket.setAlertPaused("al_idle", true);
+      expect(await bucket.listAlerts().then((list) => list![0]!.paused)).toBe(true);
+      expect((await bucket.listAlerts())![0]!.nextEvaluationAt).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves archive and retention work while evaluating alerts and schedules both deadlines", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, alarmNow } = await bucketHarness("1");
+      await bucket.setRetention({ raw: 1, "5m": 1, "1h": 1, "1d": 1 });
+      await bucket.ingest("hash", [ev("old_event", T0)], [], "test-bucket");
+      expect((await bucket.recent({ name: "old_event", before: null, limit: 10 }))).toHaveLength(1);
+      await bucket.createAlert("al_ret", { label: "Silent", name: "heartbeat", condition: "noData", window: "15m" });
+
+      // Two days later the alarm still purges expired raw events and fires the alert in one run.
+      const later = T0 + 2 * 86_400_000;
+      vi.setSystemTime(later);
+      await bucket.alarm();
+      expect((await bucket.recent({ name: "old_event", before: null, limit: 10 }))).toEqual([]);
+      expect((await bucket.listAlerts())![0]!.state).toBe("firing");
+      // The next wake is the alert cadence (1 minute), earlier than the retention schedule.
+      expect(alarmNow()).toBe(later + MIN);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a retention deadline when it is earlier than the next alert check", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, alarmNow } = await bucketHarness("1");
+      const heap = await bucket.ingest("hash", [ev("tick", T0)], [], "test-bucket");
+      expect(heap).toMatchObject({ accepted: 1 });
+      await bucket.setRetention({ raw: 1, "5m": 1, "1h": 1, "1d": 1 });
+      // A noData alert with a long window (7 days) next wakes at its deadline; the bucket's
+      // retention deadline and short-lived active-state wake must still be kept if earlier.
+      await bucket.createAlert("al_long", { label: "Long silence", name: "heartbeat", condition: "noData", window: "7d" });
+      const first = alarmNow()!;
+      expect(first).toBe(T0 + 1000);
+      vi.setSystemTime(T0 + 1000);
+      await bucket.alarm();
+      const afterFirst = alarmNow()!;
+      // Purge of raw events is at least 1 day away; active state wake is an hour away, so the
+      // earliest retained deadline is one hour (the active-state keep-alive), not 7 days.
+      expect(afterFirst).toBe(T0 + 1000 + 60 * MIN);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reschedules stale gauge alerts when a freshness monitor is changed", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket, alarmNow } = await bucketHarness();
+      await bucket.ingest("hash", [ev("pool", T0, { type: "gauge", value: 1 })], [], "test-bucket");
+      await bucket.setMonitoring("pool", { expectedIntervalMs: 60 * MIN, graceMs: 0, type: "gauge" });
+      await bucket.createAlert("al_gauge", { label: "Stale pool", name: "pool", condition: "staleGauge", window: "1m" });
+      vi.setSystemTime(T0 + 1000);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({ state: "healthy", nextEvaluationAt: new Date(T0 + 60 * MIN).toISOString() });
+      expect(alarmNow()).toBe(T0 + 60 * MIN);
+
+      // A manager tightens the monitor: the stale deadline moves earlier and the alarm follows.
+      await bucket.setMonitoring("pool", { expectedIntervalMs: 5 * MIN, graceMs: 0, type: "gauge" });
+      // The monitor's staleAt is based on the stored lastSeenAt (T0), which is already in the past
+      // relative to the new interval, so next check is due promptly.
+      expect(alarmNow()!).toBeLessThan(T0 + 60 * MIN);
+      expect((await bucket.listAlerts())![0]!.nextEvaluationAt).not.toBe(new Date(T0 + 60 * MIN).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps retention alarms running when the alert store itself fails", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.setSystemTime(T0);
+      const { db, bucket, alarmNow } = await bucketHarness("1");
+      await bucket.setRetention({ raw: 1, "5m": 1, "1h": 1, "1d": 1 });
+      await bucket.ingest("hash", [ev("old_event", T0)], [], "test-bucket");
+      const later = T0 + 2 * 86_400_000;
+      // A recent event survives the purge and gives retention a future expiry to schedule.
+      await bucket.ingest("hash", [ev("kept_event", later - 60 * MIN)], [], "test-bucket");
+      db.exec(`DROP TABLE alerts`);
+      vi.setSystemTime(later);
+      await bucket.alarm();
+      expect((await bucket.recent({ name: "old_event", before: null, limit: 10 }))).toEqual([]);
+      expect((await bucket.recent({ name: "kept_event", before: null, limit: 10 }))).toHaveLength(1);
+      // Retention expiry was still scheduled even though alert evaluation and scheduling failed.
+      expect(alarmNow()).not.toBeNull();
+      expect(alarmNow()!).toBeGreaterThan(later);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("persists alert history and recovers after the Durable Object restarts", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const first = await bucketHarness();
+      await first.bucket.createAlert("al_restart", { label: "High pool", name: "pool", condition: "above", metric: "lastValue", threshold: 10, window: "1m" });
+      await first.bucket.ingest("hash", [ev("pool", T0, { type: "gauge", value: 20 })], [], "test-bucket");
+      vi.setSystemTime(T0 + MIN);
+      await first.bucket.alarm();
+      const incident = (await first.bucket.listAlerts())![0]!.incidentId;
+      expect(incident).toMatch(/^inc_/);
+
+      // A fresh Bucket over the same storage has the persisted state and next deadline.
+      const { Bucket } = await loadBucket();
+      let alarmAt: number | null = T0 + MIN;
+      const restarted: BucketLike = new Bucket(
+        {
+          id: { name: "test-bucket", toString: () => "bucket-id" },
+          storage: {
+            sql: memorySql(first.db),
+            transactionSync: (fn: () => unknown) => fn(),
+            getAlarm: async () => alarmAt,
+            setAlarm: async (at: number) => {
+              alarmAt = at;
+            },
+          },
+          setWebSocketAutoResponse: () => {},
+          getWebSockets: () => [],
+        } as never,
+        { RAW_RETENTION_DAYS: "90" } as never,
+      );
+      expect((await restarted.listAlerts())![0]).toMatchObject({ state: "firing", incidentId: incident });
+      await restarted.ingest("hash", [ev("pool", T0 + 2 * MIN, { type: "gauge", value: 1 })], [], "test-bucket");
+      vi.setSystemTime(T0 + 3 * MIN);
+      await restarted.alarm();
+      expect((await restarted.listAlerts())![0]!.state).toBe("recovered");
+      expect(await restarted.listAlertTransitions({ ruleId: "al_restart", limit: 10 }).then((list) => list!.map((t) => t.kind))).toEqual([
+        "recovered",
+        "firing",
+      ]);
+      expect(await restarted.listAlertIncidents({ ruleId: "al_restart", limit: 10 }).then((list) => list![0]!.id)).toBe(incident);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

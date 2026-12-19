@@ -362,13 +362,23 @@ counts back from `to`.
 | `GET /v1/buckets/:b/monitoring` | Freshness monitors; read keys may list them |
 | `PUT /v1/buckets/:b/monitoring` | Create or replace a freshness monitor (manage key) |
 | `DELETE /v1/buckets/:b/monitoring?name` | Clear a freshness monitor (manage key) |
+| `GET /v1/buckets/:b/alerts` | Alert rules and their sanitized state (read keys may inspect) |
+| `POST /v1/buckets/:b/alerts` | Create an alert rule (manage key) |
+| `PATCH /v1/buckets/:b/alerts/:id` | Edit an alert rule (manage key) |
+| `POST /v1/buckets/:b/alerts/:id/pause` · `/resume` | Pause or resume an alert rule (manage key) |
+| `POST /v1/buckets/:b/alerts/preview` | Evaluate a draft rule without storing it (manage key) |
+| `GET /v1/buckets/:b/alerts/transitions` · `/incidents` | Alert transition and incident history (read keys may inspect) |
+| `DELETE /v1/buckets/:b/alerts/:id` | Delete an alert rule and its history (manage key) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), the compact `active` rolling-visitor field independent of the range, stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
+| `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
+| `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
+| `GET /v1/buckets/:b/inspect?name&limit` | Manager-only ingestion inspection: accepted rows in receipt order with contributions and sanitized payloads, plus short-lived rejection diagnostics |
 | `DELETE /v1/buckets/:b/events?name` | Deletes one exact event name's raw data, rollups, cached gauge reading and type in this bucket; needs manage access. Archive objects are not rewritten, but archive reads hide the deleted rows; usage accounting is unchanged |
 | `GET /v1/buckets/:b/archive?from&to` | [Archive](#archive-to-r2) objects per UTC day (default last 30 days) |
 | `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
@@ -415,6 +425,34 @@ curl "https://<worker>/v1/buckets/myapp/series?name=whois_inserted&interval=1h&i
 #  "summary":{"total":1354,"ok":0,"fail":0,"successRate":null,"valueSum":1354,"valueCount":2,"valueAvg":677,
 #   "submissionCount":2,"valueMin":616,"valueMax":738}}
 ```
+
+## Inspect ingestion
+
+`GET /v1/buckets/:b/inspect` is the manager-only feed behind the dashboard's **Live Inspector**. It returns recent
+accepted rows in ingestion order and short-lived rejection diagnostics. Each accepted row separates the submitted value
+from its `contribution` — what that one event added when stored — so a value is never mistaken for the current aggregate:
+
+```json
+{
+  "name": "export_run",
+  "type": "counter",
+  "value": 738,
+  "contribution": { "total": 1, "valueSum": 738, "valueCount": 1, "slot": "2026-12-09T12:00:00.000Z" }
+}
+```
+
+An event without a `value` is a counter increment: it contributes `total: 1` and `valueCount: 0`. An ordinary numeric
+sample, such as a duration, contributes the same one event plus its own value. Two such events with values 738 and 616
+therefore produce a series aggregate of `total: 2` and `valueSum: 1354`, while each row still shows `total: 1` and its
+own sample. An explicit counter (`type: "counter"`) instead counts its value as the increment, so its `total` is that
+value. A gauge row reports `gaugeReading` (including zero); the latest reading wins. A timing row names the histogram
+`bin` and its lower `edge` in milliseconds. Rows carry UTC `eventAt` and `receivedAt`, type, status and a sanitized
+payload. Values of credential-looking property keys are `[redacted]`; IPs, visitor hashes and keys are never included.
+
+Rejected entries of authenticated ingest or import requests appear only as a batch id, entry index and safe error code —
+including deduplicated retries, which are valid input but contribute nothing. They live in memory only (at most 100
+entries for at most 15 minutes) and vanish when the bucket restarts; failed authentication is never attributed
+to a bucket. The response's `history` object says exactly how far raw events and diagnostics can reach.
 
 ## Unique visitors
 
@@ -787,15 +825,106 @@ raw events are kept, and its `since` says from when when that is later than `fro
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
 the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per bucket.
 
+## Alerts
+
+Alerts watch one event of a bucket and evaluate on that bucket's alarm, including when no new requests reach it. A
+rule stores a `label`, event `name`, `condition`, optional `metric`, `threshold`, `window`, `minSamples`,
+`consecutiveViolations`, `cooldown`, property filter `where` and outcome filter `status`. A bucket keeps up to 50
+rules; readers inspect sanitized rule state and transition/incident history, while CRUD, pause/resume and preview
+need a manage key.
+
+| `condition` | Violates when | `metric` / threshold |
+| --- | --- | --- |
+| `noData` | No sample for the event in the trailing `window`; with no earlier sample, silence starts at rule creation | fixed `total` / `null`; observed is age in ms |
+| `staleGauge` | The event's freshness monitor is `stale` (`never_seen` and `unmonitored` cannot decide) | fixed `lastValue` / `null`; observed is staleness age in ms, threshold expected interval plus grace |
+| `above`, `below` | The metric is strictly above or strictly below `threshold` | any metric; a true zero reading is zero, not missing |
+| `drop` | The percentage drop versus the previous equal window is at least `threshold` (greater than 0, at most 100) | any metric; a zero/non-positive baseline cannot decide |
+| `lowSuccessRate` | `successRate` is strictly below `threshold` (0–1) | fixed `successRate` |
+
+Metrics and their value semantics match [Stats](#stats): `total`, `valueSum`, `valueAvg`, `lastValue` (gauges),
+`successRate`, `ok`, `fail`. Only `total` accepts a `status` of `ok` or `fail`; others need `status: "all"`.
+`minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and stored events/readings
+for the others. Too few samples, a missing reading or an evaluation error never resolves an open incident.
+`consecutiveViolations` defaults to 1: higher values emit `pending` before `firing`, and a pending streak that clears
+emits `healthy` without opening an incident. `cooldown` defaults to 0 and suppresses new incidents after a recovery.
+`window` and `cooldown` accept compact durations such as `15m`, `1h` or `7d`.
+
+```bash
+# No samples for 15m (silence starts at rule creation if the event was never seen)
+curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label":"Silent workers","name":"worker_heartbeat","condition":"noData","window":"15m"}'
+# Ready IPs gauge below 10
+curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label":"Low ready IPs","name":"ready_ips","condition":"below","metric":"lastValue","threshold":10,"window":"5m"}'
+# Success below 20% over 30m with at least 50 outcomes, firing after two consecutive violations and a 10m cooldown
+curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label":"Low checkout success","name":"checkout","condition":"lowSuccessRate","threshold":0.2,"window":"30m","minSamples":50,"consecutiveViolations":2,"cooldown":"10m"}'
+```
+
+Rules persist `healthy`, `pending`, `firing` and `recovered` states with a stable incident ID. Each transition has a
+stable event ID, timestamp, sanitized rule snapshot, observed value, threshold, sample count and a relative dashboard
+link (for example `/dashboard#b/myapp/alerts?rule=al_…`). One incident emits one firing transition and at most one
+recovery transition; repeated evaluations, duplicate alarms and restarts never emit duplicates. Delivery is separate:
+that transition shape is the internal delivery contract. History keeps the newest 5000 transitions and 2000 recovered
+incidents per bucket.
+
+```bash
+# Preview evaluates a draft with the same evaluator without storing it
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/preview -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label":"Low ready IPs","name":"ready_ips","condition":"below","metric":"lastValue","threshold":10,"window":"5m"}'
+# Read rules and history with any key that reaches the bucket
+curl https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $API_KEY"
+curl "https://<worker>/v1/buckets/myapp/alerts/transitions?ruleId=al_…&limit=50" -H "authorization: Bearer $API_KEY"
+curl "https://<worker>/v1/buckets/myapp/alerts/incidents?status=recovered" -H "authorization: Bearer $API_KEY"
+# Pause, resume, edit and delete need a manage key
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/al_…/pause -H "authorization: Bearer $MANAGE_KEY"
+curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"window":"10m","consecutiveViolations":2}'
+curl -X DELETE https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization: Bearer $MANAGE_KEY"
+```
+
+The bucket alarm runs archive/retention work on every wake and also wakes for the earliest alert deadline, so idle
+buckets detect silence and stale gauges. Alert evaluations are bounded per alarm; excess due rules continue on the
+next wake. The dashboard **Alerts** tab has the rule editor (label, event, metric, filter, window, condition,
+threshold, minimum sample count, consecutive violations and cooldown), preview, pause/resume, history and delete.
+Storage is additive: opening an existing bucket creates `alerts`, `alert_transitions` and `alert_incidents`
+automatically, and existing clients, counts, marks, stats, monitors and scoped access are unchanged. A runnable curl
+walkthrough lives in [examples/alerts](examples/alerts/README.md).
+
+## Charts
+
+A saved chart draws several series on one aligned timeline in the dashboard: counters or gauges next to each other on
+a left and right axis of their own units, filtered by properties and outcome, optionally broken down by a property,
+as lines or stacked bars. **Add chart** opens the editor on a bucket's view; each series is an event, a metric
+(`total`, `ok`, `fail`, `successRate`, `valueAvg`, `valueSum` or `lastValue` for gauges), optional property filters
+and outcome, a label, color and axis, and an optional `groupBy` property that breaks the series into its top values,
+leaving smaller ones out and marked as truncated. Bars stack per axis, so the series on one axis must share a unit. All
+series share the range, timezone and resolution on screen, gaps in a reading stay gaps, and the charts refresh as live
+counts arrive. Readers can inspect a chart, toggle its series and change the range; saving, editing and deleting need
+a manage key. Up to 8 charts of up to 8 series per bucket.
+
+```bash
+curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"title": "Webshare operations", "kind": "bar", "series": [
+    {"name": "ready_ips", "metric": "lastValue", "label": "Ready IPs", "axis": "left"},
+    {"name": "fetch", "metric": "fail", "where": {"provider": "webshare"}, "label": "Failed fetches", "axis": "right"}]}'
+```
+
+`PUT /v1/buckets/:b/charts/:id` replaces a chart whole and `DELETE` removes it. `GET /v1/buckets/:b/charts` lists them
+with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
+`ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
+series with property filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so
+in `limitedFrom`; one without reads the stored counts and covers any range.
+
 ## Key access
 
 API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
 `manage`:
 
-- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, deleting one event's
+- a **bucket** manage key changes its bucket: stats, marks, alerts, retention, keys, the ingest key, deleting one event's
   data, and deleting the bucket;
 - a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
-  retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
+  alerts, retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
 - an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
   what the admin token can, including creating buckets and projects and setting the global retention;
 - an all-scope key made with `projects` and/or `buckets` reaches only those. A listed project's buckets are resolved on
@@ -1064,15 +1193,25 @@ Focusing a timing event shows its sample count, mean and approximate P50/P95/P99
 it as `timing` and its total tooltip carries the percentiles. Live pushes update timing bins and percentiles too.
 A focused event offers **delete data**, and right-clicking an event offers **Delete event data…**. The confirmation
 shows the project, bucket and exact event name (with a bucket choice when several are on screen) before removing that
-event's data. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
+event's data. The **Alerts** tab edits rules per bucket (metric, property/outcome filter, window, condition, threshold,
+minimum sample count, consecutive violations and cooldown), previews drafts, pauses/resumes and shows transition and
+incident history; alert dashboard links open the selected rule's history. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
-one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed.
+one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed. Its manager-only
+**Live Inspector** can pause and resume the ingestion stream and filter it by event name or status. Rows show UTC event
+and receipt times, type, submitted value, the contribution that row made (distinct from the current aggregate) and a
+sanitized payload, alongside bounded rejection diagnostics.
+
+### Alerts examples
+
+See [examples/alerts](examples/alerts/README.md) for a short curl walkthrough covering silence, a low gauge, low
+success rate, preview, history, pause/resume and cleanup.
 
 ### Live updates
 
-Any client can do the same. Trade the admin token for a ticket, which opens the buckets it names for 60 seconds, then
-open a WebSocket with it:
+Any client can do the same. Trade the admin token or a key for a ticket, which opens the buckets it covers for 60
+seconds, then open a WebSocket with it:
 
 ```bash
 curl -X POST https://<worker>/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
@@ -1089,7 +1228,8 @@ setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
 epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
-`type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). The ticket only matters when connecting; an open socket stays open until
+`type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). Admin-ticket sockets also carry a bounded sample of detailed accepted
+rows and rejection diagnostics for the inspector; share-link sockets receive only the aggregate `items`. The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
 live sockets. Sockets use the Durable Object WebSocket hibernation API, so an idle bucket can be evicted while they stay
 open.

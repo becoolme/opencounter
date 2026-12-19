@@ -384,6 +384,28 @@ button.ev:hover{background:var(--sel)}
 .rc .o{text-align:right;color:var(--muted)}
 .rc .o.ok{color:var(--green-ink)}
 .rc .o.bad{color:var(--fail-ink)}
+.insp-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
+.insp-controls input{flex:1 1 120px;min-width:0;height:30px;padding:5px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
+.insp-controls select{height:30px;padding:4px 6px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
+.insp-note{padding:0 18px 10px;color:var(--muted);font-size:12px}
+.insp-list{padding:4px 0 8px;font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.45}
+.ix{padding:8px 18px;border-top:1px solid var(--line2)}
+.ix:first-child{border-top:0}
+.ix .xh{display:flex;align-items:center;gap:7px;min-width:0}
+.ix .xn{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ix .xr{margin-left:auto;color:var(--faint);font-size:11px;white-space:nowrap}
+.xtag{flex:none;padding:1px 5px;border-radius:3px;background:var(--chip);color:var(--green-ink);font-size:10.5px}
+.xtag.g{background:var(--track);color:var(--gauge)}
+.xtag.neutral{background:var(--track);color:var(--muted)}
+.xtag.bad{background:var(--warn-bg);color:var(--fail-ink)}
+.xtag.late{background:var(--warn-bg);color:var(--mark)}
+.ix .xt{margin-top:4px;color:var(--muted);overflow-wrap:anywhere}
+.ix .xc{margin-top:4px;color:var(--ink2)}
+.ix .xc b{font-weight:500;color:var(--green-ink)}
+.ix.bad .xc b{color:var(--fail-ink)}
+.ix details{margin-top:5px;color:var(--muted)}
+.ix summary{cursor:pointer;color:var(--faint)}
+.ix pre{margin:5px 0 0;max-height:180px;overflow:auto;padding:7px 8px;border:1px solid var(--line2);border-radius:4px;background:var(--sel);white-space:pre-wrap;overflow-wrap:anywhere;font-size:11.5px}
 .mrow{display:grid;grid-template-columns:76px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 18px;border-top:1px solid var(--line2)}
 .mrow:first-child{border-top:0}
 .mrow .t{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint);padding-top:1px}
@@ -397,6 +419,7 @@ button.ev:hover{background:var(--sel)}
 .mrow .x:hover{color:var(--fail-ink)}
 .mform{display:grid;gap:10px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg)}
 .mform[hidden]{display:none}
+.mform label[hidden]{display:none}
 .mform label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
 .mform input,.mform textarea{width:100%;padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
 .mform textarea{min-height:56px;resize:vertical}
@@ -444,6 +467,34 @@ button.ev:hover{background:var(--sel)}
 .statp .phead .acts2{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
 .statp .phead .acts2 .ssort{min-width:150px}
 .statp .phead .acts2 .ssort .dd-btn{height:26px;font-size:12.5px}
+
+.chartone{border-top:1px solid var(--line)}
+.chartone:first-of-type{border-top:0}
+.chhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:10px 18px 0}
+.chhead .t{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chhead .acts2{display:flex;gap:10px;align-items:center}
+.chwrap{padding:4px 8px 0}
+.chsvg{display:block;width:100%;height:260px}
+.chaxis{font:10px "IBM Plex Mono",monospace;fill:var(--faint)}
+.chgrid{stroke:var(--line2);stroke-width:1}
+.chzero{stroke:var(--line);stroke-width:1}
+.chmark{stroke:var(--mark);stroke-width:1.5;stroke-dasharray:3 4}
+.chhit{fill:transparent;cursor:crosshair}
+.chlegend{display:flex;flex-wrap:wrap;gap:6px 14px;padding:6px 18px 12px;font-size:12.5px}
+.chlegend button{display:inline-flex;align-items:center;gap:7px;border:0;background:none;padding:2px 0;color:var(--ink2)}
+.chlegend button[aria-pressed=false]{color:var(--faint);text-decoration:line-through}
+.chlegend .sw{width:10px;height:10px;flex:none}
+.chlegend .tr{color:var(--mark);font-size:11px;text-decoration:none}
+.chmeta{padding:0 18px 12px;color:var(--muted);font-size:12px}
+.chmeta span+span::before{content:" · "}
+.chform .cser{display:grid;grid-template-columns:minmax(120px,1.25fr) 112px 88px minmax(100px,1fr) 78px 74px 96px 60px minmax(150px,1.4fr) auto;gap:8px;align-items:end;padding:10px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}
+.chform .cser+.cser{margin-top:8px}
+.chform input[type=text],.chform input[type=number],.chform select{height:32px;padding:4px 7px}
+.chform .x{align-self:center;height:28px}
+.chform .hint{grid-column:1/-1;margin-top:-4px;color:var(--faint);font-size:11.5px}
+@media (max-width:1100px){.chform .cser{grid-template-columns:repeat(5,minmax(0,1fr))}.chform .x{grid-column:5}}
+@media (max-width:760px){.chform .cser{grid-template-columns:1fr 1fr}.chform .x{grid-column:2}.chsvg{height:220px}.chlegend{gap:5px 10px;font-size:12px}}
+
 .active-pages{border-top:1px solid var(--line);padding:12px 18px 14px;background:var(--sel)}
 .active-pages[hidden]{display:none}
 .active-pages .ah{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:12px;padding-bottom:6px;font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted)}
@@ -477,6 +528,21 @@ button.ev:hover{background:var(--sel)}
 .acc.m{color:var(--ink);border-color:var(--ink2)}
 .krow.ik{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 96px 96px 56px}
 .knote{padding:12px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line2)}
+.arow{display:grid;grid-template-columns:minmax(0,1.5fr) 108px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
+.arow:first-child{border-top:0}
+.arow .an{min-width:0;display:flex;flex-direction:column;gap:2px}
+.arow .an b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arow .an span,.arow .ad{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arow .ad{display:flex;flex-direction:column;gap:2px}
+.astate{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;border:1px solid var(--line);border-radius:4px;padding:1px 6px;color:var(--muted)}
+.astate.firing{color:var(--fail-ink);border-color:var(--warn-line);background:var(--warn-bg)}
+.astate.pending{color:var(--mark);border-color:var(--mark)}
+.astate.recovered{color:var(--green-ink);border-color:var(--green-soft)}
+.arow .aacts{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.apreview{margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink2);white-space:pre-wrap}
+.atrans{padding:10px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:11.5px;display:flex;flex-direction:column;gap:5px}
+.atrans .ah{color:var(--muted)}
+@media (max-width:900px){.arow{grid-template-columns:minmax(0,1fr) auto}.arow .ad{grid-column:1/-1}.arow .aacts{grid-column:1/-1;justify-content:flex-start}}
 .fresh{display:grid;gap:8px;padding:14px 18px;border-top:1px solid var(--line);background:var(--sel)}
 .fresh[hidden]{display:none}
 .fresh code{font-family:"IBM Plex Mono",monospace;font-size:12.5px;word-break:break-all;color:var(--ink)}
@@ -1230,7 +1296,7 @@ function parseHash() {
   }
   // Keys are not tied to a project; older project and bucket key links open the one keys page.
   if (/^#(p|b)[/][^/]+[/]keys$/.test(h)) return { kind: "global", name: "", tab: "keys", sel: [] };
-  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys))?$/.exec(h);
+  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys|alerts))?$/.exec(h);
   if (m) {
     const name = decodeURIComponent(m[2]);
     const tab = m[3] || "overview";
@@ -1279,7 +1345,7 @@ function renderBar() {
   const tab = v && !making ? v.tab : "overview";
   const cur = v && (v.kind === "project" || making && v.name) ? "p/" + v.name : making ? "+new" : "";
   const groups = [];
-  if (tab !== "overview") groups.push({ items: [{ value: "", text: "global" }] });
+  if (tab === "retention" || tab === "keys") groups.push({ items: [{ value: "", text: "global" }] });
   if (side.projects.length) groups.push({ label: "Projects", items: side.projects.map((p) => ({ value: "p/" + p.name, text: p.name })) });
   groups.push({ items: [{ value: "+new", text: "+ New project" }] });
   const scope = dropdown({ cls: "scope", label: "Project", value: cur, groups, onChange: (val) => {
@@ -1295,6 +1361,7 @@ function renderBar() {
   };
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
     el("a", { href: target("overview"), "aria-current": !making && tab === "overview" ? "page" : null, text: "Overview" }),
+    el("a", { href: target("alerts"), "aria-current": !making && tab === "alerts" ? "page" : null, text: "Alerts" }),
     el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
     el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }),
     el("a", { href: "/docs", text: "Docs" }));
@@ -1474,7 +1541,7 @@ function route() {
     const page = el("div", {});
     if (view.kind === "project") mainEl.append(el("div", { class: "meta" }, bucketChips(view)));
     mainEl.append(page);
-    (view.tab === "retention" ? retentionPage : keysPage)(page);
+    (view.tab === "retention" ? retentionPage : view.tab === "alerts" ? (p) => alertsPage(view, p) : keysPage)(page);
     return;
   }
   load(mainEl);
@@ -2164,7 +2231,7 @@ function startLive(buckets, onItems, onStatus, onResync) {
           L.retry = 0;
           L.setStatus("live");
           if (again) L.onResync();
-        } else if (m.type === "events") L.onItems(b, m.items || []);
+        } else if (m.type === "events") L.onItems(b, m.items || [], m);
       };
       s.onclose = () => retry();
       return s;
@@ -2219,6 +2286,253 @@ function mergeActivePages(list) {
     .sort((a, b) => b.visitors - a.visitors || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   for (const r of sorted.slice(8)) other += r.visitors;
   return { rows: sorted.slice(0, 8), otherVisitors: other, unknownVisitors: unknown };
+}
+
+/* ---------------- Live Inspector ---------------- */
+
+const INSPECTOR_ROWS = 100;
+/** UTC, with the date visible: inspector rows explain late data as much as current data. */
+function utcFull(t) {
+  if (t === null || t === undefined || !Number.isFinite(t)) return "—";
+  return new Date(t).toISOString().replace("T", " ").replace(".000Z", "Z");
+}
+function timeValue(v) { return typeof v === "number" ? v : Date.parse(v); }
+/** Exact numbers matter when reconciling a submission with a contribution; do not round them like chart tiles. */
+function exactNum(v) { return v === null || v === undefined ? "—" : String(v); }
+
+/**
+ * The manager-only inspector. Initial rows come from the same recent raw events the REST API
+ * reads; after that the manager sockets carry detailed rows with each live push. Rows are kept in
+ * this page only, capped, and deduplicated by raw id so reconnecting does not repeat them.
+ */
+function liveInspector(buckets, seq) {
+  const rows = [];
+  const keys = new Set();
+  const pending = [];
+  let rowSeq = 0;
+  let paused = false;
+  let refreshing = false;
+  let droppedEvents = 0;
+  let droppedRejections = 0;
+
+  const nameInput = el("input", { type: "search", placeholder: "Filter event name", "aria-label": "Filter by event name", autocomplete: "off", spellcheck: "false" });
+  const statusInput = el("select", { "aria-label": "Filter by status" },
+    el("option", { value: "all", text: "All statuses" }),
+    el("option", { value: "ok", text: "Succeeded" }),
+    el("option", { value: "fail", text: "Failed" }),
+    el("option", { value: "none", text: "No status" }),
+    el("option", { value: "rejected", text: "Rejected / deduplicated" }));
+  const pauseBtn = el("button", { class: "btn small", type: "button", text: "Pause", "aria-pressed": "false" });
+  const note = el("div", { class: "insp-note", text: "Loading inspection rows…" });
+  const dropped = el("div", { class: "insp-note", hidden: true });
+  const list = el("div", { class: "insp-list" });
+
+  const keyOf = (r) => {
+    if (r.kind === "rejected") return "rj:" + r.bucket + ":" + r.id + ":" + r.receivedAt;
+    if (r.id !== null) return "ac:" + r.bucket + ":" + r.id;
+    // A live-only row has no raw id (raw retention is off, or this late event is outside it).
+    // There is no stored copy to deduplicate it against, so keep every one, even identical twins.
+    return "ac:" + r.bucket + ":live:" + rowSeq++;
+  };
+  const acceptedRow = (bucket, e) => {
+    const type = e.type === "gauge" || e.type === "counter" || e.type === "timing" ? e.type : null;
+    const c = e.contribution || {};
+    return {
+      kind: "accepted",
+      bucket,
+      id: typeof e.id === "number" ? e.id : null,
+      eventAt: timeValue(e.eventAt),
+      receivedAt: timeValue(e.receivedAt),
+      name: String(e.name || ""),
+      type,
+      status: e.status || (e.payload && e.payload.ok === true ? "ok" : e.payload && e.payload.ok === false ? "fail" : "none"),
+      value: typeof e.value === "number" ? e.value : null,
+      contribution: Object.assign({}, c, { slot: timeValue(c.slot) }),
+      payload: e.payload || {},
+    };
+  };
+  const rejectionRow = (bucket, r) => ({
+    kind: "rejected",
+    bucket,
+    id: String(r.id || ""),
+    batch: String(r.batch || ""),
+    index: typeof r.index === "number" ? r.index : -1,
+    code: String(r.code || "invalid_event"),
+    receivedAt: timeValue(r.receivedAt),
+    eventAt: 0,
+  });
+
+  const shown = () => {
+    const term = nameInput.value.trim();
+    const status = statusInput.value;
+    return rows.filter((r) => {
+      if (term && (r.kind !== "accepted" || !r.name.includes(term))) return false;
+      if (status === "all") return true;
+      if (status === "rejected") return r.kind === "rejected";
+      return r.kind === "accepted" && r.status === status;
+    });
+  };
+  const contributionText = (r) => {
+    const c = r.contribution || {};
+    const gauge = r.type === "gauge";
+    const total = typeof c.total === "number" ? c.total : 1;
+    const parts = [total === 1 ? (gauge ? "+1 report" : "+1 event") : (total < 0 ? "" : "+") + exactNum(total) + " total"];
+    if (c.ok) parts.push("+1 ok");
+    if (c.fail) parts.push("+1 failure");
+    if (c.valueCount) parts.push((c.valueSum < 0 ? "" : "+") + exactNum(c.valueSum) + " value sum");
+    if (gauge) parts.push("reading " + exactNum(c.gaugeReading) + " (latest wins)");
+    if (c.timing) parts.push("timing bin ≥ " + exactNum(c.timing.edge) + " ms");
+    return parts.join(" · ") + " · slot " + utcFull(c.slot);
+  };
+  const payloadDetails = (r) => {
+    // fromEntries keeps even a valid property literally named "__proto__" as data.
+    const clean = Object.fromEntries(Object.entries(r.payload || {}).filter(([, v]) => v !== null && v !== undefined));
+    if (!Object.keys(clean).length) return null;
+    return el("details", {}, el("summary", { text: "sanitized payload" }), el("pre", { text: JSON.stringify(clean, null, 2) }));
+  };
+  const rowEl = (r) => {
+    if (r.kind === "rejected") {
+      const duplicate = r.code === "deduplicated";
+      return el("div", { class: "ix bad" },
+        el("div", { class: "xh" },
+          el("span", { class: "xn", text: duplicate ? "deduplicated input" : "rejected input" }),
+          el("span", { class: "xtag bad", text: duplicate ? "deduplicated" : "rejected" }),
+          buckets.length > 1 ? el("span", { class: "xr", text: r.bucket }) : null),
+        el("div", { class: "xt", text: "received " + utcFull(r.receivedAt) + " · batch " + r.batch + " · index " + (r.index < 0 ? "whole batch" : r.index) }),
+        el("div", { class: "xc" }, el("b", { text: "Contribution" }), duplicate ? " 0 · an identical keyed event was already stored" : " 0 · nothing stored"),
+        el("div", { class: "xt", text: (duplicate ? "code " : "error ") + r.code + " · no request body, key, IP address or invalid payload kept" }));
+    }
+    const late = r.receivedAt - r.eventAt > 300000;
+    const type = r.type || "unknown";
+    return el("div", { class: "ix" },
+      el("div", { class: "xh" },
+        el("span", { class: "xn", text: r.name }),
+        el("span", { class: "xtag" + (r.type === "gauge" ? " g" : ""), title: r.type ? null : "Stored before event types were kept", text: type }),
+        r.status === "ok" ? el("span", { class: "xtag", text: "succeeded" }) : r.status === "fail" ? el("span", { class: "xtag bad", text: "failed" }) : el("span", { class: "xtag neutral", text: "no status" }),
+        late ? el("span", { class: "xtag late", title: "The event time is more than five minutes before its receipt time", text: "late" }) : null,
+        buckets.length > 1 ? el("span", { class: "xr", text: r.bucket }) : null),
+      el("div", { class: "xt", text: "event " + utcFull(r.eventAt) + " · received " + utcFull(r.receivedAt) + " · submitted value " + exactNum(r.value) }),
+      el("div", { class: "xc" }, el("b", { text: "Contribution" }), " " + contributionText(r)),
+      payloadDetails(r));
+  };
+  const drawDropped = () => {
+    dropped.hidden = !droppedEvents && !droppedRejections;
+    dropped.textContent = dropped.hidden ? "" : "Live detail cap reached: " + droppedEvents + " accepted and " + droppedRejections + " rejected rows were omitted. Some rows may be unavailable.";
+  };
+  const draw = () => {
+    const matching = shown();
+    list.replaceChildren(...(matching.length ? matching.map(rowEl) : [el("p", { class: "empty", style: "padding:12px 18px", text: rows.length ? "No rows match these filters." : "No inspection rows yet." })]));
+    drawDropped();
+  };
+  const addRows = (incoming) => {
+    let added = 0;
+    for (const r of incoming) {
+      const key = keyOf(r);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      r.key = key;
+      rows.push(r);
+      added++;
+    }
+    if (!added) return 0;
+    rows.sort((a, b) => b.receivedAt - a.receivedAt || (b.eventAt || 0) - (a.eventAt || 0) || ((typeof b.id === "number" ? b.id : 0) - (typeof a.id === "number" ? a.id : 0)) || String(b.id).localeCompare(String(a.id)));
+    while (rows.length > INSPECTOR_ROWS) keys.delete(rows.pop().key);
+    draw();
+    return added;
+  };
+  const drawMeta = (parts) => {
+    if (!parts.length) {
+      note.textContent = "Inspector unavailable: no bucket answered. It retries with the next refresh.";
+      return;
+    }
+    const hs = parts.map((p) => p.history || {});
+    const noRaw = hs.some((h) => h.rawAvailable === false);
+    const bounded = hs.filter((h) => typeof h.rawRetentionDays === "number" && h.rawRetentionDays > 0);
+    const unbounded = hs.some((h) => h.rawUnbounded === true);
+    const dayCounts = [...new Set(bounded.map((h) => h.rawRetentionDays))].sort((a, b) => a - b);
+    const raw = noRaw
+      ? "Some buckets do not keep raw events; their accepted rows appear only while live."
+      : unbounded
+        ? "Accepted history comes from raw events kept without a time limit."
+        : dayCounts.length > 1
+          ? "Accepted history comes from raw events, kept " + dayCounts[0] + " to " + dayCounts[dayCounts.length - 1] + " days depending on the bucket."
+          : dayCounts.length
+            ? "Accepted history comes from raw events, kept about " + dayCounts[0] + " days."
+            : "Accepted history comes from raw events.";
+    const since = Math.min(...hs.map((h) => timeValue(h.diagnosticsSince)).filter(Number.isFinite));
+    const ttl = Math.round(((hs[0] && hs[0].diagnosticsTtlMs) || 900000) / 60000);
+    const cap = (hs[0] && hs[0].diagnosticsMaxEntries) || 100;
+    note.textContent = "At most " + INSPECTOR_ROWS + " rows are shown. " + raw + " Rejection diagnostics are in memory only, up to " + cap + " entries for at most " + ttl + " minutes" + (Number.isFinite(since) ? ", available since " + utcFull(since) : "") + "; older, evicted or pre-restart diagnostics are unavailable. Contribution is what each row added, not the current aggregate.";
+  };
+  const holdRows = (incoming) => {
+    pending.push(...incoming);
+    while (pending.length > INSPECTOR_ROWS) { if (pending.shift().kind === "rejected") droppedRejections++; else droppedEvents++; }
+  };
+  let refreshAgain = false;
+  const refresh = async () => {
+    if (paused) return;
+    if (refreshing) { refreshAgain = true; return; }
+    refreshing = true;
+    try {
+      do {
+        refreshAgain = false;
+        try {
+          const q = new URLSearchParams({ limit: String(INSPECTOR_ROWS) });
+          const parts = (await Promise.all(buckets.map((b) =>
+            api("/v1/buckets/" + encodeURIComponent(b) + "/inspect?" + q).then((r) => Object.assign({ bucket: b }, r), soft)))).filter(Boolean);
+          if (seq !== loadSeq) break;
+          const incoming = [];
+          for (const p of parts) {
+            for (const e of p.events || []) incoming.push(acceptedRow(p.bucket, e));
+            for (const r of p.rejections || []) incoming.push(rejectionRow(p.bucket, r));
+          }
+          // A refresh already in flight when Pause was pressed must not move the rows either.
+          if (paused) holdRows(incoming); else addRows(incoming);
+          drawMeta(parts);
+          draw();
+        } catch (x) {
+          fail(x);
+        }
+      } while (refreshAgain && !paused && seq === loadSeq);
+    } finally {
+      refreshing = false;
+    }
+  };
+  pauseBtn.addEventListener("click", () => {
+    paused = !paused;
+    pauseBtn.textContent = paused ? "Resume" : "Pause";
+    pauseBtn.setAttribute("aria-pressed", String(paused));
+    if (!paused) {
+      const held = pending.splice(0);
+      addRows(held);
+      refresh();
+    }
+    draw();
+  });
+  nameInput.addEventListener("input", draw);
+  statusInput.addEventListener("change", draw);
+
+  const panel = el("section", { class: "panel", "aria-label": "Live Inspector" },
+    el("div", { class: "phead" }, el("span", { class: "t", text: "Live Inspector" }), el("span", { class: "s", text: "accepted rows + rejected input" })),
+    el("div", { class: "insp-controls" }, pauseBtn, nameInput, statusInput),
+    note,
+    dropped,
+    list);
+
+  const saw = (bucket, push) => {
+    if (seq !== loadSeq) return;
+    droppedEvents += push.droppedEvents || 0;
+    droppedRejections += push.droppedRejections || 0;
+    const incoming = [];
+    for (const e of push.events || []) incoming.push(acceptedRow(bucket, e));
+    for (const r of push.rejections || []) incoming.push(rejectionRow(bucket, r));
+    if (paused) holdRows(incoming);
+    else addRows(incoming);
+    draw();
+  };
+
+  refresh();
+  return { panel, saw, refresh };
 }
 
 function change(a, b) { return b ? (a - b) / b : null; }
@@ -2340,6 +2654,9 @@ async function load(main, quiet, keepLive) {
   statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
     ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard, activeControl) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
+  // Manager-only: public pages and share links keep the small Recent panel instead.
+  const inspectorUi = !PUB && Array.isArray(o.recent) && buckets.length ? liveInspector(buckets, seq) : null;
+  const chartsUi = single && !PUB ? chartsSection(root, () => d.names.map((n) => n.name), () => seq === loadSeq, readOnly, d.marks) : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -2494,6 +2811,8 @@ async function load(main, quiet, keepLive) {
     el("div", { class: "phead" }, el("span", { class: "t", text: "Recent" })), recentBox);
   let recentTimer = 0;
   const refreshRecent = () => {
+    // Managers see the inspector instead of this panel; fetching rows for it would be wasted work.
+    if (inspectorUi) return;
     if (recentTimer) return;
     recentTimer = setTimeout(async () => {
       recentTimer = 0;
@@ -2616,7 +2935,7 @@ async function load(main, quiet, keepLive) {
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
     placeDrill();
 
-    const right = POLLS ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
+    const right = POLLS ? [reasonsPanel, marksPanel] : [reasonsPanel, inspectorUi ? inspectorUi.panel : recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {
       right.push(el("section", { class: "panel", "aria-label": "By bucket" },
         el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
@@ -2627,7 +2946,7 @@ async function load(main, quiet, keepLive) {
           spark(b.points, gauge ? "lastValue" : "total", gauge ? "var(--gauge)" : "var(--green)")))));
     }
     if (statsUi) statsUi.draw();
-    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
+    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
     drawPulse();
     if (box.isConnected) flushNums();
   };
@@ -2670,8 +2989,9 @@ async function load(main, quiet, keepLive) {
     }, Math.max(250, gaugeAt + GAUGE_MS - Date.now()));
   };
   const isGauge = (it) => it.type === "gauge" || d.names.some((n) => n.name === it.name && n.type === "gauge");
-  const onItems = (bucket, items) => {
+  const onItems = (bucket, items, push) => {
     if (seq !== loadSeq) return;
+    if (inspectorUi) inspectorUi.saw(bucket, push || {});
     for (const it of items) {
       pulse[PULSE_BINS - 1] += it.total;
       if (statsUi) statsUi.saw(it, bucket);
@@ -2700,6 +3020,7 @@ async function load(main, quiet, keepLive) {
       mix(row, it, 1);
       bumpSeen(row, it.last);
     }
+    if (chartsUi) chartsUi.saw(items);
     d.names.sort((a, b) => b.total - a.total);
     d.updated = Date.now();
     setUpdated();
@@ -2736,7 +3057,15 @@ async function load(main, quiet, keepLive) {
     for (const s of box.querySelectorAll(".seen[data-t]")) s.textContent = ago(Number(s.dataset.t));
     for (const s of box.querySelectorAll(".mon-age[data-t]")) s.textContent = ago(Number(s.dataset.t));
   }, CLOCK_MS);
-  const onStatus = () => drawPulse();
+  let inspectorSynced = false;
+  const onStatus = (st) => {
+    drawPulse();
+    // Close the small gap between the first inspection read and the sockets going live.
+    if (st === "live" && inspectorUi && !inspectorSynced) {
+      inspectorSynced = true;
+      inspectorUi.refresh();
+    }
+  };
   const onResync = () => load(main, true);
   // Refresh the rolling active card every 20 s while the tab is visible. Public pages with polling
   // refresh through their overview; a live share reloads its overview quietly to age the window.
@@ -2760,6 +3089,8 @@ async function load(main, quiet, keepLive) {
   } else if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
+    // Kept sockets do not send another ready message, so close the redraw's inspection gap here.
+    if (inspectorUi) inspectorUi.refresh();
     drawPulse();
   } else startLive(buckets, onItems, onStatus, onResync);
 }
@@ -2891,6 +3222,347 @@ async function shareForm(meta, sh) {
   };
 }
 
+/* ---------------- Alerts ---------------- */
+
+function alertsPage(v, main) {
+  const enc = encodeURIComponent;
+  const buckets = shownBuckets(v).filter((b) => side.buckets.some((x) => x.name === b));
+  if (!buckets.length) {
+    main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "No buckets in this view." })));
+    return;
+  }
+  const seq = loadSeq;
+  const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
+  let rows = [];
+  let editing = null;
+  let historyKey = "";
+  let historyOpen = null;
+  const count = el("span", { class: "s", text: "" });
+  const rowsBox = el("div", {});
+  const historyBox = el("section", { class: "panel", "aria-label": "Alert history", hidden: true });
+  const msg = el("span", { class: "msg" });
+  const previewBox = el("pre", { class: "apreview", hidden: true });
+  const CONDITION_LABELS = {
+    noData: "No data for the window",
+    staleGauge: "Stale gauge (freshness monitor)",
+    above: "Above threshold",
+    below: "Below threshold",
+    drop: "Percentage drop vs previous window",
+    lowSuccessRate: "Low success rate",
+  };
+
+  const bucketSelect = el("select", { "aria-label": "Bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
+  const labelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Silent workers" });
+  const eventInput = el("input", { type: "text", maxlength: "100", required: true, placeholder: "worker_heartbeat", list: "alert-event-names" });
+  const namesList = el("datalist", { id: "alert-event-names" });
+  const conditionSel = el("select", {}, Object.keys(CONDITION_LABELS).map((k) => el("option", { value: k, text: CONDITION_LABELS[k] })));
+  const metricSel = el("select", {},
+    el("option", { value: "total", text: "Event count" }),
+    el("option", { value: "valueSum", text: "Value sum" }),
+    el("option", { value: "valueAvg", text: "Average value" }),
+    el("option", { value: "lastValue", text: "Latest value (gauge)" }),
+    el("option", { value: "successRate", text: "Success rate" }),
+    el("option", { value: "ok", text: "Succeeded count" }),
+    el("option", { value: "fail", text: "Failed count" }));
+  const thresholdInput = el("input", { type: "number", step: "any", placeholder: "10" });
+  const thresholdCaption = el("span", { text: "Threshold" });
+  const windowInput = el("input", { type: "text", value: "15m", placeholder: "15m, 1h or 7d" });
+  const minInput = el("input", { type: "number", min: "0", step: "1", value: "0" });
+  const consecutiveInput = el("input", { type: "number", min: "1", step: "1", value: "1" });
+  const cooldownInput = el("input", { type: "text", value: "5m", placeholder: "5m or 0m" });
+  const filterInput = el("input", { type: "text", placeholder: '{"provider":"webshare"}' });
+  const statusSel = el("select", {},
+    el("option", { value: "all", text: "All events" }),
+    el("option", { value: "ok", text: "Succeeded only" }),
+    el("option", { value: "fail", text: "Failed only" }));
+
+  const fixedMetric = () => {
+    const c = conditionSel.value;
+    return c === "noData" ? "total" : c === "staleGauge" ? "lastValue" : c === "lowSuccessRate" ? "successRate" : null;
+  };
+  const syncFields = () => {
+    const c = conditionSel.value;
+    const fixed = fixedMetric();
+    metricSel.disabled = !!fixed;
+    if (fixed) metricSel.value = fixed;
+    const noThreshold = c === "noData" || c === "staleGauge";
+    thresholdInput.disabled = noThreshold;
+    thresholdInput.parentNode.hidden = noThreshold;
+    thresholdCaption.textContent = c === "lowSuccessRate" ? "Threshold (percent, 0–100; 20 means 20%)" : c === "drop" ? "Drop percent (above 0, up to 100)" : noThreshold ? "Threshold" : "Threshold value";
+    filterInput.disabled = noThreshold;
+    filterInput.parentNode.hidden = noThreshold;
+    statusSel.parentNode.hidden = noThreshold || metricSel.value !== "total";
+  };
+  conditionSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
+  metricSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
+  conditionSel.value = "noData";
+  bucketSelect.addEventListener("change", () => { loadNames(); });
+
+  const fmtAlert = (r, value) => {
+    if (value === null || value === undefined) return "—";
+    if (r.condition === "lowSuccessRate") return fmt(value, "successRate");
+    if (r.condition === "drop") return fmt(value, "total") + "%";
+    if (r.condition === "noData" || r.condition === "staleGauge") return durationText(Math.max(0, Math.round(value)));
+    return fmt(value, r.metric || "total");
+  };
+  const ruleSummary = (r) => {
+    let text = r.name + " · ";
+    if (r.condition === "noData") text += "no data for " + durationText(r.windowMs);
+    else if (r.condition === "staleGauge") text += "stale gauge";
+    else {
+      const cmp = r.condition === "above" ? "above " : r.condition === "below" ? "below " : r.condition === "drop" ? "drop at least " : "success below ";
+      const threshold = r.condition === "lowSuccessRate" ? fmt(r.threshold, "successRate") : r.condition === "drop" ? fmt(r.threshold, "total") + "%" : fmt(r.threshold, r.metric);
+      text += r.metric + " · " + cmp + threshold + " · " + durationText(r.windowMs);
+      if (r.minSamples) text += " · " + r.minSamples + "+ samples";
+      if (r.consecutiveViolations > 1) text += " · " + r.consecutiveViolations + " in a row";
+      if (r.cooldownMs) text += " · cooldown " + durationText(r.cooldownMs);
+      if (r.status !== "all") text += " · " + r.status + " only";
+      if (Object.keys(r.where || {}).length) text += " · " + JSON.stringify(r.where);
+    }
+    return text;
+  };
+
+  const loadNames = async () => {
+    try {
+      const r = await api("/v1/buckets/" + enc(bucketSelect.value) + "/names?limit=100");
+      namesList.replaceChildren(...r.names.map((n) => el("option", { value: n.name })));
+    } catch (x) { soft(x); }
+  };
+
+  const buildBody = () => {
+    const label = labelInput.value.trim();
+    if (!label) return "Give the alert a label.";
+    const name = eventInput.value.trim();
+    if (!name) return "Enter the event name this alert watches.";
+    const condition = conditionSel.value;
+    const windowMs = durationValue(windowInput.value);
+    if (windowMs === null || windowMs <= 0) return "Window must be a duration such as 15m, 1h or 7d.";
+    const cdText = cooldownInput.value.trim();
+    const cooldownMs = cdText === "" ? 0 : durationValue(cdText);
+    if (cooldownMs === null) return "Cooldown must be a duration such as 5m, or 0m for none.";
+    const minSamples = Number(minInput.value);
+    if (!Number.isInteger(minSamples) || minSamples < 0) return "Minimum samples must be a whole number from 0 up.";
+    const consecutiveViolations = Number(consecutiveInput.value);
+    if (!Number.isInteger(consecutiveViolations) || consecutiveViolations < 1) return "Consecutive violations must be a whole number from 1 up.";
+    const noThreshold = condition === "noData" || condition === "staleGauge";
+    let threshold = null;
+    if (!noThreshold) {
+      if (thresholdInput.value.trim() === "") return "Enter a numeric threshold.";
+      let raw = Number(thresholdInput.value);
+      if (!Number.isFinite(raw)) return "Enter a numeric threshold.";
+      if (condition === "lowSuccessRate") raw = raw / 100;
+      threshold = raw;
+    }
+    let where = {};
+    if (!noThreshold) {
+      const text = filterInput.value.trim();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 'Filter must be a JSON object of property values such as {"plan":"pro"}.';
+          where = parsed;
+        } catch (x) { return 'Filter must be valid JSON such as {"plan":"pro"}, or empty for no property filter.'; }
+      }
+    }
+    const metric = fixedMetric() || metricSel.value;
+    const status = noThreshold || metric !== "total" ? "all" : statusSel.value;
+    return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status } };
+  };
+
+  const closeForm = () => {
+    editing = null;
+    form.hidden = true;
+    addBtn.hidden = false;
+    previewBox.hidden = true;
+    msg.className = "msg";
+    msg.textContent = "";
+  };
+  const fillForm = (r) => {
+    editing = r && r.id ? r : null;
+    bucketSelect.value = r.bucket || buckets[0];
+    bucketSelect.disabled = !!editing;
+    labelInput.value = r.label || "";
+    eventInput.value = r.name || "";
+    conditionSel.value = r.condition || "noData";
+    metricSel.value = r.metric || "total";
+    thresholdInput.value = r.threshold === null || r.threshold === undefined ? "" : String(r.condition === "lowSuccessRate" ? Math.round(r.threshold * 100000) / 1000 : r.threshold);
+    windowInput.value = durationText(r.windowMs || 15 * 60000);
+    minInput.value = String(r.minSamples === undefined ? 0 : r.minSamples);
+    consecutiveInput.value = String(r.consecutiveViolations === undefined ? 1 : r.consecutiveViolations);
+    cooldownInput.value = durationText(r.cooldownMs === undefined ? 5 * 60000 : r.cooldownMs);
+    filterInput.value = r.where && Object.keys(r.where).length ? JSON.stringify(r.where) : "";
+    statusSel.value = r.status || "all";
+    syncFields();
+    previewBox.hidden = true;
+    msg.className = "msg";
+    msg.textContent = "";
+    form.hidden = false;
+    addBtn.hidden = true;
+    saveBtn.textContent = editing ? "Save alert" : "Add alert";
+    loadNames();
+    labelInput.focus();
+  };
+  const openNew = () => fillForm({ bucket: bucketSelect.value || buckets[0], condition: "noData", metric: "total", windowMs: 15 * 60000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 5 * 60000, where: {}, status: "all" });
+  const openEdit = (r) => {
+    fillForm(r);
+    form.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+
+  const previewBtn = el("button", { class: "btn small", type: "button", text: "Preview", onclick: async () => {
+    const built = buildBody();
+    if (typeof built === "string") { msg.className = "msg bad"; msg.textContent = built; return; }
+    previewBtn.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Checking…";
+    try {
+      const r = await api("/v1/buckets/" + enc(built.bucket) + "/alerts/preview", "POST", built.body);
+      const e = r.evaluation;
+      const word = e.outcome === "violation" ? "would violate" : e.outcome === "ok" ? "healthy" : "cannot decide";
+      let line = "Preview: " + word + " · observed " + fmtAlert(r.rule, e.observedValue) + " · threshold " + fmtAlert(r.rule, e.threshold);
+      if (e.sampleCount !== null && e.sampleCount !== undefined) line += " · samples " + e.sampleCount;
+      if (e.reason) line += " · " + e.reason;
+      previewBox.textContent = line;
+      previewBox.hidden = false;
+      msg.textContent = "";
+    } catch (x) {
+      if (fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+    previewBtn.disabled = false;
+  } });
+
+  const saveBtn = el("button", { class: "btn primary small", type: "submit", text: "Add alert" });
+  const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    const built = buildBody();
+    if (typeof built === "string") { msg.className = "msg bad"; msg.textContent = built; return; }
+    saveBtn.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Saving…";
+    try {
+      if (editing) await api("/v1/buckets/" + enc(editing.bucket) + "/alerts/" + editing.id, "PATCH", built.body);
+      else await api("/v1/buckets/" + enc(built.bucket) + "/alerts", "POST", built.body);
+      saveBtn.disabled = false;
+      closeForm();
+      await reload();
+    } catch (x) {
+      saveBtn.disabled = false;
+      if (fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+  } },
+    el("label", {}, "Bucket", bucketSelect),
+    el("div", { class: "two" }, el("label", {}, "Label", labelInput), el("label", {}, "Event", eventInput)),
+    namesList,
+    el("div", { class: "two" }, el("label", {}, "Condition", conditionSel), el("label", {}, "Metric", metricSel)),
+    el("div", { class: "two" }, el("label", {}, thresholdCaption, thresholdInput), el("label", {}, "Window", windowInput)),
+    el("div", { class: "two" }, el("label", {}, "Minimum samples", minInput), el("label", {}, "Consecutive violations", consecutiveInput)),
+    el("div", { class: "two" }, el("label", {}, "Cooldown", cooldownInput), el("label", {}, "Outcome filter", statusSel)),
+    el("label", {}, "Property filter (optional JSON object)", filterInput),
+    previewBox,
+    el("div", { class: "row" }, saveBtn, previewBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), msg),
+    el("span", { class: "msg", text: "Condition noData watches silence for the event; staleGauge uses its freshness monitor. Thresholds use the metric's units, except lowSuccessRate and drop which take percentages. Property filters read raw events, so only as far back as raw events are kept." }));
+
+  const showHistory = async (r) => {
+    historyKey = r.bucket + ":" + r.id;
+    historyOpen = r;
+    historyBox.hidden = false;
+    historyBox.replaceChildren(el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "History · " + r.label }), el("span", { class: "s", text: r.name })),
+      el("button", { class: "btn small", type: "button", text: "Close", onclick: () => { historyBox.hidden = true; historyKey = ""; historyOpen = null; } })),
+      el("p", { class: "empty", text: "Loading…" }));
+    try {
+      const [tr, inc] = await Promise.all([
+        api("/v1/buckets/" + enc(r.bucket) + "/alerts/transitions?ruleId=" + enc(r.id) + "&limit=50"),
+        api("/v1/buckets/" + enc(r.bucket) + "/alerts/incidents?ruleId=" + enc(r.id) + "&limit=20"),
+      ]);
+      if (seq !== loadSeq) return;
+      const lines = [];
+      if (inc.incidents.length) {
+        lines.push(el("div", { class: "ah", text: "Incidents (newest first)" }));
+        for (const i of inc.incidents) {
+          lines.push(el("div", { text: (i.status === "firing" ? "open" : "recovered") + " · " + i.id + " · started " + stamp(Date.parse(i.startedAt)) + (i.recoveredAt ? " · recovered " + stamp(Date.parse(i.recoveredAt)) : "") }));
+        }
+      }
+      lines.push(el("div", { class: "ah", text: "Transitions (newest first)" }));
+      if (!tr.transitions.length) lines.push(el("div", { class: "msg", text: "No transitions yet." }));
+      for (const t of tr.transitions) {
+        lines.push(el("div", { text: stamp(Date.parse(t.timestamp)) + " · " + t.kind + (t.incidentId ? " · " + t.incidentId : "") + " · observed " + fmtAlert(t.rule, t.observedValue) + " · threshold " + fmtAlert(t.rule, t.threshold) + " · event " + t.eventId }));
+      }
+      historyBox.replaceChildren(
+        el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "History · " + r.label }), el("span", { class: "s", text: r.name })),
+          el("button", { class: "btn small", type: "button", text: "Close", onclick: () => { historyBox.hidden = true; historyKey = ""; historyOpen = null; } })),
+        el("div", { class: "atrans" }, ...lines));
+      historyBox.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    } catch (x) {
+      if (seq !== loadSeq) return;
+      if (fail(x)) return;
+      historyBox.replaceChildren(el("p", { class: "empty err", text: x.message }));
+    }
+  };
+
+  const alertRow = (r) => {
+    const stateClass = r.paused ? "" : r.state;
+    const summary = ruleSummary(r);
+    const previous = r.lastEvaluatedAt ? "checked " + stamp(Date.parse(r.lastEvaluatedAt)) + (r.lastObservedValue !== null ? " · observed " + fmtAlert(r, r.lastObservedValue) : "") : "not checked yet";
+    const row = el("div", { class: "arow" },
+      el("div", { class: "an" }, el("b", { text: r.label }), el("span", { text: (buckets.length > 1 ? r.bucket + " · " : "") + summary })),
+      el("span", { class: "astate " + stateClass, text: r.paused ? "paused" : r.state }),
+      el("div", { class: "ad" }, el("span", { text: previous }), r.incidentId ? el("span", { text: "incident " + r.incidentId }) : null, r.lastError ? el("span", { text: "last note: " + r.lastError }) : null),
+      el("div", { class: "aacts" },
+        el("button", { class: "btn small", type: "button", text: "Edit", onclick: () => openEdit(r) }),
+        el("button", { class: "btn small", type: "button", text: r.paused ? "Resume" : "Pause", onclick: async () => {
+          try {
+            await api("/v1/buckets/" + enc(r.bucket) + "/alerts/" + r.id + "/" + (r.paused ? "resume" : "pause"), "POST");
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+        } }),
+        el("button", { class: "btn small", type: "button", text: "History", onclick: () => showHistory(r) }),
+        el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
+          if (!(await ask('Delete the alert "' + r.label + '" and its history?', "Delete"))) return;
+          try {
+            await api("/v1/buckets/" + enc(r.bucket) + "/alerts/" + r.id, "DELETE");
+            if (historyOpen && historyOpen.id === r.id) { historyBox.hidden = true; historyKey = ""; historyOpen = null; }
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+        } })));
+    return row;
+  };
+
+  const addBtn = el("button", { class: "btn small", type: "button", text: "Add alert", onclick: openNew });
+  const reload = async () => {
+    try {
+      const lists = await Promise.all(buckets.map((b) =>
+        api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; })));
+      if (seq !== loadSeq) return;
+      rows = lists.flat();
+      rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+      count.textContent = String(rows.length);
+      rowsBox.replaceChildren(...(rows.length ? rows.map(alertRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No alerts yet. Add one to watch for silence, stale gauges, thresholds, drops or low success rates." })]));
+      if (wanted && !historyKey && !historyOpen) {
+        const hit = rows.find((r) => r.id === wanted);
+        if (hit) showHistory(hit);
+      }
+    } catch (x) {
+      if (seq !== loadSeq) return;
+      if (!fail(x)) notice(x.message);
+    }
+  };
+
+  main.replaceChildren(el("div", { class: "stack" },
+    el("div", { style: "max-width:820px" },
+      el("div", { class: "crumb", text: "Alerts" }),
+      el("h1", { text: "Alerts" }),
+      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once. Delivery is separate; the REST history carries the delivery event fields." })),
+    el("section", { class: "panel", "aria-label": "Alerts" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Alert rules" }), count), addBtn),
+      rowsBox, form),
+    historyBox));
+  syncFields();
+  reload();
+}
+
 /* ---------------- Marks ---------------- */
 
 /**
@@ -2904,6 +3576,530 @@ let pinStat = null;
 function propText(x) { return typeof x === "string" ? x : JSON.stringify(x); }
 /** "event · key=value · …", naming what a stat would count. */
 function whereText(name, where) { return [name].concat(where.map((w) => w.key + "=" + (w.value === null ? "(not set)" : propText(w.value)))).join(" · "); }
+
+
+const CHART_COLORS = ["#12A36E", "#E5533D", "#5B7BE0", "#7C5CE0", "#C98E1C", "#168C8C", "#D66AA5", "#6E7873"];
+const CHART_METRICS = [
+  ["total", "Events"],
+  ["ok", "Succeeded"],
+  ["fail", "Failed"],
+  ["successRate", "Success rate"],
+  ["valueAvg", "Average value"],
+  ["valueSum", "Value sum"],
+  ["lastValue", "Latest value"],
+];
+const CHART_NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv)$/;
+const CHART_PROP_RE = /^[A-Za-z0-9_-]{1,50}$/;
+const CHART_REFRESH_MS = 5000;
+
+function chartUnit(metric) {
+  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "successRate") return "rate";
+  return metric;
+}
+function chartBaseColor(s, index) {
+  return s.color ? "#" + s.color : CHART_COLORS[index % CHART_COLORS.length];
+}
+function shadeColor(hex, index) {
+  if (!index) return hex;
+  const n = parseInt(hex.slice(1), 16);
+  const amount = [0, 34, 62, -28, -48][index % 5];
+  const target = amount > 0 ? 255 : 0;
+  const mix = Math.abs(amount) / 100;
+  const part = (shift) => {
+    const v = (n >> shift) & 255;
+    return Math.round(v + (target - v) * mix).toString(16).padStart(2, "0");
+  };
+  return "#" + part(16) + part(8) + part(0);
+}
+function chartColor(s, index) {
+  const g = /g(\d+)$/.exec(s.key || "");
+  return shadeColor(chartBaseColor(s, index), g ? Number(g[1]) : 0);
+}
+function chartPointStep(data) {
+  const pts = data.series[0] && data.series[0].points;
+  if (pts && pts.length > 1) return Date.parse(pts[1].start) - Date.parse(pts[0].start);
+  return { "5m": 300000, "15m": 900000, "30m": 1800000, "1h": 3600000, "1d": 86400000 }[data.interval] || 300000;
+}
+function chartTick(v, unit) {
+  if (unit === "rate") return Math.round(v * 100) + "%";
+  return fmt(v, "total");
+}
+function chartTime(t, span) {
+  const d = new Date(t);
+  return span <= 864e5 ? two(d.getHours()) + ":" + two(d.getMinutes()) : two(d.getMonth() + 1) + "-" + two(d.getDate());
+}
+function chartSeriesQuery(spec) {
+  const parts = [spec.name, spec.metric];
+  for (const [k, v] of Object.entries(spec.where || {})) parts.push(k + "=" + propText(v));
+  if (spec.status !== "all") parts.push(spec.status);
+  if (spec.groupBy) parts.push("by " + spec.groupBy + " top " + spec.topN);
+  parts.push(spec.axis + " axis");
+  return parts.join(" · ");
+}
+
+function drawSavedChart(host, ch, hidden, marks) {
+  const data = ch.data;
+  const all = data.series || [];
+  const visible = all.filter((s) => !hidden.has(s.key));
+  host.replaceChildren();
+  if (!all.length) {
+    host.append(el("p", { class: "empty", text: "No data in this range." }));
+    return;
+  }
+  if (!visible.length) {
+    host.append(el("p", { class: "empty", text: "All series are hidden." }));
+    return;
+  }
+  const pts = all[0].points || [];
+  const n = pts.length;
+  if (!n) {
+    host.append(el("p", { class: "empty", text: "No data in this range." }));
+    return;
+  }
+  const width = Math.max(320, Math.floor(host.clientWidth || 720));
+  const height = width < 520 ? 220 : 260;
+  const hasLeft = visible.some((s) => s.axis === "left");
+  const hasRight = visible.some((s) => s.axis === "right");
+  const both = hasLeft && hasRight;
+  const axisW = width < 460 ? 42 : 52;
+  const ml = hasLeft ? axisW : 14;
+  const mr = hasRight ? axisW : 14;
+  const mt = 10;
+  const mb = 30;
+  const iw = Math.max(10, width - ml - mr);
+  const ih = height - mt - mb;
+  const times = pts.map((p) => Date.parse(p.start));
+  const step = chartPointStep(data);
+  const x = (i) => ml + ((i + 0.5) / n) * iw;
+  const atTime = (t) => ml + ((t - times[0]) / (times[n - 1] + step - times[0])) * iw;
+
+  const stacked = ch.kind === "bar";
+  const axisValues = { left: [], right: [] };
+  for (const s of visible) {
+    for (const p of s.points) if (p.value !== null && p.value !== undefined) axisValues[s.axis].push(p.value);
+  }
+  if (stacked) {
+    for (const axis of ["left", "right"]) {
+      const rows = visible.filter((s) => s.axis === axis);
+      for (let i = 0; i < n; i++) {
+        let pos = 0, neg = 0;
+        for (const s of rows) {
+          const v = s.points[i] && s.points[i].value;
+          if (v > 0) pos += v;
+          else if (v < 0) neg += v;
+        }
+        if (pos) axisValues[axis].push(pos);
+        if (neg) axisValues[axis].push(neg);
+      }
+    }
+  }
+  const domains = {};
+  const units = {};
+  for (const axis of ["left", "right"]) {
+    const rows = visible.filter((s) => s.axis === axis);
+    units[axis] = [...new Set(rows.map((s) => s.unit))];
+    let lo = Math.min(0, ...axisValues[axis]);
+    let hi = Math.max(0, ...axisValues[axis]);
+    if (units[axis].length === 1 && units[axis][0] === "rate") { lo = 0; hi = 1; }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = 0; hi = 1; }
+    if (lo === hi) { lo -= 1; hi += 1; }
+    const pad = (hi - lo) * 0.06;
+    hi += pad;
+    if (lo < 0) lo -= pad;
+    domains[axis] = [lo, hi];
+  }
+  const y = (v, axis) => {
+    const [lo, hi] = domains[axis];
+    return mt + ((hi - v) / (hi - lo)) * ih;
+  };
+  const s = svg("svg", { class: "chsvg", width, height, viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": ch.title });
+  s.style.height = height + "px";
+
+  const gridAxis = hasLeft ? "left" : "right";
+  for (let k = 0; k <= 3; k++) {
+    const [lo, hi] = domains[gridAxis];
+    const v = lo + ((hi - lo) * k) / 3;
+    const yy = y(v, gridAxis);
+    s.append(svg("line", { class: k === 0 && lo === 0 ? "chzero" : "chgrid", x1: ml, x2: width - mr, y1: yy, y2: yy }));
+    if (hasLeft) s.append(svg("text", { class: "chaxis", x: ml - 7, y: yy + 3, "text-anchor": "end" }, chartTick(v, units.left[0])));
+    if (hasRight) {
+      const [rlo, rhi] = domains.right;
+      const rv = rlo + ((rhi - rlo) * k) / 3;
+      s.append(svg("text", { class: "chaxis", x: width - mr + 7, y: y(rv, "right") + 3, "text-anchor": "start" }, chartTick(rv, units.right[0])));
+    }
+  }
+  const span = Date.parse(data.to) - Date.parse(data.from);
+  const labelAt = [0, Math.floor((n - 1) / 2), n - 1];
+  labelAt.forEach((i, j) => {
+    const anchor = j === 0 ? "start" : j === 1 ? "middle" : "end";
+    const xx = j === 0 ? ml : j === 1 ? x(i) : width - mr;
+    s.append(svg("text", { class: "chaxis", x: xx, y: height - 9, "text-anchor": anchor }, chartTime(times[i], span)));
+  });
+  if (hasLeft && units.left.length) s.append(svg("text", { class: "chaxis", x: ml, y: 8 }, units.left.join("/")));
+  if (hasRight && units.right.length) s.append(svg("text", { class: "chaxis", x: width - mr, y: 8, "text-anchor": "end" }, units.right.join("/")));
+
+  const drawn = visible;
+  if (stacked) {
+    const slotW = iw / n;
+    const totalW = Math.min(22, slotW * 0.68);
+    for (const axis of ["left", "right"]) {
+      const rows = drawn.filter((sr) => sr.axis === axis);
+      if (!rows.length) continue;
+      const pos = Array(n).fill(0);
+      const neg = Array(n).fill(0);
+      const bw = both ? totalW * 0.45 : totalW;
+      const shift = both ? (axis === "left" ? -totalW * 0.25 : totalW * 0.25) : 0;
+      rows.forEach((sr, si) => {
+        const color = chartColor(sr, all.indexOf(sr));
+        for (let i = 0; i < n; i++) {
+          const v = sr.points[i] && sr.points[i].value;
+          if (v === null || v === undefined || v === 0) continue;
+          const base = v > 0 ? pos[i] : neg[i];
+          const next = base + v;
+          if (v > 0) pos[i] = next; else neg[i] = next;
+          const y0 = y(base, axis);
+          const y1 = y(next, axis);
+          s.append(svg("rect", { x: x(i) + shift - bw / 2, y: Math.min(y0, y1), width: bw, height: Math.max(1, Math.abs(y0 - y1)), fill: color, opacity: 0.84 }));
+        }
+      });
+    }
+  } else {
+    drawn.forEach((sr) => {
+      const color = chartColor(sr, all.indexOf(sr));
+      let d = "";
+      let open = false;
+      sr.points.forEach((p, i) => {
+        if (p.value === null || p.value === undefined) { open = false; return; }
+        d += (open ? " L" : "M") + x(i).toFixed(2) + " " + y(p.value, sr.axis).toFixed(2);
+        open = true;
+      });
+      if (d) s.append(svg("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    });
+  }
+
+  for (const m of marks || []) {
+    const t = Date.parse(m.at);
+    if (t < times[0] || t >= times[n - 1] + step) continue;
+    s.append(svg("line", { class: "chmark", x1: atTime(t), x2: atTime(t), y1: mt, y2: mt + ih }));
+  }
+
+  for (let i = 0; i < n; i++) {
+    const hit = svg("rect", { class: "chhit", x: ml + (i / n) * iw, y: mt, width: iw / n, height: ih });
+    const rows = drawn.map((sr) => {
+      const p = sr.points[i] || {};
+      return [chartColor(sr, all.indexOf(sr)), sr.label, p.value === null || p.value === undefined ? "gap" : fmt(p.value, sr.metric)];
+    });
+    const end = times[i] + step;
+    const here = (marks || []).filter((m) => {
+      const t = Date.parse(m.at);
+      return t >= times[i] && t < end;
+    });
+    const notes = [];
+    for (const m of here) notes.push("Mark: " + m.title);
+    if (drawn.some((sr) => sr.limitedFrom && Date.parse(sr.limitedFrom) > times[i])) notes.push("Before raw-event retention for a filtered series");
+    tip(hit, { head: stamp(times[i]), rows, notes });
+    s.append(hit);
+  }
+  host.append(s);
+}
+
+function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
+  const panel = el("section", { class: "panel chartp", "aria-label": "Charts" });
+  const sub = el("span", { class: "s" });
+  const list = el("div", {});
+  let configs = [];
+  let charts = [];
+  // Unknown until the configurations answer; a read key never sees an edit button first.
+  let access = "read";
+  let loadError = "";
+  let editing = null;
+  let formOpen = false;
+  const redraws = new Set();
+  const hiddenByChart = new Map();
+
+  const readOnly = () => initiallyReadOnly || access === "read";
+  const addBtn = el("button", { class: "btn small", type: "button", text: "Add chart", onclick: () => openForm(null) });
+  const head = el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Charts" }), sub), addBtn);
+
+  const metricPick = (value, oninput) => {
+    const pick = el("select", {}, CHART_METRICS.map(([v, text]) => el("option", { value: v, text })));
+    pick.value = value;
+    pick.addEventListener("input", () => oninput(pick.value));
+    return pick;
+  };
+  const smallPick = (options, value, oninput) => {
+    const pick = el("select", {}, options.map(([v, text]) => el("option", { value: v, text })));
+    pick.value = value;
+    pick.addEventListener("input", () => oninput(pick.value));
+    return pick;
+  };
+
+  let rows = [];
+  const rowsBox = el("div", {});
+  const msg = el("span", { class: "msg" });
+  const titleInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Webshare overview" });
+  const kindInput = smallPick([["line", "Lines"], ["bar", "Stacked bars"]], "line", () => {});
+  const saveBtn = el("button", { class: "btn primary small", type: "submit", text: "Save chart" });
+  const delBtn = el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
+    if (!editing || !(await ask("Delete the chart “" + editing.title + "”?", "Delete"))) return;
+    saveBtn.disabled = true;
+    try {
+      await api(root + "/charts/" + editing.id, "DELETE");
+      closeForm();
+      await refresh(true);
+    } catch (x) {
+      if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; }
+    }
+    saveBtn.disabled = false;
+  } });
+
+  const renderRows = () => {
+    rowsBox.replaceChildren(...rows.map((r, i) => {
+      const dlId = "ch-event-names";
+      const name = el("input", { type: "text", list: dlId, value: r.name, placeholder: "event name", required: true });
+      name.addEventListener("input", () => { r.name = name.value.trim(); });
+      const label = el("input", { type: "text", value: r.label, maxlength: "80", placeholder: "label (optional)" });
+      label.addEventListener("input", () => { r.label = label.value; });
+      const color = el("input", { type: "text", value: r.color, maxlength: "7", placeholder: "color" });
+      color.addEventListener("input", () => { r.color = color.value.trim(); });
+      const group = el("input", { type: "text", value: r.groupBy, maxlength: "50", placeholder: "group prop" });
+      group.addEventListener("input", () => { r.groupBy = group.value.trim(); });
+      const topN = el("input", { type: "number", min: "1", max: "5", step: "1", value: String(r.topN) });
+      topN.addEventListener("input", () => { r.topN = Number(topN.value); });
+      const where = el("input", { type: "text", value: r.where, placeholder: '{"provider":"webshare"}' });
+      where.addEventListener("input", () => { r.where = where.value.trim(); });
+      const drop = el("button", { type: "button", class: "btn small x", text: "Remove", disabled: rows.length === 1, onclick: () => { rows.splice(i, 1); renderRows(); } });
+      return el("div", { class: "cser" },
+        el("label", {}, "Event", name),
+        el("label", {}, "Metric", metricPick(r.metric, (v) => { r.metric = v; })),
+        el("label", {}, "Outcome", smallPick([["all", "all"], ["ok", "ok"], ["fail", "fail"], ["none", "no status"]], r.status, (v) => { r.status = v; })),
+        el("label", {}, "Label", label),
+        el("label", {}, "Color", color),
+        el("label", {}, "Axis", smallPick([["left", "left"], ["right", "right"]], r.axis, (v) => { r.axis = v; })),
+        el("label", {}, "Group by", group),
+        el("label", {}, "Top N", topN),
+        el("label", {}, "Filters JSON", where),
+        drop,
+        el("span", { class: "hint", text: "Color is optional hex such as 12a36e. Filters are a JSON object of exact property values. Group by splits a series into its top property values." }));
+    }));
+  };
+
+  const blankRow = () => ({ name: "", metric: "total", status: "all", label: "", color: "", axis: "left", groupBy: "", topN: 3, where: "" });
+  const fillForm = (ch) => {
+    titleInput.value = ch ? ch.title : "";
+    kindInput.value = ch ? ch.kind : "line";
+    rows = ch ? ch.series.map((sr) => ({
+      name: sr.name,
+      metric: sr.metric,
+      status: sr.status,
+      label: sr.label || "",
+      color: sr.color || "",
+      axis: sr.axis,
+      groupBy: sr.groupBy || "",
+      topN: sr.topN,
+      where: Object.keys(sr.where || {}).length ? JSON.stringify(sr.where) : "",
+    })) : [blankRow()];
+    renderRows();
+    msg.className = "msg";
+    msg.textContent = "";
+    delBtn.hidden = !ch;
+  };
+  const form = el("form", { class: "mform chform", hidden: true, onsubmit: (e) => {
+    e.preventDefault();
+    const out = [];
+    for (const [i, r] of rows.entries()) {
+      if (!CHART_NAME_RE.test(r.name)) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " needs a valid event name."; return; }
+      let filters = {};
+      if (r.where) {
+        try { filters = JSON.parse(r.where); } catch { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " filters must be valid JSON."; return; }
+        if (!filters || typeof filters !== "object" || Array.isArray(filters) || Object.keys(filters).length > 3) {
+          msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " filters must be an object of at most 3 properties."; return;
+        }
+        for (const [k, v] of Object.entries(filters)) {
+          const okType = v === null || typeof v === "boolean" || typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
+          if (!CHART_PROP_RE.test(k) || !okType) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " has an invalid property filter."; return; }
+        }
+      }
+      const color = r.color.replace(/^#/, "").toLowerCase();
+      if (color && !/^[0-9a-f]{6}$/.test(color)) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " color must be 6 hex digits."; return; }
+      if (r.groupBy && !CHART_PROP_RE.test(r.groupBy)) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " group property is invalid."; return; }
+      if (!Number.isInteger(r.topN) || r.topN < 1 || r.topN > 5) { msg.className = "msg bad"; msg.textContent = "Series " + (i + 1) + " top N must be 1 to 5."; return; }
+      out.push({
+        name: r.name,
+        metric: r.metric,
+        where: filters,
+        status: r.status,
+        label: r.label.trim() || null,
+        color: color || null,
+        axis: r.axis,
+        groupBy: r.groupBy || null,
+        topN: r.topN,
+      });
+    }
+    if (!out.length || out.length > 8) { msg.className = "msg bad"; msg.textContent = "A chart needs 1 to 8 series."; return; }
+    if (kindInput.value === "bar") {
+      for (const axis of ["left", "right"]) {
+        if (new Set(out.filter((r) => r.axis === axis).map((r) => chartUnit(r.metric))).size > 1) {
+          msg.className = "msg bad"; msg.textContent = "Stacked bars on the " + axis + " axis must use compatible units. Move one series to the other axis."; return;
+        }
+      }
+    }
+    const body = { title: titleInput.value.trim(), kind: kindInput.value, series: out };
+    if (!body.title) { msg.className = "msg bad"; msg.textContent = "Name the chart."; return; }
+    saveBtn.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Saving…";
+    api(editing ? root + "/charts/" + editing.id : root + "/charts", editing ? "PUT" : "POST", body).then(async () => {
+      closeForm();
+      await refresh(true);
+    }).catch((x) => {
+      if (!fail(x)) { msg.className = "msg bad"; msg.textContent = x.message; }
+    }).finally(() => { saveBtn.disabled = false; });
+  } },
+    el("div", { class: "two" }, el("label", {}, "Chart name", titleInput), el("label", {}, "Draw as", kindInput)),
+    rowsBox,
+    el("div", {}, el("button", { type: "button", class: "linkbtn", text: "+ Add a series", disabled: false, onclick: () => { if (rows.length < 8) { rows.push(blankRow()); renderRows(); } } })),
+    el("div", { class: "row" }, saveBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), delBtn, msg),
+    el("span", { class: "msg", text: "All series share the range, timezone and resolution shown above. Filters and property groups use raw events, so older slots stay empty where raw events are no longer kept." }));
+  const datalist = el("datalist", { id: "ch-event-names" });
+
+  function openForm(ch) {
+    editing = ch;
+    formOpen = true;
+    fillForm(ch);
+    datalist.replaceChildren(...eventNames().map((name) => el("option", { value: name })));
+    form.hidden = false;
+    addBtn.hidden = true;
+    drawList();
+    titleInput.focus();
+  }
+  function closeForm() {
+    editing = null;
+    formOpen = false;
+    form.hidden = true;
+    addBtn.hidden = readOnly();
+    drawList();
+  }
+
+  const inspect = (ch) => {
+    const items = ch.series.map((sr, i) => el("div", { class: "link" },
+      el("div", { class: "w" }, el("span", { class: "t", text: (sr.label || sr.name) }), el("span", { class: "d", text: chartSeriesQuery(sr) }))));
+    dialog({ title: ch.title, message: (ch.kind === "bar" ? "Stacked bars" : "Lines") + " · saved " + stamp(Date.parse(ch.updatedAt)), body: [el("div", { class: "links" }, items)], ok: "Close", cancel: null, wide: true });
+  };
+
+  const drawList = () => {
+    redraws.clear();
+    if (!current()) return;
+    addBtn.hidden = readOnly() || formOpen;
+    sub.textContent = configs.length ? configs.length + " saved" : "";
+    panel.hidden = readOnly() && !configs.length && !loadError;
+    const parts = [];
+    if (loadError) parts.push(el("p", { class: "empty", text: loadError }));
+    else if (!configs.length && !formOpen) parts.push(el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly() ? "No saved charts here." : "Save a chart here: several metrics, filters and property breakdowns on one aligned timeline." }));
+    for (const ch of charts) {
+      const chartKey = ch.id || "title:" + ch.title;
+      if (!hiddenByChart.has(chartKey)) hiddenByChart.set(chartKey, new Set());
+      const hidden = hiddenByChart.get(chartKey);
+      const plot = el("div", { class: "chwrap" });
+      const legend = el("div", { class: "chlegend" });
+      const meta = el("div", { class: "chmeta" });
+      const entries = (ch.data.series || []).map((sr, i) => {
+        const b = el("button", { type: "button", "aria-pressed": "true", title: "Show or hide " + sr.label, onclick: () => {
+          if (hidden.has(sr.key)) hidden.delete(sr.key); else hidden.add(sr.key);
+          b.setAttribute("aria-pressed", String(!hidden.has(sr.key)));
+          draw();
+        } }, el("i", { class: "sw", style: "background:" + chartColor(sr, i) }), el("span", { text: sr.label }), sr.truncated ? el("span", { class: "tr", text: "top N" }) : null);
+        return b;
+      });
+      legend.replaceChildren(...entries);
+      const notes = [];
+      const limited = [...new Set((ch.data.series || []).map((sr) => sr.limitedFrom).filter(Boolean))];
+      if (limited.length) notes.push("filtered series use raw events since " + stamp(Math.max(...limited.map(Date.parse))));
+      if ((ch.data.series || []).some((sr) => sr.truncated)) notes.push("smaller property values are omitted");
+      if (ch.data.capped) notes.push("only the first series are drawn");
+      meta.replaceChildren(...notes.filter(Boolean).map((x) => el("span", { text: x })));
+      const draw = () => {
+        drawSavedChart(plot, ch, hidden, marks);
+        entries.forEach((b, i) => {
+          const sr = ch.data.series[i];
+          b.setAttribute("aria-pressed", String(sr && !hidden.has(sr.key)));
+        });
+      };
+      redraws.add(draw);
+      const edit = readOnly() ? null : el("button", { class: "linkbtn", type: "button", text: "Edit", onclick: () => openForm(ch) });
+      const view = el("button", { class: "linkbtn", type: "button", text: "Inspect", onclick: () => inspect(ch) });
+      parts.push(el("div", { class: "chartone" },
+        el("div", { class: "chhead" }, el("span", { class: "t", text: ch.title }), el("span", { class: "acts2" }, view, edit)),
+        plot, legend, meta));
+      draw();
+    }
+    list.replaceChildren(...parts);
+  };
+
+  let busy = false;
+  let again = false;
+  let againFull = false;
+  const refresh = async (full) => {
+    if (busy) { again = true; againFull = againFull || full; return; }
+    busy = true;
+    loadError = "";
+    try {
+      if (full) {
+        const r = await api(root + "/charts");
+        if (!current()) return;
+        configs = r.charts || [];
+        access = r.access || access;
+        const keep = new Set(configs.map((c) => c.id));
+        for (const key of hiddenByChart.keys()) if (!keep.has(key)) hiddenByChart.delete(key);
+      }
+      if (!configs.length) {
+        charts = [];
+        drawList();
+        return;
+      }
+      const q = new URLSearchParams({ range: prefs.range, interval: RANGES[prefs.range], tz: tz() });
+      const r = await api(root + "/charts/data?" + q, "POST", { ids: configs.map((c) => c.id) });
+      if (!current()) return;
+      charts = r.charts || [];
+      drawList();
+    } catch (x) {
+      soft(x);
+      if (current()) {
+        loadError = x.message;
+        drawList();
+      }
+    } finally {
+      busy = false;
+      if (again) {
+        const fullAgain = againFull;
+        again = false;
+        againFull = false;
+        refresh(fullAgain);
+      }
+    }
+  };
+
+  let timer = 0;
+  const saw = (items) => {
+    if (timer || !configs.length) return;
+    if (!items.some((it) => configs.some((c) => c.series.some((sr) => sr.name === it.name)))) return;
+    timer = setTimeout(() => {
+      timer = 0;
+      if (current() && !holdWhileHidden()) refresh(false);
+    }, CHART_REFRESH_MS);
+  };
+
+  panel.replaceChildren(head, list, form, datalist);
+  drawList();
+  refresh(true);
+  const resize = new ResizeObserver(() => {
+    if (!panel.isConnected) { resize.disconnect(); return; }
+    for (const draw of redraws) draw();
+  });
+  resize.observe(panel);
+  return { panel, saw, refresh };
+}
 
 /**
  * Stats: counts pinned above the chart, each one event of one bucket, optionally filtered by

@@ -12,6 +12,7 @@ import {
 } from "./active";
 import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
+import { ALERTS_SCHEMA } from "./alerts";
 import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
@@ -23,6 +24,7 @@ import {
   type TimingStats,
 } from "./histogram";
 import type { WebContext } from "./web";
+import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -302,6 +304,10 @@ export interface StoredEvent {
   ts: string;
   receivedAt: string;
   name: string;
+  /** Populated by inspection reads from the type metadata of the event's name. */
+  type?: EventType;
+  /** The amount this row added to `total`; populated by inspection reads. */
+  increment?: number;
   ok: boolean | null;
   reason: string | null;
   value: number | null;
@@ -554,6 +560,9 @@ const MIGRATIONS = [
       type = COALESCE(event_monitoring.type, excluded.type),
       last_seen_at = MAX(COALESCE(event_monitoring.last_seen_at, excluded.last_seen_at), excluded.last_seen_at)`,
   `CREATE INDEX IF NOT EXISTS event_monitoring_active ON event_monitoring (expected_interval_ms) WHERE expected_interval_ms IS NOT NULL`,
+  ...CHARTS_SCHEMA,
+  // Receipt-order inspection of one name: raw-event ids increase in storage order.
+  `CREATE INDEX IF NOT EXISTS events_name_id ON events (name, id)`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -736,6 +745,8 @@ export type InsertResult =
       duplicates: number;
       /** Indexes into the input events that were newly stored. */
       stored: number[];
+      /** The raw row id of each input event, or null for duplicates and events raw retention did not keep. */
+      rawIds: (number | null)[];
     }
   | { ok: false; typeConflict?: boolean; errors: ValidationError[] };
 
@@ -906,6 +917,12 @@ export class Store {
     ensureStatDirection(this.sql);
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
+    // Alerts, their transition history and incidents. Additive: older buckets create the tables
+    // when they next open, and existing counts, marks and stats are untouched.
+    if (this.getMeta("alerts_schema") === null) {
+      for (const statement of ALERTS_SCHEMA) this.sql.exec(statement);
+      this.setMeta("alerts_schema", "1");
+    }
     this.ensureEventIdCounter();
   }
 
@@ -1490,7 +1507,7 @@ export class Store {
         stored.push(i);
       }
       if (errors.length) return { ok: false, errors: errors.slice(0, 20) };
-      if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored };
+      if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored, rawIds: events.map(() => null) };
 
       const storedEvents = stored.map((i) => events[i]!);
       const storedVisitors = stored.map((i) => visitors[i] ?? null);
@@ -1572,6 +1589,7 @@ export class Store {
       }
 
       // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
+      const rawIds: (number | null)[] = events.map(() => null);
       const seen = new Map<string, { day: number; name: string; h: string }>();
       let firstDay: number | null = null;
       storedEvents.forEach((e, i) => {
@@ -1615,9 +1633,11 @@ export class Store {
           if (e.ts < rawFrom) return;
           const h = storedVisitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
+          const id = nextId++;
+          rawIds[stored[i]!] = id;
           this.sql.exec(
             `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            nextId++,
+            id,
             e.ts,
             receivedAt,
             e.name,
@@ -1746,7 +1766,7 @@ export class Store {
         );
       }
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
-      return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored };
+      return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored, rawIds };
     });
   }
 
@@ -2241,6 +2261,267 @@ export class Store {
     };
   }
 
+  chartData(
+    specs: ChartSeriesConfig[],
+    q: { from: number; to: number; interval: Interval; offsetMinutes: number },
+    rawFrom: number,
+  ): ChartData {
+    const resolution = this.tierFor(q.from);
+    const t = TIER_TABLES[resolution];
+    const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
+    const size = INTERVALS[interval];
+    const offset = q.offsetMinutes * 60_000;
+    const bucketOf = (at: number) => floorTo(at + offset, size) - offset;
+    const starts: number[] = [];
+    for (let at = bucketOf(q.from); at < q.to; at += size) starts.push(at);
+
+    const metricOf = (
+      c: { total: number; ok: number; fail: number; value_sum: number; value_count: number },
+      lastValue: number | null,
+      metric: ChartSeriesConfig["metric"],
+      type: EventType,
+    ): number | null => {
+      if (metric === "total") return c.total;
+      if (metric === "ok") return c.ok;
+      if (metric === "fail") return c.fail;
+      if (metric === "successRate") return rate(c.ok, c.fail);
+      if (metric === "valueSum") return c.value_sum;
+      if (metric === "valueAvg") return c.value_count ? c.value_sum / c.value_count : null;
+      return type === "gauge" ? lastValue : null;
+    };
+    const labelOf = (spec: ChartSeriesConfig, group: string | number | boolean | null | undefined) => {
+      const base = spec.label ?? `${spec.name} · ${spec.metric}`;
+      return group === undefined ? base : `${base} · ${group === null ? "(not set)" : String(group)}`;
+    };
+    const pointOf = (at: number, value: number | null, total: number | null): ChartPoint => ({ start: iso(at), value, total });
+
+    // Counting only one outcome: the outcome's own events, unweighted, the way stats count them.
+    // Events without an outcome are read from raw rows, where `rows` counts them; rollups keep
+    // weighted totals only, so a series of them never comes this way.
+    const outcome = <C extends { total: number; ok: number; fail: number; rows?: number }>(spec: ChartSeriesConfig, c: C): C => {
+      if (spec.status === "ok") return { ...c, total: c.ok, fail: 0 };
+      if (spec.status === "fail") return { ...c, total: c.fail, ok: 0 };
+      if (spec.status === "none") return { ...c, total: Math.max(0, (c.rows ?? c.total) - c.ok - c.fail), ok: 0, fail: 0 };
+      return c;
+    };
+
+    const rawSeries = (spec: ChartSeriesConfig, specIndex: number): ChartSeriesData[] => {
+      const type = this.typeOf(spec.name);
+      const filters = chartFilters(spec);
+      const f = propWhere(filters);
+      const status = spec.status === "ok" ? " AND ok = 1" : spec.status === "fail" ? " AND ok = 0" : spec.status === "none" ? " AND ok IS NULL" : "";
+      const from = Math.max(q.from, rawFrom);
+      const limitedFrom = rawFrom > q.from ? iso(Math.min(rawFrom, q.to)) : null;
+      const whereSql = ` FROM events WHERE name = ? AND ts >= ? AND ts < ?${f.sql}${status}`;
+      const whereBindings = [spec.name, from, q.to, ...f.bindings];
+      const noRows = from >= q.to;
+      const groupPath = spec.groupBy ? `$."${spec.groupBy}"` : null;
+      const groupValueSql = groupPath ? `json_extract(props, '${groupPath}')` : "NULL";
+      // SQLite extracts true/false as 1/0. Keep those separate from numeric groups.
+      const groupTypeSql = groupPath
+        ? `CASE json_type(props, '${groupPath}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'real' THEN 'integer' ELSE typeof(${groupValueSql}) END`
+        : "NULL";
+      const convert = (v: string | number | null, vt: string | null): string | number | boolean | null => {
+        if (vt === "true") return Number(v) !== 0;
+        if (vt === "false") return false;
+        if (vt === "integer" || vt === "real") return Number(v);
+        if (vt === "text") return String(v);
+        return null;
+      };
+
+      let groups: { value: string | number | boolean | null; total: number }[] = [{ value: null as string | number | boolean | null, total: 0 }];
+      let distinct = 1;
+      if (spec.groupBy && !noRows) {
+        groups = this.sql
+          .exec<{ v: string | number | null; vt: string | null; total: number }>(
+            `SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt, SUM(increment) AS total${whereSql} GROUP BY v, vt ORDER BY total DESC, vt, v LIMIT ?`,
+            ...whereBindings,
+            spec.topN,
+          )
+          .toArray()
+          .map((r) => ({ value: convert(r.v, r.vt), total: Number(r.total) }));
+        distinct = Number(
+          this.sql
+            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt${whereSql} GROUP BY v, vt)`, ...whereBindings)
+            .toArray()[0]?.n ?? 0,
+        );
+      }
+
+      const byGroup = new Map<string, { value: string | number | boolean | null; slots: Map<number, { total: number; rows: number; ok: number; fail: number; value_sum: number; value_count: number; last: number | null }> }>();
+      for (const g of groups) byGroup.set(JSON.stringify(g.value), { value: g.value, slots: new Map() });
+      // The last reading of a slot and group: an arbitrary row's would not do, so gauge readings
+      // are picked exactly, newest first within each.
+      let groupCondition = "";
+      const groupBindings: unknown[] = [];
+      if (spec.groupBy && groups.length) {
+        const parts = groups.map((g) => {
+          if (g.value === null) return `${groupValueSql} IS NULL`;
+          groupBindings.push(typeof g.value === "boolean" ? (g.value ? 1 : 0) : g.value);
+          const kind = typeof g.value === "boolean" ? String(g.value) : typeof g.value === "number" ? "integer" : "text";
+          return `(${groupValueSql} = ? AND ${groupTypeSql} = '${kind}')`;
+        });
+        groupCondition = ` AND (${parts.join(" OR ")})`;
+      }
+      const wantLast = type === "gauge" && spec.metric === "lastValue" && !noRows && groups.length > 0;
+      const lastRows = !wantLast
+        ? []
+        : this.sql
+            .exec<{ b: number; v: string | number | null; vt: string | null; value: number }>(
+              `SELECT b, v, vt, value FROM (
+                 SELECT CAST((ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt, value,
+                   ROW_NUMBER() OVER (PARTITION BY CAST((ts + ?) / ? AS INTEGER), ${groupValueSql}, ${groupTypeSql} ORDER BY ts DESC, id DESC) AS rn
+                 ${whereSql}${groupCondition} AND value IS NOT NULL
+               ) WHERE rn = 1`,
+              offset,
+              size,
+              offset,
+              size,
+              ...whereBindings,
+              ...groupBindings,
+            )
+            .toArray();
+      if (!noRows && groups.length) {
+        const rows = noRows
+          ? []
+          : this.sql
+              .exec<{
+                b: number;
+                v: string | number | null;
+                vt: string | null;
+                total: number;
+                rows: number;
+                ok: number | null;
+                fail: number | null;
+                value_sum: number | null;
+                value_count: number | null;
+              }>(
+                `SELECT CAST((ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt,
+                   SUM(increment) AS total, COUNT(*) AS rows, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+                   SUM(CASE WHEN value IS NULL THEN 0 ELSE value END) AS value_sum, SUM(value IS NOT NULL) AS value_count
+                 ${whereSql}${groupCondition} GROUP BY b, v, vt`,
+                offset,
+                size,
+                ...whereBindings,
+                ...groupBindings,
+              )
+              .toArray();
+        for (const r of rows) {
+          const value = spec.groupBy ? convert(r.v, r.vt) : null;
+          const group = byGroup.get(JSON.stringify(value));
+          if (!group) continue;
+          const at = Number(r.b) * size - offset;
+          group.slots.set(at, {
+            total: Number(r.total),
+            rows: Number(r.rows ?? 0),
+            ok: Number(r.ok ?? 0),
+            fail: Number(r.fail ?? 0),
+            value_sum: Number(r.value_sum ?? 0),
+            value_count: Number(r.value_count ?? 0),
+            last: null,
+          });
+        }
+      }
+      for (const r of lastRows) {
+        const value = spec.groupBy ? convert(r.v, r.vt) : null;
+        const group = byGroup.get(JSON.stringify(value));
+        if (!group) continue;
+        const at = Number(r.b) * size - offset;
+        const slot = group.slots.get(at);
+        if (slot) slot.last = Number(r.value);
+      }
+
+      return groups.map((group, groupIndex) => {
+        const slots = byGroup.get(JSON.stringify(group.value))?.slots ?? new Map();
+        const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+        let carried: number | null = null;
+        const points = starts.map((at) => {
+          const beforeRaw = noRows || at + size <= rawFrom;
+          const raw = slots.get(at) ?? { total: 0, rows: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null };
+          const c = { ...outcome(spec, raw), last: raw.last };
+          for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += c[k];
+          if (c.last !== null) carried = c.last;
+          const value = beforeRaw ? null : metricOf(c, c.last, spec.metric, type);
+          return pointOf(at, value, beforeRaw ? null : c.total);
+        });
+        const summaryValue = spec.metric === "lastValue" ? metricOf(sum, carried, spec.metric, type) : metricOf(sum, null, spec.metric, type);
+        return {
+          key: `s${specIndex}${spec.groupBy ? `g${groupIndex}` : ""}`,
+          event: spec.name,
+          label: labelOf(spec, spec.groupBy ? group.value : undefined),
+          color: spec.color,
+          axis: spec.axis,
+          metric: spec.metric,
+          unit: metricUnit(spec.metric),
+          type,
+          source: "raw" as const,
+          ...(spec.groupBy ? { group: group.value } : {}),
+          truncated: distinct > groups.length,
+          limitedFrom,
+          points,
+          summary: { value: summaryValue, total: sum.total },
+        };
+      });
+    };
+
+    const expanded: ChartSeriesData[][] = specs.map((spec, specIndex) => {
+      const type = this.typeOf(spec.name);
+      // Outcome counts are already in the rollups, so only value metrics need raw events
+      // when the outcome is filtered; property filters and groups always do.
+      const valueMetric = spec.metric === "valueAvg" || spec.metric === "valueSum" || spec.metric === "lastValue";
+      const needsRaw = Object.keys(spec.where).length > 0 || spec.groupBy !== null || spec.status === "none" || (spec.status !== "all" && valueMetric);
+      if (needsRaw) return rawSeries(spec, specIndex);
+      const result = this.series({ name: spec.name, from: q.from, to: q.to, interval, offsetMinutes: q.offsetMinutes });
+      const points = result.points.map((p) => {
+        const c = { ...outcome(spec, { total: p.total, ok: p.ok, fail: p.fail }), value_sum: p.valueSum, value_count: p.valueCount };
+        return pointOf(Date.parse(p.start), metricOf(c, p.valueCount ? p.lastValue : null, spec.metric, result.type), c.total);
+      });
+      const summaryValue = metricOf(
+        { ...outcome(spec, { total: result.summary.total, ok: result.summary.ok, fail: result.summary.fail }), value_sum: result.summary.valueSum, value_count: result.summary.valueCount },
+        result.summary.valueCount ? result.summary.lastValue : null,
+        spec.metric,
+        result.type,
+      );
+      return [
+        {
+          key: `s${specIndex}`,
+          event: spec.name,
+          label: labelOf(spec, undefined),
+          color: spec.color,
+          axis: spec.axis,
+          metric: spec.metric,
+          unit: metricUnit(spec.metric),
+          type,
+          source: "rollup" as const,
+          truncated: false,
+          limitedFrom: null,
+          points,
+          summary: { value: summaryValue, total: outcome(spec, result.summary).total },
+        },
+      ];
+    });
+
+    const out: ChartSeriesData[] = [];
+    let capped = false;
+    outer: for (const list of expanded) {
+      for (const entry of list) {
+        if (out.length >= MAX_DRAWN_SERIES) {
+          capped = true;
+          break outer;
+        }
+        out.push(entry);
+      }
+    }
+    return {
+      interval,
+      resolution,
+      from: iso(q.from),
+      to: iso(q.to),
+      rawFrom: iso(rawFrom),
+      series: out,
+      capped,
+    };
+  }
+
   /** Failure reasons (any event with a `reason`) for one event name, from the stored counts. */
   reasons(q: { name: string; from: number; to: number; limit: number }): BreakdownRow[] {
     const t = TIER_TABLES[this.tierFor(q.from)];
@@ -2290,19 +2571,19 @@ export class Store {
    * reads raw events; one without reads the finest rollups that cover the range. Queries that
    * differ only in status or metric are read once.
    */
-  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number }[] {
+  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number; samples: number }[] {
     const t = TIER_TABLES[this.tierFor(from)];
     const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
     const n = Math.max(1, Math.ceil((to - from) / step));
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
-    type Bin = { total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
+    type Bin = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
     type Base = { bins: Bin[]; before: number | null };
     const list: Query[] = queries.map((q) => ({ ...q, metric: q.metric ?? "total" }));
     const keyOf = (q: Query) => JSON.stringify([q.name, q.where]);
     const gaugeLast = (q: Query) => q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
     const needLast = new Set(list.filter(gaugeLast).map(keyOf));
     const done = new Map<string, Base>();
-    const emptyBin = (): Bin => ({ total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null, lastTs: null });
+    const emptyBin = (): Bin => ({ submissions: 0, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null, lastTs: null });
     const base = (q: Query): Base => {
       const key = keyOf(q);
       const cached = done.get(key);
@@ -2313,8 +2594,8 @@ export class Store {
       if (q.where.length) {
         const f = propWhere(q.where);
         const rows = this.sql
-          .exec<{ i: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
-            `SELECT (events.ts - ?) / ? AS i, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+          .exec<{ i: number; submissions: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
+            `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
                SUM(value) AS value_sum, COUNT(value) AS value_count
              FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
             from,
@@ -2328,6 +2609,7 @@ export class Store {
         for (const r of rows) {
           const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
           const b = bins[i]!;
+          b.submissions += Number(r.submissions ?? 0);
           b.total += Number(r.total ?? 0);
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
@@ -2371,10 +2653,11 @@ export class Store {
       } else {
         // Hourly or daily rows in the middle of a long range; a step that is not whole hours
         // reads the finest rows. A coarse slot counts in the step it starts in.
-        const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name);
+        const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name, "submissions");
         const rows = this.sql
           .exec<{
             slot: number;
+            submissions: number | null;
             total: number | null;
             ok: number | null;
             fail: number | null;
@@ -2382,11 +2665,12 @@ export class Store {
             value_count: number | null;
             value_last: number | null;
             value_last_ts: number | null;
-          }>(`SELECT slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts FROM ${src.sql}`, ...src.bindings)
+          }>(`SELECT slot, submissions, total, ok, fail, value_sum, value_count, value_last, value_last_ts FROM ${src.sql}`, ...src.bindings)
           .toArray();
         for (const r of rows) {
           const i = Math.min(n - 1, Math.max(0, Math.floor((Number(r.slot) - from) / step)));
           const b = bins[i]!;
+          b.submissions += Number(r.submissions ?? 0);
           b.total += Number(r.total ?? 0);
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
@@ -2408,43 +2692,49 @@ export class Store {
     };
     return list.map((q) => {
       const { bins, before } = base(q);
-      if (q.metric === "lastValue") {
-        if (this.typeOf(q.name) !== "gauge") return { value: null, trend: bins.map(() => null), step };
-        let carried = before;
-        const trend = bins.map((b) => {
-          if (b.lastValue !== null) carried = b.lastValue;
-          return carried;
-        });
-        return { value: carried, trend, step };
-      }
+      let submissions = 0;
       let total = 0;
       let ok = 0;
       let fail = 0;
       let valueSum = 0;
       let valueCount = 0;
       for (const b of bins) {
+        submissions += b.submissions;
         total += b.total;
         ok += b.ok;
         fail += b.fail;
         valueSum += b.valueSum;
         valueCount += b.valueCount;
       }
+      // What "minimum samples" counts: outcomes for a success rate, values for value metrics,
+      // and the stored event/reading count for everything else.
+      const samples = q.metric === "successRate" ? ok + fail : q.metric === "valueAvg" || q.metric === "valueSum" || q.metric === "lastValue" ? valueCount : submissions;
+      if (q.metric === "lastValue") {
+        if (this.typeOf(q.name) !== "gauge") return { value: null, trend: bins.map(() => null), step, samples: 0 };
+        let carried = before;
+        const trend = bins.map((b) => {
+          if (b.lastValue !== null) carried = b.lastValue;
+          return carried;
+        });
+        return { value: carried, trend, step, samples };
+      }
       if (q.metric === "successRate") {
-        return { value: rate(ok, fail), trend: bins.map((b) => rate(b.ok, b.fail)), step };
+        return { value: rate(ok, fail), trend: bins.map((b) => rate(b.ok, b.fail)), step, samples };
       }
       if (q.metric === "valueAvg") {
         return {
           value: valueCount ? valueSum / valueCount : null,
           trend: bins.map((b) => (b.valueCount ? b.valueSum / b.valueCount : null)),
           step,
+          samples,
         };
       }
-      if (q.metric === "valueSum") return { value: valueSum, trend: bins.map((b) => b.valueSum), step };
-      if (q.metric === "ok") return { value: ok, trend: bins.map((b) => b.ok), step };
-      if (q.metric === "fail") return { value: fail, trend: bins.map((b) => b.fail), step };
+      if (q.metric === "valueSum") return { value: valueSum, trend: bins.map((b) => b.valueSum), step, samples };
+      if (q.metric === "ok") return { value: ok, trend: bins.map((b) => b.ok), step, samples };
+      if (q.metric === "fail") return { value: fail, trend: bins.map((b) => b.fail), step, samples };
       // total, with the existing status filter choosing which outcome is counted.
       const trend = bins.map((b) => (q.status === "ok" ? b.ok : q.status === "fail" ? b.fail : b.total));
-      return { value: q.status === "ok" ? ok : q.status === "fail" ? fail : total, trend, step };
+      return { value: q.status === "ok" ? ok : q.status === "fail" ? fail : total, trend, step, samples };
     });
   }
 
@@ -2526,6 +2816,53 @@ export class Store {
       )
       .toArray()
       .map((row) => ({ key: String(row.key), total: Number(row.total) }));
+  }
+
+  /** Newest received raw events first: row ids increase in storage order, so late events stay visible. */
+  recentReceived(q: { name: string | null; limit: number }): StoredEvent[] {
+    const where: string[] = [];
+    const bindings: unknown[] = [];
+    if (q.name) {
+      where.push("events.name = ?");
+      bindings.push(q.name);
+    }
+    const rows = this.sql
+      .exec<{
+        id: number;
+        ts: number;
+        received_at: number;
+        name: string;
+        event_type: string | null;
+        increment: number;
+        ok: number | null;
+        reason: string | null;
+        value: number | null;
+        distinct_id: string | null;
+        props: string | null;
+        web: string | null;
+      }>(
+        `SELECT events.id, events.ts, events.received_at, events.name, event_types.type AS event_type, events.increment,
+           events.ok, events.reason, events.value, events.distinct_id, events.props, events.web
+         FROM events LEFT JOIN event_types ON event_types.name = events.name
+         ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY events.id DESC LIMIT ?`,
+        ...bindings,
+        q.limit,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ts: iso(Number(r.ts)),
+      receivedAt: iso(Number(r.received_at)),
+      name: r.name,
+      type: r.event_type === "gauge" ? "gauge" : r.event_type === "timing" ? "timing" : "counter",
+      increment: Number(r.increment ?? 1),
+      ok: r.ok === null ? null : r.ok === 1,
+      reason: r.reason,
+      value: r.value,
+      distinctId: r.distinct_id,
+      props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+      web: r.web ? (JSON.parse(r.web) as WebContext) : null,
+    }));
   }
 
   /** Newest raw events first. Pass the last `ts` you saw as `before` to page. */

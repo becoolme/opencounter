@@ -45,7 +45,9 @@ import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors }
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
+import { ALERT_INCIDENT_STATUSES, ALERT_TRANSITIONS, MAX_ALERTS, type AlertIncidentStatus, type AlertTransitionKind } from "./alerts";
 import { MAX_STATS, STAT_COMPARISONS, parseStat, type StatComparisonMode, type StatInput } from "./stats";
+import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
 import {
   authorizationServerMetadata,
   exchangeToken,
@@ -70,7 +72,7 @@ import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
+import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
 
 export { Bucket, Registry };
@@ -93,7 +95,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active"]);
+const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -288,9 +290,8 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     if (req.method !== "POST") return error(405, "method_not_allowed", "Use POST");
     const shareToken = !as ? bearer(req) : null;
     if (shareToken?.startsWith(SHARE_PREFIX)) return shareTicket(req, env, shareToken);
-    const who: Principal | Response = as ?? (await checkAdmin(bearer(req), env)) ?? systemAdmin();
+    const who: Principal | Response = as ?? (await principal(bearer(req), env));
     if (who instanceof Response) return who;
-    if (who.kind !== "admin") return error(403, "forbidden", "Only the admin token can open live views");
     const body = await readJson(req);
     const raw = body.buckets;
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PROJECT_BUCKETS) {
@@ -299,13 +300,16 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     for (const b of raw) {
       if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
     }
+    // Live pushes the same counts a read key may query, so any key may open the buckets it covers.
+    const outside = (raw as string[]).find((b) => !coversBucket(who, b));
+    if (outside) return error(403, "forbidden", `This key does not cover bucket "${outside}"`);
     const owner = ownerConstraint(who);
     if (owner !== null) {
       const mine = new Set((await env.REGISTRY.get(env.REGISTRY.idFromName("registry")).list(owner)).map((b) => b.name));
       const other = (raw as string[]).find((b) => !mine.has(b));
       if (other) return error(404, "bucket_not_found", `Bucket "${other}" does not exist`);
     }
-    const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now());
+    const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now(), false, who.kind === 'admin' || who.access === 'manage');
     return json(201, { ticket: t.ticket, expiresAt: iso(t.expiresAt) }, { "cache-control": "no-store" });
   }
 
@@ -390,18 +394,18 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   const res =
     action === "GET /overview"
       ? await overviewRead(env, [bucket], url, { bucket }, overviewMode(who))
-      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE, owner);
+      : await bucketAction(req, stub, registry, bucket, action, url, env.ARCHIVE, owner, who);
   if (who.kind !== "admin" && who.access === "read") for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks, stats and alerts only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
   if (action === "PUT /") return { operation: "create", retentionMode: "write" };
   if (action.endsWith(" /retention")) return { operation: "retention", retentionMode: action.startsWith("GET ") ? "read" : "write" };
-  if (action.startsWith("GET ")) return { operation: "read", retentionMode: "read" };
+  if (action.startsWith("GET ") || action === "POST /charts/data") return { operation: "read", retentionMode: "read" };
   if (action === "DELETE /") return { operation: "delete", retentionMode: "write" };
   // Deleting a child object, such as a stat or key, updates its bucket or project.
   return { operation: "update", retentionMode: "write" };
@@ -893,6 +897,7 @@ async function bucketAction(
   archive: R2Bucket | undefined,
   /** The caller's owner when it is confined to one; see `tenant`. */
   owner: string | null = null,
+  who: Principal | null = null,
 ): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
@@ -919,6 +924,32 @@ async function bucketAction(
     const updated = await stub.updateStat(id, (await statBody(req, true)) as Partial<StatInput>);
     if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
+  }
+  const alertMatch = /^(PATCH|DELETE) \/alerts\/([a-z0-9_]+)$/.exec(action);
+  if (alertMatch) {
+    const id = alertMatch[2]!;
+    if (alertMatch[1] === "DELETE") {
+      return (await stub.deleteAlert(id)) ? json(200, { deleted: id }) : error(404, "alert_not_found", "No such alert");
+    }
+    const updated = await stub.updateAlert(id, await readJson(req));
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_alert", updated.error);
+    return updated ? json(200, { bucket, ...updated }) : error(404, "alert_not_found", "No such alert");
+  }
+  const alertControl = /^POST \/alerts\/([a-z0-9_]+)\/(pause|resume)$/.exec(action);
+  if (alertControl) {
+    const id = alertControl[1]!;
+    const updated = await stub.setAlertPaused(id, alertControl[2] === "pause");
+    return updated ? json(200, { bucket, ...updated }) : error(404, "alert_not_found", "No such alert");
+  }
+
+  const chartMatch = /^(PUT|DELETE) \/charts\/([a-z0-9_]+)$/.exec(action);
+  if (chartMatch) {
+    const id = chartMatch[2]!;
+    if (chartMatch[1] === "DELETE") {
+      return (await stub.deleteChart(id)) ? json(200, { deleted: id }) : error(404, "chart_not_found", "No such chart");
+    }
+    const replaced = await stub.replaceChart(id, await chartBody(req));
+    return replaced ? json(200, { bucket, ...replaced }) : error(404, "chart_not_found", "No such chart");
   }
 
   switch (action) {
@@ -1042,6 +1073,38 @@ async function bucketAction(
       const series = await stub.series(seriesParams(q, now, false));
       return series ? json(200, series) : missing();
     }
+    case "GET /charts": {
+      const charts = await stub.listCharts();
+      const access = who && who.kind !== "admin" && who.access === "read" ? "read" : "manage";
+      return charts ? json(200, { bucket, access, charts }) : missing();
+    }
+    case "POST /charts": {
+      const added = await stub.addChart(`ch_${randomHex(8)}`, await chartBody(req));
+      if (added === null) return missing();
+      if (added === "full") return error(409, "too_many_charts", `A bucket can have at most ${MAX_CHARTS} charts`);
+      return json(201, { bucket, ...added });
+    }
+    case "POST /charts/data": {
+      const body = await readJson(req);
+      const rawIds = body.ids ?? [];
+      if (!Array.isArray(rawIds) || rawIds.some((x) => typeof x !== "string") || rawIds.length > MAX_CHART_BATCH) {
+        throw bad(`ids must be a list of at most ${MAX_CHART_BATCH} chart ids`);
+      }
+      const parsed = body.charts === undefined ? [] : parseChartList(body.charts);
+      if (typeof parsed === "string") throw new HttpError(400, "invalid_chart", parsed);
+      const ids = [...new Set(rawIds as string[])];
+      if (!ids.length && !parsed.length) throw bad("ids or charts must name at least one chart");
+      if (ids.length + parsed.length > MAX_CHART_BATCH) throw bad(`At most ${MAX_CHART_BATCH} charts per data request`);
+      const params = seriesParams(q, now, true);
+      const r = await stub.chartData({ ids, charts: parsed as ChartConfig[] }, params);
+      if (!r) return missing();
+      const first = r.charts[0]?.data;
+      return json(200, {
+        ...(first ? { interval: first.interval, resolution: first.resolution, from: first.from, to: first.to, rawFrom: first.rawFrom } : {}),
+        missing: r.missing,
+        charts: r.charts,
+      });
+    }
     case "GET /active": {
       const windowMs = parseActiveWindow(q.get("window"));
       if (windowMs === null) throw bad("window must look like 30s, 5m or 1h (at most 1h)");
@@ -1105,9 +1168,14 @@ async function bucketAction(
       return r ? json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), keys: r.keys }) : missing();
     }
     case "POST /import": {
-      const body = await readImportBody(req);
+      const body = await readImportBody(req, async (code) => {
+        await stub.recordRejected([{ index: -1, code }]);
+      });
       const batch = parseBatch(body, now, "import");
-      if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
+      if (!batch.ok) {
+        await stub.recordRejected(batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) })));
+        return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
+      }
       const result = await stub.importEvents(
         batch.events,
         batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)),
@@ -1149,6 +1217,54 @@ async function bucketAction(
       ];
       marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
       return json(200, { marks: marks.slice(-mq.limit) });
+    }
+    case "GET /alerts": {
+      const alerts = await stub.listAlerts();
+      return alerts ? json(200, { bucket, alerts }) : missing();
+    }
+    case "POST /alerts": {
+      const id = `al_${randomHex(8)}`;
+      const result = await stub.createAlert(id, await readJson(req));
+      if (result === null) return missing();
+      if (result === "full") return error(409, "too_many_alerts", `A bucket can have at most ${MAX_ALERTS} alerts`);
+      if ("error" in result) throw new HttpError(400, "invalid_alert", result.error);
+      return json(201, { bucket, ...result });
+    }
+    case "POST /alerts/preview": {
+      const result = await stub.previewAlert(await readJson(req));
+      if (result === null) return missing();
+      if ("error" in result) throw new HttpError(400, "invalid_alert", result.error);
+      return json(200, { bucket, ...result });
+    }
+    case "GET /alerts/transitions": {
+      const kind = q.get("kind");
+      if (kind !== null && !ALERT_TRANSITIONS.includes(kind as AlertTransitionKind)) {
+        throw bad(`kind must be one of ${ALERT_TRANSITIONS.join(", ")}`);
+      }
+      const from = q.has("from") ? timeParam(q, "from") : null;
+      const to = q.has("to") ? timeParam(q, "to") : null;
+      if (from !== null && to !== null && from >= to) throw bad("from must be before to");
+      const transitions = await stub.listAlertTransitions({
+        ruleId: q.get("ruleId"),
+        incidentId: q.get("incidentId"),
+        kind: kind as AlertTransitionKind | null,
+        from,
+        to,
+        limit: intParam(q, "limit", 100, 1, 1000),
+      });
+      return transitions ? json(200, { bucket, transitions }) : missing();
+    }
+    case "GET /alerts/incidents": {
+      const status = q.get("status");
+      if (status !== null && !ALERT_INCIDENT_STATUSES.includes(status as AlertIncidentStatus)) {
+        throw bad(`status must be one of ${ALERT_INCIDENT_STATUSES.join(", ")}`);
+      }
+      const incidents = await stub.listAlertIncidents({
+        ruleId: q.get("ruleId"),
+        status: status as AlertIncidentStatus | null,
+        limit: intParam(q, "limit", 100, 1, 1000),
+      });
+      return incidents ? json(200, { bucket, incidents }) : missing();
     }
     case "GET /stats": {
       const { from, to } = range(q, now, 1 * DAY);
@@ -1198,6 +1314,25 @@ async function bucketAction(
         // Archive objects are immutable; reads hide this name's rows through the deletion watermark.
         archive: { rewritten: false, filteredThroughId: deleted.throughId },
       });
+    }
+    case "GET /inspect": {
+      const result = await stub.inspect({ name: nameParam(q, false), limit: intParam(q, "limit", 50, 1, 100) });
+      if (!result) return missing();
+      return json(200, {
+        bucket,
+        events: result.events.map((e) => ({
+          ...e,
+          eventAt: iso(e.eventAt),
+          receivedAt: iso(e.receivedAt),
+          contribution: { ...e.contribution, slot: iso(e.contribution.slot) },
+        })),
+        rejections: result.rejections.map((r) => ({ ...r, receivedAt: iso(r.receivedAt) })),
+        history: {
+          ...result.history,
+          rawFrom: result.history.rawFrom === null ? null : iso(result.history.rawFrom),
+          diagnosticsSince: iso(result.history.diagnosticsSince),
+        },
+      }, { "cache-control": "no-store" });
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;
@@ -1843,6 +1978,8 @@ async function openLive(req: Request, env: Env, url: URL, bucket: string): Promi
   const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
   // Pass the upgrade on without the ticket in the URL. Only the worker says a share link opened it.
   const headers = new Headers(req.headers);
+  headers.delete("x-opencounter-inspect-live");
+  if (t.inspect) headers.set("x-opencounter-inspect-live", "1");
   headers.delete(SHARED_LIVE_HEADER);
   if (t.shared) headers.set(SHARED_LIVE_HEADER, "1");
   return stub.fetch(new Request("https://bucket/live", { headers }));
@@ -1869,16 +2006,24 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   const parsed = key ? parseIngestKey(key) : null;
   if (!key || !parsed) return error(401, "unauthorized", "Missing or malformed ingest key", {}, INGEST_CORS);
 
+  // Diagnostics are written only after the key authenticates inside the bucket, in the same call
+  // that records them. A wrong or revoked key therefore leaves no diagnostic anywhere.
+  const keyHash = await sha256Hex(key);
+  const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
+  const unauthorized = () => error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  const diagnosed = async (entries: { index: number; code: string }[], response: Response) =>
+    (await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"))) ? response : unauthorized();
+
   const declared = Number(req.headers.get("content-length") ?? "0");
-  if (declared > LIMITS.maxBodyBytes) return tooLarge();
+  if (declared > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
   const text = await req.text();
-  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) return tooLarge();
+  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
 
   let body: unknown;
   try {
     body = JSON.parse(text);
   } catch {
-    return error(400, "invalid_json", "The body is not valid JSON", {}, INGEST_CORS);
+    return diagnosed([{ index: -1, code: "invalid_json" }], error(400, "invalid_json", "The body is not valid JSON", {}, INGEST_CORS));
   }
   // Browser requests (they carry an Origin) without a distinctId or ip count visitors by IP
   // address and user agent, hashed in the bucket with a salt that changes daily. Server requests
@@ -1894,13 +2039,15 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
     region: isBrowser ? edgeRegion(req) : null,
   });
   if (!batch.ok) {
-    return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS);
+    return diagnosed(
+      batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) })),
+      error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS),
+    );
   }
 
-  const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
   const result = await stub.ingest(
-    await sha256Hex(key),
+    keyHash,
     batch.events,
     anons,
     parsed.bucket,
@@ -2165,6 +2312,12 @@ async function statBody(req: Request, partial: boolean) {
   return parsed;
 }
 
+async function chartBody(req: Request) {
+  const parsed = parseChart(await readJson(req));
+  if (typeof parsed === "string") throw new HttpError(400, "invalid_chart", parsed);
+  return parsed;
+}
+
 /** Marks to list: `from`/`to` or `range` (default the last 90 days), `name`, `limit` (default 200). */
 function markQuery(q: URLSearchParams, now: number) {
   const { from, to } = range(q, now, 90 * DAY);
@@ -2172,14 +2325,18 @@ function markQuery(q: URLSearchParams, now: number) {
 }
 
 /** An import's body: JSON in the same shapes and size limit as `/v1/events`. */
-async function readImportBody(req: Request): Promise<unknown> {
-  const tooLarge = () => new HttpError(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`);
-  if (Number(req.headers.get("content-length") ?? "0") > LIMITS.maxBodyBytes) throw tooLarge();
+async function readImportBody(req: Request, rejected?: (code: string) => Promise<void>): Promise<unknown> {
+  const tooLarge = async (): Promise<never> => {
+    if (rejected) await rejected("body_too_large");
+    throw new HttpError(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`);
+  };
+  if (Number(req.headers.get("content-length") ?? "0") > LIMITS.maxBodyBytes) await tooLarge();
   const text = await req.text();
-  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) throw tooLarge();
+  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) await tooLarge();
   try {
     return JSON.parse(text);
   } catch {
+    if (rejected) await rejected("invalid_json");
     throw new HttpError(400, "invalid_json", "The body is not valid JSON");
   }
 }

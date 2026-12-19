@@ -126,6 +126,13 @@ describe("worker", () => {
     const missingTs = await post(manageKey, [{ name: "signup" }]);
     expect(missingTs.status).toBe(400);
     expect(((await missingTs.json()) as { error: { details: { message: string }[] } }).error.details[0]!.message).toBe("ts is required when importing");
+    const malformed = await fetch(`${base}/v1/buckets/history/import`, { method: "POST", headers: { authorization: `Bearer ${manageKey}` }, body: "not json" });
+    expect(malformed.status).toBe(400);
+    const importInspection = (await (await admin("/v1/buckets/history/inspect")).json()) as { rejections: { index: number; code: string }[] };
+    expect(importInspection.rejections.slice(0, 2)).toEqual([
+      expect.objectContaining({ index: -1, code: "invalid_json" }),
+      expect.objectContaining({ index: 0, code: "missing_ts" }),
+    ]);
 
     const res = await post(manageKey, { events });
     expect(res.status).toBe(200);
@@ -294,6 +301,60 @@ describe("worker", () => {
     expect(scroll.summary).toMatchObject({ total: 1, valueSum: 850, valueCount: 1, valueAvg: 850 });
   });
 
+  it("manages alert rules with scoped access, previews them and keeps readers read-only", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/alerted", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/alerted/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/alerted/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const asKey = (key: string, path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const call = (key: string, path: string, method: string, body?: unknown) =>
+      asKey(key, path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+
+    expect(await call(readKey, "/v1/buckets/alerted/alerts", "GET").then(async (r) => [r.status, (await r.json()).alerts])).toEqual([200, []]);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts", "POST", { label: "Nope", name: "heartbeat", condition: "noData", window: "15m" }).then((r) => r.status)).toBe(403);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/preview", "POST", { label: "Nope", name: "heartbeat", condition: "noData", window: "15m" }).then((r) => r.status)).toBe(403);
+
+    const bad = await call(manageKey, "/v1/buckets/alerted/alerts", "POST", { label: "Bad", name: "heartbeat", condition: "noData", window: "0m" });
+    expect([bad.status, (await bad.json()).error.code]).toEqual([400, "invalid_alert"]);
+
+    const created = await call(manageKey, "/v1/buckets/alerted/alerts", "POST", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
+    expect(created.status).toBe(201);
+    const rule = (await created.json()) as Record<string, unknown>;
+    expect(rule).toMatchObject({ id: expect.stringMatching(/^al_/), label: "Silent worker", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", paused: false, state: "healthy" });
+    const id = rule.id as string;
+
+    const preview = await call(manageKey, "/v1/buckets/alerted/alerts/preview", "POST", { label: "Low ready IPs", name: "ready_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({ bucket: "alerted", rule: { label: "Low ready IPs", metric: "lastValue" }, evaluation: { outcome: "unavailable" } });
+
+    const paused = await call(manageKey, `/v1/buckets/alerted/alerts/${id}/pause`, "POST");
+    expect(paused.status).toBe(200);
+    expect(await paused.json()).toMatchObject({ id, paused: true });
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}/resume`, "POST").then(async (r) => (await r.json()).paused)).toBe(false);
+    const patched = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { label: "Silent workers", window: "20m", cooldown: "5m" });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ id, label: "Silent workers", windowMs: 1_200_000, cooldownMs: 300_000 });
+
+    const listed = (await call(readKey, "/v1/buckets/alerted/alerts", "GET").then((r) => r.json())) as { alerts: Record<string, unknown>[] };
+    expect(listed.alerts).toHaveLength(1);
+    expect(listed.alerts[0]).toMatchObject({ id, state: "healthy", paused: false });
+    expect(Object.keys(listed.alerts[0]!).sort()).toEqual(expect.arrayContaining(["id", "label", "name", "condition", "state", "lastEvaluatedAt", "nextEvaluationAt"]));
+
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/transitions", "GET").then(async (r) => [r.status, (await r.json()).transitions])).toEqual([200, []]);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/incidents", "GET").then(async (r) => [r.status, (await r.json()).incidents])).toEqual([200, []]);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/transitions?kind=bogus", "GET").then((r) => r.status)).toBe(400);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/incidents?status=bogus", "GET").then((r) => r.status)).toBe(400);
+
+    // An event can be ingested normally and the rule's state stays readable; no delivery is required.
+    expect(await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "heartbeat" }) }).then((r) => r.status)).toBe(202);
+    expect(await call(readKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { paused: true }).then((r) => r.status)).toBe(403);
+
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "DELETE").then((r) => r.status)).toBe(200);
+    const gone = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { label: "Gone" });
+    expect([gone.status, (await gone.json()).error.code]).toEqual([404, "alert_not_found"]);
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "DELETE").then((r) => r.status)).toBe(404);
+  });
+
   it("deduplicates retried event submissions by idempotencyKey", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
     const send = (body: unknown, key = ingestKey) =>
@@ -310,6 +371,12 @@ describe("worker", () => {
     expect(bodies.reduce((n, b) => n + b.accepted, 0)).toBe(1);
     expect(bodies.reduce((n, b) => n + b.duplicates, 0)).toBe(2);
     expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    // The two collapsed retries are valid input that contributes nothing: diagnostics say so, by batch index.
+    const idemInspect = (await (await admin("/v1/buckets/idem/inspect")).json()) as { rejections: { index: number; code: string }[] };
+    const deduped = idemInspect.rejections.filter((r) => r.code === "deduplicated");
+    expect(deduped).toHaveLength(2);
+    expect(deduped.map((r) => r.index)).toEqual([0, 0]);
 
     expect((await send({ ...job, type: "counter" })).status).toBe(400);
     // Mixed new, duplicate and unkeyed events are reported separately.
@@ -758,6 +825,111 @@ describe("worker", () => {
       `/v1/buckets/timing-c/series?name=lat&from=${new Date(old - 3_600_000).toISOString()}&to=${new Date(old + 3_600_000).toISOString()}&interval=1h`,
     )).json()) as { summary: { timing: { count: number; p50: number | null; approximate: boolean } } };
     expect(importedSeries.summary.timing).toMatchObject({ count: 1, p50: 300, approximate: true });
+  });
+
+  it("saves multi-metric charts and enforces read and manage access", async () => {
+    const created = await admin("/v1/buckets/chartapp", { method: "PUT" });
+    expect(created.status).toBe(201);
+    const { ingestKey } = (await created.json()) as { ingestKey: string };
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "ready_ips", type: "gauge", value: 12, props: { provider: "webshare" } },
+        { name: "fetch", ok: true, props: { provider: "webshare", status: 200 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 403 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 403 } },
+        { name: "fetch", ok: false, props: { provider: "webshare", status: 500 } },
+      ]),
+    });
+    expect(sent.status).toBe(202);
+
+    const chart = {
+      title: "Webshare",
+      kind: "bar",
+      series: [
+        { name: "ready_ips", metric: "lastValue", axis: "left", label: "Ready IPs" },
+        { name: "fetch", metric: "total", status: "ok", axis: "right", label: "Successful fetches", color: "12a36e" },
+        { name: "fetch", metric: "total", status: "fail", axis: "right", label: "Failed fetches", color: "e5533d" },
+        { name: "fetch", metric: "total", status: "fail", where: { provider: "webshare" }, groupBy: "status", topN: 1, axis: "right", label: "HTTP" },
+      ],
+    };
+    const incompatible = await admin("/v1/buckets/chartapp/charts", {
+      method: "POST",
+      body: JSON.stringify({ ...chart, series: chart.series.map((s) => ({ ...s, axis: "left" })) }),
+    });
+    expect(incompatible.status).toBe(400);
+    expect(((await incompatible.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
+    const made = await admin("/v1/buckets/chartapp/charts", { method: "POST", body: JSON.stringify(chart) });
+    expect(made.status).toBe(201);
+    const saved = (await made.json()) as { id: string; title: string; series: unknown[] };
+    expect(saved.title).toBe("Webshare");
+    expect(saved.series).toHaveLength(4);
+
+    const readKey = ((await (await admin("/v1/buckets/chartapp/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/chartapp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const as = (key: string) => (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const reader = as(readKey);
+    const manager = as(manageKey);
+
+    const list = await reader("/v1/buckets/chartapp/charts");
+    expect(list.status).toBe(200);
+    const listed = (await list.json()) as { access: string; charts: { id: string }[] };
+    expect(listed.access).toBe("read");
+    expect(listed.charts.map((c) => c.id)).toEqual([saved.id]);
+    expect((await reader("/v1/buckets/chartapp/charts", { method: "POST", body: JSON.stringify(chart) })).status).toBe(403);
+    expect((await reader(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify(chart) })).status).toBe(403);
+
+    const dataRes = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ ids: [saved.id, "ch_missing"] }),
+    });
+    expect(dataRes.status).toBe(200);
+    const data = (await dataRes.json()) as {
+      missing: string[];
+      charts: {
+        id?: string;
+        data: {
+          resolution: string;
+          series: { key: string; axis: string; type: string; unit: string; group?: number; truncated: boolean; points: { start: string; value: number | null }[] }[];
+        };
+      }[];
+    };
+    expect(data.missing).toEqual(["ch_missing"]);
+    expect(data.charts).toHaveLength(1);
+    const series = data.charts[0]!.data.series;
+    expect(series.length).toBeGreaterThanOrEqual(4);
+    expect(series[0]).toMatchObject({ axis: "left", type: "gauge", unit: "lastValue" });
+    const lengths = new Set(series.map((s) => s.points.length));
+    expect(lengths.size).toBe(1);
+    expect(series.some((s) => s.group === 403 && s.truncated)).toBe(true);
+    expect(series.some((s) => s.type === "counter" && s.axis === "right")).toBe(true);
+
+    // An unsaved chart in the same shape previews in the same request, and a bad one is rejected.
+    const adhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h&interval=1h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Preview", series: [{ name: "fetch", metric: "total" }] }] }),
+    });
+    expect(adhoc.status).toBe(200);
+    const preview = (await adhoc.json()) as { charts: { id?: string; title: string; data: { series: unknown[] } }[] };
+    expect(preview.charts[0]).toMatchObject({ title: "Preview" });
+    expect(preview.charts[0]!.id).toBeUndefined();
+    expect(preview.charts[0]!.data.series).toHaveLength(1);
+    const badAdhoc = await reader("/v1/buckets/chartapp/charts/data?range=24h", {
+      method: "POST",
+      body: JSON.stringify({ charts: [{ title: "Bad", series: [{ name: "fetch", metric: "total", axis: "up" }] }] }),
+    });
+    expect(badAdhoc.status).toBe(400);
+    expect(((await badAdhoc.json()) as { error: { code: string } }).error.code).toBe("invalid_chart");
+
+    const replaced = await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "PUT", body: JSON.stringify({ ...chart, title: "Webshare operations" }) });
+    expect(replaced.status).toBe(200);
+    expect(((await replaced.json()) as { title: string }).title).toBe("Webshare operations");
+    expect((await manager(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await reader(`/v1/buckets/chartapp/charts/${saved.id}`, { method: "DELETE" })).status).toBe(403);
+
   });
 
   it("refuses bad keys and invalid events", async () => {
@@ -2590,6 +2762,23 @@ describe("worker", () => {
     expect(issued.status).toBe(201);
     const { ticket } = (await issued.json()) as { ticket: string };
 
+    // A read key opens live view for its own bucket, but not for another one.
+    const readKey = ((await (await admin("/v1/buckets/livebucket/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const keyTicket = (buckets: unknown) =>
+      fetch(`${base}/v1/live/tickets`, { method: "POST", headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json" }, body: JSON.stringify({ buckets }) });
+    const issuedRead = await keyTicket(["livebucket"]);
+    expect(issuedRead.status).toBe(201);
+    const readerTicket = (await issuedRead.json() as {ticket:string}).ticket;
+    const viewer = new WebSocket(`${wsBase}/v1/buckets/livebucket/live?ticket=${readerTicket}`);
+    const aggregates = new Promise<string>((resolve) => viewer.addEventListener("message", (e) => {
+      if (JSON.parse(String(e.data)).type === "events") resolve(String(e.data));
+    }));
+    await new Promise<void>((resolve, reject) => {
+      viewer.onopen = () => resolve();
+      viewer.onerror = () => reject(new Error("read-only socket failed"));
+    });
+    expect((await keyTicket(["elsewhere"])).status).toBe(403);
+
     // Not an upgrade, a bad ticket, or a ticket for another bucket.
     expect((await fetch(`${base}/v1/buckets/livebucket/live?ticket=${ticket}`)).status).toBe(426);
     const refused = async (url: string) => {
@@ -2633,6 +2822,8 @@ describe("worker", () => {
     });
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
+    expect(Object.keys(JSON.parse(await aggregates)).sort()).toEqual(["at", "items", "type"]);
+    viewer.close();
     expect(pushed.items).toEqual([
       { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
@@ -2670,6 +2861,201 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/livebucket", { method: "DELETE" })).status).toBe(200);
     expect(await closed).toBe(1000);
   });
+  it("diagnoses imported events older than retention without storing their input", async () => {
+    expect((await admin("/v1/buckets/oldimport", { method: "PUT" })).status).toBe(201);
+    expect((await admin("/v1/buckets/oldimport/retention", { method: "PUT", body: JSON.stringify({ raw: 30, "5m": 30, "1h": 30, "1d": 30 }) })).status).toBe(200);
+    const tooOld = new Date(Date.now() - 31 * 86_400_000).toISOString();
+    const secretish = "do-not-keep-this-input";
+    const res = await admin("/v1/buckets/oldimport/import", { method: "POST", body: JSON.stringify([{ name: "signup", ts: tooOld, distinctId: secretish }]) });
+    expect(res.status).toBe(400);
+    const inspectionText = await (await admin("/v1/buckets/oldimport/inspect")).text();
+    expect(JSON.parse(inspectionText).rejections).toEqual([expect.objectContaining({ index: 0, code: "event_before_retention" })]);
+    expect(inspectionText).not.toContain(secretish);
+  });
+
+  it("inspects recent ingestion with contributions, redaction, diagnostics and scope checks", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/inspectme", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const firstTs = now - 10 * 60_000;
+    const fixture = [
+      { name: "export_duration", ts: firstTs, ok: true, value: 738, props: { plan: "pro", token: "supersecret" } },
+      { name: "export_duration", ts: firstTs + 1000, ok: true, value: 616 },
+      { name: "users", ts: firstTs + 2000, type: "gauge", value: 0 },
+      { name: "late_counter", ts: firstTs - 5 * 60_000 },
+      { name: "jobs_done", ts: firstTs + 3000, type: "counter", value: 12 },
+    ];
+    const accepted = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(fixture) });
+    expect(accepted.status).toBe(202);
+
+    // Failed authentication is not attributed to the bucket, even when the key names it.
+    const beforeBadAuth = (await (await admin("/v1/buckets/inspectme/inspect")).json()) as { rejections: unknown[] };
+    const wrong = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer oc_inspectme_${"0".repeat(64)}` }, body: JSON.stringify({ name: "bad name" }) });
+    expect(wrong.status).toBe(401);
+    const afterBadAuth = (await (await admin("/v1/buckets/inspectme/inspect")).json()) as { rejections: unknown[] };
+    expect(afterBadAuth.rejections).toHaveLength(beforeBadAuth.rejections.length);
+
+    // Validated bucket requests leave safe diagnostics: batch positions and codes, never bodies.
+    const invalid = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify([{ name: "ok" }, { name: "bad name" }]) });
+    expect(invalid.status).toBe(400);
+    const invalidJson = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: "not json" });
+    expect(invalidJson.status).toBe(400);
+
+    const res = await admin("/v1/buckets/inspectme/inspect?limit=20");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = (await res.json()) as {
+      events: {
+        id: number;
+        eventAt: string;
+        receivedAt: string;
+        name: string;
+        type: string | null;
+        status: string;
+        value: number | null;
+        contribution: { total: number; valueSum: number; valueCount: number; gaugeReading: number | null; slot: string };
+        payload: { props: Record<string, unknown> | null };
+      }[];
+      rejections: { index: number; code: string; batch: string; receivedAt: string }[];
+      history: { rawAvailable: boolean; diagnosticsPersistent: boolean; diagnosticsTtlMs: number };
+    };
+    expect(body.history).toMatchObject({ rawAvailable: true, diagnosticsPersistent: false, diagnosticsTtlMs: 900000 });
+    expect(body.events.map((e) => e.name)).toEqual(["jobs_done", "late_counter", "users", "export_duration", "export_duration"]);
+
+    const samples = body.events.filter((e) => e.name === "export_duration");
+    expect(samples.map((e) => e.contribution)).toEqual([
+      expect.objectContaining({ total: 1, valueSum: 616, valueCount: 1, gaugeReading: null }),
+      expect.objectContaining({ total: 1, valueSum: 738, valueCount: 1, gaugeReading: null }),
+    ]);
+    expect(samples[0]!.eventAt.endsWith("Z")).toBe(true);
+    expect(samples[0]!.receivedAt.endsWith("Z")).toBe(true);
+    expect(samples[1]!.payload.props).toEqual({ plan: "pro", token: "[redacted]" });
+    const counter = body.events.find((e) => e.name === "late_counter")!;
+    expect(counter).toMatchObject({ type: "counter", value: null, contribution: { total: 1, valueSum: 0, valueCount: 0, gaugeReading: null } });
+    const gauge = body.events.find((e) => e.name === "users")!;
+    expect(gauge).toMatchObject({ type: "gauge", value: 0, contribution: { total: 1, gaugeReading: 0, valueSum: 0 } });
+    // An explicit counter's value is its increment: it is what the event adds to `total`.
+    const jobs = body.events.find((e) => e.name === "jobs_done")!;
+    expect(jobs).toMatchObject({ type: "counter", value: 12, contribution: { total: 12, valueSum: 12, valueCount: 1 } });
+
+    // The series proves why the current aggregate differs from either submitted sample.
+    const series = (await (await admin(`/v1/buckets/inspectme/series?name=export_duration&range=1h&interval=5m`)).json()) as { summary: { total: number; valueSum: number } };
+    expect(series.summary).toMatchObject({ total: 2, valueSum: 1354 });
+    const jobsSeries = (await (await admin(`/v1/buckets/inspectme/series?name=jobs_done&range=1h`)).json()) as { summary: { total: number } };
+    expect(jobsSeries.summary.total).toBe(12);
+
+    expect(body.rejections).toHaveLength(2);
+    expect(body.rejections[0]).toMatchObject({ index: -1, code: "invalid_json" });
+    expect(body.rejections[1]).toMatchObject({ index: 1, code: "invalid_name" });
+    expect(body.rejections[0]!.batch).not.toBe(body.rejections[1]!.batch);
+    expect(JSON.stringify(body)).not.toContain("supersecret");
+    expect(JSON.stringify(body)).not.toContain(ingestKey);
+
+    // Detailed inspection is for managers, not read-only keys or share links.
+    const makeKey = async (access: string) => ((await (await admin("/v1/buckets/inspectme/keys", { method: "POST", body: JSON.stringify({ access }) })).json()) as { key: string }).key;
+    const readKey = await makeKey("read");
+    const manageKey = await makeKey("manage");
+    expect((await fetch(`${base}/v1/buckets/inspectme/inspect`, { headers: { authorization: `Bearer ${readKey}` } })).status).toBe(403);
+    expect((await fetch(`${base}/v1/buckets/inspectme/inspect`, { headers: { authorization: `Bearer ${manageKey}` } })).status).toBe(200);
+    await admin("/v1/projects/insp", { method: "PUT", body: JSON.stringify({ buckets: ["inspectme"] }) });
+    const share = (await (await admin("/v1/projects/insp/shares", { method: "POST", body: JSON.stringify({ live: true }) })).json()) as { token: string };
+    expect((await fetch(`${base}/v1/buckets/inspectme/inspect`, { headers: { authorization: `Bearer ocs_${share.token}` } })).status).toBe(403);
+  });
+
+  it("says when raw-event history is unavailable while keeping rejection diagnostics", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/noraw", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await admin("/v1/buckets/noraw/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "live_only", value: 3 }) })).status).toBe(202);
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "bad name" }) })).status).toBe(400);
+
+    const body = (await (await admin("/v1/buckets/noraw/inspect")).json()) as {
+      events: unknown[];
+      rejections: { code: string }[];
+      history: { rawRetentionDays: number; rawAvailable: boolean; rawUnbounded: boolean; rawFrom: string | null; diagnosticsMaxEntries: number };
+    };
+    expect(body.events).toEqual([]);
+    expect(body.rejections).toEqual([expect.objectContaining({ code: "invalid_name" })]);
+    expect(body.history).toMatchObject({ rawRetentionDays: 0, rawAvailable: false, rawUnbounded: false, rawFrom: null, diagnosticsMaxEntries: 100 });
+    const series = (await (await admin("/v1/buckets/noraw/series?name=live_only&range=1h")).json()) as { summary: { total: number; valueSum: number } };
+    expect(series.summary).toMatchObject({ total: 1, valueSum: 3 });
+  });
+
+  it("sends detailed rows only to manager live sockets, not share-link sockets", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/livedetail", { method: "PUT" })).json()) as { ingestKey: string };
+    await admin("/v1/projects/livedetailp", { method: "PUT", body: JSON.stringify({ buckets: ["livedetail"] }) });
+    const share = (await (await admin("/v1/projects/livedetailp/shares", { method: "POST", body: JSON.stringify({ live: true }) })).json()) as { token: string };
+    const wsBase = base.replace(/^http/, "ws");
+    const open = async (ticket: string) => {
+      const ws = new WebSocket(`${wsBase}/v1/buckets/livedetail/live?ticket=${ticket}`);
+      const messages: string[] = [];
+      ws.addEventListener("message", (e) => messages.push(String(e.data)));
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener("open", () => resolve());
+        ws.addEventListener("error", () => reject(new Error("socket refused")));
+      });
+      const next = (test: (m: string) => boolean) =>
+        new Promise<string>((resolve, reject) => {
+          // Consumed messages are dropped, so a later wait cannot match an earlier push again;
+          // the listener is removed when the wait ends, or it would keep consuming them.
+          const cleanup = () => { clearTimeout(timer); ws.removeEventListener("message", check); };
+          const timer = setTimeout(() => { cleanup(); reject(new Error(`no message; got ${messages.join(" | ")}`)); }, 10_000);
+          const check = () => {
+            const at = messages.findIndex(test);
+            if (at < 0) return;
+            cleanup();
+            const hit = messages[at]!;
+            messages.splice(0, at + 1);
+            resolve(hit);
+          };
+          ws.addEventListener("message", check);
+          check();
+        });
+      return { ws, next };
+    };
+    const ownerTicket = ((await (await admin("/v1/live/tickets", { method: "POST", body: JSON.stringify({ buckets: ["livedetail"] }) })).json()) as { ticket: string }).ticket;
+    const shareTicket = ((await (await fetch(`${base}/v1/live/tickets`, { method: "POST", headers: { authorization: `Bearer ocs_${share.token}` }, body: JSON.stringify({ buckets: ["livedetail"] }) })).json()) as { ticket: string }).ticket;
+    const owner = await open(ownerTicket);
+    const shared = await open(shareTicket);
+    await owner.next((m) => m.includes('"ready"'));
+    await shared.next((m) => m.includes('"ready"'));
+
+    // A rejection-only flush reaches the manager, and must not reach the share link at all:
+    // before detailed rows existed its sockets never saw a push without items.
+    const invalid = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "bad name" }) });
+    expect(invalid.status).toBe(400);
+    const rejectionPush = JSON.parse(await owner.next((m) => m.includes('"rejections"'))) as { items: unknown[]; rejections: { index: number; code: string }[] };
+    expect(rejectionPush.items).toHaveLength(0);
+    expect(rejectionPush.rejections).toEqual([expect.objectContaining({ index: 0, code: "invalid_name" })]);
+
+    const valid = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify({ name: "export_run", ok: true, value: 738, props: { plan: "pro", token: "supersecret" } }),
+    });
+    expect(valid.status).toBe(202);
+
+    const managerText = await owner.next((m) => m.includes('"events"'));
+    const sharedText = await shared.next((m) => m.includes('"events"'));
+    const manager = JSON.parse(managerText) as {
+      items: unknown[];
+      events: { id: number; name: string; value: number; contribution: { total: number; valueSum: number }; payload: { props: Record<string, unknown> } }[];
+      rejections: { index: number; code: string }[];
+    };
+    expect(manager.items).toHaveLength(1);
+    expect(manager.events).toHaveLength(1);
+    expect(manager.events[0]).toMatchObject({ name: "export_run", value: 738, contribution: { total: 1, valueSum: 738 } });
+    expect(manager.events[0]!.id).toEqual(expect.any(Number));
+    expect(manager.events[0]!.payload.props).toEqual({ plan: "pro", token: "[redacted]" });
+    expect(managerText).not.toContain("supersecret");
+    expect(managerText).not.toContain(ingestKey);
+
+    const sharedPush = JSON.parse(sharedText) as { items: unknown[] } & Record<string, unknown>;
+    expect(sharedPush.items).toHaveLength(1);
+    expect(sharedPush).not.toHaveProperty("events");
+    expect(sharedPush).not.toHaveProperty("rejections");
+    owner.ws.close();
+    shared.ws.close();
+  });
+
   it("archives each generation of a reused bucket name in its own namespace", async () => {
     const make = async (label: string) => {
       const created = (await (await admin("/v1/buckets/reused", { method: "PUT" })).json()) as { ingestKey: string };

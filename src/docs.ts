@@ -2,8 +2,10 @@ import { METRICS, escapeHtml } from "./embed";
 import { HISTOGRAM_BOUNDARIES } from "./histogram";
 import { INTERVALS } from "./store";
 import { LIMITS } from "./validate";
+import { MAX_ALERTS } from "./alerts";
 import { MAX_MARKS } from "./marks";
 import { MAX_SHARE_LINKS } from "./projects";
+import { MAX_CHARTS, MAX_CHART_BATCH, MAX_CHART_GROUPS, MAX_CHART_SERIES, MAX_DRAWN_SERIES } from "./charts";
 import { MAX_STATS, MAX_STAT_WHERE } from "./stats";
 import { ANALYTICS, FONTS, SITE_CSS, shareMeta, siteFooter, siteHeader } from "./site";
 import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_VERSION } from "./vendor/tracker";
@@ -31,6 +33,8 @@ export function renderDocs(origin: string): string {
     ["projects", "Projects"],
     ["marks", "Marks"],
     ["stats", "Stats"],
+    ["alerts", "Alerts"],
+    ["charts", "Charts"],
     ["mcp", "MCP"],
     ["retention", "Data retention"],
     ["usage", "Usage"],
@@ -79,7 +83,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. Up to 20 per bucket, each named and revocable: see <a href="#ingest-keys">ingest keys</a></td></tr>
-<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>monitoring</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>props</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>monitoring</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>props</code>, <code>marks</code>, <code>stats</code> and <code>alerts</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a>, and the same reads on each of those buckets</td></tr>
 <tr><td>All-scope key</td><td><code>ocg_&lt;64 hex&gt;</code></td><td>The same reads on every bucket and project, including ones created later; lists buckets and projects. See <a href="#all-keys">all-scope keys</a></td></tr>
 </table>
@@ -87,8 +91,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <h3 id="access">Read and manage</h3>
 <p>API, project and all-scope keys are created with an <code>access</code> of <code>read</code> (the default) or <code>manage</code>. A read key does what the table says. A manage key can also change what its scope covers:</p>
 <ul>
-<li>a bucket key: the bucket's stats, marks, freshness monitors, retention, keys and ingest key, deleting one event's data, and deleting the bucket;</li>
-<li>a project key: the project's marks, retention, keys, share links and public switch, the stats, marks, freshness monitors, retention, keys and single-event deletion of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
+<li>a bucket key: the bucket's stats, marks, alerts, freshness monitors, retention, keys and ingest key, deleting one event's data, and deleting the bucket;</li>
+<li>a project key: the project's marks, retention, keys, share links and public switch, the stats, marks, alerts, freshness monitors, retention, keys and single-event deletion of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
 <li>an all-scope key: everything the admin token can do on buckets and projects, including creating them, and the global retention setting; but not all-scope keys themselves.</li>
 </ul>
 <p>Read keys answer cross-origin requests and can be embedded; manage keys cannot, and do not take <code>origins</code>.</p>
@@ -280,6 +284,11 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/events<span class="who">admin</span></div>
 <p>Raw events, newest first. Filter with <code>name</code>; <code>limit</code> up to 500 (default 50). Pass the last event's <code>ts</code> as <code>before</code> for the next page.</p>
+
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/inspect<span class="who">admin · manage key</span></div>
+<p>The manager-only inspection feed behind the dashboard's <b>Live Inspector</b>: accepted raw events in ingestion order (row id order, so late events stay visible) plus short-lived rejection diagnostics. Filter with <code>name</code>; <code>limit</code> up to 100 (default 50) applies to each list. Read-only keys, ingest keys, public pages and share links cannot use it.</p>
+<p>Each accepted row carries <code>eventAt</code>, <code>receivedAt</code>, <code>name</code>, <code>type</code>, <code>status</code>, submitted <code>value</code>, a sanitized <code>payload</code>, and its <code>contribution</code>. The contribution is what that one event added when stored — not the current aggregate. An event without <code>value</code> is a counter increment (<code>total: 1</code>, <code>valueCount: 0</code>); an untyped numeric sample still contributes one event plus its own <code>valueSum</code>, so two <code>export_run</code> duration samples with values 738 and 616 aggregate to 2 events and a value sum of 1354 while each row shows its own sample. An explicit counter counts its value as the increment, so <code>total</code> is that value. A zero gauge has <code>gaugeReading: 0</code> and the latest reading wins; a timing row names its histogram <code>bin</code> and lower <code>edge</code>. The aggregate <code>slot</code> is the finest stored slot the event contributes to.</p>
+<p>Payloads contain only validated event fields. Values of property keys that look like credentials (for example tokens, passwords, keys, secrets, sessions or cookies) are replaced with <code>[redacted]</code>. IPs, visitor hashes and keys are never included. Rejection diagnostics carry only a short-lived in-memory <code>batch</code> id, the entry <code>index</code> (<code>-1</code> when the whole body was rejected) and a safe snake-case <code>code</code>; deduplicated retries appear with the code <code>deduplicated</code>, since they are valid input that contributes nothing. Diagnostics are kept to at most 100 entries for at most 15 minutes, never written to storage, and disappear when the bucket's Durable Object restarts. Failed authentication is never attributed to a bucket. <code>history</code> says how far raw events reach and since when diagnostics can be available, so clients can show these limits instead of implying history that does not exist.</p>
 
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/events?name=&lt;name&gt;<span class="who">admin · manage key</span></div>
 <p>Deletes the data of exactly one event name in this bucket: raw events, every rollup tier, failure-reason counts, the event's daily visitor rows, any cached gauge reading and its type metadata. The name goes in the query string because event names may contain slashes. Usage accounting is receipt-based and does not change. The same name can be ingested again afterwards; it starts with a fresh type and history. The call is idempotent: an existing bucket answers <code>200</code> even when the name currently has no local rows, because archived rows may still need hiding.</p>
@@ -580,6 +589,82 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
 <div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
 <p>Deletes one stat, or <code>404 stat_not_found</code>.</p>
 
+<h2 id="alerts">Alerts</h2>
+<p>An alert rule watches one event in a bucket and records incident state and transition history. The bucket's Durable Object alarm evaluates due rules even when no new events arrive, while still running archive and retention work and waking at the earliest deadline. A bucket keeps up to ${MAX_ALERTS} rules. The dashboard has an <b>Alerts</b> tab per project (with its bucket chips) and a bucket link, with an editor for label, event, metric, filter, window, condition, threshold, minimum sample count, consecutive violations and cooldown, plus preview, pause/resume and history.</p>
+<h3 id="alert-conditions">Conditions and metrics</h3>
+<table>
+<tr><th>condition</th><th>What violates it</th><th>metric and threshold</th></tr>
+<tr><td><code>noData</code></td><td>No sample for the event in the trailing <code>window</code>. With no earlier sample, silence starts when the rule was created.</td><td><code>metric</code> is <code>total</code>, <code>threshold</code> is <code>null</code>; observed value is the age in milliseconds.</td></tr>
+<tr><td><code>staleGauge</code></td><td>The event's <a href="#freshness">freshness monitor</a> is stale. <code>never_seen</code> and <code>unmonitored</code> cannot decide.</td><td><code>metric</code> is <code>lastValue</code>, <code>threshold</code> is <code>null</code>; observed value is the staleness age in milliseconds and the evaluation threshold is expected interval plus grace.</td></tr>
+<tr><td><code>above</code>, <code>below</code></td><td>The metric is strictly above or strictly below <code>threshold</code>.</td><td>Any metric: <code>total</code>, <code>valueSum</code>, <code>valueAvg</code>, <code>lastValue</code>, <code>successRate</code>, <code>ok</code> or <code>fail</code>. A real zero reading is zero, distinct from no value.</td></tr>
+<tr><td><code>drop</code></td><td>The percentage drop from the previous equal window is at least <code>threshold</code> (greater than 0, at most 100 percent). A zero or non-positive previous value cannot decide.</td><td>Any metric; observed value is the drop percentage.</td></tr>
+<tr><td><code>lowSuccessRate</code></td><td><code>successRate</code> is strictly below <code>threshold</code> (0–1).</td><td><code>metric</code> must be <code>successRate</code>.</td></tr>
+</table>
+<p><code>window</code> (or <code>windowMs</code>) is required and accepts a duration such as <code>15m</code>, <code>1h</code> or <code>7d</code> (or milliseconds, longer than zero). Numeric conditions use <code>metric</code> as in <a href="#stats">Stats</a>, with optional property filter <code>where</code> (up to 3 exact JSON values, counted from raw events) and outcome filter <code>status</code> (<code>all</code>, <code>ok</code> or <code>fail</code>; only <code>total</code> accepts <code>ok</code>/<code>fail</code>). <code>minSamples</code> defaults to 0; it counts outcomes for <code>successRate</code>, values for <code>valueSum</code>/<code>valueAvg</code>, and stored events/readings for other metrics. Too few samples, no value or an evaluation error leave the current state and any open incident unchanged. <code>consecutiveViolations</code> defaults to 1 (1–100): a higher value emits <code>pending</code> before confirming <code>firing</code>. <code>cooldown</code> (or <code>cooldownMs</code>) defaults to 0 and suppresses a new incident after a recovery until it ends; while suppressing, no new incident opens.</p>
+<h3 id="alert-states">States, incidents and transitions</h3>
+<p>Rules persist <code>healthy</code>, <code>pending</code>, <code>firing</code> and <code>recovered</code> state, the consecutive violation count, cooldown boundary, last observed value and sanitized <code>lastError</code> code. Each transition has a stable <code>eventId</code>, <code>timestamp</code>, <code>kind</code>, optional <code>incidentId</code>, the sanitized rule snapshot, <code>observedValue</code>, <code>threshold</code>, <code>sampleCount</code> and a relative <code>dashboardLink</code>. One incident gets one <code>firing</code> transition and at most one <code>recovered</code> transition, sharing a stable incident ID; repeated evaluations while firing, duplicate alarms and restarts never emit another firing or recovery for the same incident. A pending streak that clears emits a <code>healthy</code> transition with no incident. Rules are paused without evaluating or transitioning, and resume from their persisted state. History keeps the newest 5000 transitions and 2000 recovered incidents per bucket.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/alerts<span class="who">admin or API key</span></div>
+<p>Lists the bucket's rules with their sanitized current state, in creation order. Read keys may inspect them; only rule configuration and state are returned, with no credentials or raw evaluation errors.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/alerts<span class="who">admin · manage key</span></div>
+<p>Creates a rule (<code>201</code>), or <code>409 too_many_alerts</code>. Body fields: <code>label</code> (1–80), <code>name</code> (event), <code>condition</code>, <code>metric</code>, <code>threshold</code> (number, null for <code>noData</code>/<code>staleGauge</code>), <code>window</code>/<code>windowMs</code>, optional <code>minSamples</code>, <code>consecutiveViolations</code>, <code>cooldown</code>/<code>cooldownMs</code>, <code>where</code>, <code>status</code>, <code>paused</code>. Invalid bodies answer <code>400 invalid_alert</code>.</p>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label":"Silent workers","name":"worker_heartbeat","condition":"noData","window":"15m"}'
+curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label":"Low ready IPs","name":"ready_ips","condition":"below","metric":"lastValue","threshold":10,"window":"5m"}'
+curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label":"Low checkout success","name":"checkout","condition":"lowSuccessRate","threshold":0.2,"window":"30m","minSamples":50,"consecutiveViolations":2,"cooldown":"10m"}'</code></pre>
+<div class="ep"><span class="m PATCH">PATCH</span>/v1/buckets/:bucket/alerts/:id<span class="who">admin · manage key</span></div>
+<p>Changes fields left in the body; omitted fields keep their values (condition defaults normalize metric, threshold, filter and status). Returns the updated rule or <code>404 alert_not_found</code>.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/alerts/:id/pause<span class="who">admin · manage key</span></div>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/alerts/:id/resume<span class="who">admin · manage key</span></div>
+<p>Pause stops evaluation and transitions until resumed; resume keeps the current state and schedules a prompt check. Both return the rule.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/alerts/:id<span class="who">admin · manage key</span></div>
+<p>Deletes a rule together with its transitions and incidents, or <code>404 alert_not_found</code>.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/alerts/preview<span class="who">admin · manage key</span></div>
+<p>Evaluates a complete draft rule body with the same evaluator as alarms without storing anything. Returns <code>rule</code> and <code>evaluation</code> (<code>outcome</code>: <code>ok</code>, <code>violation</code> or <code>unavailable</code>; <code>violated</code>, <code>observedValue</code>, <code>threshold</code>, <code>sampleCount</code>, <code>reason</code>, <code>from</code>, <code>to</code>).</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/alerts/transitions<span class="who">admin or API key</span></div>
+<p>Transition history, newest first. Filters: <code>ruleId</code>, <code>incidentId</code>, <code>kind</code> (<code>healthy</code>, <code>pending</code>, <code>firing</code>, <code>recovered</code>), <code>from</code>/<code>to</code>, <code>limit</code> (default 100, at most 1000). Each transition carries the internal delivery contract fields: <code>eventId</code>, <code>timestamp</code>, <code>rule</code>, <code>observedValue</code>, <code>threshold</code> and <code>dashboardLink</code>, beside <code>kind</code>, <code>incidentId</code> and <code>sampleCount</code>. Delivering transitions elsewhere is separate from this endpoint.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/alerts/incidents<span class="who">admin or API key</span></div>
+<p>Incident history, newest started first. Filters: <code>ruleId</code>, <code>status</code> (<code>firing</code> or <code>recovered</code>), <code>limit</code> (default 100, at most 1000). Each incident has a stable <code>id</code>, <code>rule</code>, <code>status</code>, <code>startedAt</code>, <code>recoveredAt</code>, <code>firingEventId</code>, <code>recoveryEventId</code>, <code>observedValue</code>, <code>threshold</code> and <code>dashboardLink</code>.</p>
+<p><strong>Migration.</strong> Alert storage is additive: opening a bucket creates the <code>alerts</code>, <code>alert_transitions</code> and <code>alert_incidents</code> tables automatically. Existing events, rollups, marks, stats, monitors and keys are unchanged, and clients that do not use alerts see no change.</p>
+<h2 id="charts">Charts</h2>
+<p>A saved chart draws several series on one aligned timeline in the <a href="/dashboard">dashboard</a>: counters or gauges, filtered by properties and outcome, optionally broken down by a property, on a left or right axis of its own unit, as lines or stacked bars. Gaps in a reading stay gaps. All of a chart's series share one range, timezone and resolution, and the dashboard refreshes them together as live counts arrive. A bucket keeps up to ${MAX_CHARTS} charts of up to ${MAX_CHART_SERIES} series each. Readers see a chart and can toggle its series and change the range; saving, editing and deleting need a manage key. Charts are kept per bucket and are not on public or shared pages.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/charts<span class="who">admin · manage key</span></div>
+<p>Saves a chart (<code>201</code>), or <code>409 too_many_charts</code>. An invalid body answers <code>400 invalid_chart</code> with a message naming the field.</p>
+<table>
+<tr><th>Field</th><th>Type</th><th></th></tr>
+<tr><td><code>title</code></td><td>string</td><td>Required, 1 to 80 characters</td></tr>
+<tr><td><code>kind</code></td><td>string</td><td><code>line</code> (the default) or <code>bar</code>. Bars stack per axis, so the series on one axis must share a unit: <code>events</code> for <code>total</code>, <code>ok</code> and <code>fail</code>, <code>rate</code> for <code>successRate</code>, or the metric's own unit</td></tr>
+<tr><td><code>series</code></td><td>list</td><td>Required, 1 to ${MAX_CHART_SERIES} series (below)</td></tr>
+</table>
+<table>
+<tr><th>Series field</th><th>Type</th><th></th></tr>
+<tr><td><code>name</code></td><td>string</td><td>Required. The event to draw</td></tr>
+<tr><td><code>metric</code></td><td>string</td><td><code>total</code> (the default), <code>ok</code>, <code>fail</code>, <code>successRate</code>, <code>valueAvg</code>, <code>valueSum</code> or <code>lastValue</code>; <code>lastValue</code> reads gauges</td></tr>
+<tr><td><code>where</code></td><td>object</td><td>Property values to match exactly, as for a <a href="#stats">stat</a>. A series reads raw events, so it starts no earlier than they are kept, when it has <code>where</code> or <code>groupBy</code>, when its <code>status</code> is <code>none</code>, or when a value metric is filtered to one outcome; anything else reads the stored counts and covers any range</td></tr>
+<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code>, <code>fail</code> or <code>none</code> (events without an outcome)</td></tr>
+<tr><td><code>label</code></td><td>string</td><td>1 to 80 characters; the default is the event and metric</td></tr>
+<tr><td><code>color</code></td><td>string</td><td>6 hex digits; the dashboard picks one otherwise</td></tr>
+<tr><td><code>axis</code></td><td>string</td><td><code>left</code> (the default) or <code>right</code></td></tr>
+<tr><td><code>groupBy</code></td><td>string</td><td>A property key to break the series down by. The <code>topN</code> largest groups draw one series each; when smaller ones are left out the series answer <code>truncated</code> and the dashboard marks them</td></tr>
+<tr><td><code>topN</code></td><td>number</td><td>1 to ${MAX_CHART_GROUPS}, default 3</td></tr>
+</table>
+<pre><code>curl -X POST ${o}/v1/buckets/myapp/charts -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"title": "Webshare operations", "kind": "bar", "series": [
+    {"name": "ready_ips", "metric": "lastValue", "label": "Ready IPs", "axis": "left"},
+    {"name": "fetch", "metric": "ok", "where": {"provider": "webshare"}, "label": "Successful fetches", "axis": "right"},
+    {"name": "fetch", "metric": "fail", "where": {"provider": "webshare"}, "status": "fail", "label": "Failed fetches", "axis": "right"},
+    {"name": "fetch", "metric": "fail", "where": {"status": 403}, "label": "HTTP 403", "axis": "right"}]}'
+{"bucket":"myapp","id":"ch_…","title":"Webshare operations","kind":"bar","series":[…],"createdAt":"…","updatedAt":"…"}</code></pre>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/charts<span class="who">admin · API key</span></div>
+<p>The saved charts in their order, with <code>access</code>: <code>read</code> for a read-only key, <code>manage</code> otherwise.</p>
+<div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/charts/:id<span class="who">admin · manage key</span></div>
+<p>Replaces a chart whole; the body is the same as on create. An unknown id answers <code>404 chart_not_found</code>.</p>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/charts/:id<span class="who">admin · manage key</span></div>
+<p>Deletes one chart, or <code>404 chart_not_found</code>.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/charts/data<span class="who">admin · API key</span></div>
+<p>Draws up to ${MAX_CHART_BATCH} charts in one request. Body: <code>ids</code>, saved charts to draw, and <code>charts</code>, unsaved chart bodies in the create shape, so a client can preview a chart it has not saved. Either alone is enough. Unknown ids come back in <code>missing</code>. Takes the same <code>range</code> or <code>from</code>/<code>to</code>, <code>interval</code> and <code>tz</code> as <a href="#series">series</a>; without an interval the range picks one, and a range reaching into coarser retention tiers draws every series at the coarsest step of any of them, so the points still line up. Each series is its config with <code>points</code> (one per step, <code>null</code> where nothing is stored), its <code>unit</code>, its event <code>type</code>, a <code>summary</code> over the range and <code>source</code>: <code>raw</code> series start no earlier than raw events are kept, and a step before then is <code>null</code> with <code>limitedFrom</code> saying from when they are stored. A chart worth more than ${MAX_DRAWN_SERIES} series drawn keeps its first series (groups rank largest first) and answers <code>capped</code>. A series without filters reads the stored counts and covers any range.</p>
+
 <h2 id="mcp">MCP</h2>
 <p><code>POST /mcp</code> is a Model Context Protocol server (streamable HTTP, answered as plain JSON), so an agent can read the counts and decide what to work on next, and, with a manage key, keep stats, marks and settings up to date.</p>
 <h3>Sign in with OAuth</h3>
@@ -692,12 +777,13 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
 
 <h2 id="live">Live updates</h2>
 <p>New counts pushed over a WebSocket, about a second after they are stored. The <a href="/dashboard">dashboard</a> uses this.</p>
-<div class="ep"><span class="m POST">POST</span>/v1/live/tickets<span class="who">admin · share link with live view</span></div>
-<p>Trades the admin token for a ticket that opens the listed buckets (1 to 20) for 60 seconds, answered with <code>201</code>. A <a href="#share-links">share link</a> with live view gets tickets for its own buckets only. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
+<div class="ep"><span class="m POST">POST</span>/v1/live/tickets<span class="who">admin · API key · share link with live view</span></div>
+<p>Trades the admin token or a key for a ticket that opens the listed buckets (1 to 20) for 60 seconds, answered with <code>201</code>. A key gets tickets for the buckets it covers only, and a <a href="#share-links">share link</a> with live view for its own. Live pushes the same counts a read key may query, so a read key may open them. Browsers cannot send headers on a WebSocket, and the token should not go into a URL.</p>
 <pre><code>curl -X POST ${o}/v1/live/tickets -H "authorization: Bearer $ADMIN_TOKEN" -d '{"buckets": ["myapp"]}'
 {"ticket":"olt_…","expiresAt":"…"}</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/live?ticket=olt_…<span class="who">ticket</span></div>
 <p>A WebSocket; a plain request answers <code>426 upgrade_required</code>, and a bucket with too many sockets <code>503 too_many_sockets</code>. The first message is <code>{"type":"ready"}</code>; then each push is <code>{"type":"events","items":[…]}</code>, one item per event name and 5-minute <code>slot</code> with <code>total</code>, <code>ok</code>, <code>fail</code>, <code>valueSum</code>, <code>valueCount</code>, <code>last</code> (newest event time), <code>lastValue</code> and <code>lastValueTs</code> (the newest <code>value</code> and its time), and <code>type: "gauge"</code> for gauges; timing items carry <code>type: "timing"</code> and <code>timing</code> with the same fields as a point, including sparse <code>bins</code>. Send <code>ping</code> to get <code>pong</code>, or <code>hello</code> to get <code>{"type":"hello","openedAt",…,"sockets"}</code>; keep the socket busy at least every few minutes. A bucket accepts 50 live sockets, at most 30 of them opened through share links.</p>
+<p>Sockets opened with an admin ticket also carry up to 100 detailed accepted <code>events</code> and up to 100 <code>rejections</code> per push, in the same sanitized shape as the inspection feed; <code>droppedEvents</code> and <code>droppedRejections</code> say when a burst exceeded those caps. Share-link sockets receive only the aggregate <code>items</code>, never detailed payloads or rejection diagnostics.</p>
 
 <h2 id="errors">Errors</h2>
 <p>Errors are JSON with a stable code:</p>
@@ -705,12 +791,12 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code></td></tr>
+<tr><td>400</td><td><code>invalid_chart</code>, <code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_alert</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code>, <code>monitoring_not_found</code></td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>chart_not_found</code>, <code>stat_not_found</code>, <code>alert_not_found</code>, <code>share_not_found</code>, <code>monitoring_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
-<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
+<tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_alerts</code>, <code>too_many_shares</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 <tr><td>426</td><td><code>upgrade_required</code>: a <a href="#live">live</a> URL opened without a WebSocket</td></tr>
 <tr><td>500</td><td><code>internal_error</code></td></tr>
