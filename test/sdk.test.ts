@@ -2,11 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createClient } from "../sdk/index";
 
 function fakeFetch(statuses: number[]) {
-  const calls: {
-    url: string;
-    headers: Record<string, string>;
-    events: { name: string; ok?: boolean; reason?: string; idempotencyKey?: string }[];
-  }[] = [];
+  const calls: { url: string; headers: Record<string, string>; events: { name: string; idempotencyKey?: string; type?: string; histogram?: string; unit?: string; value?: number; ok?: boolean; reason?: string; ts?: number; props?: Record<string, unknown> }[] }[] = [];
   const fn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), headers: init!.headers as Record<string, string>, events: JSON.parse(String(init!.body)).events });
     const status = statuses.shift() ?? 202;
@@ -78,6 +74,35 @@ describe("sdk", () => {
     c.gauge("users_total", 12873, { ts: 1_800_000_000_000 });
     await c.flush();
     expect(calls[0]!.events).toEqual([{ name: "users_total", type: "gauge", value: 12873, ts: 1_800_000_000_000 }]);
+  });
+
+
+  it("sends timings with the versioned millisecond wire format and keeps numeric tracks", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.track("export_run", { value: 1240, ts: 1_800_000_000_001 });
+    c.timing("request_duration", 350, { ts: 1_800_000_000_002, ok: true, props: { route: "/checkout" } });
+    c.timing("request_duration", 0, { ts: 1_800_000_000_003 });
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      { name: "export_run", value: 1240, ts: 1_800_000_000_001 },
+      { name: "request_duration", type: "timing", histogram: "v1", unit: "ms", value: 350, ts: 1_800_000_000_002, ok: true, props: { route: "/checkout" } },
+      { name: "request_duration", type: "timing", histogram: "v1", unit: "ms", value: 0, ts: 1_800_000_000_003 },
+    ]);
+  });
+
+  it("rejects invalid timing samples before queueing", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(() => c.timing("request_duration", bad)).toThrow(RangeError);
+    }
+    expect(() => c.timing("request_duration", "350" as unknown as number)).toThrow(RangeError);
+    await c.flush();
+    expect(calls).toHaveLength(0);
+    // A disabled client is a true no-op, even for invalid samples.
+    const off = createClient({ ...base, fetch: fn, disabled: true });
+    expect(() => off.timing("request_duration", -1)).not.toThrow();
   });
 
   it("flushes on its own once flushAt events are queued", async () => {

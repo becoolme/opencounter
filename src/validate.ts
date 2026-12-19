@@ -29,13 +29,20 @@ export const BUCKET_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export type PropValue = string | number | boolean | null;
 
-/** `counter` events are added up; a `gauge` reports a reading, and the latest one wins. */
-export type EventType = "counter" | "gauge";
+/**
+ * `counter` events are added up; a `gauge` reports a reading, and the latest one wins; a
+ * `timing` event is one sample of a bounded milliseconds histogram.
+ */
+export type EventType = "counter" | "gauge" | "timing";
 
 export interface NormalizedEvent {
   name: string;
   /** Present only when the event was sent with an explicit type. */
   type?: EventType;
+  /** Timing histogram version, always `"v1"` when present. */
+  histogram?: "v1";
+  /** Timing unit, always `"ms"` when present. */
+  unit?: "ms";
   ts: number;
   ok: boolean | null;
   reason: string | null;
@@ -72,7 +79,7 @@ export interface BatchOptions {
   browser?: boolean;
 }
 
-const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "idempotencyKey"]);
+const FIELDS = new Set(["name", "type", "histogram", "unit", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "idempotencyKey"]);
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
@@ -107,6 +114,7 @@ export function parseBatch(body: unknown, now: number, mode: BatchMode = "live",
   const events: NormalizedEvent[] = [];
   const ips: (string | null)[] = [];
   const errors: ValidationError[] = [];
+  const kinds = new Map<string, EventType>();
   list.forEach((raw, index) => {
     const result = normalizeEvent(raw, now, mode);
     if (typeof result === "string") return errors.push({ index, message: result });
@@ -115,6 +123,15 @@ export function parseBatch(body: unknown, now: number, mode: BatchMode = "live",
     if (event.name === PAGE_VIEW && ip === undefined && !options.browser) {
       return errors.push({ index, message: "$pv needs ip, the visitor's IP address; from a browser it is taken from the request" });
     }
+    const kind: EventType = event.type ?? "counter";
+    const existing = kinds.get(event.name);
+    if (existing !== undefined && existing !== kind) {
+      return errors.push({
+        index,
+        message: `event "${event.name}" is already a ${existing} in this batch; send ${kind} events with another name`,
+      });
+    }
+    kinds.set(event.name, kind);
     events.push(event);
     ips.push(ip ?? null);
   });
@@ -132,7 +149,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, type, ts, ok, reason, value, distinctId, props, ip, idempotencyKey } = raw;
+  const { name, type, histogram, unit, ts, ok, reason, value, distinctId, props, ip, idempotencyKey } = raw;
   if (typeof name !== "string" || !NAME_RE.test(name)) {
     return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
   }
@@ -181,9 +198,20 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
   if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
     return "value must be a finite number";
   }
-  if (type !== undefined && type !== null && type !== "counter" && type !== "gauge") return 'type must be "counter" or "gauge"';
+  if (type !== undefined && type !== null && type !== "counter" && type !== "gauge" && type !== "timing") {
+    return 'type must be "counter", "gauge" or "timing"';
+  }
   if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
-  if (type === "gauge" && name === PAGE_VIEW) return "$pv is a counter";
+  if (type === "timing") {
+    if (typeof value !== "number") return "a timing needs a value in milliseconds";
+    if (!Number.isFinite(value) || value < 0) return "a timing value must be a finite nonnegative number of milliseconds";
+    if (unit !== undefined && unit !== null && unit !== "ms") return 'unit must be "ms"';
+    if (histogram !== undefined && histogram !== null && histogram !== "v1") return 'histogram must be "v1"';
+  } else {
+    if (unit !== undefined && unit !== null) return "unit is only for timing events";
+    if (histogram !== undefined && histogram !== null) return "histogram is only for timing events";
+  }
+  if ((type === "gauge" || type === "timing") && name === PAGE_VIEW) return "$pv is a counter";
   if (distinctId !== undefined && distinctId !== null) {
     if (typeof distinctId !== "string" || distinctId.length === 0 || distinctId.length > LIMITS.maxDistinctIdLength) {
       return `distinctId must be a string of 1-${LIMITS.maxDistinctIdLength} characters`;
@@ -213,7 +241,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
 
   const event = {
     name,
-    ...(type === "counter" || type === "gauge" ? { type } : {}),
+    ...(type === "gauge" || type === "counter" ? { type } : type === "timing" ? { type: "timing" as const, histogram: "v1" as const, unit: "ms" as const } : {}),
     ts: time,
     ok: typeof ok === "boolean" ? ok : null,
     reason: typeof reason === "string" ? reason : null,

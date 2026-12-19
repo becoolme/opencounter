@@ -9,6 +9,9 @@ account. One Worker, one Durable Object (with SQLite) per bucket.
 - **Counts** (total, ok, fail, value sum/count, failure reasons) are kept per 5 minutes, per hour and per day, so
   series keep working after raw events expire. By default the 5-minute counts last 90 days, the hourly ones 400 days
   and the daily ones forever; see [Data retention](#data-retention).
+- **Timings** (`counter.timing("request_duration", 350)`) record millisecond samples into a bounded, versioned
+  histogram; series, summaries and the dashboard expose count, mean and approximate P50/P95/P99, merged exactly from
+  bins across ranges and buckets. See [Timings and percentiles](#timings-and-percentiles).
 - **Page views** have a built-in event, [`$pv`](#page-views-pv): the dashboard shows page views and unique visitors
   side by side.
 
@@ -77,6 +80,7 @@ counter.success("export_run", { value: 1240 });          // value: e.g. duration
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
 counter.gauge("users_total", 12873);                      // a reading: the latest one is shown
+counter.timing("request_duration", 350);                  // ms sample: count, mean, P50, P95, P99
 counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
 
 await counter.shutdown(); // flush before a short-lived process exits
@@ -139,6 +143,16 @@ Aggregate data written before this change is not rewritten: explicit counter eve
 untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
 counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
 `value` as a measurement should omit `type`; one that wants the amount accumulated can keep sending it.
+A timing event uses the same wire format with `"type": "timing"`, a nonnegative finite `"value"` in milliseconds, and
+optional `"unit": "ms"` and `"histogram": "v1"` (both default to that when left out):
+
+```json
+{ "name": "request_duration", "type": "timing", "value": 350, "unit": "ms", "histogram": "v1" }
+```
+
+Only `name` is required (a timing also needs a nonnegative `value`). Returns `202 {"accepted": n}`; an invalid event
+rejects the whole batch with `400` and the index of each bad event. A name cannot change type: mixing counter, gauge and timing events under one name is rejected
+with `400 invalid_events` and nothing from the batch is stored.
 
 ### With or without an outcome
 
@@ -183,6 +197,57 @@ latest reading per slot, so gauge history lasts as long as the counts.
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
+
+### Timings and percentiles
+
+Numeric `track(name, { value: 350 })` events remain counter events: their `value` is summed and averaged as before.
+Use `counter.timing(name, milliseconds)` (or the wire format above) when you need the distribution of a name such as
+latency. Timing samples must be finite and nonnegative; negative, NaN and infinite samples are rejected. The SDK throws
+a `RangeError` before queueing them. A name is a timing for good: counter, gauge and timing events cannot share a name
+or switch type, and a stored name with another type rejects the whole batch with `400 invalid_events` and details by
+`index`.
+
+**Wire format and versioning.** `type: "timing"`, `value` in milliseconds, `unit: "ms"` and `histogram: "v1"`. Only
+`v1` in `ms` is accepted today; any other `unit` or `histogram` is rejected at ingest. The bucket remembers the
+version and unit per timing name, and an event asking for another version or unit is rejected rather than mixed into
+existing bins. Stored timing names with an unknown version or unit stay readable: their count, sum and mean still come
+from the rollups, while percentiles are withheld (`p50`, `p95`, `p99` null and `incompatible: true`). A project read
+combining buckets whose histogram versions or units differ does the same, never averaging or silently mixing bins.
+
+**Histogram v1 boundaries (milliseconds).** Bins are fixed and versioned. These are their inclusive lower edges; each
+bin runs up to the next edge, and the final edge is the overflow bin:
+
+```
+0, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12.5, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 150, 200, 250, 300,
+400, 500, 600, 800, 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12500, 15000, 20000, 25000,
+30000, 40000, 50000, 60000, 80000, 100000, 125000, 150000, 200000, 250000, 300000, 400000, 500000, 600000, 800000,
+1000000, 1250000, 1500000, 2000000, 2500000, 3000000, 3600000
+```
+
+- A sample equal to a boundary falls in the bin starting at that edge, so zero is exact in the first bin and exact
+  boundaries never spill into a lower bin.
+- P50/P95/P99 use nearest-rank percentiles over the merged bin counts (the 95th percentile of 100 samples is the 95th
+  value, 1-based) and report the **lower edge** of the bin holding that rank. The value is an estimate: exact on a
+  boundary and for zero, within 25% below the sample for samples of at least 1 ms, and within 1 ms for samples under
+  1 ms. Every non-empty timing summary sets `approximate: true`.
+- Samples at or above 3,600,000 ms (1 hour) are counted in the overflow bin instead of being discarded. Count, sum
+  and mean remain exact; a percentile that lands in overflow reports its lower edge 3,600,000 ms (a lower bound).
+- An interval with no timing samples has `timing.count: 0`, `sum: 0`, and `mean`, `p50`, `p95`, `p99` all `null`
+  (`approximate: false`). Counter and gauge points have `timing: null`.
+
+**Storage and cost.** No samples are kept for quantiles. Each event increments one sparse row in the timing bin table
+of each count tier that covers its time. The `v1` histogram has 68 bins (67 finite plus the overflow bin); a timing
+name costs at most 68 non-empty bin rows per name and 5-minute slot, plus the same per hourly and daily slot, while
+empty bins take no rows. Stored bins last as long as the tier's counts
+and are purged with them, so percentiles over older ranges read the hourly or daily bins. Each response's `timing`
+object carries the sparse bin counts in `bins` (bin index as a string -> count), so clients can merge or redraw them;
+at most one entry per non-empty bin per point and summary. Raw timing samples are kept as raw events only within raw
+retention (`raw` days) for event listing and property breakdowns; after raw retention expires, property filtering has
+no samples, while series percentiles continue from the rollups.
+
+**Reading.** See [Series](#query) below. Timing events add `timing` to every series point, summary and `names` row:
+`count`, `sum`, `mean`, `p50`, `p95`, `p99`, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`.
+Projects merge bins across their buckets before recomputing percentiles; they never average percentiles.
 
 ### Import past events
 
@@ -235,7 +300,10 @@ counts back from `to`.
 - `tz`: UTC offset for hour and day boundaries, e.g. `+08:00`, `-05:00`, `+05:30` (multiple of 5 minutes).
 - Leave out `name` to count every event in the bucket.
 - Each point and the `summary` carry `total`, `ok`, `fail`, `successRate` (ok / (ok + fail), or null) and
-  `valueSum`, `valueAvg`. The response's `type` is `gauge` or `counter`; for a gauge, `lastValue` is its reading.
+  `valueSum`, `valueAvg`. The response's `type` is `gauge`, `counter` or `timing`; for a gauge, `lastValue` is its
+  reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
+  `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
+  return null percentiles and mean, and non-timing series return `timing: null`.
 - Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes
@@ -514,8 +582,9 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 | `1h` | 400 days | Series at `1h` and `1d` |
 | `1d` | forever | Series at `1d` |
 
-Every batch of events is counted into all three count tiers as it arrives. A coarser tier is never kept shorter than
-a finer one; a shorter value is raised to match. Old data is removed every few hours.
+Every batch of events is counted into all three count tiers as it arrives. Timing histogram bins are kept and purged
+with the same tiers as their counts. A coarser tier is never kept shorter than a finer one; a shorter value is raised
+to match. Old data is removed every few hours.
 
 Settings apply in layers, each overriding only the tiers it sets: the defaults above, then the global setting, then
 the project's, then the bucket's. A bucket in several projects keeps the longest of their values for each tier.
@@ -540,7 +609,8 @@ The dashboard edits the same settings under **Settings → Data retention** and 
 ### Usage
 
 `GET /v1/usage` returns how many events were received in a UTC month, this one by default or `?month=2026-12`.
-Events are counted one by one, so a batch of 50 counts 50; imported events count too. Usage is **receipt-based**: an
+Events are counted one by one, so a batch of 50 counts 50; imported events count too, and each timing event counts
+once regardless of its histogram bins. Usage is **receipt-based**: an
 event counts on the UTC day and month the bucket receives it, not on its `ts`, so a late import of old events counts
 today. `buckets` lists each existing bucket's events, and `deleted` is the part of the queried month's events that
 belonged to buckets that have since been deleted, whenever the deletion happened. Deleted events stay included in
@@ -662,6 +732,8 @@ restore it only if its owner is known outside OpenCounter, and delete the rest.
 browser's localStorage until you sign out; it calls the same API as any other client. Pick a project to see its
 buckets added up, or pick some of its buckets; the summary tiles at the top each carry a trend line over the range.
 Click an event in the table to break it down by property right under its row, and from there show only that event.
+Focusing a timing event shows its sample count, mean and approximate P50/P95/P99 (ms) as tiles; the events table marks
+it as `timing` and its total tooltip carries the percentiles. Live pushes update timing bins and percentiles too.
 Use it only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
@@ -686,7 +758,8 @@ setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 ```
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
-epoch; `last` is the newest event time in it). The ticket only matters when connecting; an open socket stays open until
+epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
+`type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
 live sockets. Sockets use the Durable Object WebSocket hibernation API, so an idle bucket can be evicted while they stay
 open.

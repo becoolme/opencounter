@@ -65,4 +65,32 @@ describe("LiveBuffer", () => {
     buf.add([g(NOW + 20, 12), g(NOW + 10, 11)]);
     expect(buf.take()).toEqual([expect.objectContaining({ name: "users", type: "gauge", lastValue: 12, lastValueTs: NOW + 20 })]);
   });
+
+  it("keeps timing bins and approximate percentiles on live items", () => {
+    const buf = new LiveBuffer();
+    const t = (ts: number, value: number) =>
+      ({ name: "lat", type: "timing" as const, histogram: "v1" as const, unit: "ms" as const, ts, ok: null, value, reason: null, distinctId: null, props: null });
+    buf.add([t(NOW + 10, 0), t(NOW + 20, 350), t(NOW + 30, 1000)]);
+    expect(buf.take()).toEqual([
+      expect.objectContaining({
+        name: "lat",
+        type: "timing",
+        total: 3,
+        valueSum: 1350,
+        valueCount: 3,
+        timing: expect.objectContaining({
+          count: 3,
+          sum: 1350,
+          mean: 450,
+          p50: 300,
+          p95: 1000,
+          p99: 1000,
+          unit: "ms",
+          histogram: "v1",
+          approximate: true,
+          incompatible: false,
+        }),
+      }),
+    ]);
+  });
 });

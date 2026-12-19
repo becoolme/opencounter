@@ -9,6 +9,7 @@
  * With a `DashboardSession` the server has already signed the person in with a cookie: the page
  * asks for no token, and sends none.
  */
+import { HISTOGRAM_BOUNDARIES } from "./histogram";
 import { LOGO, REPO } from "./site";
 import { NUMBER_FLOW_VERSION } from "./vendor/number-flow";
 
@@ -257,6 +258,7 @@ button.ev:hover{background:var(--sel)}
 .ev .name{font-family:"IBM Plex Mono",monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ev .type{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
 .ev .type.g{color:var(--gauge)}
+.ev .type.t{color:var(--uv)}
 .ev .r{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:13px}
 .ev .seen{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
 .meter{display:flex;align-items:center;gap:10px}
@@ -487,6 +489,8 @@ const PUB = ${pubJson};
 const SESSION = ${sessionJson};
 /** A share link whose owner turned its live view on: live counts and the latest events, like the owner's own view. */
 const LIVE_SHARE = !!(PUB && PUB.share && PUB.live);
+/** Histogram bin lower edges, matching the server's v1 boundaries for live percentile updates. */
+const TIMING_BOUNDS = ${JSON.stringify(HISTOGRAM_BOUNDARIES)};
 /** A public page, or a share link without live view: it polls instead of holding live sockets. */
 const POLLS = !!PUB && !LIVE_SHARE;
 /** How often a public page fetches again; it has no live sockets. */
@@ -1861,15 +1865,53 @@ function retentionPage(main) {
 
 /* ---------------- Live ---------------- */
 
+function emptyTiming(meta) {
+  return { count: 0, sum: 0, mean: null, p50: null, p95: null, p99: null, unit: (meta && meta.unit) || "ms", histogram: (meta && meta.histogram) || "v1", approximate: false, incompatible: false, bins: {} };
+}
+function binPercentile(bins, count, p) {
+  if (!(count > 0)) return null;
+  const target = Math.ceil(p * count);
+  let cumulative = 0;
+  for (const key of Object.keys(bins || {}).sort((a, b) => Number(a) - Number(b))) {
+    const bin = Number(key);
+    if (!Number.isInteger(bin) || bin < 0 || bin >= TIMING_BOUNDS.length) continue;
+    const n = Number(bins[key]);
+    if (!(n > 0)) continue;
+    cumulative += n;
+    if (cumulative >= target) return TIMING_BOUNDS[bin];
+  }
+  return null;
+}
+function refreshTiming(t) {
+  t.mean = t.count > 0 && t.sum !== null ? t.sum / t.count : null;
+  const usable = !t.incompatible && t.histogram === "v1" && t.unit === "ms" && t.count > 0;
+  t.p50 = usable ? binPercentile(t.bins, t.count, 0.5) : null;
+  t.p95 = usable ? binPercentile(t.bins, t.count, 0.95) : null;
+  t.p99 = usable ? binPercentile(t.bins, t.count, 0.99) : null;
+  t.approximate = usable;
+}
 /** Adds (sign 1) or removes (sign -1) counts and works the rates out again. */
 function mix(p, it, sign) {
   p.total += sign * it.total; p.ok += sign * it.ok; p.fail += sign * it.fail;
   p.valueSum += sign * it.valueSum; p.valueCount += sign * it.valueCount;
   p.successRate = p.ok + p.fail ? p.ok / (p.ok + p.fail) : null;
   p.valueAvg = p.valueCount ? p.valueSum / p.valueCount : null;
+  if (it.timing && p.timing) {
+    const dst = p.timing, src = it.timing;
+    dst.count += sign * src.count;
+    if (src.sum !== null) dst.sum = (dst.sum === null ? 0 : dst.sum) + sign * src.sum;
+    if (sign < 0 && dst.count === 0) dst.sum = 0;
+    for (const [k, n] of Object.entries(src.bins || {})) {
+      const next = (dst.bins[k] || 0) + sign * Number(n);
+      if (next > 0) dst.bins[k] = next; else delete dst.bins[k];
+    }
+    refreshTiming(dst);
+  }
 }
-function emptyPoint(t) {
-  return { start: new Date(t).toISOString(), total: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
+function emptyPoint(t, timing) {
+  const p = { start: new Date(t).toISOString(), total: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
+  if (timing) p.timing = emptyTiming(timing);
+  return p;
 }
 /**
  * Slides the window forward so its last point is the one that holds time t, dropping points off
@@ -1882,7 +1924,7 @@ function slideTo(series, t, step) {
   let added = 0;
   while (t >= last + step) {
     last += step;
-    pts.push(emptyPoint(last));
+    pts.push(emptyPoint(last, series.type === "timing" ? series.summary.timing : null));
     mix(series.summary, pts.shift(), -1);
     added++;
   }
@@ -2057,6 +2099,7 @@ async function load(main, quiet, keepLive) {
   // Older ranges may come back coarser than asked when finer counts are no longer kept.
   const step = STEP_MS[series.interval] || STEP_MS[interval];
   const gauge = series.type === "gauge";
+  const timing = series.type === "timing";
   // Showing one event fetches again, but keeps the page on screen until the new numbers are in.
   const focus = (name) => { v.event = name === v.event ? "" : name; load(main, true, true); };
   // A row of the events table opens its breakdown right under it; nothing else is redrawn.
@@ -2189,6 +2232,23 @@ async function load(main, quiet, keepLive) {
         k("Average value", num("k:avg", sum.valueAvg, "valueAvg"), p && p.valueAvg !== null ? "was " + fmt(p.valueAvg, "valueAvg") : " ", "", "", line("valueAvg", "var(--gauge)")),
         k("Value sum", num("k:sum", sum.valueSum, "valueSum"), p ? "was " + fmt(p.valueSum, "valueSum") : " ", "", "", line("valueSum", "var(--gauge)")),
       ];
+    } else if (timing) {
+      const t = sum.timing || { count: sum.total, sum: sum.valueSum, mean: sum.valueAvg, p50: null, p95: null, p99: null, unit: "ms", histogram: "v1", approximate: false, incompatible: false, bins: {} };
+      const tp = p && p.timing ? p.timing : null;
+      const timingLine = (key) => {
+        const rows = pts.map((x) => ({ [key]: x.timing ? x.timing[key] : null }));
+        return rows.some((x) => x[key] !== null) ? spark(rows, key, "var(--gauge)") : null;
+      };
+      const unit = t.unit || "ms";
+      const note = t.incompatible ? "incompatible histograms" : t.approximate ? "approx. bin lower edge" : "";
+      const dist = (label, key) => k(label, t[key] === null || t[key] === undefined ? "—" : num("k:" + key, t[key], "valueAvg"), note, "", "", timingLine(key));
+      tiles = [
+        k("Samples", num("k:tcount", t.count, "total"), (tp ? pct(t.count, tp.count, vs) : null) || " ", "", "", timingLine("count")),
+        k("Mean (" + unit + ")", t.mean === null ? "—" : num("k:tmean", t.mean, "valueAvg"), tp && tp.mean !== null ? "was " + fmt(tp.mean, "valueAvg") : " ", "", "", timingLine("mean")),
+        dist("P50 (" + unit + ")", "p50"),
+        dist("P95 (" + unit + ")", "p95"),
+        dist("P99 (" + unit + ")", "p99"),
+      ];
     } else {
       const ct = p ? change(sum.total, p.total) : null;
       const cf = p ? change(sum.fail, p.fail) : null;
@@ -2215,6 +2275,7 @@ async function load(main, quiet, keepLive) {
     rowEls.clear();
     const rows = d.names.map((n) => {
       const g = n.type === "gauge";
+      const tm = n.type === "timing";
       const rated = n.ok + n.fail > 0;
       const s = sparkOf.get(n.name);
       const meterFill = el("i", {});
@@ -2226,8 +2287,8 @@ async function load(main, quiet, keepLive) {
         title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
         el("span", { class: "name" }, el("span", { text: n.name }), drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
-        el("span", { class: "type" + (g ? " g" : ""), text: g ? "gauge" : "counter" }),
-        el("span", { class: "r", title: g ? "Latest value" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
+        el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),
+        el("span", { class: "r", title: g ? "Latest value" : tm && n.timing ? "Samples · P50 " + fmt(n.timing.p50, "valueAvg") + " · P95 " + fmt(n.timing.p95, "valueAvg") + " · P99 " + fmt(n.timing.p99, "valueAvg") + " ms" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
         uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
         g || !rated ? el("span", { class: "dash", text: "—" })
           : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
@@ -2319,7 +2380,12 @@ async function load(main, quiet, keepLive) {
       const pe = d.perEvent.find((e) => e.name === it.name);
       if (pe) addToSeries(pe.series, it, step);
       let row = d.names.find((n) => n.name === it.name);
-      if (!row) { row = Object.assign({ name: it.name, type: "counter", lastSeen: new Date(it.last).toISOString() }, emptyPoint(0)); delete row.start; d.names.push(row); }
+      if (!row) {
+        row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", lastSeen: new Date(it.last).toISOString() }, emptyPoint(0));
+        if (it.type === "timing" && it.timing) row.timing = emptyTiming(it.timing);
+        delete row.start;
+        d.names.push(row);
+      }
       mix(row, it, 1);
       if (it.last > Date.parse(row.lastSeen)) row.lastSeen = new Date(it.last).toISOString();
     }

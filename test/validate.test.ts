@@ -86,6 +86,75 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "$other" }, NOW)).toMatchObject({ ok: false });
   });
 
+
+  it("accepts timing samples with the versioned millisecond wire format", () => {
+    const plain = parseBatch({ name: "request_duration", type: "timing", value: 350 }, NOW);
+    expect(plain).toEqual({
+      ok: true,
+      events: [
+        {
+          name: "request_duration",
+          type: "timing",
+          histogram: "v1",
+          unit: "ms",
+          ts: NOW,
+          ok: null,
+          reason: null,
+          value: 350,
+          distinctId: null,
+          props: null,
+        },
+      ],
+      ips: [null],
+    });
+    expect(parseBatch({ name: "d", type: "timing", value: 0, unit: "ms", histogram: "v1", ok: true }, NOW)).toMatchObject({
+      ok: true,
+      events: [{ name: "d", type: "timing", histogram: "v1", unit: "ms", value: 0, ok: true }],
+    });
+    // Numeric track events keep their counter semantics and no timing fields.
+    const numeric = parseBatch({ name: "export_run", value: 1.5 }, NOW);
+    expect(numeric.ok && numeric.events[0]).toMatchObject({ name: "export_run", value: 1.5 });
+    if (numeric.ok) {
+      expect(numeric.events[0]).not.toHaveProperty("type");
+      expect(numeric.events[0]).not.toHaveProperty("unit");
+      expect(numeric.events[0]).not.toHaveProperty("histogram");
+    }
+  });
+
+  it("rejects invalid timing samples, units and versions", () => {
+    for (const [body, message] of [
+      [{ name: "d", type: "timing" }, "a timing needs a value in milliseconds"],
+      [{ name: "d", type: "timing", value: -1 }, "a timing value must be a finite nonnegative number of milliseconds"],
+      [{ name: "d", type: "timing", value: Number.NaN }, "value must be a finite number"],
+      [{ name: "d", type: "timing", value: Number.POSITIVE_INFINITY }, "value must be a finite number"],
+      [{ name: "d", type: "timing", value: 1, unit: "s" }, 'unit must be "ms"'],
+      [{ name: "d", type: "timing", value: 1, histogram: "v2" }, 'histogram must be "v1"'],
+      [{ name: "d", value: 1, unit: "ms" }, "unit is only for timing events"],
+      [{ name: "d", type: "gauge", value: 1, histogram: "v1" }, "histogram is only for timing events"],
+      [{ name: "$pv", type: "timing", value: 1, ip: "203.0.113.7" }, "$pv is a counter"],
+    ] as const) {
+      expect(parseBatch(body, NOW), JSON.stringify(body)).toMatchObject({ ok: false, errors: [{ index: 0, message }] });
+    }
+  });
+
+  it("rejects mixed event types under one name, in a batch or across batches", () => {
+    const mixed = parseBatch(
+      [
+        { name: "latency", type: "timing", value: 1 },
+        { name: "latency", value: 2 },
+        { name: "users", type: "gauge", value: 1 },
+        { name: "users", type: "timing", value: 3 },
+      ],
+      NOW,
+    );
+    expect(mixed.ok).toBe(false);
+    if (!mixed.ok) {
+      expect(mixed.errors.map((e) => e.index)).toEqual([1, 3]);
+      expect(mixed.errors[0]!.message).toContain('already a timing');
+    }
+    expect(parseBatch([{ name: "latency", type: "timing", value: 1 }, { name: "latency", type: "timing", value: 2 }], NOW).ok).toBe(true);
+  });
+
   it("accepts a bounded opaque idempotencyKey and marks server-assigned timestamps", () => {
     const keyed = parseBatch({ name: "a", idempotencyKey: "order-42", props: { b: 2, a: 1 } }, NOW);
     expect(keyed).toMatchObject({

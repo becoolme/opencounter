@@ -18,6 +18,7 @@ counter.success("export_run", { value: 1240 }); // value: e.g. duration in ms
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
 counter.gauge("users_total", 12873); // a reading: the latest one is shown
+counter.timing("request_duration", 350); // a millisecond sample: count, mean, P50, P95, P99
 counter.track("export_run", { idempotencyKey: job.id, value: 1240 }); // retries collapse for 24 hours
 
 await counter.shutdown(); // flush before a short-lived process exits
@@ -25,6 +26,21 @@ await counter.shutdown(); // flush before a short-lived process exits
 
 `key` is a bucket's ingest key (`oc_<bucket>_…`). Make one on the dashboard's Keys page; give each app or script its
 own, so one can be revoked without stopping the others. Every field and limit is in the [API reference](https://opencounter.app/docs).
+
+## Timings
+
+`counter.timing(name, milliseconds, options?)` records one sample of a latency-like distribution. `milliseconds`
+must be a finite nonnegative number; other values throw a `RangeError` before queueing. It sends:
+
+```json
+{ "name": "request_duration", "type": "timing", "value": 350, "unit": "ms", "histogram": "v1" }
+```
+
+The server bins samples into the fixed `v1` millisecond histogram and returns count, mean and approximate P50/P95/P99
+in series and summaries. Samples are validated as finite and nonnegative on the server too. A name cannot mix timings
+with numeric `track(name, { value })` counters or gauges; keep timing names separate. Numeric `track` events keep
+their existing sum and average semantics. Options accept `ok`, `reason`, `distinctId`, `ip`, `props` and `ts`, like
+`track` (without `value`).
 
 ## Self-hosted
 

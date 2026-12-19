@@ -215,7 +215,7 @@ export class Bucket extends DurableObject<Env> {
     anons: (string | null)[] = [],
     name: string | null = null,
     fingerprints?: (string | null)[],
-  ): Promise<{ accepted: number; duplicates: number } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
+  ): Promise<{ accepted: number; duplicates: number } | { errors: ValidationError[] } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
     if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
@@ -226,6 +226,7 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
     const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints });
+    if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
     if (this.ctx.getWebSockets(LIVE_TAG).length && stored.length) {
@@ -252,7 +253,7 @@ export class Bucket extends DurableObject<Env> {
   ): Promise<
     | { accepted: number; raw: number; duplicates: number }
     | { tooOld: ValidationError[] }
-    | { conflicts: ValidationError[] }
+    | { errors: ValidationError[] } | { conflicts: ValidationError[] }
     | "deleting"
     | null
   > {
@@ -269,6 +270,7 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
     const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints });
+    if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
     const keyed = stored.some((e) => e.idempotencyKey !== undefined);
