@@ -171,3 +171,88 @@ it("does not compare with a reversed wall-clock window after a fall-back", () =>
     windows: [{ ...w!, value: 0, complete: true }],
   })).toMatchObject({ incomplete: true, baseline: null, difference: null, favorable: null });
 });
+
+import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "../src/compare";
+import type { StatMetricParts } from "../src/stats";
+
+const parts = (p: Partial<StatMetricParts>): StatMetricParts => ({ total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null, ...p });
+const read = (current: Partial<StatMetricParts>, baseline: Partial<StatMetricParts>, complete = true): MetricComparisonRead => ({
+  current: { value: null, parts: parts(current), complete },
+  windows: [{ from: T0 - DAY, to: T0, value: null, parts: parts(baseline), complete }],
+});
+
+describe("aggregateMetricComparison", () => {
+  const query = { name: "signup", where: [], status: "all" as const, metric: "total" as const };
+
+  it("adds buckets' counts up before deriving the metric", () => {
+    const merged = aggregateMetricComparison(query, "previous", "higher", [read({ total: 5 }, { total: 4 }), read({ total: 1 }, { total: 1 })]);
+    expect(merged.current.value).toBe(6);
+    expect(merged.windows[0]).toMatchObject({ value: 5, complete: true });
+    expect(merged.comparison).toMatchObject({ baseline: 5, difference: 1, incomplete: false });
+    expect(merged.comparison.relative).toBeCloseTo(0.2);
+  });
+
+  it("derives a project success rate from summed outcomes, not an average of rates", () => {
+    const q = { ...query, metric: "successRate" as const };
+    // 1 of 2 in one bucket and 3 of 3 in the other: 4 of 5 together, not (0.5 + 1) / 2.
+    const merged = aggregateMetricComparison(q, "previous", "higher", [read({ ok: 1, fail: 1 }, { ok: 2 }), read({ ok: 3 }, { ok: 1, fail: 3 })]);
+    expect(merged.current.value).toBeCloseTo(0.8);
+    expect(merged.comparison.baseline).toBeCloseTo(0.5);
+    expect(merged.comparison.unit).toBe("percentage-points");
+    expect(merged.comparison.relative).toBeNull();
+  });
+
+  it("averages values over all matching events, weighted by how many each bucket saw", () => {
+    const q = { ...query, metric: "valueAvg" as const };
+    const merged = aggregateMetricComparison(q, "previous", "higher", [read({ valueSum: 100, valueCount: 1 }, { valueSum: 0, valueCount: 0 }), read({ valueSum: 20, valueCount: 4 }, { valueSum: 30, valueCount: 3 })]);
+    expect(merged.current.value).toBeCloseTo(24);
+    expect(merged.comparison.baseline).toBeCloseTo(10);
+  });
+
+  it("keeps a window with no outcomes null rather than zero for rates", () => {
+    const q = { ...query, metric: "successRate" as const };
+    const merged = aggregateMetricComparison(q, "previous", "higher", [read({ ok: 1 }, {})]);
+    expect(merged.comparison).toMatchObject({ baseline: null, difference: null, incomplete: false });
+  });
+
+  it("does not turn a daylight-saving-invalid window into a measured zero", () => {
+    const broken = read({ total: 5 }, { total: 9 });
+    broken.windows[0] = { ...broken.windows[0]!, from: T0, to: T0 - 1 };
+    const merged = aggregateMetricComparison(query, "yesterday", "higher", [broken]);
+    expect(merged.windows[0]).toMatchObject({ value: null, complete: false });
+    expect(merged.comparison).toMatchObject({ baseline: null, incomplete: true });
+  });
+
+  it("propagates incomplete coverage from any bucket", () => {
+    const merged = aggregateMetricComparison(query, "previous", "higher", [read({ total: 5 }, { total: 4 }, false), read({ total: 1 }, { total: 1 })]);
+    expect(merged.comparison).toMatchObject({ baseline: null, incomplete: true });
+  });
+
+  it("adds gauge readings up across buckets like project series do", () => {
+    const q = { ...query, metric: "lastValue" as const };
+    const merged = aggregateMetricComparison(q, "previous", "neutral", [read({ lastValue: 12 }, { lastValue: 10 }), read({ lastValue: 3 }, { lastValue: 2 })]);
+    expect(merged.current.value).toBe(15);
+    expect(merged.comparison).toMatchObject({ baseline: 12, difference: 3 });
+  });
+});
+
+describe("comparisonCaveats", () => {
+  const base = aggregateMetricComparison({ name: "signup", where: [], status: "all", metric: "total" }, "previous", "higher", [read({ total: 2 }, { total: 0 })]);
+
+  it("explains a zero baseline and a missing current value", () => {
+    const caveats = comparisonCaveats({ usesRaw: false, ...base });
+    expect(caveats.join(" ")).toContain("baseline is zero");
+    const noValue = comparisonCaveats({ usesRaw: false, current: { value: null, complete: true }, windows: base.windows, comparison: base.comparison });
+    expect(noValue.join(" ")).toContain("no value");
+  });
+
+  it("warns that property filters count raw events only", () => {
+    expect(comparisonCaveats({ usesRaw: true, ...base }).join(" ")).toContain("raw events");
+  });
+
+  it("says when incomplete history hides the baseline", () => {
+    const incomplete = aggregateMetricComparison({ name: "signup", where: [], status: "all", metric: "total" }, "previous", "higher", [read({ total: 2 }, { total: 4 }, false)]);
+    const caveats = comparisonCaveats({ usesRaw: false, ...incomplete });
+    expect(caveats.join(" ")).toContain("not treated as zero");
+  });
+});

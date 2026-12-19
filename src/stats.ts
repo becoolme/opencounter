@@ -38,6 +38,38 @@ export interface StatQuery {
   metric?: StatMetric;
 }
 
+export interface StatMetricParts {
+  total: number;
+  ok: number;
+  fail: number;
+  valueSum: number;
+  valueCount: number;
+  lastValue: number | null;
+}
+
+export function sumStatMetricParts(list: StatMetricParts[]): StatMetricParts {
+  const out: StatMetricParts = { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null };
+  for (const p of list) {
+    out.total += p.total;
+    out.ok += p.ok;
+    out.fail += p.fail;
+    out.valueSum += p.valueSum;
+    out.valueCount += p.valueCount;
+    if (p.lastValue !== null) out.lastValue = (out.lastValue ?? 0) + p.lastValue;
+  }
+  return out;
+}
+
+export function statMetricValue(metric: StatMetric, status: StatStatus, p: StatMetricParts): number | null {
+  if (metric === "successRate") return p.ok + p.fail === 0 ? null : p.ok / (p.ok + p.fail);
+  if (metric === "valueAvg") return p.valueCount ? p.valueSum / p.valueCount : null;
+  if (metric === "valueSum") return p.valueSum;
+  if (metric === "lastValue") return p.lastValue;
+  if (metric === "ok") return p.ok;
+  if (metric === "fail") return p.fail;
+  return status === "ok" ? p.ok : status === "fail" ? p.fail : p.total;
+}
+
 export interface Stat {
   id: string;
   label: string;

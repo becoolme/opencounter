@@ -1344,6 +1344,8 @@ describe("worker", () => {
       "list_stats",
       "compare_ranges",
       "estimate_queue_completion",
+      "find_stale_metrics",
+      "compare_periods",
     ]);
 
     const events = await call("list_events", { range: "1h" });
@@ -1612,6 +1614,148 @@ describe("worker", () => {
       lookback: "10m",
     });
     expect(projectForecast.structuredContent).toMatchObject({ status: "ok", backlog: 900, completionRate: 2, arrivalRate: 0.5, estimatedRemainingSeconds: 600 });
+  });
+
+  it("finds stale metrics and compares periods over MCP without writing", async () => {
+    const keyOf = async (bucket: string) => ((await (await admin(`/v1/buckets/${bucket}`, { method: "PUT" })).json()) as { ingestKey: string }).ingestKey;
+    const ingestA = await keyOf("stale-a");
+    const ingestB = await keyOf("stale-b");
+    expect((await admin("/v1/projects/stale-p", { method: "PUT", body: JSON.stringify({ buckets: ["stale-a", "stale-b"] }) })).status).toBeLessThan(300);
+    const post = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+
+    const now = Date.now();
+    const minsAgo = (n: number) => now - n * 60_000;
+    // Signups in the current hour and the one before: 5 against 4 in stale-a, 1 against 1 in stale-b.
+    const signups = (count: number, startMin: number) => Array.from({ length: count }, (_, i) => ({ name: "signup", ts: minsAgo(startMin + i) }));
+    expect((await post(ingestA, [...signups(5, 30), ...signups(4, 90), { name: "only_now", ts: minsAgo(20) }, { name: "only_now", ts: minsAgo(19) }, { name: "fresh_worker", ts: minsAgo(2), expectedInterval: "10m" }, { name: "stale_worker", ts: minsAgo(120), expectedInterval: "10m" }])).status).toBe(202);
+    expect((await post(ingestB, [...signups(1, 25), ...signups(1, 85), { name: "stale_worker", ts: minsAgo(180), expectedInterval: "10m" }])).status).toBe(202);
+    // Monitored events that never reported: never_seen, separate from stale.
+    for (const name of ["quiet_worker", "never_one", "never_two", "never_three"]) {
+      expect((await admin(`/v1/buckets/stale-a/monitoring`, { method: "PUT", body: JSON.stringify({ name, expectedInterval: "10m" }) })).status).toBe(200);
+    }
+
+    const readKeyA = ((await (await admin("/v1/buckets/stale-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const readKeyB = ((await (await admin("/v1/buckets/stale-b/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const projectKey = ((await (await admin("/v1/projects/stale-p/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+
+    let id = 0;
+    const call = async (token: string, name: string, args: unknown = {}) => {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }),
+      });
+      return ((await res.json()) as any).result;
+    };
+    const list = async (token: string) => ((await (await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/list" }),
+    })).json()) as any).result.tools as any[];
+
+    // Both are read-only tools a read key may call.
+    const tools = Object.fromEntries((await list(readKeyA)).map((t) => [t.name, t]));
+    expect(tools.find_stale_metrics.annotations).toMatchObject({ readOnlyHint: true });
+    expect(tools.compare_periods.annotations).toMatchObject({ readOnlyHint: true });
+
+    // Stale and never-seen rows, with fresh and unmonitored events left out.
+    const found = await call(readKeyA, "find_stale_metrics");
+    expect(found.isError).toBeFalsy();
+    expect(found.structuredContent.totals).toEqual({ stale: 1, neverSeen: 4 });
+    const rows = found.structuredContent.metrics as any[];
+    expect(rows.map((r) => r.name).sort()).toEqual(["never_one", "never_three", "never_two", "quiet_worker", "stale_worker"]);
+    const staleRow = rows.find((r) => r.name === "stale_worker")!;
+    expect(staleRow).toMatchObject({ bucket: "stale-a", state: "stale", expectedIntervalMs: 600_000, graceMs: 0 });
+    expect(Date.parse(staleRow.lastSeenAt)).toBe(minsAgo(120));
+    expect(staleRow.ageMs).toBeGreaterThanOrEqual(120 * 60_000);
+    expect(Date.parse(staleRow.staleAt)).toBe(minsAgo(110));
+    // Stale sorts before never-seen; a never-seen row has no last seen time or age.
+    expect(rows[0]!.name).toBe("stale_worker");
+    const quiet = rows.find((r) => r.name === "quiet_worker")!;
+    expect(quiet).toMatchObject({ state: "never_seen", lastSeenAt: null, ageMs: null, staleAt: null });
+    // The text content is a short summary, not the result JSON.
+    expect(found.content[0].text).toBe("1 stale, 4 never seen; showing 5.");
+    expect(found.content[0].text).not.toContain("{");
+    expect(found.structuredContent.nextCursor).toBeNull();
+
+    // Pages do not overlap and together cover every row.
+    const page1 = await call(readKeyA, "find_stale_metrics", { limit: 2 });
+    expect(page1.structuredContent.metrics).toHaveLength(2);
+    expect(page1.structuredContent.nextCursor).not.toBeNull();
+    expect(page1.content[0].text).toContain("more with nextCursor");
+    const page2 = await call(readKeyA, "find_stale_metrics", { limit: 2, cursor: page1.structuredContent.nextCursor });
+    const page3 = await call(readKeyA, "find_stale_metrics", { limit: 2, cursor: page2.structuredContent.nextCursor });
+    const paged = [...page1.structuredContent.metrics, ...page2.structuredContent.metrics, ...page3.structuredContent.metrics].map((r: any) => r.name);
+    expect(paged.sort()).toEqual(rows.map((r) => r.name).sort());
+    expect(new Set(paged).size).toBe(paged.length);
+    expect(page3.structuredContent.nextCursor).toBeNull();
+    expect((await call(readKeyA, "find_stale_metrics", { cursor: "not-a-cursor" })).isError).toBe(true);
+
+    // The name filter keeps exactly one event.
+    const only = await call(readKeyA, "find_stale_metrics", { name: "quiet_worker" });
+    expect(only.structuredContent.metrics.map((r: any) => r.name)).toEqual(["quiet_worker"]);
+    expect((await call(readKeyA, "find_stale_metrics", { name: "fresh_worker" })).structuredContent.metrics).toEqual([]);
+
+    // A project key sees each bucket's rows with the bucket they belong to.
+    const projectRows = (await call(projectKey, "find_stale_metrics")).structuredContent.metrics as any[];
+    const projectStale = projectRows.filter((r) => r.name === "stale_worker");
+    expect(projectStale.map((r) => r.bucket).sort()).toEqual(["stale-a", "stale-b"]);
+    expect(projectStale.find((r) => r.bucket === "stale-b")!.state).toBe("stale");
+
+    // compare_periods matches what the dashboard's pinned-stat comparison computes.
+    await admin("/v1/buckets/stale-a/stats", { method: "POST", body: JSON.stringify({ label: "Signups", name: "signup" }) });
+    const pinned = (await (await admin("/v1/buckets/stale-a/stats?range=1h&compare=previous")).json()) as { stats: { label: string; value: number; comparison: any }[] };
+    const pinnedCmp = pinned.stats.find((st) => st.label === "Signups")!;
+    const compared = await call(readKeyA, "compare_periods", { name: "signup", range: "1h" });
+    expect(compared.isError).toBeFalsy();
+    expect(compared.structuredContent.current.value).toBe(pinnedCmp.value);
+    expect(compared.structuredContent.comparison).toMatchObject({
+      baseline: pinnedCmp.comparison.baseline,
+      difference: pinnedCmp.comparison.difference,
+      relative: pinnedCmp.comparison.relative,
+      unit: pinnedCmp.comparison.unit,
+      incomplete: pinnedCmp.comparison.incomplete,
+    });
+    expect(compared.structuredContent.comparison).toMatchObject({ baseline: 4, difference: 1, unit: "percent", incomplete: false });
+    expect(compared.structuredContent.comparison.relative).toBeCloseTo(0.25);
+    expect(compared.structuredContent.current).toMatchObject({ value: 5, complete: true });
+    expect(compared.structuredContent.windows).toHaveLength(1);
+    expect(compared.structuredContent.windows[0]).toMatchObject({ value: 4, complete: true });
+    expect(compared.structuredContent.caveats).toEqual([]);
+    expect(compared.content[0].text).toContain("signup total: current 5, +1 against baseline 4 (+25%)");
+
+    // A project adds its buckets' raw counts up before deriving the metric.
+    const projectCmp = await call(projectKey, "compare_periods", { name: "signup", range: "1h" });
+    expect(projectCmp.structuredContent.current.value).toBe(6);
+    expect(projectCmp.structuredContent.comparison).toMatchObject({ baseline: 5, difference: 1 });
+    expect(projectCmp.structuredContent.buckets).toEqual(["stale-a", "stale-b"]);
+
+    // A zero baseline is a real comparison, but has no relative change.
+    const zero = await call(readKeyA, "compare_periods", { name: "only_now", range: "1h" });
+    expect(zero.structuredContent.comparison).toMatchObject({ baseline: 0, difference: 2, relative: null, incomplete: false });
+    expect(zero.structuredContent.caveats.join(" ")).toContain("baseline is zero");
+
+    // Rates compare in percentage points, never a relative percentage.
+    const rate = await call(readKeyA, "compare_periods", { name: "signup", metric: "successRate", range: "1h" });
+    expect(rate.structuredContent.current.value).toBeNull();
+    expect(rate.structuredContent.comparison).toMatchObject({ baseline: null, difference: null, unit: "percentage-points" });
+    expect(rate.structuredContent.caveats.join(" ")).toContain("no value");
+
+    // Kept history that does not reach back makes the baseline unavailable instead of zero.
+    expect((await admin("/v1/buckets/stale-a/retention", { method: "PUT", body: JSON.stringify({ raw: 0, "5m": 365, "1h": 365, "1d": 365 }) })).status).toBe(200);
+    const filtered = await call(readKeyA, "compare_periods", { name: "signup", where: { plan: "pro" }, range: "1h" });
+    expect(filtered.structuredContent.comparison).toMatchObject({ baseline: null, incomplete: true });
+    expect(filtered.structuredContent.caveats.join(" ")).toContain("raw events");
+
+    // Bad input, and keys may not leave their scope.
+    expect((await call(readKeyA, "compare_periods", { name: "signup", metric: "nope" })).isError).toBe(true);
+    expect((await call(readKeyA, "compare_periods", { name: "signup", compare: "off" })).isError).toBe(true);
+    expect((await call(readKeyA, "compare_periods", { name: "signup", metric: "fail", status: "ok" })).isError).toBe(true);
+    expect((await call(readKeyA, "compare_periods", {})).isError).toBe(true);
+    expect((await call(readKeyA, "compare_periods", { bucket: "stale-b", name: "signup" })).isError).toBe(true);
+    expect((await call(readKeyA, "find_stale_metrics", { bucket: "stale-b" })).isError).toBe(true);
+    expect((await call(readKeyB, "compare_periods", { name: "signup", range: "1h" })).structuredContent.current.value).toBe(1);
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {

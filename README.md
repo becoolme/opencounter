@@ -988,7 +988,9 @@ project, or an all-scope key (`ocg_…`) for everything.
 ```
 
 Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
-`list_properties`, `list_stats`, `list_marks`, `compare_ranges` and `estimate_queue_completion`, plus `list_buckets` and `list_projects` for an
+`list_properties`, `list_stats`, `list_marks`, `compare_ranges` and `estimate_queue_completion`, plus `find_stale_metrics` (monitored events that
+stopped reporting or never reported, paged) and `compare_periods` (one event's metric against a baseline window, with
+both windows, deltas, units, coverage and caveats), plus `list_buckets` and `list_projects` for an
 all-scope key. A manage key also gets `create_stat`, `update_stat`, `delete_stat`, `reorder_stats`, `add_mark`,
 `delete_mark`, `get_retention`, `set_retention` and `set_public`, and with an all-scope key `create_bucket`,
 `create_project` and `update_project`. Deleting buckets or projects, rotating ingest keys and managing keys are not MCP
