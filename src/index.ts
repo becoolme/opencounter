@@ -72,7 +72,7 @@ import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
+import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
 
 export { Bucket, Registry };
@@ -309,7 +309,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
       const other = (raw as string[]).find((b) => !mine.has(b));
       if (other) return error(404, "bucket_not_found", `Bucket "${other}" does not exist`);
     }
-    const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now());
+    const t = await signTicket(env.ADMIN_TOKEN!, [...new Set(raw as string[])], Date.now(), false, who.kind === 'admin' || who.access === 'manage');
     return json(201, { ticket: t.ticket, expiresAt: iso(t.expiresAt) }, { "cache-control": "no-store" });
   }
 
@@ -1168,9 +1168,14 @@ async function bucketAction(
       return r ? json(200, { name, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(r.rawFrom), keys: r.keys }) : missing();
     }
     case "POST /import": {
-      const body = await readImportBody(req);
+      const body = await readImportBody(req, async (code) => {
+        await stub.recordRejected([{ index: -1, code }]);
+      });
       const batch = parseBatch(body, now, "import");
-      if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
+      if (!batch.ok) {
+        await stub.recordRejected(batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) })));
+        return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
+      }
       const result = await stub.importEvents(
         batch.events,
         batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)),
@@ -1309,6 +1314,25 @@ async function bucketAction(
         // Archive objects are immutable; reads hide this name's rows through the deletion watermark.
         archive: { rewritten: false, filteredThroughId: deleted.throughId },
       });
+    }
+    case "GET /inspect": {
+      const result = await stub.inspect({ name: nameParam(q, false), limit: intParam(q, "limit", 50, 1, 100) });
+      if (!result) return missing();
+      return json(200, {
+        bucket,
+        events: result.events.map((e) => ({
+          ...e,
+          eventAt: iso(e.eventAt),
+          receivedAt: iso(e.receivedAt),
+          contribution: { ...e.contribution, slot: iso(e.contribution.slot) },
+        })),
+        rejections: result.rejections.map((r) => ({ ...r, receivedAt: iso(r.receivedAt) })),
+        history: {
+          ...result.history,
+          rawFrom: result.history.rawFrom === null ? null : iso(result.history.rawFrom),
+          diagnosticsSince: iso(result.history.diagnosticsSince),
+        },
+      }, { "cache-control": "no-store" });
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;
@@ -1954,6 +1978,8 @@ async function openLive(req: Request, env: Env, url: URL, bucket: string): Promi
   const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
   // Pass the upgrade on without the ticket in the URL. Only the worker says a share link opened it.
   const headers = new Headers(req.headers);
+  headers.delete("x-opencounter-inspect-live");
+  if (t.inspect) headers.set("x-opencounter-inspect-live", "1");
   headers.delete(SHARED_LIVE_HEADER);
   if (t.shared) headers.set(SHARED_LIVE_HEADER, "1");
   return stub.fetch(new Request("https://bucket/live", { headers }));
@@ -1980,16 +2006,24 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   const parsed = key ? parseIngestKey(key) : null;
   if (!key || !parsed) return error(401, "unauthorized", "Missing or malformed ingest key", {}, INGEST_CORS);
 
+  // Diagnostics are written only after the key authenticates inside the bucket, in the same call
+  // that records them. A wrong or revoked key therefore leaves no diagnostic anywhere.
+  const keyHash = await sha256Hex(key);
+  const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
+  const unauthorized = () => error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  const diagnosed = async (entries: { index: number; code: string }[], response: Response) =>
+    (await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"))) ? response : unauthorized();
+
   const declared = Number(req.headers.get("content-length") ?? "0");
-  if (declared > LIMITS.maxBodyBytes) return tooLarge();
+  if (declared > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
   const text = await req.text();
-  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) return tooLarge();
+  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
 
   let body: unknown;
   try {
     body = JSON.parse(text);
   } catch {
-    return error(400, "invalid_json", "The body is not valid JSON", {}, INGEST_CORS);
+    return diagnosed([{ index: -1, code: "invalid_json" }], error(400, "invalid_json", "The body is not valid JSON", {}, INGEST_CORS));
   }
   // Browser requests (they carry an Origin) without a distinctId or ip count visitors by IP
   // address and user agent, hashed in the bucket with a salt that changes daily. Server requests
@@ -2005,13 +2039,15 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
     region: isBrowser ? edgeRegion(req) : null,
   });
   if (!batch.ok) {
-    return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS);
+    return diagnosed(
+      batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) })),
+      error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS),
+    );
   }
 
-  const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
   const result = await stub.ingest(
-    await sha256Hex(key),
+    keyHash,
     batch.events,
     anons,
     parsed.bucket,
@@ -2289,14 +2325,18 @@ function markQuery(q: URLSearchParams, now: number) {
 }
 
 /** An import's body: JSON in the same shapes and size limit as `/v1/events`. */
-async function readImportBody(req: Request): Promise<unknown> {
-  const tooLarge = () => new HttpError(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`);
-  if (Number(req.headers.get("content-length") ?? "0") > LIMITS.maxBodyBytes) throw tooLarge();
+async function readImportBody(req: Request, rejected?: (code: string) => Promise<void>): Promise<unknown> {
+  const tooLarge = async (): Promise<never> => {
+    if (rejected) await rejected("body_too_large");
+    throw new HttpError(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`);
+  };
+  if (Number(req.headers.get("content-length") ?? "0") > LIMITS.maxBodyBytes) await tooLarge();
   const text = await req.text();
-  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) throw tooLarge();
+  if (new TextEncoder().encode(text).length > LIMITS.maxBodyBytes) await tooLarge();
   try {
     return JSON.parse(text);
   } catch {
+    if (rejected) await rejected("invalid_json");
     throw new HttpError(400, "invalid_json", "The body is not valid JSON");
   }
 }

@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { eventFingerprint, LIMITS, parseBatch, parseIp } from "../src/validate";
+import { eventFingerprint, LIMITS, parseBatch, parseIp, validationErrorCode } from "../src/validate";
 import { WEB_LIMITS } from "../src/web";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
+
+describe("validationErrorCode", () => {
+  it("maps validation messages to stable codes without attacker-controlled text", () => {
+    expect(validationErrorCode('Unknown field "password"')).toBe("unknown_field");
+    expect(validationErrorCode('name must look like "export_run"')).toBe("invalid_name");
+    expect(validationErrorCode("ts is required when importing")).toBe("missing_ts");
+    expect(validationErrorCode("props may have at most 25 keys")).toBe("too_many_props");
+    expect(validationErrorCode('props.token must be a string, number, boolean or null')).toBe("invalid_prop_value");
+    expect(validationErrorCode("something unforeseen")).toBe("invalid_event");
+    for (const code of ["unknown_field", "invalid_name", "missing_ts", "too_many_props", "invalid_prop_value", "invalid_event"]) {
+      expect(code).toMatch(/^[a-z][a-z0-9_]*$/);
+    }
+  });
+});
 
 describe("parseBatch", () => {
   it("accepts one event, an array, or an events wrapper", () => {

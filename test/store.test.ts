@@ -66,7 +66,7 @@ describe("Store", () => {
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 22));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 23));
     db.exec(`DROP TABLE ingest_keys`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
@@ -93,7 +93,7 @@ describe("Store", () => {
     const schema = Number(first.getMeta("schema"));
     db.exec(`DROP TABLE event_deletions`);
     db.exec(`DELETE FROM meta WHERE k = 'events_next_id'`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 5));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 6));
     db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'old')`).run(T0, T0);
 
     const upgraded = new Store(sql, transaction);
@@ -875,6 +875,39 @@ describe("Store", () => {
     expect(store.lastSeen()).toBe("2026-12-09T00:00:00.000Z");
   });
 
+  it("keeps raw ids and increments, and reads ingestion order for late events", () => {
+    const store = readyStore();
+    const first = store.insertIdempotent([
+      ev("now", T0 + 1000, { ok: true }),
+      ev("users", T0 + 1000, { type: "gauge", value: 0 }),
+      ev("jobs", T0 + 1000, { type: "counter", value: 738 }),
+    ], T0 + 1000, true);
+    if (!first.ok) throw new Error("insert failed");
+    expect(first.rawIds).toHaveLength(3);
+    expect(first.rawIds.every((id) => typeof id === "number")).toBe(true);
+
+    // This older event is received in a later batch. Ingestion order is row-id order, not event-time order.
+    const second = store.insertIdempotent([ev("late", T0, { value: 616 })], T0 + 2000, true);
+    if (!second.ok) throw new Error("insert failed");
+    const rows = store.recentReceived({ name: null, limit: 10 });
+    expect(rows.map((r) => r.name)).toEqual(["late", "jobs", "users", "now"]);
+    expect(rows[0]).toMatchObject({ id: second.rawIds[0], type: "counter", increment: 1, value: 616 });
+    expect(rows[1]).toMatchObject({ type: "counter", increment: 738, value: 738 });
+    expect(rows[2]).toMatchObject({ type: "gauge", increment: 1, value: 0 });
+    expect(store.recentReceived({ name: "now", limit: 10 }).map((r) => r.name)).toEqual(["now"]);
+    // The existing recent-events endpoint keeps its event-time ordering.
+    expect(store.recent({ name: null, before: null, limit: 10 }).map((r) => r.name)).toEqual(["jobs", "users", "now", "late"]);
+
+    const withoutRaw = store.insertIdempotent([ev("off", T0 + 3000)], T0 + 3000, false);
+    if (!withoutRaw.ok) throw new Error("insert failed");
+    expect(withoutRaw.rawIds).toEqual([null]);
+
+    const mixed = store.insertIdempotent([ev("before_cutoff", T0), ev("after_cutoff", T0 + 10)], T0 + 4000, true, [], { raw: T0 + 5 });
+    if (!mixed.ok) throw new Error("insert failed");
+    expect(mixed.rawIds[0]).toBeNull();
+    expect(mixed.rawIds[1]).toEqual(expect.any(Number));
+  });
+
   it("shows a gauge's latest reading per point, carried forward until the next one", () => {
     const store = readyStore();
     const MIN = 60_000;
@@ -1441,7 +1474,7 @@ describe("Store", () => {
     db.exec(`DROP TABLE timing_rollups_1d`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 15}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 16}' WHERE k = 'schema'`);
     db.exec(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('old', ${T0}, 2, 1, 1, 30, 2)`);
     db.exec(`INSERT INTO event_types (name, type) VALUES ('users', 'gauge')`);
     const upgraded = new Store(memorySql(db), transaction);
@@ -1581,7 +1614,7 @@ describe("Store usage", () => {
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 23}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 24}' WHERE k = 'schema'`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
@@ -1748,7 +1781,7 @@ describe("Store freshness monitoring", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`DELETE FROM events WHERE name = 'old_jobs'`);
     db.exec(`DROP TABLE event_monitoring`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
     const upgraded = new Store(memorySql(db), tx);
     expect(upgraded.isReady()).toBe(true);
     expect(upgraded.monitoring("jobs")!.lastSeenAt).toBe(new Date(T0 + 61_000).toISOString());
@@ -1829,7 +1862,7 @@ describe("Store web dimensions", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 8}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 9}' WHERE k = 'schema'`);
 
     const upgraded = new Store(memorySql(db), transaction);
     expect(upgraded.isReady()).toBe(true);
@@ -1844,10 +1877,10 @@ describe("Store idempotency", () => {
   it("collapses identical retries within and across batches and avoids duplicate side effects", () => {
     const store = readyStore();
     const first = store.insertIdempotent([charge(), charge({ ts: T0 })], T0, true, [], {}, { generation: GEN_A });
-    expect(first).toEqual({ ok: true, counted: false, accepted: 1, duplicates: 1, stored: [0] });
+    expect(first).toEqual({ ok: true, counted: false, accepted: 1, duplicates: 1, stored: [0], rawIds: [1, null] });
 
     const replay = store.insertIdempotent([charge()], T0 + 60_000, true, [], {}, { generation: GEN_A });
-    expect(replay).toEqual({ ok: true, counted: false, accepted: 0, duplicates: 1, stored: [] });
+    expect(replay).toEqual({ ok: true, counted: false, accepted: 0, duplicates: 1, stored: [], rawIds: [null] });
 
     const s = store.series({ name: "charge", from: T0, to: T0 + 2 * DAY, interval: "1d", offsetMinutes: 0 });
     expect(s.summary).toMatchObject({ total: 1, valueSum: 618, valueCount: 1 });
