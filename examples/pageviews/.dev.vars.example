@@ -1,0 +1,4 @@
+OPENCOUNTER_ENDPOINT=https://opencounter.app
+OPENCOUNTER_KEY=oc_myapp_replace_with_your_ingest_key
+OPENCOUNTER_SITE_ORIGIN=http://localhost:8787
+OPENCOUNTER_SERVER_KEY=oc_myapp_replace_with_private_server_ingest_key

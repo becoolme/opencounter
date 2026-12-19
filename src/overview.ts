@@ -1,4 +1,6 @@
-import type { Interval, NameSummary } from "./store";
+import type { Interval, NameSummary, SeriesInclude } from "./store";
+import type { ActiveAsk } from "./active";
+import type { StatComparisonMode } from "./stats";
 
 /**
  * A dashboard page in one request: everything the overview of a bucket or project shows, read
@@ -11,7 +13,7 @@ export const OVERVIEW_REASONS = 6;
 export const OVERVIEW_RECENT = 8;
 export const OVERVIEW_MARKS = 500;
 
-export type SeriesAsk = { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number };
+export type SeriesAsk = { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] };
 type NamesAsk = { from: number; to: number; limit: number };
 type ReasonsAsk = { name: string; from: number; to: number; limit: number };
 
@@ -20,6 +22,8 @@ export interface OverviewAsk {
   series?: SeriesAsk;
   prev?: SeriesAsk;
   names?: NamesAsk;
+  /** Compact rolling active-visitor summary, independent of the chart range. */
+  active?: ActiveAsk & { asOf: number };
   uv?: SeriesAsk;
   uvNames?: NamesAsk;
   /** The built-in `$pv` event per UTC day, with its unique visitors, for its card. */
@@ -28,7 +32,7 @@ export interface OverviewAsk {
   uvRange?: { from: number; to: number };
   marks?: { from: number; to: number; name: string | null; limit: number };
   recent?: { name: string | null; before: number | null; limit: number };
-  stats?: { from: number; to: number };
+  stats?: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } };
   /** A series per name, each like `base` but for that name. */
   each?: { base: SeriesAsk; names: string[] };
   reasons?: ReasonsAsk;

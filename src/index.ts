@@ -20,6 +20,8 @@ import {
 } from "./authz";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
+import { TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
+import { ORIGIN_RE, normalizeOrigin } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
@@ -38,11 +40,12 @@ import {
   sha256Hex,
 } from "./keys";
 import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive, newArchiveGeneration } from "./archive";
+import { ACTIVE_EVENT, ACTIVE_WINDOW_MS, mergeActiveSummaries, parseActiveWindow } from "./active";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
-import { MAX_STATS, parseStat, type StatInput } from "./stats";
+import { MAX_STATS, STAT_COMPARISONS, parseStat, type StatComparisonMode, type StatInput } from "./stats";
 import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
 import {
   authorizationServerMetadata,
@@ -66,9 +69,10 @@ import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, de
 import { Registry } from "./registry";
 import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
-import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
+import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
+import { durationField } from "./monitor";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -90,7 +94,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /charts", "POST /charts/data"]);
+const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -123,7 +127,6 @@ const MAX_INGEST_KEYS = 20;
 const MAX_ALL_KEYS = 100;
 /** At most this many projects, and this many buckets, in one limited key's scope. */
 const MAX_KEY_SCOPE = 100;
-const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
   fetch: (request, env) => handleRequest(request, env),
@@ -243,6 +246,19 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     });
   }
 
+  // The browser page-view tracker: served deferred by the copyable snippet, with or without ?v=.
+  if (path === "/tracker.js" && (req.method === "GET" || req.method === "HEAD")) {
+    const versioned = url.searchParams.get("v") === TRACKER_VERSION;
+    return new Response(req.method === "HEAD" ? null : TRACKER_JS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "x-content-type-options": "nosniff",
+        "cross-origin-resource-policy": "cross-origin",
+        "cache-control": versioned ? "public, max-age=31536000, immutable" : "public, max-age=300",
+      },
+    });
+  }
+
   if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) return dashboardPage(url, null, options.dashboard ?? null);
 
   // A public project's dashboard, read-only and open to anyone.
@@ -342,7 +358,9 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     }
     if (ingestKey.bucket !== bucket) return error(401, "unauthorized", "Unknown ingest key");
     const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
-    if (!(await stub.isIngestKey(await sha256Hex(token)))) return error(401, "unauthorized", "Unknown ingest key");
+    const allowed = await stub.isIngestKey(await sha256Hex(token));
+    if (allowed === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
+    if (!allowed) return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
     return bucketAction(req, stub, registry, bucket, "POST /marks", url, env.ARCHIVE);
   }
   if (!as && token?.startsWith(SHARE_PREFIX)) return sharedRecent(req, env, url, parts, token);
@@ -380,7 +398,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
@@ -840,6 +858,34 @@ async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: st
   return true;
 }
 
+function monitorBad(message: string): HttpError {
+  return new HttpError(400, "invalid_monitoring", message);
+}
+
+function monitorName(body: Record<string, unknown>, url: URL): string {
+  const query = url.searchParams.get("name");
+  const named = body.name ?? query;
+  if (query !== null && body.name !== undefined && body.name !== query) throw monitorBad("name in the query and body disagree");
+  if (typeof named !== "string" || !NAME_RE.test(named)) throw monitorBad("name must be an event name");
+  return named;
+}
+
+async function parseMonitorWrite(req: Request, url: URL): Promise<{ name: string; expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }> {
+  const body = await readJson(req);
+  for (const key of Object.keys(body)) {
+    if (!["name", "type", "expectedInterval", "expectedIntervalMs", "grace", "graceMs"].includes(key)) throw monitorBad(`Unknown field "${key}"`);
+  }
+  const name = monitorName(body, url);
+  const expected = durationField(body, "expectedInterval", "expectedIntervalMs");
+  if (typeof expected === "string") throw monitorBad(expected);
+  if (expected === undefined || expected <= 0) throw monitorBad("expectedInterval must be longer than zero");
+  const grace = durationField(body, "grace", "graceMs");
+  if (typeof grace === "string") throw monitorBad(grace);
+  if (body.type !== undefined && body.type !== "counter" && body.type !== "gauge") throw monitorBad('type must be "counter" or "gauge"');
+  if (body.type === "gauge" && name === "$pv") throw monitorBad("$pv is a counter");
+  return { name, expectedIntervalMs: expected, graceMs: grace ?? 0, ...(body.type ? { type: body.type as "counter" | "gauge" } : {}) };
+}
+
 async function bucketAction(
   req: Request,
   stub: BucketStub,
@@ -926,6 +972,32 @@ async function bucketAction(
     case "GET /": {
       const info = await stub.info();
       return info ? json(200, { bucket, ...info }) : missing();
+    }
+    case "GET /monitoring": {
+      const monitors = await stub.listMonitoring();
+      if (!monitors) return missing();
+      const name = q.get("name");
+      if (name !== null) {
+        if (!NAME_RE.test(name)) return error(400, "invalid_monitoring", "name must be an event name");
+        const monitor = monitors.find((m) => m.name === name);
+        return monitor ? json(200, { bucket, ...monitor }) : error(404, "monitoring_not_found", `No freshness monitor for "${name}"`);
+      }
+      return json(200, { bucket, monitors });
+    }
+    case "PUT /monitoring": {
+      const input = await parseMonitorWrite(req, url);
+      const monitor = await stub.setMonitoring(input.name, input);
+      return monitor ? json(200, { bucket, ...monitor }) : missing();
+    }
+    case "DELETE /monitoring": {
+      const body = await readJson(req);
+      for (const key of Object.keys(body)) {
+        if (key !== "name") throw monitorBad(`Unknown field "${key}"`);
+      }
+      const name = monitorName(body, url);
+      const cleared = await stub.clearMonitoring(name);
+      if (cleared === null) return missing();
+      return cleared ? json(200, { bucket, cleared: name }) : error(404, "monitoring_not_found", `No freshness monitor for "${name}"`);
     }
     case "DELETE /": {
       if (!(await deleteBucket(stub, registry, bucket))) return missing();
@@ -1015,6 +1087,16 @@ async function bucketAction(
         missing: r.missing,
         charts: r.charts,
       });
+    }
+    case "GET /active": {
+      const windowMs = parseActiveWindow(q.get("window"));
+      if (windowMs === null) throw bad("window must look like 30s, 5m or 1h (at most 1h)");
+      const chosen = q.has("name") ? nameParam(q, false) : q.has("event") ? q.get("event") : null;
+      if (q.has("event") && chosen !== null && chosen !== "" && !NAME_RE.test(chosen)) throw bad("event is not a valid event name");
+      const name = chosen || ACTIVE_EVENT;
+      const identifiedOnly = boolParam(q, ["identified", "identifiedOnly", "distinctIdOnly"]);
+      const active = await stub.active({ name, windowMs, identifiedOnly, asOf: now });
+      return active ? json(200, active) : missing();
     }
     case "GET /breakdown": {
       const name = nameParam(q, true)!;
@@ -1116,7 +1198,7 @@ async function bucketAction(
     }
     case "GET /stats": {
       const { from, to } = range(q, now, 1 * DAY);
-      const r = await stub.listStats({ from, to });
+      const r = await stub.listStats({ from, to, comparison: comparisonParam(q) });
       if (!r) return missing();
       return json(200, {
         from: iso(from),
@@ -1174,12 +1256,19 @@ async function bucketAction(
 }
 
 /** The fields of a new key, from a `POST …/keys` body. `access` is "read" (the default) or "manage". */
-/** A new ingest key's stored fields; the body may name it with `label`. */
+/** A new ingest key's stored fields; the body may name it with `label` and allowed browser `origins`. */
 async function ingestKeyRequest(req: Request, key: string) {
   const body = await readJson(req);
   const label = body.label ?? null;
   if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
-  return { id: `ing_${randomHex(8)}`, hash: await sha256Hex(key), prefix: keyPrefix(key), label: label === null ? null : (label as string).trim() || null };
+  const origins = parseOrigins(body.origins);
+  return {
+    id: `ing_${randomHex(8)}`,
+    hash: await sha256Hex(key),
+    prefix: keyPrefix(key),
+    label: label === null ? null : (label as string).trim() || null,
+    origins,
+  };
 }
 
 async function keyRequest(req: Request, key: string, scoped = false) {
@@ -1254,10 +1343,14 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     }
     const refused = limitPublicRange(url.searchParams, use.ranges);
     if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
+    // A comparison's baseline windows reach before the shared range, so share links do not compare.
+    const shared = new URL(url);
+    shared.searchParams.delete("compare");
+    shared.searchParams.delete("timeZone");
     const res =
       action === "GET /overview"
-        ? await overviewRead(env, use.buckets, url, { project }, "share")
-        : await projectRead(env, use.buckets, action, url, project);
+        ? await overviewRead(env, use.buckets, shared, { project }, "share")
+        : await projectRead(env, use.buckets, action, shared, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
@@ -1594,7 +1687,8 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
     case "GET /stats": {
       // Each bucket's stats, in bucket order; a project has none of its own.
       const { from, to } = range(q, now, 1 * DAY);
-      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to })));
+      const comparison = comparisonParam(q);
+      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to, comparison })));
       const stats = lists.flatMap((r, i) => (r ? statRows(r, from).map((st) => ({ bucket: buckets[i]!, ...st })) : []));
       return json(200, { from: iso(from), to: iso(to), buckets, stats });
     }
@@ -1656,6 +1750,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   const daily = !pub || span > DAY;
   const ask: OverviewAsk = {
     series: params,
+    // Rolling active visitors are global to the bucket, never tied to the chart range.
+    active: { name: ACTIVE_EVENT, windowMs: ACTIVE_WINDOW_MS, identifiedOnly: false, asOf: now },
     ...(pub ? {} : { prev: { ...params, from: from - span, to: from } }),
     names: { from, to, limit: nameLimit },
     ...(daily
@@ -1669,7 +1765,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     ...(span <= DAY ? { uvRange: { from, to } } : {}),
     marks: mq,
     ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
-    ...(mode !== "public" ? { stats: { from, to } } : {}),
+    // Public pages have no stats, and a share link's stats do not compare: baselines read outside its ranges.
+    ...(mode !== "public" ? { stats: { from, to, comparison: mode === "share" ? undefined : comparisonParam(q) } } : {}),
     ...(one ? { top: { count: OVERVIEW_EVENT_CHARTS, reasons: OVERVIEW_REASONS } } : {}),
   };
   // Marks pinned to a project are about each of its buckets, so a bucket shows its projects' too.
@@ -1684,7 +1781,11 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   if (one && !found.length) return error(404, "bucket_not_found", `Bucket "${scope.bucket}" does not exist`);
 
   const seriesOf = (list: (SeriesResult | null)[], s: SeriesAsk) =>
-    mergeSeries(list.filter((r): r is SeriesResult => r !== null), { interval: s.interval, from: iso(s.from), to: iso(s.to) });
+    mergeSeries(
+      list.filter((r): r is SeriesResult => r !== null),
+      { interval: s.interval, from: iso(s.from), to: iso(s.to) },
+      s.include ?? [],
+    );
   let series = seriesOf(found.map((p) => p.series), params);
   const names = mergeNames(found.map((p) => p.names ?? []), OVERVIEW_NAMES);
   let perEvent = found[0]?.each ?? [];
@@ -1726,6 +1827,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
       : { ...series, byBucket: found.flatMap((p) => (p.series ? [{ bucket: p.bucket, type: p.series.type, points: p.series.points, summary: p.series.summary }] : [])) },
     prev: ask.prev ? { summary: seriesOf(found.map((p) => p.prev), ask.prev).summary } : null,
     names,
+    active: mergeActiveSummaries(found.map((p) => p.active).filter((a): a is NonNullable<typeof a> => a !== null)),
     perEvent,
     reasons: reasons && failing ? { name: reasons.name, fail: failing.fail, rows: reasons.rows } : null,
     marks: marks.slice(-OVERVIEW_MARKS),
@@ -1765,6 +1867,7 @@ async function projectSeries(stubs: BucketStub[], params: ReturnType<typeof seri
   const series = mergeSeries(
     results.filter((r): r is SeriesResult => r !== null),
     { interval: coarsest, from: iso(params.from), to: iso(params.to) },
+    params.include,
   );
   return { results, series };
 }
@@ -1842,9 +1945,21 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
+  const result = await stub.ingest(
+    await sha256Hex(key),
+    batch.events,
+    anons,
+    parsed.bucket,
+    await eventFingerprints(batch.events),
+    req.headers.get("origin"),
+    ip,
+  );
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if (result === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
+  if (result === "rate_limited") {
+    return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
+  }
   if ("errors" in result) return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
   if ("conflicts" in result) {
     return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
@@ -1996,6 +2111,7 @@ function latestRawFrom(parts: { rawFrom: number }[], from: number): number {
   return parts.reduce((acc, p) => Math.max(acc, p.rawFrom), from);
 }
 
+/** `name` parameter for events; absent or empty means the default. */
 function nameParam(q: URLSearchParams, required: boolean): string | null {
   const name = q.get("name");
   if (!name) {
@@ -2004,6 +2120,33 @@ function nameParam(q: URLSearchParams, required: boolean): string | null {
   }
   if (!NAME_RE.test(name)) throw bad("name is not a valid event name");
   return name;
+}
+
+/** A boolean query flag: `1`/`true`/`yes` or `0`/`false`/`no`; absent is false. */
+function boolParam(q: URLSearchParams, keys: string[]): boolean {
+  for (const key of keys) {
+    if (!q.has(key)) continue;
+    const raw = q.get(key)!.trim().toLowerCase();
+    if (raw === "" || raw === "1" || raw === "true" || raw === "yes") return true;
+    if (raw === "0" || raw === "false" || raw === "no") return false;
+    throw bad(`${key} must be true or false`);
+  }
+  return false;
+}
+
+/** `compare` and the IANA time zone daily comparison windows use; undefined preserves the pre-comparison response. */
+function comparisonParam(q: URLSearchParams): { mode: StatComparisonMode; timeZone: string } | undefined {
+  const raw = q.get("compare") ?? "off";
+  if (!(STAT_COMPARISONS as readonly string[]).includes(raw)) throw bad(`compare must be one of ${STAT_COMPARISONS.join(", ")}`);
+  const mode = raw as StatComparisonMode;
+  if (mode === "off") return undefined;
+  const requested = q.get("timeZone") ?? "UTC";
+  if (requested.length > 100) throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
+  try {
+    return { mode, timeZone: new Intl.DateTimeFormat("en-US", { timeZone: requested }).resolvedOptions().timeZone };
+  } catch {
+    throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
+  }
 }
 
 /** `tz=+08:00`, `tz=-05:00`, `tz=+05:30` or `tz=Z`. A multiple of 5 minutes, because counts are stored per 5 minutes. */
@@ -2034,7 +2177,26 @@ function seriesParams(q: URLSearchParams, now: number, chart: boolean) {
   if ((to - from) / INTERVALS[interval] > MAX_POINTS) {
     throw bad(`At most ${MAX_POINTS} points; narrow the range or use a larger interval`);
   }
-  return { name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q) };
+  return { name: nameParam(q, false), from, to, interval, offsetMinutes: tzParam(q), include: includeParam(q) };
+}
+
+/** `include=submissionCount,valueMin,valueMax,valueAvg`: optional series metrics to add to points and summary. */
+function includeParam(q: URLSearchParams): SeriesInclude[] {
+  if (!q.has("include")) return [];
+  const raw = q.getAll("include").join(",");
+  const out: SeriesInclude[] = [];
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (!(SERIES_INCLUDES as readonly string[]).includes(token)) {
+      throw bad(
+        token
+          ? `Unknown include "${token}"; use ${SERIES_INCLUDES.join(", ")}`
+          : `include must be a comma-separated list of ${SERIES_INCLUDES.join(", ")}`,
+      );
+    }
+    if (!out.includes(token as SeriesInclude)) out.push(token as SeriesInclude);
+  }
+  return out;
 }
 
 async function markBody(req: Request, now: number) {
@@ -2090,7 +2252,7 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 function parseOrigins(raw: unknown): string[] | null {
   if (raw === undefined || raw === null) return null;
   if (!Array.isArray(raw) || raw.length > 10) throw bad("origins must be a list of at most 10 origins");
-  const origins = raw.map((o) => (typeof o === "string" ? o.trim().toLowerCase().replace(/\/+$/, "") : ""));
+  const origins = raw.map((o) => (typeof o === "string" ? normalizeOrigin(o) : ""));
   for (const o of origins) {
     if (!ORIGIN_RE.test(o)) throw bad(`"${o}" is not an origin like https://example.com or https://*.example.com`);
   }

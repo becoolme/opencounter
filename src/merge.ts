@@ -1,6 +1,8 @@
 import { mergeTiming, type TimingStats } from "./histogram";
 import { ROLLUP_TIERS } from "./retention";
-import { counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesResult, type SeriesPoint } from "./store";
+import type { Freshness } from "./monitor";
+import { combineSeriesCoverage, counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesCoverage, type SeriesInclude, type SeriesOptionalStats, type SeriesResult, type SeriesPoint } from "./store";
+import type { StatComparisonMode, StatDirection, StatMetric } from "./stats";
 
 /**
  * Adds up the answers of several buckets queried with the same parameters. Rates and averages
@@ -37,14 +39,92 @@ export function sumNullable(list: (number | null | undefined)[]): number | null 
   return sum;
 }
 
+const UNMONITORED: Freshness = { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" };
+
+function mergeFreshness(rows: Freshness[]): Freshness {
+  const monitored = rows.filter((r) => r.expectedIntervalMs !== null);
+  if (!monitored.length) {
+    const seen = rows.map((r) => r.lastSeenAt).filter((v): v is string => v !== null).sort();
+    return { ...UNMONITORED, lastSeenAt: seen.at(-1) ?? null };
+  }
+  const seen = monitored.map((r) => r.lastSeenAt).filter((v): v is string => v !== null).sort();
+  const stale = monitored.map((r) => r.staleAt).filter((v): v is string => v !== null).sort();
+  const state = monitored.every((r) => r.state === "never_seen")
+    ? ("never_seen" as const)
+    : monitored.some((r) => r.state === "stale" || r.state === "never_seen")
+      ? ("stale" as const)
+      : ("fresh" as const);
+  return {
+    lastSeenAt: seen[0] ?? null,
+    staleAt: stale[0] ?? null,
+    state,
+    expectedIntervalMs: Math.min(...monitored.map((r) => r.expectedIntervalMs!)),
+    graceMs: Math.min(...monitored.map((r) => r.graceMs ?? 0)),
+  };
+}
+
+/** Optional fields requested for a series, inferred from returned points when not passed explicitly. */
+function includedMetrics(include: SeriesInclude[], items: SeriesOptionalStats[]): Set<SeriesInclude> {
+  const out = new Set(include);
+  if (out.size) return out;
+  for (const item of items) {
+    if ("submissionCount" in item) out.add("submissionCount");
+    if ("valueMin" in item) out.add("valueMin");
+    if ("valueMax" in item) out.add("valueMax");
+  }
+  return out;
+}
+
+/** Merges optional submission counts and extrema from several buckets. */
+function mergeOptional(list: (SeriesOptionalStats & Counts)[], include: SeriesInclude[]): SeriesOptionalStats {
+  const wanted = includedMetrics(include, list);
+  const wantSubmission = wanted.has("submissionCount");
+  const wantMin = wanted.has("valueMin");
+  const wantMax = wanted.has("valueMax");
+  if (!wantSubmission && !wantMin && !wantMax) return {};
+  const states: SeriesCoverage[] = [];
+  let submissions = 0;
+  let min: number | null = null;
+  let max: number | null = null;
+  for (const item of list) {
+    // An empty bucket contributes no evidence about legacy rows in other buckets.
+    // A zero-valued counter is a real sample, even when its weighted total is zero.
+    if (item.coverage || item.submissionCount || item.total || item.valueCount) {
+      states.push(item.coverage ?? "complete");
+    }
+    if (wantSubmission && typeof item.submissionCount === "number" && Number.isFinite(item.submissionCount)) submissions += item.submissionCount;
+    if (wantMin && typeof item.valueMin === "number" && Number.isFinite(item.valueMin)) {
+      min = min === null ? item.valueMin : Math.min(min, item.valueMin);
+    }
+    if (wantMax && typeof item.valueMax === "number" && Number.isFinite(item.valueMax)) {
+      max = max === null ? item.valueMax : Math.max(max, item.valueMax);
+    }
+  }
+  const coverage = combineSeriesCoverage(states);
+  const out: SeriesOptionalStats = {};
+  if (wantSubmission) out.submissionCount = coverage === "unavailable" ? null : submissions;
+  if (wantMin) out.valueMin = coverage === "unavailable" ? null : min;
+  if (wantMax) out.valueMax = coverage === "unavailable" ? null : max;
+  if (coverage !== "complete") out.coverage = coverage;
+  return out;
+}
+
 /** Series from the same from, to, interval and offset, so their points line up one for one. */
 export function mergeSeries(
   list: SeriesResult[],
-  fallback: Omit<SeriesResult, "type" | "points" | "summary" | "resolution">,
+  fallback: Pick<SeriesResult, "interval" | "from" | "to">,
+  include: SeriesInclude[] = [],
 ): SeriesResult {
   const first = list[0];
   if (!first) {
-    return { ...fallback, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null, timing: null } };
+    return {
+      ...fallback,
+      ...UNMONITORED,
+      type: "counter",
+      resolution: "5m",
+      points: [],
+      summary: { ...sumCounts([]), ...mergeOptional([], include), uniques: null, timing: null },
+    };
   }
   const type = list.some((s) => s.type === "timing") ? "timing" : list.some((s) => s.type === "gauge") ? "gauge" : "counter";
   const timingOf = (get: (s: SeriesResult) => SeriesPoint | SeriesResult["summary"], total: (s: SeriesResult) => number): TimingStats | null => {
@@ -61,14 +141,23 @@ export function mergeSeries(
     resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
     from: first.from,
     to: first.to,
-    points: first.points.map((p, i) => ({
-      start: p.start,
-      ...sumCounts(list.map((s) => s.points[i] ?? p)),
-      uniques: sumNullable(list.map((s) => s.points[i]?.uniques)),
-      timing: timingOf((s) => s.points[i] ?? p, (s) => s.points[i]?.total ?? 0),
-    })),
+    ...mergeFreshness(list),
+    points: first.points.map((p, i) => {
+      const items = list.map((s) => s.points[i] ?? p);
+      return {
+        start: p.start,
+        ...sumCounts(items),
+        ...mergeOptional(items, include),
+        uniques: sumNullable(list.map((s) => s.points[i]?.uniques)),
+        timing: timingOf((s) => s.points[i] ?? p, (s) => s.points[i]?.total ?? 0),
+      };
+    }),
     summary: {
       ...sumCounts(list.map((s) => s.summary)),
+      ...mergeOptional(
+        list.map((s) => s.summary),
+        include,
+      ),
       uniques: sumNullable(list.map((s) => s.summary.uniques)),
       timing: timingOf((s) => s.summary, (s) => s.summary.total),
     },
@@ -88,7 +177,8 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
         name,
         type,
         ...sumCounts(rows),
-        lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
+      lastSeen: rows.map((r) => r.lastSeen).filter((v): v is string => v !== null).sort().at(-1) ?? null,
+      ...mergeFreshness(rows),
         uniques: sumNullable(rows.map((r) => r.uniques)),
         timing: timing && rows.some((r) => r.type !== "timing" && r.total > 0) ? degradeTiming(timing) : timing,
       };
@@ -131,6 +221,210 @@ export function mergePropKeys(list: PropKey[][], limit: number): PropKey[] {
     .map(([key, total]) => ({ key, total }))
     .sort((a, b) => b.total - a.total || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
     .slice(0, limit);
+}
+
+/** A baseline window with the metric's value in it and whether the stored data covers all of it. */
+export interface ComparisonWindowValue {
+  from: number;
+  to: number;
+  value: number | null;
+  complete: boolean;
+}
+
+/** How a stat's current value compares with its baseline. */
+export interface MetricComparison {
+  baseline: number | null;
+  difference: number | null;
+  /** Relative change as a ratio (`0.25` is +25%); always null for rates, which use percentage points. */
+  relative: number | null;
+  unit: "percent" | "percentage-points";
+  /** True when the movement is in the direction the stat calls better; null for neutral or no movement. */
+  favorable: boolean | null;
+  /** True when retention does not cover the current or every baseline window. */
+  incomplete: boolean;
+}
+
+/**
+ * Combines a current metric value with the values of its baseline windows. Incomplete or missing
+ * windows make the baseline unavailable rather than letting partial history look like zero. Rates
+ * use percentage-point differences and no relative percentage; other metrics use the absolute
+ * baseline as denominator so a negative baseline cannot invert the direction of the change.
+ */
+export function compareStatMetric(q: {
+  mode: StatComparisonMode;
+  metric: StatMetric;
+  direction: StatDirection;
+  current: number | null;
+  windows: ComparisonWindowValue[];
+  /** Whether stored data covers the current window; true unless the caller says otherwise. */
+  currentComplete?: boolean;
+}): MetricComparison {
+  const complete = (q.currentComplete ?? true) && q.windows.length > 0 && q.windows.every((w) => w.complete && w.to > w.from);
+  let baseline: number | null = null;
+  if (complete && q.windows.every((w) => w.value !== null)) {
+    const values = q.windows.map((w) => w.value!);
+    baseline = q.mode === "weekAverage" ? values.reduce((a, b) => a + b, 0) / values.length : values[0]!;
+  }
+  const difference = q.current !== null && baseline !== null ? q.current - baseline : null;
+  const unit = q.metric === "successRate" ? ("percentage-points" as const) : ("percent" as const);
+  const relative = unit === "percent" && difference !== null && baseline !== 0 ? difference! / Math.abs(baseline!) : null;
+  const favorable =
+    difference === null || difference === 0 || q.direction === "neutral"
+      ? null
+      : q.direction === "higher"
+        ? difference > 0
+        : difference < 0;
+  return { baseline, difference, relative, unit, favorable, incomplete: !complete };
+}
+
+/** A baseline window as the stats API returns it, with ISO times. */
+export interface StatComparisonWindow {
+  from: string;
+  to: string;
+  value: number | null;
+  complete: boolean;
+}
+
+/** A stat's comparison as the stats API returns it. */
+export interface StatComparison extends MetricComparison {
+  mode: StatComparisonMode;
+  windows: StatComparisonWindow[];
+}
+
+interface WallClock {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  millisecond: number;
+}
+
+function wallTime(w: WallClock): number {
+  return Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second, w.millisecond);
+}
+
+function sameWallTime(a: WallClock, b: WallClock): boolean {
+  return (
+    a.year === b.year &&
+    a.month === b.month &&
+    a.day === b.day &&
+    a.hour === b.hour &&
+    a.minute === b.minute &&
+    a.second === b.second &&
+    a.millisecond === b.millisecond
+  );
+}
+
+function zonedParts(format: Intl.DateTimeFormat, ts: number): WallClock {
+  const parts = new Map(format.formatToParts(ts).map((p) => [p.type, p.value]));
+  return {
+    year: Number(parts.get("year")),
+    month: Number(parts.get("month")),
+    day: Number(parts.get("day")),
+    hour: Number(parts.get("hour")) % 24,
+    minute: Number(parts.get("minute")),
+    second: Number(parts.get("second")),
+    // Wall-clock milliseconds are the same in every zone; the formatter does not carry them.
+    millisecond: ((ts % 1000) + 1000) % 1000,
+  };
+}
+
+/** How far the time zone's wall clock is ahead of UTC at `ts`, in milliseconds. */
+function zoneOffsetMs(format: Intl.DateTimeFormat, ts: number): number {
+  return wallTime(zonedParts(format, ts)) - ts;
+}
+
+function zonedCandidate(format: Intl.DateTimeFormat, target: WallClock): { utc: number; matches: boolean } {
+  const wall = wallTime(target);
+  let utc = wall - zoneOffsetMs(format, wall);
+  for (let i = 0; i < 4; i++) {
+    const next = wall - zoneOffsetMs(format, utc);
+    if (next === utc) break;
+    utc = next;
+  }
+  return { utc, matches: sameWallTime(zonedParts(format, utc), target) };
+}
+
+/**
+ * The UTC time of a wall-clock time in `format`'s zone. Ambiguous times use their first occurrence;
+ * times skipped by a daylight-saving transition use the first valid time after them.
+ */
+function utcFromZoned(format: Intl.DateTimeFormat, target: WallClock): number {
+  const first = zonedCandidate(format, target);
+  if (first.matches) return first.utc;
+  const wall = wallTime(target);
+  for (let add = 60_000; add <= 3 * 3_600_000; add += 60_000) {
+    const shifted = new Date(wall + add);
+    const later: WallClock = {
+      year: shifted.getUTCFullYear(),
+      month: shifted.getUTCMonth() + 1,
+      day: shifted.getUTCDate(),
+      hour: shifted.getUTCHours(),
+      minute: shifted.getUTCMinutes(),
+      second: shifted.getUTCSeconds(),
+      millisecond: shifted.getUTCMilliseconds(),
+    };
+    const candidate = zonedCandidate(format, later);
+    if (candidate.matches) return candidate.utc;
+  }
+  return first.utc;
+}
+
+/** One formatter per zone per isolate: building one for every shifted window costs measurable CPU. */
+const zoneFormats = new Map<string, Intl.DateTimeFormat>();
+
+function zoneFormat(timeZone: string): Intl.DateTimeFormat {
+  let format = zoneFormats.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    zoneFormats.set(timeZone, format);
+  }
+  return format;
+}
+
+/**
+ * `ts` moved by whole calendar days in `timeZone`, keeping its wall-clock time. Unlike adding
+ * 24 hours, this follows daylight-saving transitions; a partial day still ends at the same time
+ * of day rather than being completed.
+ */
+export function shiftCalendarDays(ts: number, days: number, timeZone: string): number {
+  const format = zoneFormat(timeZone);
+  const p = zonedParts(format, ts);
+  const shifted = new Date(wallTime({ ...p, day: p.day + days }));
+  return utcFromZoned(format, {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes(),
+    second: shifted.getUTCSeconds(),
+    millisecond: shifted.getUTCMilliseconds(),
+  });
+}
+
+/**
+ * Baseline windows for a comparison mode. `previous` is exactly the same length immediately
+ * before; the daily modes keep both endpoints at the same wall-clock times one or seven calendar
+ * days earlier in the dashboard's time zone (or on each of the previous seven days). Thus an
+ * incomplete day is cut off at the same time of day in the baseline instead of compared with a
+ * whole historical day.
+ */
+export function comparisonWindows(mode: StatComparisonMode, from: number, to: number, timeZone: string): { from: number; to: number }[] {
+  if (mode === "off") return [];
+  if (mode === "previous") return [{ from: from - (to - from), to: from }];
+  const days = mode === "yesterday" ? [1] : mode === "lastWeek" ? [7] : [1, 2, 3, 4, 5, 6, 7];
+  return days.map((n) => ({ from: shiftCalendarDays(from, -n, timeZone), to: shiftCalendarDays(to, -n, timeZone) }));
 }
 
 type RangeVisitors = { total: number; names: { name: string; uniques: number }[] };

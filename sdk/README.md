@@ -13,10 +13,12 @@ import { createClient } from "opencounter";
 const counter = createClient({ key: process.env.OPENCOUNTER_KEY! });
 
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
-counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // built-in page view; ip is needed from a server
+counter.increment("whois_inserted", 618); // explicit counter: adds 618 to the total
+counter.heartbeat("whois_worker", { expectedInterval: "5m" }); // liveness; dashboard shows last activity and overdue state
+counter.pageview({ ip: req.ip, props: { page: "/pricing" } }); // built-in $pv page view; ip is needed from a server
 // A server can pass the original visitor's page, referrer and audience context. Its own
 // user agent and address are never used for web dimensions.
-counter.track("$pv", {
+counter.pageview({
   ip: req.ip,
   web: {
     url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email",
@@ -29,10 +31,10 @@ counter.track("$pv", {
     region: req.get("cf-region-code"),
   },
 });
-counter.success("export_run", { value: 1240 }); // value: e.g. duration in ms
-counter.failure("export_run", "timeout");
-counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
-counter.gauge("users_total", 12873); // a reading: the latest one is shown
+counter.success("export_run", { value: 1240 }); // outcome with a sample value in ms
+counter.failure("export_run", "timeout"); // one failed outcome with a reason
+counter.result("import_csv", ok, { reason: ok ? undefined : err.code }); // same outcome path, boolean in hand
+counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // a reading, monitored for freshness
 counter.timing("request_duration", 350); // a millisecond sample: count, mean, P50, P95, P99
 counter.track("export_run", { idempotencyKey: job.id, value: 1240 }); // retries collapse for 24 hours
 
@@ -42,14 +44,75 @@ await counter.shutdown(); // flush before a short-lived process exits
 `key` is a bucket's ingest key (`oc_<bucket>_…`). Make one on the dashboard's Keys page; give each app or script its
 own, so one can be revoked without stopping the others. Every field and limit is in the [API reference](https://opencounter.app/docs).
 
+## Instrumentation helpers
+
+| Call | What it records | How it is read |
+| --- | --- | --- |
+| `track(name, options)` | An ordinary event once | `total` increases by 1. Its `value` is a **sample value** (for example a duration), summed and averaged without inflating the count |
+| `increment(name, amount?, options)` | An explicit counter increment (`type: "counter"`) | `total` increases by `amount`; omitted `amount` is 1 and `0` is kept, adding zero |
+| `gauge(name, value, options)` | A **sample value** that is a reading | The latest reading wins; readings are shown, never added up |
+| `heartbeat(name, options)` | A liveness event with a freshness monitor | One counted event per beat; `lastSeenAt` is the latest activity and `state` turns `stale` after `expectedInterval` plus `grace`. The dashboard shows **Last seen** and an overdue state |
+| `result(name, ok, options)` | An outcome (`ok` true or false), with optional `reason` | `ok`/`fail` counts and **success rate** `ok / (ok + fail)`; a failed result with `reason: "timeout"` counts as one failure for that reason |
+
+**Counts, sample values and success rates** are separate: a count is the number of events or the
+sum of explicit `increment()` amounts (`total`); a sample value is a measurement carried by an event
+(`value` on `track`/`success`/`failure`/`result`, or a gauge reading, or a timing sample); and a
+success rate is a ratio over only the events that carried `ok`. A duration on an ordinary event is
+summed and averaged as a sample and does not inflate `total`, and events without `ok` do not lower
+or raise the success rate. A name cannot mix counter, gauge and timing types.
+
+`increment(name, amount, options)` forwards `ts`, `props` and `idempotencyKey`. `amount` must be a
+finite number. `heartbeat(name, options)` accepts `expectedInterval`/`expectedIntervalMs`,
+`grace`/`graceMs`, `ts`, `props` and `idempotencyKey`; durations normalize to milliseconds. Keep one
+stable heartbeat name per service or worker role, not one per process ID, so all beats stay in one
+series instead of creating a new time series per process. Repeating the same configuration is cheap:
+the server updates a monitor only when its configuration changes, and a manager's manual setting
+still wins. `result(name, ok, options)` reuses the ordinary event path and forwards the rest of
+`track` options.
+
 ## Page views
 
-`$pv` is the built-in page view event. `web` accepts `url`, `referrer`, `language`, `viewportWidth`, `route`,
+`$pv` is the built-in page view event, and `counter.pageview(options)` is its helper. It accepts the same options as
+`track` (without `ok` and `value`). `web` accepts `url`, `referrer`, `language`, `viewportWidth`, `route`,
 `userAgent`, `country` and `region`. Browser pages send their own location, referrer, language and viewport; a server
 sends the original visitor's context in `userAgent`, `country` and `region` (for example from the visitor's incoming
 request), never its own. Only normalized, bounded dimensions are stored: credentials, raw queries, fragments, click
 IDs, raw IP addresses and raw user agents are discarded. See [Page views](https://opencounter.app/docs#pageviews) for
 the attribution rules and field dictionary.
+
+### Browser tracker
+
+`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event (about 6 KB gzip as the
+standalone script served at `/tracker.js`). It tracks the first visible load and SPA navigations, deduplicates
+unchanged routes, supports manual page views, opt-in hash routing, route exclusions and a before-send route template.
+It strips non-UTM queries, fragments, credentials and secrets before sending, reads no form fields, and uses no
+cookies, localStorage identifiers or fingerprinting.
+
+```ts
+import { createPageviewTracker } from "opencounter/tracker";
+
+const tracker = createPageviewTracker({
+  key: "oc_myapp_…", // public write-only ingest key; never the admin token or a read key
+  endpoint: "https://opencounter.app", // or your self-hosted Worker
+  origins: ["https://shop.example"], // only collect on these site origins
+  exclude: ["/account/*"],
+  beforeSend: (page) => (page.path.startsWith("/products/") ? "/products/:id" : undefined),
+  // disabled: true, // start off until tracker.enable() after consent
+  // manual: true,   // only explicit tracker.pageview({ props }) calls
+  // debug: true,
+});
+tracker.pageview({ props: { variant: "B" } }); // manual view; automatic views are deduplicated
+```
+
+Or load the same tracker with a deferred script tag; the snippet and options are in the
+[Browser tracker docs](https://opencounter.app/docs#tracker). For a self-hosted endpoint set `data-endpoint` (or
+`endpoint`), and allow the script and `connect-src` in your CSP.
+
+### Migration from `props.page`
+
+Existing `$pv` events with `props: { page: "/pricing" }` keep working unchanged; nothing stored is rewritten. For the
+normalized page/attribution/audience dimensions use `web.url` or `web.route` (or the browser tracker). The ingest key
+`origins` option is additive: existing keys have `origins: null` and accept any origin.
 
 ## Timings
 
@@ -89,10 +152,16 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `onError` | `console.warn` | Called with the error and the number of events dropped |
 | `fetch` | global `fetch` | A custom fetch |
 
+`gauge()` and `heartbeat()` accept an optional freshness monitor. `expectedInterval` and `grace` may be milliseconds or compact
+durations such as `"30s"`, `"5m"`, `"1h"` or `"7d"` up to `"3650d"`; they are normalized to `expectedIntervalMs` and `graceMs` on the
+wire. A manager's setting wins over later SDK declarations, and a monitor cleared by a manager stays off until a
+manager sets it again. A heartbeat is an ordinary counted event with those monitor fields; repeated identical
+configuration does not rewrite the monitor.
+
 Events are batched and retried on network errors, 429 and 5xx. A 4xx (a wrong key, an invalid event) is not retried.
 
-Pass an optional `idempotencyKey` (an opaque string of 1 to 200 characters) in the options of `track`, `success`,
-`failure`, `result` or `gauge` to make retries safe across timeouts and deploys. The server collapses identical
+Pass an optional `idempotencyKey` (an opaque string of 1 to 200 characters) in the options of `track`, `increment`,
+`heartbeat`, `success`, `failure`, `result` or `gauge` to make retries safe across timeouts and deploys. The server collapses identical
 retries for 24 hours from first acceptance and rejects the same key reused with different content with a 400; see the
 [Idempotency keys](https://opencounter.app/docs#ingest) section of the API reference.
 

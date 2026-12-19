@@ -1,6 +1,18 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
+import {
+  ACTIVE_KEEP_MS,
+  ACTIVE_PRUNE_BATCH,
+  MAX_ACTIVE_PAGES,
+  MAX_ACTIVE_WINDOW_MS,
+  activePage,
+  type ActiveAsk,
+  type ActivePageRow,
+  type ActiveResult,
+  type ActiveSummary,
+} from "./active";
+import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
-import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
+import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
   HISTOGRAM_UNIT,
@@ -146,10 +158,47 @@ export function rawCutoff(raw: number, now: number): number {
   return raw > 0 ? now - raw * DAY : Number.MAX_SAFE_INTEGER;
 }
 
+/** Optional series metrics selected with `include=`. `valueAvg` and `valueCount` are always returned. */
+export const SERIES_INCLUDES = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+export type SeriesInclude = (typeof SERIES_INCLUDES)[number];
+
+/** Whether the optional series statistics cover the whole period or only part of it. */
+export type SeriesCoverage = "complete" | "partial" | "unavailable";
+
+/** Optional series fields present only when requested with `include=`. */
+export interface SeriesOptionalStats {
+  /** Accepted event entries after filtering and deduplication; null when historical rows lack it. */
+  submissionCount?: number | null;
+  /** Smallest explicitly supplied numeric value; null when there is no sample or coverage is unavailable. */
+  valueMin?: number | null;
+  /** Largest explicitly supplied numeric value; null when there is no sample or coverage is unavailable. */
+  valueMax?: number | null;
+  /** Set only when historical rollups make the optional statistics partial or unavailable. */
+  coverage?: SeriesCoverage;
+}
+
+export interface SeriesCounts extends Counts, SeriesOptionalStats {}
+
+/** Combines coverage of several points or buckets: any gap makes the combined result partial or unavailable. */
+export function combineSeriesCoverage(states: SeriesCoverage[]): SeriesCoverage {
+  if (!states.length) return "complete";
+  if (states.includes("partial")) return "partial";
+  const unavailable = states.includes("unavailable");
+  const complete = states.includes("complete");
+  if (unavailable && complete) return "partial";
+  if (unavailable) return "unavailable";
+  return "complete";
+}
+
 export interface NameSummary extends Counts {
   name: string;
   type: EventType;
-  lastSeen: string;
+  lastSeen: string | null;
+  lastSeenAt: string | null;
+  staleAt: string | null;
+  state: MonitorState;
+  expectedIntervalMs: number | null;
+  graceMs: number | null;
   /**
    * Unique visitors summed over the UTC days the range touches: a person counts once per day.
    * Null for gauges and when no visitor was counted on those days yet.
@@ -159,7 +208,7 @@ export interface NameSummary extends Counts {
   timing: TimingStats | null;
 }
 
-export interface SeriesPoint extends Counts {
+export interface SeriesPoint extends SeriesCounts {
   start: string;
   /** Unique visitors on this UTC day. Only for 1d points in UTC (`tz` 0); null otherwise. */
   uniques: number | null;
@@ -167,7 +216,7 @@ export interface SeriesPoint extends Counts {
   timing: TimingStats | null;
 }
 
-export interface SeriesResult {
+export interface SeriesResult extends Freshness {
   /** The event's type; `counter` when the series covers every event name. */
   type: EventType;
   interval: Interval;
@@ -180,7 +229,7 @@ export interface SeriesResult {
   to: string;
   points: SeriesPoint[];
   /** `uniques` is summed over the UTC days the range touches, so a person counts once per day. */
-  summary: Counts & { uniques: number | null; timing: TimingStats | null };
+  summary: SeriesCounts & { uniques: number | null; timing: TimingStats | null };
 }
 
 /** Keeps only raw events whose property `key` equals `value`; `null` matches a missing property too. */
@@ -270,6 +319,8 @@ export interface IngestKey {
   label: string | null;
   /** The start of the key, to tell keys apart. */
   prefix: string;
+  /** Site origins allowed to send with this key; null allows any origin. */
+  origins: string[] | null;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -278,8 +329,21 @@ interface IngestKeyRow {
   id: string;
   prefix: string;
   label: string | null;
+  origins?: string | null;
   created_at: number;
   last_used_at: number | null;
+}
+
+function parseStoredOrigins(raw: string | null | undefined): string[] | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const list = parsed.filter((x): x is string => typeof x === "string");
+    return list.length ? list : null;
+  } catch {
+    return null;
+  }
 }
 
 function ingestKey(row: IngestKeyRow): IngestKey {
@@ -287,6 +351,7 @@ function ingestKey(row: IngestKeyRow): IngestKey {
     id: row.id,
     label: row.label,
     prefix: row.prefix,
+    origins: parseStoredOrigins(row.origins),
     createdAt: iso(Number(row.created_at)),
     lastUsedAt: row.last_used_at === null ? null : iso(Number(row.last_used_at)),
   };
@@ -469,6 +534,27 @@ const MIGRATIONS = [
     deleted_at INTEGER NOT NULL,
     through_id INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS event_monitoring (
+    name TEXT PRIMARY KEY,
+    type TEXT,
+    expected_interval_ms INTEGER,
+    grace_ms INTEGER,
+    settings_source TEXT,
+    last_seen_at INTEGER
+  ) WITHOUT ROWID`,
+  `INSERT INTO event_monitoring (name, type, last_seen_at)
+    SELECT r.name, MIN(et.type) AS type, MAX(COALESCE(r.value_last_ts, r.slot)) AS last_seen_at
+    FROM (
+      SELECT name, slot, value_last_ts FROM rollups
+      UNION ALL SELECT name, slot, value_last_ts FROM rollups_1h
+      UNION ALL SELECT name, slot, value_last_ts FROM rollups_1d
+      UNION ALL SELECT name, ts AS slot, NULL AS value_last_ts FROM events
+    ) AS r LEFT JOIN event_types AS et ON et.name = r.name
+    GROUP BY r.name
+    ON CONFLICT (name) DO UPDATE SET
+      type = COALESCE(event_monitoring.type, excluded.type),
+      last_seen_at = MAX(COALESCE(event_monitoring.last_seen_at, excluded.last_seen_at), excluded.last_seen_at)`,
+  `CREATE INDEX IF NOT EXISTS event_monitoring_active ON event_monitoring (expected_interval_ms) WHERE expected_interval_ms IS NOT NULL`,
   ...CHARTS_SCHEMA,
 ];
 
@@ -528,6 +614,31 @@ const SCHEMA = [
 
 const ROLLUP_COLUMNS = "name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts";
 
+/**
+ * Short-lived rolling active-visitor tables, added when the bucket is opened for the first time
+ * after upgrading (tracked by `meta.active_since`, so existing buckets start fresh).
+ */
+const ACTIVE_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS active_events (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    visitor TEXT,
+    page TEXT,
+    identified INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS active_events_name_ts ON active_events (name, ts)`,
+  `CREATE INDEX IF NOT EXISTS active_events_ts ON active_events (ts)`,
+  // Near UTC midnight, adjacent-day salted hashes of one visitor map to one canonical active
+  // hash for the short overlap. They expire with the rolling window and are never exposed.
+  `CREATE TABLE IF NOT EXISTS active_aliases (
+    hash TEXT PRIMARY KEY,
+    visitor TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS active_aliases_expires ON active_aliases (expires_at)`,
+];
+
 /** Rollup rows of one tier in [lo, hi). */
 type Span = { t: (typeof TIER_TABLES)[RollupTier]; lo: number; hi: number };
 
@@ -540,6 +651,11 @@ export function floorTo(t: number, size: number): number {
 
 function iso(t: number): string {
   return new Date(t).toISOString();
+}
+
+/** Extra active-state inputs for a batch: the neighbouring-day hashes of events near UTC midnight. */
+export interface ActiveInsertOptions {
+  aliases?: (string[] | null | undefined)[];
 }
 
 export interface ApiKeyRow {
@@ -566,6 +682,31 @@ export function apiKey(row: ApiKeyRow): ApiKey {
 
 export function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
+}
+
+interface EventMonitorRow {
+  name: string;
+  type: string | null;
+  expected_interval_ms: number | null;
+  grace_ms: number | null;
+  settings_source: string | null;
+  last_seen_at: number | null;
+}
+
+function statusOfMonitor(row: EventMonitorRow, now: number): MonitorStatus {
+  const expected = row.expected_interval_ms === null ? null : Number(row.expected_interval_ms);
+  const grace = row.grace_ms === null ? null : Number(row.grace_ms);
+  const last = row.last_seen_at === null ? null : Number(row.last_seen_at);
+  const freshness = monitorState(expected, grace, last, now);
+  return {
+    name: row.name,
+    type: row.type === "timing" ? "timing" : row.type === "gauge" ? "gauge" : "counter",
+    expectedIntervalMs: expected,
+    graceMs: expected === null ? null : (grace ?? 0),
+    lastSeenAt: last === null ? null : iso(last),
+    staleAt: freshness.staleAt === null ? null : iso(freshness.staleAt),
+    state: freshness.state,
+  };
 }
 
 /** Thrown by `Store.insert` when events conflict with stored event types, before any write. */
@@ -600,7 +741,8 @@ export type InsertResult =
     }
   | { ok: false; typeConflict?: boolean; errors: ValidationError[] };
 
-export interface InsertOptions {
+export interface InsertOptions extends ActiveInsertOptions {
+  active?: boolean;
   /** Bucket generation that scopes idempotency keys; defaults to the bucket's stored generation. */
   generation?: string;
   /** Precomputed event fingerprints (see eventFingerprints), for events crossing a Durable Object RPC. */
@@ -755,9 +897,43 @@ export class Store {
       if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
       this.setMeta("schema", String(MIGRATIONS.length));
     }
+    // Active visitors are recorded only from now on; earlier events are never backfilled.
+    if (this.getMeta("active_since") === null) {
+      for (const statement of ACTIVE_SCHEMA) this.sql.exec(statement);
+      this.setMeta("active_since", String(now));
+    }
     // Optional idempotency key for marks, added after marks first shipped.
     ensureMarkIdempotency(this.sql);
+    // Which movement a stat calls better, added after stats first shipped.
+    ensureStatDirection(this.sql);
+    this.ensureSeriesColumns();
+    this.ensureIngestKeyOrigins();
     this.ensureEventIdCounter();
+  }
+
+  /** Browser-key origins were added after named ingest keys; older keys keep null (any origin). */
+  private ensureIngestKeyOrigins(): void {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(ingest_keys)`).toArray();
+    if (!columns.length) return;
+    if (!columns.some((c) => c.name === "origins")) {
+      this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN origins TEXT`);
+    }
+  }
+
+  /**
+   * Unweighted submission counts and mergeable value extrema, added after earlier releases.
+   * Existing rows keep nulls and stats_complete 0, so reads can mark their coverage unavailable.
+   * Checked on every open like the marks column, so older buckets upgrade in place.
+   */
+  private ensureSeriesColumns(): void {
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      const columns = new Set(this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((r) => r.name));
+      if (!columns.size) continue;
+      if (!columns.has("submissions")) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN submissions INTEGER`);
+      if (!columns.has("value_min")) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN value_min REAL`);
+      if (!columns.has("value_max")) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN value_max REAL`);
+      if (!columns.has("stats_complete")) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN stats_complete INTEGER NOT NULL DEFAULT 0`);
+    }
   }
 
   /** Starts the explicit raw-event id counter above every row present or archived so far. */
@@ -925,6 +1101,8 @@ export class Store {
       }
       this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM active_events WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM event_monitoring WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM timing_meta WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
       for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].bins} WHERE name = ?`, name);
@@ -966,6 +1144,53 @@ export class Store {
     });
   }
 
+  private monitorStatus(row: EventMonitorRow, now: number): MonitorStatus {
+    const status = statusOfMonitor(row, now);
+    if (row.last_seen_at !== null) status.type = this.typeOf(row.name);
+    return status;
+  }
+
+  monitoring(name: string, now: number = Date.now()): MonitorStatus | null {
+    const row = this.sql
+      .exec<EventMonitorRow>(`SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring WHERE name = ?`, name)
+      .toArray()[0];
+    return row ? this.monitorStatus(row, now) : null;
+  }
+
+  listMonitoring(now: number = Date.now()): MonitorStatus[] {
+    return this.sql
+      .exec<EventMonitorRow>(
+        `SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring
+         WHERE expected_interval_ms IS NOT NULL ORDER BY name`,
+      )
+      .toArray()
+      .map((row) => this.monitorStatus(row, now));
+  }
+
+  setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }, now: number = Date.now()): MonitorStatus {
+    this.sql.exec(
+      `INSERT INTO event_monitoring (name, type, expected_interval_ms, grace_ms, settings_source) VALUES (?, ?, ?, ?, 'manual')
+       ON CONFLICT (name) DO UPDATE SET
+         type = CASE WHEN EXISTS (SELECT 1 FROM event_types WHERE name = excluded.name AND type = 'gauge') THEN 'gauge' ELSE COALESCE(excluded.type, event_monitoring.type) END,
+         expected_interval_ms = excluded.expected_interval_ms,
+         grace_ms = excluded.grace_ms,
+         settings_source = excluded.settings_source`,
+      name,
+      settings.type ?? null,
+      settings.expectedIntervalMs,
+      settings.graceMs,
+    );
+    return this.monitoring(name, now)!;
+  }
+
+  clearMonitoring(name: string): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM event_monitoring WHERE name = ? AND expected_interval_ms IS NOT NULL`, name).toArray().length > 0;
+    if (found) {
+      this.sql.exec(`UPDATE event_monitoring SET expected_interval_ms = NULL, grace_ms = NULL, settings_source = 'cleared' WHERE name = ?`, name);
+    }
+    return found;
+  }
+
   /**
    * The latest reading of an event before `before`. A 5-minute slot counts when it starts before
    * `before`; an hourly or daily one when its latest reading does, since it may run past `before`.
@@ -992,6 +1217,11 @@ export class Store {
   /** Below this time a tier's counts may already be removed; 0 when nothing was removed. */
   private purgedBefore(tier: RollupTier): number {
     return Number(this.getMeta(`purged_${tier}`) ?? 0);
+  }
+
+  /** From when aggregate counts are complete; 0 when no daily counts were removed. */
+  rollupCoverageFrom(): number {
+    return this.purgedBefore("1d");
   }
 
   /**
@@ -1025,12 +1255,13 @@ export class Store {
   }
 
   /** A subquery over the rollup rows of `spans`, optionally of one name, and its bindings. */
-  private rollupRows(spans: Span[], name: string | null): { sql: string; bindings: unknown[] } {
+  private rollupRows(spans: Span[], name: string | null, extraColumns = ""): { sql: string; bindings: unknown[] } {
+    const columns = extraColumns ? `${ROLLUP_COLUMNS}, ${extraColumns}` : ROLLUP_COLUMNS;
     const bindings: unknown[] = [];
     const parts = spans.map((p) => {
       bindings.push(p.lo, p.hi);
       if (name !== null) bindings.push(name);
-      return `SELECT ${ROLLUP_COLUMNS} FROM ${p.t.rollups} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
+      return `SELECT ${columns} FROM ${p.t.rollups} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
     });
     return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
   }
@@ -1063,13 +1294,22 @@ export class Store {
     this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, key, value);
   }
 
-  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; now: number }): IngestKey {
-    this.sql.exec(`INSERT INTO ingest_keys (id, hash, prefix, label, created_at) VALUES (?, ?, ?, ?, ?)`, k.id, k.hash, k.prefix, k.label, k.now);
-    return { id: k.id, label: k.label, prefix: k.prefix, createdAt: iso(k.now), lastUsedAt: null };
+  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; now: number }): IngestKey {
+    const origins = k.origins && k.origins.length ? k.origins : null;
+    this.sql.exec(
+      `INSERT INTO ingest_keys (id, hash, prefix, label, origins, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      k.id,
+      k.hash,
+      k.prefix,
+      k.label,
+      origins ? JSON.stringify(origins) : null,
+      k.now,
+    );
+    return { id: k.id, label: k.label, prefix: k.prefix, origins, createdAt: iso(k.now), lastUsedAt: null };
   }
 
   /** Revokes every ingest key and leaves only this one. */
-  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; now: number }): IngestKey {
+  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; now: number }): IngestKey {
     return this.transaction(() => {
       this.sql.exec(`DELETE FROM ingest_keys`);
       return this.createIngestKey(k);
@@ -1082,7 +1322,7 @@ export class Store {
 
   listIngestKeys(): IngestKey[] {
     return this.sql
-      .exec<IngestKeyRow>(`SELECT id, prefix, label, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
       .toArray()
       .map(ingestKey);
   }
@@ -1093,14 +1333,26 @@ export class Store {
     return found;
   }
 
+  /**
+   * The ingest key matching `hash`, with its configured origins, recording the use at most once
+   * a minute per key. Null when the bucket has no such key.
+   */
+  useIngestKeyInfo(hash: string, now: number): IngestKey | null {
+    const row = this.sql
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM ingest_keys WHERE hash = ?`, hash)
+      .toArray()[0];
+    if (!row) return null;
+    let lastUsedAt = row.last_used_at;
+    if (lastUsedAt === null || now - Number(lastUsedAt) > 60_000) {
+      this.sql.exec(`UPDATE ingest_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
+      lastUsedAt = now;
+    }
+    return { ...ingestKey({ ...row, last_used_at: lastUsedAt }) };
+  }
+
   /** Whether `hash` is one of the bucket's ingest keys; records the use at most once a minute per key. */
   useIngestKey(hash: string, now: number): boolean {
-    const row = this.sql.exec<{ id: string; last_used_at: number | null }>(`SELECT id, last_used_at FROM ingest_keys WHERE hash = ?`, hash).toArray()[0];
-    if (!row) return false;
-    if (row.last_used_at === null || now - Number(row.last_used_at) > 60_000) {
-      this.sql.exec(`UPDATE ingest_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
-    }
-    return true;
+    return this.useIngestKeyInfo(hash, now) !== null;
   }
 
   createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; now: number }): ApiKey {
@@ -1244,7 +1496,16 @@ export class Store {
 
       const storedEvents = stored.map((i) => events[i]!);
       const storedVisitors = stored.map((i) => visitors[i] ?? null);
-      type Rollup = { bins: BinCounts; name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
+      type Rollup = {
+        bins: BinCounts;
+        name: string;
+        slot: number;
+        last: number | null;
+        lastTs: number | null;
+        submissions: number;
+        min: number | null;
+        max: number | null;
+      } & Record<keyof CountRow, number>;
       // Aggregate the batch first so each (name, slot) is written once per tier.
       const tiers = ROLLUP_TIERS.map((tier) => ({
         ...TIER_TABLES[tier],
@@ -1254,7 +1515,11 @@ export class Store {
       }));
       const gauges = new Set<string>();
       const timings = new Map<string, {unit:string; histogram:string}>();
+      const latest = new Map<string, {ts: number; type: EventType}>();
+      const declared = new Map<string, {expected:number; grace:number}>();
       for (const e of storedEvents) {
+        if (e.ts > (latest.get(e.name)?.ts ?? -Infinity)) latest.set(e.name, {ts:e.ts, type:e.type ?? "counter"});
+        if (e.expectedIntervalMs !== undefined) declared.set(e.name, {expected:e.expectedIntervalMs, grace:e.graceMs ?? 0});
         if (e.type === "timing") timings.set(e.name, {unit: e.unit ?? HISTOGRAM_UNIT, histogram: e.histogram ?? HISTOGRAM_VERSION});
         if (e.type === "gauge") gauges.add(e.name);
         for (const t of tiers) {
@@ -1263,15 +1528,32 @@ export class Store {
           const key = `${slot}\u0000${e.name}`;
           let r = t.rows.get(key);
           if (!r) {
-            r = { bins: {}, name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
+            r = {
+              bins: {},
+              name: e.name,
+              slot,
+              total: 0,
+              ok: 0,
+              fail: 0,
+              value_sum: 0,
+              value_count: 0,
+              last: null,
+              lastTs: null,
+              submissions: 0,
+              min: null,
+              max: null,
+            };
             t.rows.set(key, r);
           }
           r.total += totalIncrement(e);
+          r.submissions += 1;
           if (e.ok === true) r.ok += 1;
           if (e.ok === false) r.fail += 1;
           if (e.value !== null) {
             r.value_sum += e.value;
             r.value_count += 1;
+            r.min = r.min === null ? e.value : Math.min(r.min, e.value);
+            r.max = r.max === null ? e.value : Math.max(r.max, e.value);
             // Later in the batch wins a tie, as it would across batches.
             if (r.lastTs === null || e.ts >= r.lastTs) {
               r.last = e.value;
@@ -1367,11 +1649,37 @@ export class Store {
           meta.histogram,
         );
       }
+      for (const [name, seen] of latest) {
+        this.sql.exec(
+          `INSERT INTO event_monitoring (name, type, last_seen_at) VALUES (?, ?, ?)
+           ON CONFLICT (name) DO UPDATE SET
+             type = CASE WHEN EXISTS (SELECT 1 FROM event_types WHERE name = excluded.name AND type = 'gauge') THEN 'gauge' ELSE excluded.type END,
+             last_seen_at = MAX(COALESCE(event_monitoring.last_seen_at, excluded.last_seen_at), excluded.last_seen_at)`,
+          name,
+          seen.type,
+          seen.ts,
+        );
+      }
+      for (const [name, d] of declared) {
+        this.sql.exec(
+          `INSERT INTO event_monitoring (name, expected_interval_ms, grace_ms, settings_source) VALUES (?, ?, ?, 'sdk')
+           ON CONFLICT (name) DO UPDATE SET
+             expected_interval_ms = excluded.expected_interval_ms,
+             grace_ms = excluded.grace_ms,
+             settings_source = excluded.settings_source
+           WHERE (event_monitoring.settings_source IS NULL OR event_monitoring.settings_source = 'sdk')
+             AND (event_monitoring.settings_source IS NULL OR event_monitoring.expected_interval_ms IS NOT excluded.expected_interval_ms OR event_monitoring.grace_ms IS NOT excluded.grace_ms)`,
+          name,
+          d.expected,
+          d.grace,
+        );
+      }
       for (const t of tiers) {
         for (const r of t.rows.values()) {
           this.sql.exec(
-            `INSERT INTO ${t.rollups} (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO ${t.rollups}
+               (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts, submissions, value_min, value_max, stats_complete)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
              ON CONFLICT (name, slot) DO UPDATE SET
                total = total + excluded.total,
                ok = ok + excluded.ok,
@@ -1380,7 +1688,13 @@ export class Store {
                value_count = value_count + excluded.value_count,
                value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
                  THEN excluded.value_last ELSE value_last END,
-               value_last_ts = MAX(COALESCE(value_last_ts, excluded.value_last_ts), COALESCE(excluded.value_last_ts, value_last_ts))`,
+               value_last_ts = MAX(COALESCE(value_last_ts, excluded.value_last_ts), COALESCE(excluded.value_last_ts, value_last_ts)),
+               submissions = COALESCE(submissions, 0) + excluded.submissions,
+               value_min = CASE WHEN value_min IS NULL THEN excluded.value_min
+                 WHEN excluded.value_min IS NULL THEN value_min ELSE MIN(value_min, excluded.value_min) END,
+               value_max = CASE WHEN value_max IS NULL THEN excluded.value_max
+                 WHEN excluded.value_max IS NULL THEN value_max ELSE MAX(value_max, excluded.value_max) END,
+               stats_complete = CASE WHEN stats_complete = 1 THEN 1 ELSE 2 END`,
             r.name,
             r.slot,
             r.total,
@@ -1390,6 +1704,9 @@ export class Store {
             r.value_count,
             r.last,
             r.lastTs,
+            r.submissions,
+            r.min,
+            r.max,
           );
           for (const [bin, count] of Object.entries(r.bins)) {
             this.sql.exec(
@@ -1413,6 +1730,11 @@ export class Store {
           );
         }
       }
+      if (options.active !== false) {
+        this.insertActive(storedEvents, receivedAt, storedVisitors, {
+          aliases: options.aliases && stored.map((i) => options.aliases![i]),
+        });
+      }
       const expiresAt = receivedAt + IDEMPOTENCY_WINDOW_MS;
       for (const [key, { fingerprint, name }] of newKeys) {
         this.sql.exec(
@@ -1428,6 +1750,113 @@ export class Store {
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
       return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored };
     });
+  }
+
+  /**
+   * Records recent live events for rolling active-visitor reads. Gauges and events outside the
+   * longest window are left out. Adjacent-day hashes near UTC midnight resolve to one canonical
+   * visitor through short-lived aliases, so a rolling window across midnight counts a visitor once.
+   */
+  private insertActive(events: NormalizedEvent[], now: number, visitors: (string | null)[], opts: ActiveInsertOptions): void {
+    const horizon = now - MAX_ACTIVE_WINDOW_MS;
+    const keepUntil = now + ACTIVE_KEEP_MS;
+    // Old rows and aliases never become readable again; prune a bounded batch on each write.
+    this.sql.exec(`DELETE FROM active_events WHERE id IN (SELECT id FROM active_events WHERE ts <= ? LIMIT ?)`, horizon, ACTIVE_PRUNE_BATCH);
+    this.sql.exec(`DELETE FROM active_aliases WHERE hash IN (SELECT hash FROM active_aliases WHERE expires_at < ? LIMIT ?)`, now, ACTIVE_PRUNE_BATCH);
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]!;
+      if (e.type === "gauge" || e.ts <= horizon || e.ts > now + ACTIVE_KEEP_MS) continue;
+      const dayHash = visitors[i] ?? null;
+      let visitor: string | null = null;
+      if (dayHash !== null) {
+        const hashes = [dayHash, ...(opts.aliases?.[i] ?? []).filter((h) => h !== dayHash)];
+        const placeholders = hashes.map(() => "?").join(",");
+        const found = this.sql
+          .exec<{ visitor: string }>(`SELECT DISTINCT visitor FROM active_aliases WHERE hash IN (${placeholders}) AND expires_at >= ?`, ...hashes, now)
+          .toArray()
+          .map((r) => r.visitor);
+        const canonical = found[0] ?? dayHash;
+        // Two existing aliases only differ when a rotating day aliases the same person twice;
+        // fold the other canonical rows into the chosen one.
+        for (const other of found.slice(1)) {
+          if (other === canonical) continue;
+          this.sql.exec(`UPDATE active_events SET visitor = ? WHERE visitor = ?`, canonical, other);
+          this.sql.exec(`UPDATE active_aliases SET visitor = ? WHERE visitor = ?`, canonical, other);
+        }
+        visitor = canonical;
+        for (const hash of hashes) {
+          this.sql.exec(
+            `INSERT INTO active_aliases (hash, visitor, expires_at) VALUES (?, ?, ?)
+             ON CONFLICT (hash) DO UPDATE SET visitor = excluded.visitor, expires_at = MAX(expires_at, excluded.expires_at)`,
+            hash,
+            canonical,
+            keepUntil,
+          );
+        }
+      }
+      this.sql.exec(
+        `INSERT INTO active_events (ts, name, visitor, page, identified) VALUES (?, ?, ?, ?, ?)`,
+        e.ts,
+        e.name,
+        visitor,
+        e.web?.route ?? activePage(e.props),
+        e.distinctId !== null ? 1 : 0,
+      );
+    }
+  }
+
+  /** Counts and coverage for a rolling window, without the latest-page breakdown. */
+  activeSummary(q: ActiveAsk & { asOf: number }): ActiveSummary {
+    const { name, windowMs, identifiedOnly, asOf } = q;
+    const lower = asOf - windowMs;
+    const filter = `name = ? AND ts > ? AND ts <= ?${identifiedOnly ? " AND identified = 1" : ""}`;
+    const bindings = [name, lower, asOf];
+    const activeVisitors = Number(
+      this.sql
+        .exec<{ n: number }>(`SELECT COUNT(DISTINCT visitor) AS n FROM active_events WHERE ${filter} AND visitor IS NOT NULL`, ...bindings)
+        .toArray()[0]?.n ?? 0,
+    );
+    const pageviews = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM active_events WHERE ${filter}`, ...bindings).toArray()[0]?.n ?? 0);
+    const since = Number(this.getMeta("active_since") ?? 0);
+    const windowStart = lower;
+    const complete = since <= windowStart;
+    const from = Math.min(asOf, Math.max(windowStart, since));
+    return {
+      asOf: iso(asOf),
+      windowSeconds: windowMs / 1000,
+      activeVisitors,
+      pageviews,
+      coverage: { from: iso(from), to: iso(asOf), complete },
+    };
+  }
+
+  /** A rolling-window read: counts, coverage, and each active visitor's latest page by path. */
+  active(q: ActiveAsk & { asOf: number }): ActiveResult {
+    const summary = this.activeSummary(q);
+    const lower = q.asOf - q.windowMs;
+    const filter = `name = ? AND ts > ? AND ts <= ?${q.identifiedOnly ? " AND identified = 1" : ""}`;
+    const groups = this.sql
+      .exec<{ page: string | null; visitors: number }>(
+        `SELECT page, COUNT(*) AS visitors FROM (
+           SELECT visitor, page, ROW_NUMBER() OVER (PARTITION BY visitor ORDER BY ts DESC, id DESC) AS rn
+           FROM active_events WHERE ${filter} AND visitor IS NOT NULL
+         ) WHERE rn = 1 GROUP BY page`,
+        q.name,
+        lower,
+        q.asOf,
+      )
+      .toArray();
+    const paths: ActivePageRow[] = [];
+    let unknownVisitors = 0;
+    for (const row of groups) {
+      const visitors = Number(row.visitors);
+      if (row.page === null) unknownVisitors += visitors;
+      else paths.push({ path: row.page, visitors });
+    }
+    paths.sort((a, b) => b.visitors - a.visitors || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const rows = paths.slice(0, MAX_ACTIVE_PAGES);
+    const otherVisitors = paths.slice(MAX_ACTIVE_PAGES).reduce((n, r) => n + r.visitors, 0);
+    return { ...summary, pages: { rows, otherVisitors, unknownVisitors } };
   }
 
   /**
@@ -1491,9 +1920,11 @@ export class Store {
     const spans = this.spans(q.from, q.to, HOUR, 0);
     const src = this.rollupRows(spans, null);
     const rows = this.sql
-      .exec<CountRow & { name: string; last_seen: number }>(
-        `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${src.sql}
-         GROUP BY name ORDER BY total DESC, name LIMIT ?`,
+      .exec<CountRow & { name: string; last_seen: number; monitor_name: string | null; monitor_type: string | null; expected_interval_ms: number | null; grace_ms: number | null; settings_source: string | null; last_seen_at: number | null }>(
+        `SELECT r.name, ${COUNT_COLUMNS}, MAX(r.slot) AS last_seen,
+           m.name AS monitor_name, m.type AS monitor_type, m.expected_interval_ms, m.grace_ms, m.settings_source, m.last_seen_at
+         FROM ${src.sql} AS r LEFT JOIN event_monitoring AS m ON m.name = r.name
+         GROUP BY r.name ORDER BY total DESC, r.name LIMIT ?`,
         ...src.bindings,
         q.limit,
       )
@@ -1531,7 +1962,17 @@ export class Store {
         uniques.set(r.name, Number(r.n));
       }
     }
-    return rows.map((row) => {
+    const now = Date.now();
+    const monitors = new Map<string, EventMonitorRow>(
+      this.sql
+        .exec<EventMonitorRow>(
+          `SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring
+           WHERE expected_interval_ms IS NOT NULL`,
+        )
+        .toArray()
+        .map((row) => [row.name, row]),
+    );
+    const out: NameSummary[] = rows.map((row) => {
       const meta = types.get(row.name);
       const type: EventType = meta?.type ?? "counter";
       const gauge = type === "gauge";
@@ -1544,61 +1985,196 @@ export class Store {
               { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null },
             )
           : null;
+      const joined = row.monitor_name === null ? null : {
+        name: row.monitor_name,
+        type: row.monitor_type,
+        expected_interval_ms: row.expected_interval_ms,
+        grace_ms: row.grace_ms,
+        settings_source: row.settings_source,
+        last_seen_at: row.last_seen_at,
+      };
+      const monitor = joined ?? monitors.get(row.name);
+      const full = monitor
+        ? statusOfMonitor(monitor, now)
+        : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" as const };
       return {
         name: row.name,
         type,
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
+        lastSeenAt: full.lastSeenAt,
+        staleAt: full.staleAt,
+        state: full.state,
+        expectedIntervalMs: full.expectedIntervalMs,
+        graceMs: full.graceMs,
         uniques: gauge || uStart >= q.to ? null : (uniques.get(row.name) ?? 0),
         timing,
       };
     });
+    const present = new Set(out.map((row) => row.name));
+    for (const row of monitors.values()) {
+      if (row.expected_interval_ms === null || present.has(row.name)) continue;
+      const status = this.monitorStatus(row, now);
+      const zero = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+      out.push({
+        name: row.name,
+        type: status.type, timing: null,
+        ...counts(zero, status.type === "gauge" ? this.latestBefore(row.name, q.to) : null),
+        lastSeen: status.lastSeenAt,
+        lastSeenAt: status.lastSeenAt,
+        staleAt: status.staleAt,
+        state: status.state,
+        expectedIntervalMs: status.expectedIntervalMs,
+        graceMs: status.graceMs,
+        uniques: null,
+      });
+    }
+    return out.sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, q.limit);
   }
 
   /**
    * Counts per interval over [from, to), with empty buckets filled in. Hours and days start at
    * the boundary in the given UTC offset, a multiple of 5 minutes. Read from the finest tier that
    * still covers `from`; when that is coarser than `interval`, the interval grows to match.
+   * `include` adds optional submission counts and mergeable value extrema to points and summary.
    */
-  series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }): SeriesResult {
+  series(q: {
+    name: string | null;
+    from: number;
+    to: number;
+    interval: Interval;
+    offsetMinutes: number;
+    include?: SeriesInclude[];
+  }): SeriesResult {
     const resolution = this.tierFor(q.from);
     const t = TIER_TABLES[resolution];
     const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
     const size = INTERVALS[interval];
     const offset = q.offsetMinutes * 60_000;
+    const monitor = q.name === null ? null : this.monitoring(q.name);
     const meta = q.name !== null ? this.eventTypes().get(q.name) : undefined;
-    const type: EventType = meta?.type ?? "counter";
+    const type: EventType = meta?.type ?? monitor?.type ?? "counter";
     const gauge = type === "gauge";
     const timingName = type === "timing" ? q.name : null;
+    const include = new Set(q.include ?? []);
+    const wantSubmission = include.has("submissionCount");
+    const wantMin = include.has("valueMin");
+    const wantMax = include.has("valueMax");
+    const wantCoverage = wantSubmission || wantMin || wantMax;
     const spans = this.spans(q.from, q.to, size, offset);
-    const src = this.rollupRows(spans, q.name);
+    const extraSourceColumns = [
+      wantSubmission ? "submissions" : "",
+      wantMin ? "value_min" : "",
+      wantMax ? "value_max" : "",
+      wantCoverage ? "stats_complete" : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    const src = this.rollupRows(spans, q.name, extraSourceColumns);
+    const optionalColumns = wantCoverage
+      ? [
+          wantSubmission ? "SUM(submissions) AS submissions" : "",
+          wantMin ? "MIN(value_min) AS value_min" : "",
+          wantMax ? "MAX(value_max) AS value_max" : "",
+          "MIN(stats_complete) AS min_coverage",
+          "MAX(stats_complete) AS max_coverage",
+          "COUNT(*) AS row_count",
+        ].filter(Boolean)
+      : [];
+    const columns = [
+      "slot",
+      COUNT_COLUMNS,
+      gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts",
+      ...optionalColumns,
+    ].join(", ");
     const rows = this.sql
-      .exec<CountRow & { slot: number; value_last: number | null; value_last_ts: number | null }>(
-        `SELECT slot, ${COUNT_COLUMNS}, ${gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts"}
-         FROM ${src.sql} GROUP BY slot ORDER BY slot`,
-        ...src.bindings,
-      )
+      .exec<
+        CountRow & {
+          slot: number;
+          value_last: number | null;
+          value_last_ts: number | null;
+          submissions?: number | null;
+          value_min?: number | null;
+          value_max?: number | null;
+          min_coverage?: number | null;
+          max_coverage?: number | null;
+          row_count?: number | null;
+        }
+      >(`SELECT ${columns} FROM ${src.sql} GROUP BY slot ORDER BY slot`, ...src.bindings)
       .toArray();
 
     const bucketOf = (at: number) => floorTo(at + offset, size) - offset;
 
-    const raw = new Map<number, Record<keyof CountRow, number> & { last: number | null }>();
-    for (let at = bucketOf(q.from); at < q.to; at += size) {
-      raw.set(at, { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null });
-    }
-    const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+    type Acc = Record<keyof CountRow, number> & {
+      last: number | null;
+      submissions: number;
+      min: number | null;
+      max: number | null;
+      coverage: SeriesCoverage[];
+    };
+    const emptyAcc = (): Acc => ({
+      total: 0,
+      ok: 0,
+      fail: 0,
+      value_sum: 0,
+      value_count: 0,
+      last: null,
+      submissions: 0,
+      min: null,
+      max: null,
+      coverage: [],
+    });
+    const countKeys = ["total", "ok", "fail", "value_sum", "value_count"] as const;
+    const raw = new Map<number, Acc>();
+    for (let at = bucketOf(q.from); at < q.to; at += size) raw.set(at, emptyAcc());
+    const sum = emptyAcc();
+    const addRow = (acc: Acc, row: (typeof rows)[number]) => {
+      if (!wantCoverage) return;
+      if (wantSubmission) acc.submissions += Number(row.submissions ?? 0);
+      if (wantMin && row.value_min !== null && row.value_min !== undefined) {
+        const v = Number(row.value_min);
+        acc.min = acc.min === null ? v : Math.min(acc.min, v);
+      }
+      if (wantMax && row.value_max !== null && row.value_max !== undefined) {
+        const v = Number(row.value_max);
+        acc.max = acc.max === null ? v : Math.max(acc.max, v);
+      }
+      const rowCount = Number(row.row_count ?? 0);
+      const minState = Number(row.min_coverage ?? 0);
+      const maxState = Number(row.max_coverage ?? 0);
+      const coverage: SeriesCoverage =
+        rowCount === 0 || (minState === 1 && maxState === 1)
+          ? "complete"
+          : minState === 0 && maxState === 0
+            ? "unavailable"
+            : "partial";
+      acc.coverage.push(coverage);
+    };
     for (const row of rows) {
       const at = bucketOf(Number(row.slot));
       const point = raw.get(at);
       if (!point) continue;
-      for (const k of Object.keys(sum) as (keyof typeof sum)[]) {
+      for (const k of countKeys) {
         const v = Number(row[k] ?? 0);
         point[k] += v;
         sum[k] += v;
       }
+      addRow(point, row);
+      addRow(sum, row);
       // Rows come in slot order, so the last slot with a reading wins.
       if (row.value_last_ts !== null && row.value_last !== null) point.last = Number(row.value_last);
     }
+
+    const optional = (acc: Acc): SeriesOptionalStats => {
+      if (!wantCoverage) return {};
+      const coverage = combineSeriesCoverage(acc.coverage);
+      const out: SeriesOptionalStats = {};
+      if (wantSubmission) out.submissionCount = coverage === "unavailable" ? null : acc.submissions;
+      if (wantMin) out.valueMin = coverage === "unavailable" ? null : acc.min;
+      if (wantMax) out.valueMax = coverage === "unavailable" ? null : acc.max;
+      if (coverage !== "complete") out.coverage = coverage;
+      return out;
+    };
 
     const pointBins = new Map<number, BinCounts>();
     const summaryBins: BinCounts = {};
@@ -1633,6 +2209,15 @@ export class Store {
     const utcDays = interval === "1d" && q.offsetMinutes % 1440 === 0;
     const uniqueOn = (at: number) => (!u || !utcDays || u.known === null || at < u.known ? null : (u.days.get(at) ?? 0));
 
+    const freshness: Freshness = monitor
+      ? {
+          expectedIntervalMs: monitor.expectedIntervalMs,
+          graceMs: monitor.graceMs,
+          lastSeenAt: monitor.lastSeenAt,
+          staleAt: monitor.staleAt,
+          state: monitor.state,
+        }
+      : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" };
     const timingMeta = { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null };
     const timing = timingName !== null;
     return {
@@ -1641,14 +2226,17 @@ export class Store {
       resolution,
       from: iso(q.from),
       to: iso(q.to),
+      ...freshness,
       points: [...raw.entries()].map(([at, c]) => ({
         start: iso(at),
         ...counts(c, c.last),
+        ...optional(c),
         uniques: uniqueOn(at),
         timing: timing ? timingStats(c.value_count, c.value_sum, pointBins.get(at) ?? {}, timingMeta) : null,
       })),
       summary: {
         ...counts(sum, carried),
+        ...optional(sum),
         uniques: u ? u.total : null,
         timing: timing ? timingStats(sum.value_count, sum.value_sum, summaryBins, timingMeta) : null,
       },
@@ -1711,7 +2299,10 @@ export class Store {
       const noRows = from >= q.to;
       const groupPath = spec.groupBy ? `$."${spec.groupBy}"` : null;
       const groupValueSql = groupPath ? `json_extract(props, '${groupPath}')` : "NULL";
-      const groupTypeSql = groupPath ? `json_type(props, '${groupPath}')` : "NULL";
+      // SQLite extracts true/false as 1/0. Keep those separate from numeric groups.
+      const groupTypeSql = groupPath
+        ? `CASE json_type(props, '${groupPath}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'real' THEN 'integer' ELSE typeof(${groupValueSql}) END`
+        : "NULL";
       const convert = (v: string | number | null, vt: string | null): string | number | boolean | null => {
         if (vt === "true") return Number(v) !== 0;
         if (vt === "false") return false;
@@ -1725,7 +2316,7 @@ export class Store {
       if (spec.groupBy && !noRows) {
         groups = this.sql
           .exec<{ v: string | number | null; vt: string | null; total: number }>(
-            `SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt, SUM(increment) AS total${whereSql} GROUP BY v ORDER BY total DESC LIMIT ?`,
+            `SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt, SUM(increment) AS total${whereSql} GROUP BY v, vt ORDER BY total DESC, vt, v LIMIT ?`,
             ...whereBindings,
             spec.topN,
           )
@@ -1733,7 +2324,7 @@ export class Store {
           .map((r) => ({ value: convert(r.v, r.vt), total: Number(r.total) }));
         distinct = Number(
           this.sql
-            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT ${groupValueSql} AS v${whereSql} GROUP BY v)`, ...whereBindings)
+            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt${whereSql} GROUP BY v, vt)`, ...whereBindings)
             .toArray()[0]?.n ?? 0,
         );
       }
@@ -1742,6 +2333,17 @@ export class Store {
       for (const g of groups) byGroup.set(JSON.stringify(g.value), { value: g.value, slots: new Map() });
       // The last reading of a slot and group: an arbitrary row's would not do, so gauge readings
       // are picked exactly, newest first within each.
+      let groupCondition = "";
+      const groupBindings: unknown[] = [];
+      if (spec.groupBy && groups.length) {
+        const parts = groups.map((g) => {
+          if (g.value === null) return `${groupValueSql} IS NULL`;
+          groupBindings.push(typeof g.value === "boolean" ? (g.value ? 1 : 0) : g.value);
+          const kind = typeof g.value === "boolean" ? String(g.value) : typeof g.value === "number" ? "integer" : "text";
+          return `(${groupValueSql} = ? AND ${groupTypeSql} = '${kind}')`;
+        });
+        groupCondition = ` AND (${parts.join(" OR ")})`;
+      }
       const wantLast = type === "gauge" && spec.metric === "lastValue" && !noRows && groups.length > 0;
       const lastRows = !wantLast
         ? []
@@ -1749,27 +2351,18 @@ export class Store {
             .exec<{ b: number; v: string | number | null; vt: string | null; value: number }>(
               `SELECT b, v, vt, value FROM (
                  SELECT CAST((ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt, value,
-                   ROW_NUMBER() OVER (PARTITION BY CAST((ts + ?) / ? AS INTEGER), ${groupValueSql} ORDER BY ts DESC, id DESC) AS rn
-                 ${whereSql} AND value IS NOT NULL
+                   ROW_NUMBER() OVER (PARTITION BY CAST((ts + ?) / ? AS INTEGER), ${groupValueSql}, ${groupTypeSql} ORDER BY ts DESC, id DESC) AS rn
+                 ${whereSql}${groupCondition} AND value IS NOT NULL
                ) WHERE rn = 1`,
               offset,
               size,
               offset,
               size,
               ...whereBindings,
+              ...groupBindings,
             )
             .toArray();
       if (!noRows && groups.length) {
-        let groupCondition = "";
-        const groupBindings: unknown[] = [];
-        if (spec.groupBy) {
-          const parts = groups.map((g) => {
-            if (g.value === null) return `${groupValueSql} IS NULL`;
-            groupBindings.push(typeof g.value === "boolean" ? (g.value ? 1 : 0) : g.value);
-            return `${groupValueSql} = ?`;
-          });
-          groupCondition = ` AND (${parts.join(" OR ")})`;
-        }
         const rows = noRows
           ? []
           : this.sql
@@ -1787,7 +2380,7 @@ export class Store {
                 `SELECT CAST((ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt,
                    SUM(increment) AS total, COUNT(*) AS rows, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
                    SUM(CASE WHEN value IS NULL THEN 0 ELSE value END) AS value_sum, SUM(value IS NOT NULL) AS value_count
-                 ${whereSql}${groupCondition} GROUP BY b, v`,
+                 ${whereSql}${groupCondition} GROUP BY b, v, vt`,
                 offset,
                 size,
                 ...whereBindings,
@@ -1823,31 +2416,13 @@ export class Store {
         const slots = byGroup.get(JSON.stringify(group.value))?.slots ?? new Map();
         const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
         let carried: number | null = null;
-        if (type === "gauge" && q.from > rawFrom) {
-          const inGroup = spec.groupBy
-            ? group.value === null
-              ? { sql: ` AND ${groupValueSql} IS NULL`, bindings: [] as unknown[] }
-              : { sql: ` AND ${groupValueSql} = ?`, bindings: [typeof group.value === "boolean" ? (group.value ? 1 : 0) : group.value] }
-            : { sql: "", bindings: [] as unknown[] };
-          const before = this.sql
-            .exec<{ value: number | null }>(
-              `SELECT value FROM events WHERE name = ? AND ts >= ? AND ts < ?${f.sql}${status}${inGroup.sql} AND value IS NOT NULL ORDER BY ts DESC LIMIT 1`,
-              spec.name,
-              rawFrom,
-              q.from,
-              ...f.bindings,
-              ...inGroup.bindings,
-            )
-            .toArray()[0];
-          carried = before?.value === null || before?.value === undefined ? null : Number(before.value);
-        }
         const points = starts.map((at) => {
-          const beforeRaw = at + size <= rawFrom;
+          const beforeRaw = noRows || at + size <= rawFrom;
           const raw = slots.get(at) ?? { total: 0, rows: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null };
           const c = { ...outcome(spec, raw), last: raw.last };
           for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += c[k];
           if (c.last !== null) carried = c.last;
-          const value = beforeRaw ? null : metricOf(c, carried, spec.metric, type);
+          const value = beforeRaw ? null : metricOf(c, c.last, spec.metric, type);
           return pointOf(at, value, beforeRaw ? null : c.total);
         });
         const summaryValue = spec.metric === "lastValue" ? metricOf(sum, carried, spec.metric, type) : metricOf(sum, null, spec.metric, type);
@@ -1880,11 +2455,11 @@ export class Store {
       const result = this.series({ name: spec.name, from: q.from, to: q.to, interval, offsetMinutes: q.offsetMinutes });
       const points = result.points.map((p) => {
         const c = { ...outcome(spec, { total: p.total, ok: p.ok, fail: p.fail }), value_sum: p.valueSum, value_count: p.valueCount };
-        return pointOf(Date.parse(p.start), metricOf(c, p.lastValue, spec.metric, result.type), c.total);
+        return pointOf(Date.parse(p.start), metricOf(c, p.valueCount ? p.lastValue : null, spec.metric, result.type), c.total);
       });
       const summaryValue = metricOf(
         { ...outcome(spec, { total: result.summary.total, ok: result.summary.ok, fail: result.summary.fail }), value_sum: result.summary.valueSum, value_count: result.summary.valueCount },
-        result.summary.lastValue,
+        result.summary.valueCount ? result.summary.lastValue : null,
         spec.metric,
         result.type,
       );
@@ -1902,7 +2477,7 @@ export class Store {
           truncated: false,
           limitedFrom: null,
           points,
-          summary: { value: summaryValue, total: result.summary.total },
+          summary: { value: summaryValue, total: outcome(spec, result.summary).total },
         },
       ];
     });
@@ -2320,6 +2895,9 @@ export class Store {
       this.sql.exec(`DELETE FROM meta WHERE k LIKE 'uv_salt:%' AND CAST(substr(k, 9) AS INTEGER) < ?`, dayCutoff);
       const firstSeen = oldest("uniques_seen", "day");
       if (firstSeen !== null) soonest(firstSeen + UNIQUE_DAYS * DAY);
+      // Active state only serves rolling windows, never chart ranges.
+      deleteSome("active_events", "id", "ts", now - MAX_ACTIVE_WINDOW_MS + 1);
+      deleteSome("active_aliases", "hash", "expires_at", now);
       // Expired idempotency keys are forgotten, in bounded batches, once their window ends.
       const expiredKeys = Number(
         this.sql
@@ -2340,6 +2918,11 @@ export class Store {
       if (firstKeyExpiry !== null) soonest(firstKeyExpiry);
     });
     return { more, nextExpiry };
+  }
+
+  hasActiveState(): boolean {
+    return this.sql.exec("SELECT 1 AS x FROM active_events LIMIT 1").toArray().length > 0 ||
+      this.sql.exec("SELECT 1 AS x FROM active_aliases LIMIT 1").toArray().length > 0;
   }
 
   hasRawEvents(): boolean {

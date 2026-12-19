@@ -30,11 +30,12 @@ describe("Store", () => {
   it("keeps several ingest keys and revokes them one at a time", () => {
     const store = memoryStore();
     store.initialize("first", T0, GEN_A, "oc_shop_aaaaaa");
-    store.createIngestKey({ id: "ing_web", hash: "web", prefix: "oc_shop_bbbbbb", label: "web", now: T0 + 1 });
-    expect(store.listIngestKeys().map((k) => [k.id, k.label, k.prefix])).toEqual([
-      ["ing_first", null, "oc_shop_aaaaaa"],
-      ["ing_web", "web", "oc_shop_bbbbbb"],
+    store.createIngestKey({ id: "ing_web", hash: "web", prefix: "oc_shop_bbbbbb", label: "web", origins: ["https://shop.example"], now: T0 + 1 });
+    expect(store.listIngestKeys().map((k) => [k.id, k.label, k.prefix, k.origins])).toEqual([
+      ["ing_first", null, "oc_shop_aaaaaa", null],
+      ["ing_web", "web", "oc_shop_bbbbbb", ["https://shop.example"]],
     ]);
+    expect(store.useIngestKeyInfo("web", T0 + 2)).toMatchObject({ id: "ing_web", origins: ["https://shop.example"] });
     expect(store.useIngestKey("first", T0 + 2)).toBe(true);
     expect(store.useIngestKey("web", T0 + 2)).toBe(true);
     expect(store.useIngestKey("nope", T0 + 2)).toBe(false);
@@ -51,8 +52,8 @@ describe("Store", () => {
     store.deleteIngestKey("ing_web");
     expect(store.initialize("again", T0 + 4)).toBe(false);
 
-    store.replaceIngestKeys({ id: "ing_new", hash: "new", prefix: "oc_shop_cccccc", label: null, now: T0 + 5 });
-    expect(store.listIngestKeys().map((k) => k.id)).toEqual(["ing_new"]);
+    store.replaceIngestKeys({ id: "ing_new", hash: "new", prefix: "oc_shop_cccccc", label: null, origins: ["https://*.shop.example"], now: T0 + 5 });
+    expect(store.listIngestKeys().map((k) => [k.id, k.origins])).toEqual([["ing_new", ["https://*.shop.example"]]]);
   });
 
   it("moves the single ingest key of an older bucket into the key list", () => {
@@ -65,7 +66,7 @@ describe("Store", () => {
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 19));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 22));
     db.exec(`DROP TABLE ingest_keys`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
@@ -76,7 +77,7 @@ describe("Store", () => {
     expect(reopened.getMeta("key_hash")).toBe(null);
     expect(reopened.useIngestKey("legacy", T0 + 1)).toBe(true);
     expect(reopened.listIngestKeys()).toEqual([
-      { id: "ing_first", label: null, prefix: "oc_", createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
+      { id: "ing_first", label: null, prefix: "oc_", origins: null, createdAt: new Date(T0).toISOString(), lastUsedAt: new Date(T0 + 1).toISOString() },
     ]);
   });
 
@@ -92,7 +93,7 @@ describe("Store", () => {
     const schema = Number(first.getMeta("schema"));
     db.exec(`DROP TABLE event_deletions`);
     db.exec(`DELETE FROM meta WHERE k = 'events_next_id'`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 2));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 5));
     db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'old')`).run(T0, T0);
 
     const upgraded = new Store(sql, transaction);
@@ -175,6 +176,406 @@ describe("Store", () => {
     const duration = store.series({ name: "latency", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0 });
     expect(duration.summary).toMatchObject({ total: 2, valueSum: 300, valueCount: 2, valueAvg: 150 });
     expect(store.usage(usageMonth(T0))).toBe(6);
+  });
+
+  it("exposes optional submission counts and mergeable extrema across batches, slots and tiers", () => {
+    const store = readyStore();
+    // Two explicit counters in separate batches: total 1354, two submissions and two samples.
+    store.insert([ev("whois", T0 + 1, { type: "counter", value: 738 })], T0, false);
+    store.insert([ev("whois", T0 + HOUR + 1, { type: "counter", value: 616 })], T0, false);
+    const include = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+    const exact = store.series({ name: "whois", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(exact.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(exact.summary).not.toHaveProperty("coverage");
+    expect(exact.points.map((p) => [p.submissionCount, p.valueMin, p.valueMax, p.valueAvg])).toEqual([
+      [1, 738, 738, 738],
+      [1, 616, 616, 616],
+    ]);
+
+    // Two accepted entries in one batch count twice, as do zero and omitted values.
+    store.insert(
+      [
+        ev("mixed", T0 + 1, { type: "counter", value: 738 }),
+        ev("mixed", T0 + 2, { type: "counter", value: 616 }),
+        ev("mixed", T0 + 3, { type: "counter", value: 0 }),
+        ev("mixed", T0 + 4, { type: "counter" }),
+      ],
+      T0,
+      false,
+    );
+    const mixed = store.series({ name: "mixed", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(mixed.summary).toMatchObject({
+      total: 1355,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(mixed.summary.valueAvg).toBeCloseTo(1354 / 3);
+
+    // Different 5-minute slots and every interval agree on the summary.
+    store.insert(
+      [
+        ev("spread", T0 + 1, { value: 738 }),
+        ev("spread", T0 + 7 * 60_000, { value: 616 }),
+      ],
+      T0,
+      false,
+    );
+    const q = { name: "spread", from: T0, to: T0 + DAY, offsetMinutes: 0, include: [...include] };
+    for (const interval of ["5m", "15m", "30m", "1h", "1d"] as const) {
+      expect(store.series({ ...q, interval }).summary, interval).toMatchObject({
+        total: 2,
+        submissionCount: 2,
+        valueCount: 2,
+        valueMin: 616,
+        valueMax: 738,
+        valueAvg: 677,
+      });
+    }
+    const five = store.series({ ...q, interval: "5m" });
+    expect(five.points[0]).toMatchObject({ submissionCount: 1, valueMin: 738, valueMax: 738 });
+    expect(five.points[1]).toMatchObject({ submissionCount: 1, valueMin: 616, valueMax: 616 });
+    expect(five.points[2]).toMatchObject({ submissionCount: 0, valueMin: null, valueMax: null, valueAvg: null });
+
+    // Dropping the finer tiers keeps the same extrema and submission count in hourly and daily rows.
+    store.purge({ raw: 0, "5m": 2, "1h": 30, "1d": null }, T0 + 10 * DAY, 100);
+    const hourly = store.series({ ...q, from: T0, to: T0 + 2 * HOUR, interval: "1h" });
+    expect(hourly.resolution).toBe("1h");
+    expect(hourly.summary).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+    expect(hourly.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+    store.purge({ raw: 0, "5m": 2, "1h": 2, "1d": null }, T0 + 10 * DAY, 100);
+    const daily = store.series({ ...q, from: T0, to: T0 + DAY, interval: "1d" });
+    expect(daily.resolution).toBe("1d");
+    expect(daily.summary).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+    expect(daily.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+  });
+
+  it("averages unequal sample counts per slot from the summed values and counts", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("unequal", T0 + 1, { value: 738 }),
+        ev("unequal", T0 + 2, { value: 616 }),
+        ev("unequal", T0 + HOUR + 1, { value: 0 }),
+        ev("unequal", T0 + HOUR + 2),
+      ],
+      T0,
+      false,
+    );
+    const s = store.series({
+      name: "unequal",
+      from: T0,
+      to: T0 + 2 * HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.points[0]).toMatchObject({
+      total: 2,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(s.points[1]).toMatchObject({
+      total: 2,
+      submissionCount: 2,
+      valueCount: 1,
+      valueMin: 0,
+      valueMax: 0,
+      valueAvg: 0,
+    });
+    expect(s.summary).toMatchObject({
+      total: 4,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(s.summary.valueAvg).toBeCloseTo(1354 / 3);
+  });
+
+  it("handles empty ranges and submissions without numeric values", () => {
+    const store = readyStore();
+    const include = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+    const empty = store.series({ name: "none", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(empty.summary).toMatchObject({
+      total: 0,
+      submissionCount: 0,
+      valueCount: 0,
+      valueSum: 0,
+      valueMin: null,
+      valueMax: null,
+      valueAvg: null,
+    });
+    expect(empty.summary).not.toHaveProperty("coverage");
+    expect(empty.points[0]).toMatchObject({ total: 0, submissionCount: 0, valueMin: null, valueMax: null, valueAvg: null });
+
+    store.insert([ev("missing", T0 + 1), ev("missing", T0 + 2, { type: "counter" })], T0, false);
+    const missing = store.series({ name: "missing", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(missing.summary).toMatchObject({
+      total: 2,
+      submissionCount: 2,
+      valueCount: 0,
+      valueSum: 0,
+      valueMin: null,
+      valueMax: null,
+      valueAvg: null,
+    });
+    expect(missing.summary).not.toHaveProperty("coverage");
+  });
+
+  it("keeps the default series response and supports selecting one optional metric", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("plain", T0 + 1, { value: 738 }),
+        ev("plain", T0 + 2, { value: 616 }),
+        ev("plain", T0 + 3),
+      ],
+      T0,
+      false,
+    );
+    const base = { name: "plain", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const plain = store.series(base);
+    expect(plain.summary).toMatchObject({ total: 3, valueSum: 1354, valueCount: 2, valueAvg: 677 });
+    for (const key of ["submissionCount", "valueMin", "valueMax", "coverage"] as const) {
+      expect(plain.summary).not.toHaveProperty(key);
+      expect(plain.points[0]).not.toHaveProperty(key);
+    }
+    const minOnly = store.series({ ...base, include: ["valueMin"] });
+    expect(minOnly.summary.valueMin).toBe(616);
+    expect(minOnly.summary).not.toHaveProperty("submissionCount");
+    expect(minOnly.summary).not.toHaveProperty("valueMax");
+    expect(minOnly.summary).not.toHaveProperty("coverage");
+    const avgOnly = store.series({ ...base, include: ["valueAvg"] });
+    expect(avgOnly.summary.valueAvg).toBe(677);
+    expect(avgOnly.summary).not.toHaveProperty("submissionCount");
+    expect(avgOnly.summary).not.toHaveProperty("coverage");
+    const countOnly = store.series({ ...base, include: ["submissionCount"] });
+    expect(countOnly.summary.submissionCount).toBe(3);
+    expect(countOnly.summary).not.toHaveProperty("valueMin");
+    expect(countOnly.summary).not.toHaveProperty("coverage");
+  });
+
+  it("does not scan raw events or read optional columns unless include asks for them", () => {
+    const db = new DatabaseSync(":memory:");
+    const inner = memorySql(db);
+    const queries: string[] = [];
+    const store = new Store({ exec: (q, ...b) => (queries.push(q), inner.exec(q, ...b)) }, (fn) => fn());
+    store.initialize("hash", T0);
+    store.insert([ev("a", T0 + 1, { value: 4 }), ev("a", T0 + 2)], T0, false);
+    const q = { name: "a", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    queries.length = 0;
+    store.series(q);
+    expect(queries.some((sql) => /\bFROM events\b/i.test(sql))).toBe(false);
+    expect(queries.every((sql) => !/submissions|value_min|value_max|stats_complete/.test(sql))).toBe(true);
+
+    queries.length = 0;
+    store.series({ ...q, include: ["valueMin"] });
+    expect(queries.some((sql) => /\bFROM events\b/i.test(sql))).toBe(false);
+    expect(queries.some((sql) => sql.includes("value_min"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("submissions"))).toBe(false);
+  });
+
+  it("keeps latest-value gauge semantics while exposing optional metrics", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("users", T0 + 1, { type: "gauge", value: 10 }),
+        ev("users", T0 + 2, { type: "gauge", value: 30 }),
+        ev("users", T0 + HOUR + 1, { type: "gauge", value: 20 }),
+      ],
+      T0,
+      false,
+    );
+    const s = store.series({
+      name: "users",
+      from: T0,
+      to: T0 + 2 * HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.type).toBe("gauge");
+    expect(s.points.map((p) => p.lastValue)).toEqual([30, 20]);
+    expect(s.summary.lastValue).toBe(20);
+    expect(s.summary).toMatchObject({
+      total: 3,
+      submissionCount: 3,
+      valueCount: 3,
+      valueMin: 10,
+      valueMax: 30,
+      valueAvg: 20,
+    });
+  });
+
+  it("marks historical rollup coverage unavailable or partial without inventing extrema", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const before = new Store(sql, tx);
+    expect(before.initialize("hash", T0)).toBe(true);
+    // Simulate an older bucket: drop the new rollup columns, then reopen it through migration.
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.exec(`ALTER TABLE ${table} DROP COLUMN submissions`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_min`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN value_max`);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN stats_complete`);
+    }
+    for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+      db.prepare(`INSERT INTO ${table} (name, slot, total, ok, fail, value_sum, value_count) VALUES ('legacy', ?, 2, 0, 0, 30, 2)`).run(T0);
+    }
+    const store = new Store(sql, tx);
+    expect(store.isReady()).toBe(true);
+    const include = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
+    const old = store.series({ name: "legacy", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0, include: [...include] });
+    expect(old.summary).toMatchObject({
+      total: 2,
+      valueSum: 30,
+      valueCount: 2,
+      valueAvg: 15,
+      submissionCount: null,
+      valueMin: null,
+      valueMax: null,
+      coverage: "unavailable",
+    });
+    expect(old.points[0]).toMatchObject({ total: 2, submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" });
+
+    // A late event added to the old slot keeps the known part and marks the slot partial.
+    store.insert([ev("legacy", T0 + 1, { value: 10 })], T0, false);
+    const partialRow = store.series({ name: "legacy", from: T0, to: T0 + HOUR, interval: "5m", offsetMinutes: 0, include: [...include] });
+    expect(partialRow.summary).toMatchObject({
+      total: 3,
+      valueSum: 40,
+      valueCount: 3,
+      submissionCount: 1,
+      valueMin: 10,
+      valueMax: 10,
+      coverage: "partial",
+    });
+    expect(partialRow.summary.valueAvg).toBeCloseTo(40 / 3);
+
+    // Mixing an old slot and a fresh slot makes the range summary partial, with each point explicit.
+    store.insert([ev("legacy", T0 + HOUR + 1, { value: 50 })], T0, false);
+    const mixed = store.series({ name: "legacy", from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0, include: [...include] });
+    expect(mixed.points[0]).toMatchObject({ total: 3, submissionCount: 1, valueMin: 10, valueMax: 10, coverage: "partial" });
+    expect(mixed.points[1]).toMatchObject({ total: 1, submissionCount: 1, valueMin: 50, valueMax: 50 });
+    expect(mixed.points[1]).not.toHaveProperty("coverage");
+    expect(mixed.summary).toMatchObject({
+      total: 4,
+      valueSum: 90,
+      valueCount: 4,
+      submissionCount: 2,
+      valueMin: 10,
+      valueMax: 50,
+      coverage: "partial",
+    });
+    expect(mixed.summary.valueAvg).toBe(90 / 4);
+  });
+
+  it("keeps optional metrics in the rollup tiers that cover imported events", () => {
+    const store = readyStore();
+    const now = T0 + 10 * DAY;
+    const retention = { raw: null, "5m": 7, "1h": 400, "1d": null } as const;
+    const from = store.keptFrom(retention, now);
+    // Imported events older than the 5-minute tier still land in the hourly and daily tiers.
+    store.insert(
+      [
+        ev("imported", T0 + 1, { type: "counter", value: 738 }),
+        ev("imported", T0 + 2, { type: "counter", value: 616 }),
+      ],
+      now,
+      false,
+      [],
+      from,
+    );
+    const s = store.series({
+      name: "imported",
+      from: T0,
+      to: T0 + HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.resolution).toBe("1h");
+    expect(s.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    store.purge({ raw: 0, "5m": 7, "1h": 2, "1d": null }, now, 100);
+    const daily = store.series({
+      name: "imported",
+      from: T0,
+      to: T0 + HOUR,
+      interval: "1d",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(daily.resolution).toBe("1d");
+    expect(daily.summary).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+  });
+
+  it("counts accepted entries after deduplication and keeps extrema across a restart", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const tx = memoryTransaction(db);
+    const first = new Store(sql, tx);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    expect(
+      first.insertIdempotent(
+        [
+          ev("keyed", T0 + 1, { type: "counter", value: 738, idempotencyKey: "a" }),
+          ev("keyed", T0 + 2, { type: "counter", value: 616 }),
+        ],
+        T0,
+        false,
+        [],
+        {},
+        { generation: GEN_A },
+      ),
+    ).toMatchObject({ ok: true, accepted: 2 });
+    expect(
+      first.insertIdempotent(
+        [ev("keyed", T0 + 1, { type: "counter", value: 738, idempotencyKey: "a" })],
+        T0 + 5,
+        false,
+        [],
+        {},
+        { generation: GEN_A },
+      ),
+    ).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    const restarted = new Store(sql, tx);
+    expect(restarted.isReady()).toBe(true);
+    const s = restarted.series({
+      name: "keyed",
+      from: T0,
+      to: T0 + HOUR,
+      interval: "1h",
+      offsetMinutes: 0,
+      include: ["submissionCount", "valueMin", "valueMax", "valueAvg"],
+    });
+    expect(s.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
   });
 
   it("keeps fractional counter increments", () => {
@@ -1040,7 +1441,7 @@ describe("Store", () => {
     db.exec(`DROP TABLE timing_rollups_1d`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 12}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 15}' WHERE k = 'schema'`);
     db.exec(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('old', ${T0}, 2, 1, 1, 30, 2)`);
     db.exec(`INSERT INTO event_types (name, type) VALUES ('users', 'gauge')`);
     const upgraded = new Store(memorySql(db), transaction);
@@ -1173,14 +1574,14 @@ describe("Store usage", () => {
     const store = new Store(memorySql(db), (fn) => fn());
     expect(store.initialize("hash", T0)).toBe(true);
     // Make it look like a bucket from before daily usage: no table, no start time, and behind by
-    // that migration, the three ingest-key ones and the migrations after them, charts included.
+    // that migration and the ones after it.
     const schema = Number(store.getMeta("schema"));
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 20}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 23}' WHERE k = 'schema'`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
@@ -1206,6 +1607,155 @@ describe("Store usage", () => {
   });
 });
 
+describe("Store freshness monitoring", () => {
+  it("turns stale at expectedInterval plus grace and recovers on the next sample", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon, { type: "gauge", value: 7, expectedIntervalMs: 300_000, graceMs: 60_000 })], noon, true);
+      const range = { from: noon - HOUR, to: noon + 2 * HOUR, limit: 10 };
+
+      let row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({
+        type: "gauge",
+        lastValue: 7,
+        lastSeenAt: new Date(noon).toISOString(),
+        staleAt: new Date(noon + 360_000).toISOString(),
+        state: "fresh",
+        expectedIntervalMs: 300_000,
+        graceMs: 60_000,
+      });
+      store.series({ name: "pool_size", from: range.from, to: range.to, interval: "1h", offsetMinutes: 0 });
+      expect(store.monitoring("pool_size")!.lastSeenAt).toBe(new Date(noon).toISOString());
+
+      vi.setSystemTime(noon + 359_000);
+      expect(store.names(range).find((n) => n.name === "pool_size")!.state).toBe("fresh");
+      vi.setSystemTime(noon + 360_000);
+      row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row.state).toBe("stale");
+      expect(row.lastValue).toBe(7);
+      expect(store.series({ name: "pool_size", from: range.from, to: range.to, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+        state: "stale",
+        lastSeenAt: new Date(noon).toISOString(),
+        staleAt: new Date(noon + 360_000).toISOString(),
+      });
+
+      store.insert([ev("pool_size", noon - 10 * 60_000, { type: "gauge", value: 99 })], noon + 360_000, true);
+      row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row.lastSeenAt).toBe(new Date(noon).toISOString());
+      expect(row.state).toBe("stale");
+
+      store.insert([ev("pool_size", noon + 360_000, { type: "gauge", value: 0 })], noon + 360_000, true);
+      row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({ lastValue: 0, state: "fresh", lastSeenAt: new Date(noon + 360_000).toISOString() });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not change the observed time when a read fails", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), (fn) => fn());
+    store.initialize("hash", T0);
+    const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+    store.insert([ev("pool_size", noon, { type: "gauge", value: 0, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+    db.exec(`DROP TABLE rollups`);
+    expect(() => store.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })).toThrow();
+    expect((db.prepare(`SELECT last_seen_at AS ts FROM event_monitoring WHERE name = 'pool_size'`).get() as { ts: number }).ts).toBe(noon);
+  });
+
+  it("keeps last observed time after raw events and rollups expire", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon, { type: "gauge", value: 7, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+      vi.setSystemTime(noon + 3 * 86_400_000);
+      store.purge({ raw: 0, "5m": 1, "1h": 1, "1d": 1 }, noon + 3 * 86_400_000, 100);
+      const row = store.names({ from: noon + 3 * 86_400_000 - HOUR, to: noon + 3 * 86_400_000 + HOUR, limit: 10 }).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({ total: 0, lastValue: null, lastSeenAt: new Date(noon).toISOString(), state: "stale" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps exact observed times across reloads independently in each bucket", () => {
+    vi.useFakeTimers();
+    try {
+      const db = new DatabaseSync(":memory:");
+      const tx = <T,>(fn: () => T): T => fn();
+      const store = new Store(memorySql(db), tx);
+      store.initialize("hash", T0);
+      store.useIngestKey("hash", T0);
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon + 37_123, { type: "gauge", value: 3 })], noon + 37_123, true);
+      store.setMonitoring("pool_size", { expectedIntervalMs: 300_000, graceMs: 0 });
+      vi.setSystemTime(noon + 400_000);
+
+      const reopened = new Store(memorySql(db), tx);
+      expect(reopened.isReady()).toBe(true);
+      const row = reopened.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })[0]!;
+      expect(row).toMatchObject({ lastSeenAt: new Date(noon + 37_123).toISOString(), state: "stale" });
+
+      const other = readyStore();
+      other.insert([ev("pool_size", noon + 37_123, { type: "gauge", value: 3 })], noon + 37_123, true);
+      expect(other.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })[0]!.state).toBe("unmonitored");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports never_seen and stays disabled after a monitor is cleared", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.setMonitoring("missing_pool", { expectedIntervalMs: 300_000, graceMs: 60_000, type: "gauge" });
+      const range = { from: noon - HOUR, to: noon + HOUR, limit: 10 };
+      const missing = store.names(range).find((n) => n.name === "missing_pool")!;
+      expect(missing).toMatchObject({ type: "gauge", total: 0, lastValue: null, lastSeenAt: null, staleAt: null, state: "never_seen" });
+      store.setMonitoring("missing_pool", { expectedIntervalMs: 300_000, graceMs: 60_000, type: "counter" });
+      expect(store.monitoring("missing_pool")!.type).toBe("counter");
+      store.setMonitoring("missing_pool", { expectedIntervalMs: 300_000, graceMs: 60_000, type: "gauge" });
+      expect(store.series({ name: "missing_pool", from: noon - HOUR, to: noon + HOUR, interval: "1h", offsetMinutes: 0 }).type).toBe("gauge");
+
+      expect(store.clearMonitoring("missing_pool")).toBe(true);
+      expect(store.names(range).some((n) => n.name === "missing_pool")).toBe(false);
+      store.insert([ev("missing_pool", noon, { type: "gauge", value: 1, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+      expect(store.names(range).find((n) => n.name === "missing_pool")!.state).toBe("unmonitored");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("seeds last observed times for buckets created before monitoring", () => {
+    const db = new DatabaseSync(":memory:");
+    const tx = <T,>(fn: () => T): T => fn();
+    const store = new Store(memorySql(db), tx);
+    store.initialize("hash", T0);
+    store.useIngestKey("hash", T0);
+    store.insert(
+      [ev("jobs", T0 + 61_000), ev("old_jobs", T0 + 6 * 60_000), ev("pool_size", T0 + 62_000, { type: "gauge", value: 2 })],
+      T0 + 62_000,
+      true,
+    );
+
+    const schema = Number(store.getMeta("schema"));
+    db.exec(`DELETE FROM events WHERE name = 'old_jobs'`);
+    db.exec(`DROP TABLE event_monitoring`);
+    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    const upgraded = new Store(memorySql(db), tx);
+    expect(upgraded.isReady()).toBe(true);
+    expect(upgraded.monitoring("jobs")!.lastSeenAt).toBe(new Date(T0 + 61_000).toISOString());
+    expect(upgraded.monitoring("old_jobs")!.lastSeenAt).toBe(new Date(T0 + 5 * 60_000).toISOString());
+    expect(upgraded.monitoring("pool_size")!.lastSeenAt).toBe(new Date(T0 + 62_000).toISOString());
+  });
+});
 describe("Store web dimensions", () => {
   it("stores normalized web context separately from user props, in raw events and archives", () => {
     const store = readyStore();
@@ -1279,7 +1829,7 @@ describe("Store web dimensions", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 5}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 8}' WHERE k = 'schema'`);
 
     const upgraded = new Store(memorySql(db), transaction);
     expect(upgraded.isReady()).toBe(true);
@@ -1489,4 +2039,28 @@ it("deletion releases keyed timing samples and removes earlier bins", () => {
   expect(store.insertIdempotent([sample], T0 + 2, true)).toMatchObject({ accepted: 1 });
   const series = store.series({ name: "latency", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 });
   expect(series.summary.timing?.count).toBe(1);
+});
+
+it("keeps manual freshness settings and last seen time on a retry", () => {
+  const store = readyStore();
+  const reading = timingEv("lat", T0, 10, { idempotencyKey: "r", serverTs: true });
+  store.insert([reading], T0, true);
+  expect(store.setMonitoring("lat", { expectedIntervalMs: 1000, graceMs: 0 }, T0).type).toBe("timing");
+  store.insert([{ ...reading, ts: T0 + 5000 }], T0 + 5000, true);
+  expect(store.monitoring("lat", T0 + 5000)).toMatchObject({state:"stale", lastSeenAt:new Date(T0).toISOString()});
+  store.deleteEvent("lat", T0 + 6000);
+  expect(store.monitoring("lat")).toBeNull();
+});
+
+it("counts a keyed web visit once, uses the normalized route and forgets deleted pages", () => {
+  const store = readyStore();
+  const parsed = parseBatch({name:"$pv", ip:"203.0.113.3", web:{url:"https://site.example/post?private=yes"}, idempotencyKey:"x"}, T0);
+  if (!parsed.ok) throw new Error("page rejected");
+  const q = {name:"$pv", windowMs:300000, identifiedOnly:false, asOf:T0 + 200};
+  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:["same"]});
+  expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
+  store.deleteEvent("$pv", T0+100);
+  expect(store.active(q).pageviews).toBe(0);
+  store.purge({raw:null,"5m":null,"1h":null,"1d":null}, T0+DAY, 100);
+  expect(store.hasActiveState()).toBe(false);
 });

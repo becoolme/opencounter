@@ -89,7 +89,7 @@ describe("chart data", () => {
     );
     expect(data.interval).toBe("1h");
     expect(data.series.map((s) => s.points.map((p) => p.value))).toEqual([
-      [10, 20, 20],
+      [10, 20, null],
       [1, 0, 0],
       [1, 0, 0],
     ]);
@@ -148,7 +148,7 @@ describe("chart data", () => {
     ]);
   });
 
-  it("carries a filtered gauge reading into the range", () => {
+  it("leaves filtered gauge slots without a reading empty", () => {
     const store = readyStore();
     store.insert(
       [
@@ -163,10 +163,10 @@ describe("chart data", () => {
       { from: T0, to: T0 + 2 * HOUR, interval: "1h", offsetMinutes: 0 },
       T0 - DAY,
     );
-    expect(data.series[0]!.points.map((p) => p.value)).toEqual([8, 8]);
+    expect(data.series[0]!.points.map((p) => p.value)).toEqual([null, null]);
   });
 
-  it("carries grouped gauge readings from their own property values", () => {
+  it("keeps only observed readings in each gauge group", () => {
     const store = readyStore();
     store.insert(
       [
@@ -184,8 +184,8 @@ describe("chart data", () => {
       T0 - DAY,
     );
     const byGroup = new Map(data.series.map((s) => [s.group, s.points.map((p) => p.value)]));
-    expect(byGroup.get("webshare")).toEqual([8, 12, 12]);
-    expect(byGroup.get("other")).toEqual([99, 100, 100]);
+    expect(byGroup.get("webshare")).toEqual([null, 12, null]);
+    expect(byGroup.get("other")).toEqual([null, 100, null]);
   });
 
   it("uses outcome counts from rollups instead of limiting them to raw retention", () => {
@@ -247,7 +247,7 @@ describe("chart data", () => {
       { from: T0, to: T0 + 3 * HOUR, interval: "1h", offsetMinutes: 0 },
       T0,
     );
-    expect(data.series[0]!.points.map((p) => p.value)).toEqual([null, 12, 12]);
+    expect(data.series[0]!.points.map((p) => p.value)).toEqual([null, 12, null]);
   });
 });
 
@@ -277,4 +277,21 @@ describe("saved charts", () => {
     const store = readyStore();
     expect(store.isReady()).toBe(true);
   });
+});
+
+it("keeps boolean and numeric groups distinct and filters summary counts", () => {
+  const store = readyStore();
+  store.insert([
+    ev("size", T0 + 1, { type:"gauge", value:7, props:{ mode:true } }),
+    ev("size", T0 + 2, { type:"gauge", value:8, props:{ mode:1 } }),
+    ev("size", T0 + 3, { type:"gauge", value:9, props:{ mode:0.5 } }),
+    ev("fetch", T0 + 4, {ok:true}), ev("fetch", T0 + 5, {ok:false}),
+  ], T0, true);
+  const result = store.chartData([
+    spec({ name:"size", metric:"lastValue", groupBy:"mode", topN:3 }),
+    spec({ name:"fetch", status:"fail" }),
+  ], {from:T0, to:T0+HOUR, interval:"1h", offsetMinutes:0}, T0);
+  const groups = new Map(result.series.map(row => [row.group, row.points[0]?.value]));
+  expect([groups.get(true), groups.get(1), groups.get(0.5)]).toEqual([7,8,9]);
+  expect(result.series.at(-1)?.summary.total).toBe(1);
 });

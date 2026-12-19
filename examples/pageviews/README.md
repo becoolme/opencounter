@@ -1,0 +1,59 @@
+# Page views example
+
+A runnable Cloudflare Worker showing both ways to send the built-in `$pv` page view:
+
+- `GET /` serves a page with the copyable deferred browser tracker snippet. The tracker
+  collects the first visible load and SPA navigations, strips non-UTM queries, credentials,
+  secrets and fragments before sending, and uses no cookies, localStorage identifiers or
+  fingerprinting.
+- `GET /orders/:id` serves a server-rendered page and sends `$pv` from the Worker with the
+  original visitor's `ip` and `web` context (`url`, `referrer`, `language`,
+  `route`, `userAgent`, `country`, `region`). The Worker's own user agent and location are never
+  attributed.
+
+## Setup
+
+1. Create a bucket and a dedicated ingest key with the site's origin:
+
+```bash
+curl -X PUT "https://<worker>/v1/buckets/shop-web?project=shop" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+
+curl -X POST "https://<worker>/v1/buckets/shop-web/ingest-keys" \
+  -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "shop site pages", "origins": ["https://shop.example"]}'
+# Keep the returned oc_shop-web_… key; it is shown once.
+```
+
+Keep the bucket creation key private as `OPENCOUNTER_SERVER_KEY`. Use the second key as `OPENCOUNTER_KEY`. For local testing, set the second key’s allowed origin to `http://localhost:8787` when creating it.
+
+2. Copy `.dev.vars.example` to `.dev.vars` and fill it in:
+
+```bash
+cp examples/pageviews/.dev.vars.example examples/pageviews/.dev.vars
+```
+
+For local development set `OPENCOUNTER_SITE_ORIGIN=http://localhost:8787`. For deployment set
+`OPENCOUNTER_SITE_ORIGIN` to your real site origin and keep the key in a Wrangler secret:
+
+```bash
+pnpm wrangler secret put OPENCOUNTER_SERVER_KEY -c examples/pageviews/wrangler.jsonc
+pnpm wrangler secret put OPENCOUNTER_KEY -c examples/pageviews/wrangler.jsonc
+pnpm wrangler secret put OPENCOUNTER_SITE_ORIGIN -c examples/pageviews/wrangler.jsonc
+pnpm wrangler deploy -c examples/pageviews/wrangler.jsonc
+```
+
+`OPENCOUNTER_ENDPOINT` defaults to `https://opencounter.app`; set it to your self-hosted Worker
+URL if you run your own deployment.
+
+## Verify
+
+```bash
+pnpm wrangler dev -c examples/pageviews/wrangler.jsonc
+curl http://localhost:8787/            # includes the deferred tracker snippet
+curl http://localhost:8787/orders/123  # sends a server-side $pv with the visitor context
+```
+
+Then read the bucket's raw events or dashboard. The browser key is public in the page source:
+use a key made only for this site, narrow its `origins`, and revoke or rotate it if it leaks.
+Never put the admin token or a read key (`ocr_…`, `ocp_…`, `ocg_…`) in a page.

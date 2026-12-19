@@ -4,6 +4,9 @@ import { join } from "node:path";
 import { unstable_startWorker } from "wrangler";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createClient } from "../sdk/index";
+import { createPageviewTracker } from "../sdk/tracker";
+import { TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { browserFixture } from "./fixtures/browser";
 
 /** Runs the real worker and Durable Objects in workerd through wrangler. */
 const ADMIN = "test-admin-token";
@@ -74,7 +77,27 @@ describe("worker", () => {
     const html = await docs.text();
     expect(html).toContain(`${base}/v1/events`);
     expect(html).toContain("/embed/:bucket");
+    expect(html).toContain(`/tracker.js?v=${TRACKER_VERSION}`);
+    expect(html).toContain("props.page");
+    expect(html).toContain("bytes minified");
     expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, service: "opencounter" });
+  });
+
+  it("serves the standalone browser tracker with versioned caching", async () => {
+    const plain = await fetch(`${base}/tracker.js`);
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get("content-type")).toContain("text/javascript");
+    expect(plain.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(plain.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await plain.text()).toBe(TRACKER_JS);
+
+    const versioned = await fetch(`${base}/tracker.js?v=${encodeURIComponent(TRACKER_VERSION)}`);
+    expect(versioned.status).toBe(200);
+    expect(versioned.headers.get("cache-control")).toContain("immutable");
+
+    const head = await fetch(`${base}/tracker.js`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
   });
 
   it("imports past events with a manage key, and refuses read and ingest keys", async () => {
@@ -125,6 +148,150 @@ describe("worker", () => {
     expect(((await tooOld.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([0]);
     const names = (await (await admin(`/v1/buckets/history/names?from=${new Date(now - 800 * day).toISOString()}`)).json()) as { names: { name: string }[] };
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
+  });
+
+  it("manages freshness monitors and reports their state with event names", async () => {
+    const created = (await (await admin("/v1/buckets/monitored", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const asKey = (key: string, path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+
+    expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", expectedInterval: "5m" }) })).status).toBe(403);
+    expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", expectedInterval: "soon" }) })).status).toBe(400);
+    const put = await asKey(manageKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", type: "gauge", expectedInterval: "5m", grace: "1m" }) });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toMatchObject({ name: "pool_size", type: "gauge", expectedIntervalMs: 300_000, graceMs: 60_000, lastSeenAt: null, staleAt: null, state: "never_seen" });
+
+    const before = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: unknown[] };
+    expect(before.names).toMatchObject([{ name: "pool_size", type: "gauge", total: 0, lastValue: null, state: "never_seen" }]);
+
+    const bad = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify({ name: "pool_size", type: "gauge", value: 1, expectedInterval: "soon" }) });
+    expect(bad.status).toBe(400);
+    const sent = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify({ name: "pool_size", type: "gauge", value: 0, expectedInterval: "10m" }) });
+    expect(sent.status).toBe(202);
+    const names = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(names.names[0]).toMatchObject({ name: "pool_size", type: "gauge", lastValue: 0, state: "fresh", expectedIntervalMs: 300_000, graceMs: 60_000 });
+    expect(Date.parse(String(names.names[0]!.lastSeenAt))).not.toBeNaN();
+    expect(Date.parse(String(names.names[0]!.staleAt))).toBe(Date.parse(String(names.names[0]!.lastSeenAt)) + 360_000);
+    const series = (await (await asKey(readKey, "/v1/buckets/monitored/series?name=pool_size")).json()) as Record<string, unknown>;
+    expect(series).toMatchObject({ state: "fresh", expectedIntervalMs: 300_000, graceMs: 60_000 });
+
+    const beforeImport = String(names.names[0]!.lastSeenAt);
+    const imported = await asKey(manageKey, "/v1/buckets/monitored/import", {
+      method: "POST",
+      body: JSON.stringify({ events: [{ name: "pool_size", type: "gauge", value: 99, ts: Date.now() - 60_000 }] }),
+    });
+    expect(imported.status).toBe(200);
+    const afterImport = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(afterImport.names[0]).toMatchObject({ lastSeenAt: beforeImport, lastValue: 0, state: "fresh" });
+
+    const list = (await (await asKey(readKey, "/v1/buckets/monitored/monitoring")).json()) as { monitors: unknown[] };
+    expect(list.monitors).toMatchObject([{ name: "pool_size", type: "gauge", state: "fresh" }]);
+    expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "DELETE", body: JSON.stringify({ name: "pool_size" }) })).status).toBe(403);
+    expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring?name=pool_size", { method: "DELETE" })).status).toBe(200);
+    const cleared = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null, lastSeenAt: beforeImport });
+  });
+
+  it("ingests SDK increments, heartbeats, outcomes and ordinary measurements", async () => {
+    const created = (await (await admin("/v1/buckets/instrumented", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const beats = [now - 3 * 60_000, now - 2 * 60_000, now - 60_000];
+    const batches: { events: unknown[] }[] = [];
+    const recordingFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      batches.push(JSON.parse(String(init?.body)) as { events: unknown[] });
+      return fetch(input, init);
+    };
+    const counter = createClient({
+      endpoint: base,
+      key: created.ingestKey,
+      flushAt: 4,
+      flushIntervalMs: 0,
+      fetch: recordingFetch as typeof fetch,
+    });
+
+    for (const ts of beats) counter.heartbeat("whois_worker", { expectedInterval: "5m", ts });
+    counter.heartbeat("overdue_worker", { expectedInterval: "10s", ts: now - 120_000 });
+    await counter.flush();
+    counter.increment("whois_inserted", 618);
+    counter.increment("single_inserted");
+    counter.result("whois_job", false, { reason: "timeout" });
+    counter.result("whois_job", true);
+    await counter.flush();
+    counter.gauge("queue_depth", 12);
+    counter.track("scroll_depth", { value: 850, idempotencyKey: "scroll-1" });
+    await counter.shutdown();
+
+    // Explicit flushes send each batch, and shutdown sends the remaining queued events.
+    expect(batches.map((b) => b.events.length)).toEqual([4, 4, 2]);
+    const names = (await (await admin("/v1/buckets/instrumented/names?range=24h")).json()) as {
+      names: { name: string; type: string; total: number; ok: number; fail: number; lastSeenAt: string; staleAt: string | null; state: string; expectedIntervalMs: number | null; graceMs: number | null; lastValue: number | null }[];
+    };
+    const byName = new Map(names.names.map((n) => [n.name, n]));
+
+    const worker = byName.get("whois_worker")!;
+    expect(worker).toMatchObject({ type: "counter", total: 3, expectedIntervalMs: 300_000, graceMs: 0, state: "fresh" });
+    expect(worker.lastSeenAt).toBe(new Date(beats[2]!).toISOString());
+    expect(worker.staleAt).toBe(new Date(beats[2]! + 300_000).toISOString());
+    const overdue = byName.get("overdue_worker")!;
+    expect(overdue).toMatchObject({ type: "counter", total: 1, expectedIntervalMs: 10_000, graceMs: 0, state: "stale" });
+    expect(overdue.lastSeenAt).toBe(new Date(now - 120_000).toISOString());
+    expect(overdue.staleAt).toBe(new Date(now - 110_000).toISOString());
+    // The latest activity is exposed through overview too, for the dashboard row.
+    const overview = (await (await admin("/v1/buckets/instrumented/overview?range=24h&interval=15m")).json()) as {
+      names: { name: string; lastSeenAt: string; state: string }[];
+    };
+    expect(overview.names.find((n) => n.name === "whois_worker")).toMatchObject({
+      lastSeenAt: new Date(beats[2]!).toISOString(),
+      state: "fresh",
+    });
+
+    // Repeating the same heartbeat configuration keeps a manager's manual setting and advances only activity.
+    expect((await admin("/v1/buckets/instrumented/monitoring?name=whois_worker", { method: "PUT", body: JSON.stringify({ expectedInterval: "10m" }) })).status).toBe(200);
+    const later = beats[2]! + 2_000;
+    const again = createClient({ endpoint: base, key: created.ingestKey, flushIntervalMs: 0 });
+    again.heartbeat("whois_worker", { expectedInterval: "5m", ts: later });
+    again.heartbeat("whois_worker", { expectedInterval: "5m", ts: later + 1_000 });
+    await again.shutdown();
+    const managed = ((await (await admin("/v1/buckets/instrumented/names?range=24h")).json()) as {
+      names: { name: string; total: number; expectedIntervalMs: number | null; graceMs: number | null; lastSeenAt: string; staleAt: string | null; state: string }[];
+    }).names.find((n) => n.name === "whois_worker")!;
+    expect(managed).toMatchObject({
+      total: 5,
+      expectedIntervalMs: 600_000,
+      graceMs: 0,
+      lastSeenAt: new Date(later + 1_000).toISOString(),
+      staleAt: new Date(later + 1_000 + 600_000).toISOString(),
+      state: "fresh",
+    });
+
+    const inserted = (await (await admin("/v1/buckets/instrumented/series?name=whois_inserted&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number | null };
+    };
+    expect(inserted.summary).toMatchObject({ total: 618, valueSum: 618, valueAvg: 618 });
+    const single = (await (await admin("/v1/buckets/instrumented/series?name=single_inserted&interval=1h&range=24h")).json()) as {
+      summary: { total: number };
+    };
+    expect(single.summary.total).toBe(1);
+
+    const job = (await (await admin("/v1/buckets/instrumented/series?name=whois_job&interval=1h&range=24h")).json()) as {
+      summary: { total: number; ok: number; fail: number; successRate: number | null };
+    };
+    expect(job.summary).toMatchObject({ total: 2, ok: 1, fail: 1, successRate: 0.5 });
+    const reasons = (await (await admin("/v1/buckets/instrumented/breakdown?name=whois_job")).json()) as { rows: { key: string; total: number }[] };
+    expect(reasons.rows).toEqual([{ key: "timeout", total: 1, ok: 0, fail: 0, successRate: null }]);
+
+    const gauge = (await (await admin("/v1/buckets/instrumented/series?name=queue_depth&interval=1h&range=24h")).json()) as {
+      type: string;
+      summary: { total: number; lastValue: number | null };
+    };
+    expect(gauge).toMatchObject({ type: "gauge", summary: { total: 1, lastValue: 12 } });
+    // A duration on an ordinary track event is a sample value: one event, not 850.
+    const scroll = (await (await admin("/v1/buckets/instrumented/series?name=scroll_depth&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueCount: number; valueAvg: number | null };
+    };
+    expect(scroll.summary).toMatchObject({ total: 1, valueSum: 850, valueCount: 1, valueAvg: 850 });
   });
 
   it("deduplicates retried event submissions by idempotencyKey", async () => {
@@ -251,6 +418,139 @@ describe("worker", () => {
       summary: { total: number; valueSum: number; valueAvg: number };
     };
     expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
+  });
+
+  it("exposes optional submission counts and extrema on bucket and project series", async () => {
+    const a = (await (await admin("/v1/buckets/inc-a", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/inc-b", { method: "PUT", body: JSON.stringify({ project: "inc-proj" }) })).json()) as { ingestKey: string };
+    const now = Date.now();
+    // Both events of each bucket share one past hourly slot, away from any boundary the test could straddle.
+    const slot = Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000;
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await send(a.ingestKey, [
+      { name: "whois_inc", type: "counter", value: 738, ts: slot + 1000 },
+      { name: "whois_inc", type: "counter", value: 616, ts: slot + 2000 },
+    ])).status).toBe(202);
+    expect((await send(b.ingestKey, [
+      { name: "whois_inc", type: "counter", value: 0, ts: slot + 1000 },
+      { name: "whois_inc", type: "counter", ts: slot + 2000 },
+    ])).status).toBe(202);
+
+    type Summary = {
+      total: number;
+      valueSum: number;
+      valueCount: number;
+      valueAvg: number | null;
+      submissionCount?: number | null;
+      valueMin?: number | null;
+      valueMax?: number | null;
+      coverage?: string;
+    };
+    type Series = { summary: Summary; points: Summary[]; byBucket?: { bucket: string; summary: Summary }[] };
+    const include = "include=submissionCount,valueMin,valueMax,valueAvg";
+    const one = (await (await admin(`/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&${include}`)).json()) as Series;
+    expect(one.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+    expect(one.summary).not.toHaveProperty("coverage");
+    expect(one.points.find((p) => p.total === 1354)).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738 });
+
+    // Default responses stay unchanged; selecting one metric adds only that field.
+    const plain = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h")).json()) as Series;
+    expect(plain.summary).toMatchObject({ total: 1354, valueSum: 1354, valueCount: 2, valueAvg: 677 });
+    const plainPoint = plain.points.find((p) => p.total === 1354)!;
+    for (const key of ["submissionCount", "valueMin", "valueMax", "coverage"] as const) {
+      expect(plain.summary).not.toHaveProperty(key);
+      expect(plainPoint).not.toHaveProperty(key);
+    }
+    const minOnly = (await (await admin("/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&include=valueMin")).json()) as Series;
+    expect(minOnly.summary.valueMin).toBe(616);
+    expect(minOnly.summary).not.toHaveProperty("submissionCount");
+    expect(minOnly.summary).not.toHaveProperty("valueMax");
+
+    for (const bad of ["nope", "submissionCount,nope", "submissionCount&include=nope", ""]) {
+      const res = await admin(`/v1/buckets/inc-a/series?name=whois_inc&include=${bad}`);
+      expect(res.status, bad).toBe(400);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("invalid_query");
+    }
+    expect((await admin("/v1/projects/inc-proj/series?name=whois_inc&include=nope")).status).toBe(400);
+
+    // Projects merge submission counts and extrema across buckets, and by=bucket keeps each bucket's.
+    const project = (await (await admin(`/v1/projects/inc-proj/series?name=whois_inc&interval=1h&range=24h&by=bucket&${include}`)).json()) as Series;
+    expect(project.summary).toMatchObject({
+      total: 1355,
+      submissionCount: 4,
+      valueCount: 3,
+      valueMin: 0,
+      valueMax: 738,
+    });
+    expect(project.summary.valueAvg).toBeCloseTo(1354 / 3);
+    expect(project.points.find((p) => p.total === 1355)).toMatchObject({ submissionCount: 4, valueMin: 0, valueMax: 738 });
+    expect(project.byBucket?.find((x) => x.bucket === "inc-a")?.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+    });
+    expect(project.byBucket?.find((x) => x.bucket === "inc-b")?.summary).toMatchObject({
+      total: 1,
+      submissionCount: 2,
+      valueCount: 1,
+      valueMin: 0,
+      valueMax: 0,
+      valueAvg: 0,
+    });
+    const filtered = (await (await admin(`/v1/projects/inc-proj/series?name=whois_inc&interval=1h&range=24h&buckets=inc-a&${include}`)).json()) as Series;
+    expect(filtered.summary).toMatchObject({ total: 1354, submissionCount: 2, valueMin: 616, valueMax: 738 });
+    expect(filtered.byBucket).toBeUndefined();
+
+    // Existing read permissions cover the optional fields too.
+    const readKey = ((await (await admin("/v1/buckets/inc-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const readable = await fetch(`${base}/v1/buckets/inc-a/series?name=whois_inc&interval=1h&range=24h&${include}`, {
+      headers: { authorization: `Bearer ${readKey}` },
+    });
+    expect(readable.status).toBe(200);
+    expect(((await readable.json()) as Series).summary).toMatchObject({ submissionCount: 2, valueMin: 616, valueMax: 738 });
+  });
+
+  it("records optional series metrics for imports and late events", async () => {
+    await admin("/v1/buckets/inc-import", { method: "PUT" });
+    const now = Date.now();
+    const old = now - 30 * 86_400_000;
+    const importEvents = (events: unknown[]) =>
+      admin("/v1/buckets/inc-import/import", { method: "POST", body: JSON.stringify(events) });
+    expect((await importEvents([{ name: "imported", type: "counter", value: 738, ts: old }])).status).toBe(200);
+    expect((await importEvents([{ name: "imported", type: "counter", value: 616, ts: old + 1000 }])).status).toBe(200);
+    const from = new Date(old - 3_600_000).toISOString();
+    const to = new Date(old + 2 * 3_600_000).toISOString();
+    const imported = (await (await admin(
+      `/v1/buckets/inc-import/series?name=imported&interval=1h&from=${from}&to=${to}&include=submissionCount,valueMin,valueMax,valueAvg`,
+    )).json()) as { summary: Record<string, unknown> };
+    expect(imported.summary).toMatchObject({
+      total: 1354,
+      submissionCount: 2,
+      valueCount: 2,
+      valueMin: 616,
+      valueMax: 738,
+      valueAvg: 677,
+    });
+
+    // A late live event merges into the existing counts.
+    const created = (await (await admin("/v1/buckets/inc-import/rotate-key", { method: "POST" })).json()) as { ingestKey: string };
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+    expect((await send([{ name: "live_late", value: 738, ts: now - 120_000 }])).status).toBe(202);
+    expect((await send([{ name: "live_late", value: 616, ts: now - 60_000 }])).status).toBe(202);
+    const live = (await (await admin("/v1/buckets/inc-import/series?name=live_late&interval=1h&range=24h&include=submissionCount,valueMin,valueMax")).json()) as {
+      summary: Record<string, unknown>;
+    };
+    expect(live.summary).toMatchObject({ total: 2, submissionCount: 2, valueCount: 2, valueMin: 616, valueMax: 738 });
   });
 
   it("serves the favicon as ICO and SVG", async () => {
@@ -612,6 +912,106 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/second", { method: "DELETE" })).status).toBe(200);
     expect((await admin("/v1/buckets/second")).status).toBe(404);
     expect((await post(again.ingestKey, { name: "ok" })).status).toBe(401);
+  });
+
+  it("restricts browser ingest keys to configured origins and stores sanitized tracker payloads", async () => {
+    const { ingestKey: firstKey } = (await (await admin("/v1/buckets/tracked", { method: "PUT" })).json()) as { ingestKey: string };
+    const makeKey = (body: unknown) => admin("/v1/buckets/tracked/ingest-keys", { method: "POST", body: JSON.stringify(body) });
+    expect((await makeKey({ origins: ["javascript:alert(1)"] })).status).toBe(400);
+    const made = await makeKey({ label: "site", origins: ["https://Shop.Example/", "https://*.shop.example"] });
+    expect(made.status).toBe(201);
+    const key = (await made.json()) as { id: string; origins: string[]; ingestKey: string };
+    expect(key.origins).toEqual(["https://shop.example", "https://*.shop.example"]);
+
+    const listed = (await (await admin("/v1/buckets/tracked/ingest-keys")).json()) as { keys: { origins: string[] | null }[] };
+    expect(listed.keys.map((k) => k.origins)).toEqual([null, ["https://shop.example", "https://*.shop.example"]]);
+    expect(JSON.stringify(listed)).not.toContain(key.ingestKey);
+
+    const fixture = browserFixture({
+      url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email&token=query-secret#private-link-fragment",
+      referrer: "https://news.example/article?token=ref-secret",
+      language: "en-CA",
+      innerWidth: 1366,
+    });
+    createPageviewTracker({ key: key.ingestKey, endpoint: base }, fixture.env);
+    expect(fixture.outgoing).toHaveLength(1);
+    const outgoing = fixture.outgoing[0]!;
+    expect(JSON.stringify(outgoing)).not.toContain("private-link-fragment");
+
+    const send = (origin: string | null, body: unknown, token = key.ingestKey) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+          ...(origin ? { origin } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    expect((await send("https://evil.example", outgoing.body)).status).toBe(403);
+    expect((await send("https://www.shop.example", outgoing.body)).status).toBe(202);
+    expect((await send("https://shop.example", outgoing.body)).status).toBe(202);
+    expect((await send("https://shop.example", {name:"ping"})).status).toBe(403);
+    expect((await send("https://shop.example", {name:"$pv", expectedInterval:"5m"})).status).toBe(403);
+    expect((await send(null, {name:"$pv",ip:"203.0.113.8"})).status).toBe(403);
+    expect((await fetch(base + "/v1/buckets/tracked/marks", {
+      method: "POST", headers: {authorization: "Bearer " + key.ingestKey, origin: "https://shop.example"},
+      body: JSON.stringify({title:"test"}),
+    })).status).toBe(403);
+    // Server-to-server access is preserved for existing server keys.
+    expect((await send(null, { name: "ping" }, key.ingestKey)).status).toBe(403);
+    expect((await send(null, { name: "ping" }, firstKey)).status).toBe(202);
+
+    const raw = (await (await admin("/v1/buckets/tracked/events?name=$pv&limit=10")).json()) as {
+      events: { name: string; web: Record<string, unknown> }[];
+    };
+    expect(raw.events).toHaveLength(2);
+    expect(raw.events[0]!.web).toMatchObject({
+      host: "shop.example",
+      path: "/pricing",
+      route: "/pricing",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      language: "en-CA",
+      viewport: "lg",
+    });
+    const serialized = JSON.stringify(raw);
+    for (const forbidden of ["private-link-fragment", "query-secret", "ref-secret", "token"]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    const rotated = await admin("/v1/buckets/tracked/rotate-key", {
+      method: "POST",
+      body: JSON.stringify({ label: "site2", origins: ["https://shop.example"] }),
+    });
+    expect(rotated.status).toBe(200);
+    const next = (await rotated.json()) as { origins: string[]; ingestKey: string };
+    expect(next.origins).toEqual(["https://shop.example"]);
+    expect((await send("https://shop.example", { name: "ping" }, key.ingestKey)).status).toBe(401);
+    expect((await send("https://evil.example", { name: "ping" }, next.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", outgoing.body, next.ingestKey)).status).toBe(202);
+  });
+
+  it("rate limits ingest requests per key and visitor address", async () => {
+    await admin("/v1/buckets/limited", { method: "PUT" });
+    const { ingestKey } = await (await admin("/v1/buckets/limited/ingest-keys", {
+      method:"POST", body: JSON.stringify({origins:["https://shop.example"]}),
+    })).json() as {ingestKey:string};
+    const send = () =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ingestKey}`, origin:"https://shop.example" },
+        body: JSON.stringify({ name: "$pv" }),
+      });
+    for (let i = 0; i < 120; i++) expect((await send()).status).toBe(202);
+    const limited = await send();
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expect(await limited.json()).toMatchObject({ error: { code: "rate_limited" } });
   });
 
   it("counts unique visitors from browsers and distinct ids", async () => {
@@ -1433,6 +1833,11 @@ describe("worker", () => {
     expect(ov.stats.stats.map((st) => [st.bucket, st.label, st.value])).toEqual([["sh-web", "Signups", 1]]);
     const stats = (await (await read("stats?range=1h")).json()) as { stats: { bucket: string; label: string }[] };
     expect(stats.stats.map((st) => [st.bucket, st.label])).toEqual([["sh-web", "Signups"]]);
+    // Comparisons read before the shared range, so a share link's stats never carry one.
+    const compared = (await (await read("stats?range=1h&compare=yesterday")).json()) as { stats: { label: string; comparison?: unknown }[] };
+    expect(compared.stats.every((st) => st.comparison === undefined)).toBe(true);
+    const comparedOv = (await (await read("overview?range=1h&compare=lastWeek")).json()) as { stats: { stats: { comparison?: unknown }[] } };
+    expect(comparedOv.stats.stats.every((st) => st.comparison === undefined)).toBe(true);
     expect((await read("stats?range=24h")).status).toBe(403);
     expect((await fetch(`${base}/v1/projects/sh/stats`, { method: "POST", headers: bearer, body: "{}" })).status).toBe(403);
     expect(((await (await read("names?range=7d&buckets=sh-web,sh-api")).json()) as { buckets: string[] }).buckets).toEqual(["sh-web"]);
@@ -1875,6 +2280,118 @@ describe("worker", () => {
     expect(changed).toMatchObject({ id: made.id, metric: "valueSum" });
     const afterMcp = await mcpCall("list_stats", { range: "24h" });
     expect(afterMcp.stats.find((st: { label: string }) => st.label === "MCP average")).toMatchObject({ metric: "valueSum", value: 1354 });
+  });
+
+  it("compares stats with earlier windows and shows whether the change is favorable", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/statscmp", { method: "PUT" })).json()) as { ingestKey: string };
+    // A one-hour current window ending now, and the matching hours yesterday and the day before.
+    const now = Math.floor(Date.now() / 60_000) * 60_000;
+    const H = 3_600_000;
+    const minsAgo = (n: number) => now - n * 60_000;
+    const events = [
+      // The current hour: 5 signups, 1 failure of 4 outcomes, a 75% success rate.
+      ...Array.from({ length: 5 }, (_, i) => ({ name: "signup", ts: minsAgo(5 + i) })),
+      { name: "outcome", ts: minsAgo(5), ok: true },
+      { name: "outcome", ts: minsAgo(6), ok: true },
+      { name: "outcome", ts: minsAgo(7), ok: true },
+      { name: "outcome", ts: minsAgo(8), ok: false },
+      // Yesterday's matching hour: 4 signups, 4 failures of 8 outcomes, a 50% success rate.
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "signup", ts: minsAgo(24 * 60 + 5 + i) })),
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "outcome", ts: minsAgo(24 * 60 + 5 + i), ok: true })),
+      ...Array.from({ length: 4 }, (_, i) => ({ name: "outcome", ts: minsAgo(24 * 60 + 9 + i), ok: false })),
+    ];
+    const ingest = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    expect(ingest.status).toBe(202);
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/statscmp${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: Record<string, unknown>) => {
+      const res = await send("POST", "/stats", body);
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string; direction: string };
+    };
+    const signups = await add({ label: "Signups", name: "signup", direction: "higher" });
+    expect(signups.direction).toBe("higher");
+    const fails = await add({ label: "Failures", name: "outcome", metric: "fail" });
+    // Failure counts infer lower-is-better; a success rate infers higher.
+    expect(fails.direction).toBe("lower");
+    expect((await add({ label: "Rate", name: "outcome", metric: "successRate" })).direction).toBe("higher");
+    await add({ label: "Silent rate", name: "signup", metric: "successRate" });
+    expect((await send("POST", "/stats", { label: "x", name: "signup", direction: "sideways" })).status).toBe(400);
+
+    type Cmp = {
+      mode: string; baseline: number | null; difference: number | null; relative: number | null;
+      unit: string; favorable: boolean | null; incomplete: boolean; windows: { from: string; to: string; value: number | null; complete: boolean }[];
+    };
+    type Listed = { stats: { label: string; value: number | null; direction: string; comparison?: Cmp }[] };
+    const read = async (qs: string) => {
+      const res = await admin(`/v1/buckets/statscmp/stats?${qs}`);
+      expect(res.status, qs).toBe(200);
+      return (await res.json()) as Listed;
+    };
+    const from = new Date(now - H).toISOString();
+    const to = new Date(now).toISOString();
+    const span = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    const byLabel = (l: Listed) => new Map(l.stats.map((st) => [st.label, st]));
+
+    // Without compare the answer is exactly what it was before comparisons existed.
+    const plain = await read(span);
+    expect(plain.stats.every((st) => st.comparison === undefined)).toBe(true);
+
+    const compared = byLabel(await read(`${span}&compare=yesterday&timeZone=UTC`));
+    const signupsCmp = compared.get("Signups")!;
+    expect(signupsCmp.value).toBe(5);
+    expect(signupsCmp.comparison).toMatchObject({ mode: "yesterday", baseline: 4, difference: 1, unit: "percent", favorable: true, incomplete: false });
+    expect(signupsCmp.comparison!.relative).toBeCloseTo(0.25);
+    // The baseline window is the same elapsed hour one day before.
+    expect(Date.parse(signupsCmp.comparison!.windows[0]!.to) - Date.parse(signupsCmp.comparison!.windows[0]!.from)).toBe(H);
+    expect(Date.parse(signupsCmp.comparison!.windows[0]!.to)).toBeLessThanOrEqual(now - 23 * H);
+
+    // Failures fell from 4 to 1: favorable when lower is better.
+    const failsCmp = compared.get("Failures")!;
+    expect(failsCmp.comparison).toMatchObject({ baseline: 4, difference: -3, favorable: true });
+    // The rate rose from 50% to 75%: 25 percentage points, never a relative percentage.
+    const rateCmp = compared.get("Rate")!;
+    expect(rateCmp.value).toBeCloseTo(0.75);
+    expect(rateCmp.comparison!.baseline).toBeCloseTo(0.5);
+    expect(rateCmp.comparison!.difference).toBeCloseTo(0.25);
+    expect(rateCmp.comparison).toMatchObject({ unit: "percentage-points", relative: null, favorable: true });
+    // Signups carried no ok or fail in either window, so the rate has no baseline.
+    expect(compared.get("Silent rate")!.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null });
+
+    // The previous equal period of this hour is the hour before it, which has nothing counted.
+    const prev = byLabel(await read(`${span}&compare=previous`));
+    expect(prev.get("Signups")!.comparison).toMatchObject({ baseline: 0, difference: 5, relative: null, favorable: true });
+    expect(Date.parse(prev.get("Signups")!.comparison!.windows[0]!.to)).toBe(now - H);
+
+    // A week average reads seven matching windows; six empty ones and yesterday's pull it down.
+    const week = byLabel(await read(`${span}&compare=weekAverage`));
+    const weekCmp = week.get("Signups")!.comparison!;
+    expect(weekCmp.windows).toHaveLength(7);
+    expect(weekCmp.baseline).toBeCloseTo(4 / 7);
+
+    // Bad parameters answer 400; the same parameters reach through the project read.
+    expect((await admin(`/v1/buckets/statscmp/stats?${span}&compare=sideways`)).status).toBe(400);
+    expect((await admin(`/v1/buckets/statscmp/stats?${span}&compare=yesterday&timeZone=Nowhere/Such`)).status).toBe(400);
+    expect((await admin("/v1/projects/statscmpproj", { method: "PUT", body: JSON.stringify({ buckets: ["statscmp"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin(`/v1/projects/statscmpproj/stats?${span}&compare=yesterday&timeZone=UTC`)).json()) as { stats: { bucket: string; label: string; comparison?: Cmp }[] };
+    expect(projected.stats.find((st) => st.label === "Signups")).toMatchObject({ bucket: "statscmp" });
+    expect(projected.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ baseline: 4, difference: 1 });
+
+    // The overview carries the same comparison through the bucket's RPC answer.
+    const ov = (await (await admin(`/v1/projects/statscmpproj/overview?range=1h&compare=yesterday&timeZone=UTC`)).json()) as {
+      stats: { stats: { label: string; comparison?: Cmp }[] };
+    };
+    expect(ov.stats.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ mode: "yesterday", baseline: 4, difference: 1 });
+
+    // MCP list_stats passes compare and timeZone through.
+    const { key } = (await (await admin("/v1/buckets/statscmp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
+    const mcp = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_stats", arguments: { range: "1h", compare: "yesterday", timeZone: "UTC" } } }),
+    });
+    const tool = ((await mcp.json()) as any).result.structuredContent;
+    expect(tool.stats.find((st: { label: string }) => st.label === "Signups").comparison).toMatchObject({ mode: "yesterday" });
   });
 
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
@@ -2474,6 +2991,134 @@ describe("worker", () => {
     expect(await names(full.access_token)).toContain("create_bucket");
     const made2 = (await (await rpc("tools/call", { name: "create_bucket", arguments: { name: "oauth-new" } }, full.access_token)).json()) as any;
     expect(made2.result.structuredContent.ingestKey).toMatch(/^oc_oauth-new_/);
+  });
+
+  it("counts rolling active visitors, latest pages and scoped access", async () => {
+    const a = (await (await admin("/v1/buckets/active-a", { method: "PUT" })).json()) as { ingestKey: string };
+    const b = (await (await admin("/v1/buckets/active-b", { method: "PUT" })).json()) as { ingestKey: string };
+    const other = (await (await admin("/v1/buckets/active-other", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const ts = (agoSec: number) => new Date(now - agoSec * 1000).toISOString();
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify(events),
+      });
+    // A: /a then /b; B: /c; C: /b, plus signups (one identified twice, one anonymous) and a gauge.
+    expect(
+      (
+        await send(a.ingestKey, [
+          { name: "$pv", ts: ts(180), ip: "203.0.113.1", props: { page: "/a" } },
+          { name: "$pv", ts: ts(30), ip: "203.0.113.1", props: { page: "/b" } },
+          { name: "$pv", ts: ts(200), ip: "203.0.113.2", props: { page: "/c" } },
+          { name: "$pv", ts: ts(90), ip: "203.0.113.3", props: { page: "/b" } },
+          { name: "signup", ts: ts(20), distinctId: "u1", props: { page: "/b" } },
+          { name: "signup", ts: ts(10), distinctId: "u1", props: { page: "/b" } },
+          { name: "signup", ts: ts(15), ip: "203.0.113.4", props: { page: "/signup" } },
+          { name: "mem", type: "gauge", value: 5, ts: ts(5) },
+        ])
+      ).status,
+    ).toBe(202);
+    expect((await send(b.ingestKey, [{ name: "$pv", ts: ts(5), ip: "203.0.113.5", props: { page: "/z" } }])).status).toBe(202);
+    expect((await send(other.ingestKey, [{ name: "$pv", ts: ts(5), ip: "203.0.113.6" }])).status).toBe(202);
+
+    const raw = await admin("/v1/buckets/active-a/active?window=5m");
+    expect(raw.status).toBe(200);
+    const text = await raw.text();
+    const active = JSON.parse(text) as {
+      asOf: string;
+      windowSeconds: number;
+      activeVisitors: number;
+      pageviews: number;
+      coverage: { from: string; to: string; complete: boolean };
+      pages: { rows: { path: string; visitors: number }[]; otherVisitors: number; unknownVisitors: number };
+    };
+    expect(active).toMatchObject({
+      windowSeconds: 300,
+      activeVisitors: 3,
+      pageviews: 4,
+      pages: { rows: [{ path: "/b", visitors: 2 }, { path: "/c", visitors: 1 }], otherVisitors: 0, unknownVisitors: 0 },
+    });
+    expect(Date.parse(active.asOf)).toBeGreaterThanOrEqual(now);
+    expect(active.coverage).toMatchObject({ complete: false });
+    expect(Date.parse(active.coverage.from)).toBeLessThanOrEqual(Date.parse(active.coverage.to));
+    expect(Date.parse(active.coverage.to)).toBe(Date.parse(active.asOf));
+    // No raw IPs, visitor hashes or individual visitor fields appear in the response.
+    expect(text).not.toContain("203.0.113");
+    expect(text).not.toMatch(/"visitor":/);
+    expect(Object.keys(active).sort()).toEqual(["activeVisitors", "asOf", "coverage", "pages", "pageviews", "windowSeconds"]);
+
+    // Explicit event selection, identified-only mode and gauges.
+    expect(
+      await (await admin("/v1/buckets/active-a/active?window=5m&name=signup")).json(),
+    ).toMatchObject({
+      activeVisitors: 2,
+      pageviews: 3,
+      pages: { rows: [{ path: "/b", visitors: 1 }, { path: "/signup", visitors: 1 }] },
+    });
+    expect(
+      await (await admin("/v1/buckets/active-a/active?window=5m&name=signup&identified=1")).json(),
+    ).toMatchObject({ activeVisitors: 1, pageviews: 2, pages: { rows: [{ path: "/b", visitors: 1 }] } });
+    expect(await (await admin("/v1/buckets/active-a/active?window=1m&name=mem")).json()).toMatchObject({
+      windowSeconds: 60,
+      activeVisitors: 0,
+      pageviews: 0,
+      pages: { rows: [] },
+    });
+    expect((await admin("/v1/buckets/active-a/active?window=2h")).status).toBe(400);
+    expect((await admin("/v1/buckets/active-a/active?window=nope")).status).toBe(400);
+    expect((await admin("/v1/buckets/active-a/active?identified=maybe")).status).toBe(400);
+    expect((await admin("/v1/buckets/nope/active")).status).toBe(404);
+
+    // Imports never enter active state, even with a current timestamp.
+    const manage = ((await (await admin("/v1/buckets/active-a/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const imported = await fetch(`${base}/v1/buckets/active-a/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${manage}` },
+      body: JSON.stringify([{ name: "$pv", ts: new Date(now).toISOString(), ip: "203.0.113.9", props: { page: "/import" } }]),
+    });
+    expect(imported.status).toBe(200);
+    expect(await (await admin("/v1/buckets/active-a/active?window=5m")).json()).toMatchObject({ activeVisitors: 3, pageviews: 4 });
+
+    // Read permissions: a read key for the bucket works; other buckets and anonymous calls do not.
+    const read = ((await (await admin("/v1/buckets/active-a/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const withRead = await fetch(`${base}/v1/buckets/active-a/active?window=5m`, { headers: { authorization: `Bearer ${read}` } });
+    expect(withRead.status).toBe(200);
+    expect(withRead.headers.get("access-control-allow-origin")).toBe("*");
+    const otherKey = ((await (await admin("/v1/buckets/active-other/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await fetch(`${base}/v1/buckets/active-a/active`, { headers: { authorization: `Bearer ${otherKey}` } })).status).toBe(401);
+    expect((await fetch(`${base}/v1/buckets/active-a/active`)).status).toBe(401);
+
+    // A project key reads active for its buckets only; the compact overview field stays range-independent.
+    expect((await admin("/v1/projects/active-proj", { method: "PUT", body: JSON.stringify({ buckets: ["active-a", "active-b"] }) })).status).toBe(201);
+    const projectKey = ((await (await admin("/v1/projects/active-proj/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await fetch(`${base}/v1/buckets/active-a/active`, { headers: { authorization: `Bearer ${projectKey}` } })).status).toBe(200);
+    expect((await fetch(`${base}/v1/buckets/active-other/active`, { headers: { authorization: `Bearer ${projectKey}` } })).status).toBe(403);
+    const one = (await (await admin("/v1/buckets/active-a/overview?range=7d")).json()) as { active: Record<string, unknown> };
+    const short = (await (await admin("/v1/buckets/active-a/overview?range=1h")).json()) as { active: Record<string, unknown> };
+    expect(one.active).toMatchObject({ windowSeconds: 300, activeVisitors: 3, pageviews: 4 });
+    expect(one.active).not.toHaveProperty("pages");
+    expect(short.active).toMatchObject({ activeVisitors: 3, pageviews: 4 });
+    const project = (await (await admin("/v1/projects/active-proj/overview?range=24h")).json()) as { active: Record<string, unknown> };
+    expect(project.active).toMatchObject({ windowSeconds: 300, activeVisitors: 4, pageviews: 5 });
+    expect(project.active).not.toHaveProperty("pages");
+
+    // Deleting a bucket removes its active state; recreating the name starts another generation clean.
+    const gen = (await (await admin("/v1/buckets/active-gen", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await send(gen.ingestKey, [{ name: "$pv", ip: "203.0.113.8", props: { page: "/old" } }])).status).toBe(202);
+    expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({ activeVisitors: 1, pageviews: 1 });
+    expect((await admin("/v1/buckets/active-gen", { method: "DELETE" })).status).toBe(200);
+    expect((await admin("/v1/buckets/active-gen/active")).status).toBe(404);
+    expect((await admin("/v1/buckets/active-gen", { method: "PUT" })).status).toBe(201);
+    expect(await (await admin("/v1/buckets/active-gen/active")).json()).toMatchObject({
+      activeVisitors: 0,
+      pageviews: 0,
+      pages: { rows: [], otherVisitors: 0, unknownVisitors: 0 },
+    });
+
+    const docs = await (await fetch(`${base}/docs`)).text();
+    expect(docs).toContain("/active?window=5m");
   });
 });
 

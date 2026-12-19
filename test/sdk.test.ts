@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createClient } from "../sdk/index";
 
 function fakeFetch(statuses: number[]) {
-  const calls: { url: string; headers: Record<string, string>; events: { name: string; idempotencyKey?: string; type?: string; histogram?: string; unit?: string; value?: number; ok?: boolean; reason?: string; ts?: number; props?: Record<string, unknown> }[] }[] = [];
+  const calls: { url: string; headers: Record<string, string>; events: { name: string; idempotencyKey?: string; type?: string; histogram?: string; unit?: string; value?: number; ok?: boolean; reason?: string; ts?: number; props?: Record<string, unknown>; expectedIntervalMs?: number; graceMs?: number }[] }[] = [];
   const fn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), headers: init!.headers as Record<string, string>, events: JSON.parse(String(init!.body)).events });
     const status = statuses.shift() ?? 202;
@@ -76,6 +76,19 @@ describe("sdk", () => {
     expect(calls[0]!.events).toEqual([{ name: "users_total", type: "gauge", value: 12873, ts: 1_800_000_000_000 }]);
   });
 
+  it("normalizes a gauge freshness monitor to milliseconds", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" });
+    await c.flush();
+    expect(calls[0]!.events).toMatchObject([{ name: "pool_size", type: "gauge", value: 0, expectedIntervalMs: 300_000, graceMs: 60_000 }]);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "soon" })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: 0 })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "3651d" })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "5m", expectedIntervalMs: 60_000 })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { grace: "1m" })).toThrow(TypeError);
+  });
+
   it("sends page view web context with original visitor context", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });
@@ -113,6 +126,26 @@ describe("sdk", () => {
   });
 
 
+  it("sends page views through the pageview helper", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.pageview({
+      ip: "203.0.113.7",
+      web: { url: "https://shop.example/pricing?utm_source=newsletter", referrer: "https://news.example/", language: "en-CA" },
+      props: { variant: "B" },
+    });
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      {
+        name: "$pv",
+        ip: "203.0.113.7",
+        web: { url: "https://shop.example/pricing?utm_source=newsletter", referrer: "https://news.example/", language: "en-CA" },
+        props: { variant: "B" },
+        ts: expect.any(Number),
+      },
+    ]);
+  });
+
   it("sends timings with the versioned millisecond wire format and keeps numeric tracks", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });
@@ -139,6 +172,86 @@ describe("sdk", () => {
     // A disabled client is a true no-op, even for invalid samples.
     const off = createClient({ ...base, fetch: fn, disabled: true });
     expect(() => off.timing("request_duration", -1)).not.toThrow();
+  });
+
+  it("serializes explicit counter increments, defaulting to one and preserving zero", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.increment("whois_inserted", 618, { ts: 1_800_000_000_001, props: { region: "eu" }, idempotencyKey: "whois-618" });
+    c.increment("whois_inserted");
+    c.increment("whois_inserted", 0);
+    c.increment("credits_spent", 12.5);
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      { name: "whois_inserted", type: "counter", value: 618, ts: 1_800_000_000_001, props: { region: "eu" }, idempotencyKey: "whois-618" },
+      { name: "whois_inserted", type: "counter", value: 1, ts: expect.any(Number) },
+      { name: "whois_inserted", type: "counter", value: 0, ts: expect.any(Number) },
+      { name: "credits_spent", type: "counter", value: 12.5, ts: expect.any(Number) },
+    ]);
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "618" as unknown as number]) {
+      expect(() => c.increment("whois_inserted", bad)).toThrow(TypeError);
+    }
+    // A disabled client is a true no-op, even for invalid amounts.
+    const off = createClient({ ...base, fetch: fn, disabled: true });
+    expect(() => off.increment("whois_inserted", Number.NaN)).not.toThrow();
+  });
+
+  it("serializes heartbeats as counted events with the freshness fields", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.heartbeat("whois_worker", { expectedInterval: "5m", ts: 1_800_000_000_010, props: { role: "whois" }, idempotencyKey: "hb-1" });
+    c.heartbeat("whois_worker", { expectedInterval: "5m" });
+    c.heartbeat("whois_worker", { expectedIntervalMs: 300_000, graceMs: 60_000 });
+    c.heartbeat("bare_worker");
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      { name: "whois_worker", ts: 1_800_000_000_010, props: { role: "whois" }, idempotencyKey: "hb-1", expectedIntervalMs: 300_000, graceMs: 0 },
+      { name: "whois_worker", ts: expect.any(Number), expectedIntervalMs: 300_000, graceMs: 0 },
+      { name: "whois_worker", ts: expect.any(Number), expectedIntervalMs: 300_000, graceMs: 60_000 },
+      { name: "bare_worker", ts: expect.any(Number) },
+    ]);
+    expect(calls[0]!.events.some((e) => e.type !== undefined || e.value !== undefined)).toBe(false);
+    for (const bad of [
+      { expectedInterval: "soon" },
+      { expectedInterval: 0 },
+      { expectedInterval: "3651d" },
+      { expectedInterval: "5m", expectedIntervalMs: 60_000 },
+      { grace: "1m" },
+    ]) {
+      expect(() => c.heartbeat("whois_worker", bad)).toThrow(TypeError);
+    }
+    const off = createClient({ ...base, fetch: fn, disabled: true });
+    expect(() => off.heartbeat("whois_worker", { expectedInterval: "soon" })).not.toThrow();
+  });
+
+  it("batches increments and heartbeats, and shutdown flushes what is queued", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn, flushAt: 2 });
+    c.increment("whois_inserted", 2);
+    c.heartbeat("whois_worker", { expectedInterval: "5m" });
+    await c.flush();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.events.map((e) => e.name)).toEqual(["whois_inserted", "whois_worker"]);
+    c.result("whois_job", false, { reason: "timeout" });
+    c.increment("whois_inserted");
+    await c.shutdown();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.events).toMatchObject([
+      { name: "whois_job", ok: false, reason: "timeout" },
+      { name: "whois_inserted", type: "counter", value: 1 },
+    ]);
+  });
+
+  it("keeps result for outcomes with a failure reason", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.result("whois_lookup", false, { reason: "timeout", ts: 1_800_000_000_020 });
+    c.result("whois_lookup", true, { ts: 1_800_000_000_021 });
+    await c.flush();
+    expect(calls[0]!.events).toEqual([
+      { name: "whois_lookup", ts: 1_800_000_000_020, ok: false, reason: "timeout" },
+      { name: "whois_lookup", ts: 1_800_000_000_021, ok: true },
+    ]);
   });
 
   it("flushes on its own once flushAt events are queued", async () => {

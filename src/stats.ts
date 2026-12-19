@@ -11,6 +11,21 @@ export const MAX_STAT_WHERE = 3;
 
 export type StatStatus = "all" | "ok" | "fail";
 
+/** The baseline a caller asks stats to compare with. `off` leaves responses as they were. */
+export const STAT_COMPARISONS = ["off", "previous", "yesterday", "lastWeek", "weekAverage"] as const;
+export type StatComparisonMode = (typeof STAT_COMPARISONS)[number];
+
+/** Which movement a stat calls better; `neutral` reports the change without judging it. */
+export const STAT_DIRECTIONS = ["higher", "lower", "neutral"] as const;
+export type StatDirection = (typeof STAT_DIRECTIONS)[number];
+
+/** A useful starting direction for a stat whose owner did not pick one. The dashboard form mirrors this in `inferStatDirection`. */
+export function defaultStatDirection(metric: StatMetric, status: StatStatus): StatDirection {
+  if (metric === "fail" || (metric === "total" && status === "fail")) return "lower";
+  if (metric === "successRate" || metric === "ok" || (metric === "total" && status === "ok")) return "higher";
+  return "neutral";
+}
+
 /** How a stat turns matching events into its number. Names and units match the Series API metrics. */
 export const STAT_METRICS = ["total", "valueSum", "valueAvg", "lastValue", "successRate", "ok", "fail"] as const;
 export type StatMetric = (typeof STAT_METRICS)[number];
@@ -30,6 +45,7 @@ export interface Stat {
   where: Record<string, PropFilter["value"]>;
   status: StatStatus;
   metric: StatMetric;
+  direction: StatDirection;
   createdAt: string;
 }
 
@@ -40,6 +56,8 @@ export interface StatInput {
   status: StatStatus;
   /** Defaults to total for callers from before metric existed. */
   metric?: StatMetric;
+  /** Defaults to a direction inferred from the metric and outcome. */
+  direction?: StatDirection;
 }
 
 export const STATS_SCHEMA = [
@@ -57,6 +75,24 @@ export const STATS_SCHEMA = [
 /** Added after the first stats release; existing rows keep counting events (`total`). */
 export const STATS_MIGRATIONS = [`ALTER TABLE stats ADD COLUMN metric TEXT NOT NULL DEFAULT 'total'`];
 
+/**
+ * The direction column, added after stats first shipped. Like the marks idempotency key this is
+ * ensured outside the counted migrations: those are ordered, and a migration added in the middle
+ * of them would never run on buckets that already passed its position.
+ */
+export function ensureStatDirection(sql: SqlLike): void {
+  const exists = sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'stats'`).toArray().length > 0;
+  if (!exists) return;
+  const hasColumn = sql.exec<{ name: string }>(`PRAGMA table_info(stats)`).toArray().some((c) => c.name === "direction");
+  if (hasColumn) return;
+  sql.exec(`ALTER TABLE stats ADD COLUMN direction TEXT NOT NULL DEFAULT 'neutral'`);
+  sql.exec(`UPDATE stats SET direction = CASE
+    WHEN metric = 'fail' OR (metric = 'total' AND status = 'fail') THEN 'lower'
+    WHEN metric IN ('successRate', 'ok') OR (metric = 'total' AND status = 'ok') THEN 'higher'
+    ELSE 'neutral'
+  END`);
+}
+
 interface StatRow {
   id: string;
   label: string;
@@ -64,19 +100,22 @@ interface StatRow {
   filter: string;
   status: string;
   metric: string | null;
+  direction: string | null;
   created_at: number;
 }
 
 function stat(r: StatRow): Stat {
   const where = JSON.parse(r.filter) as PropFilter[];
   const metric = STAT_METRICS.includes(r.metric as StatMetric) ? (r.metric as StatMetric) : "total";
+  const status = r.status as StatStatus;
   return {
     id: r.id,
     label: r.label,
     name: r.name,
     where: Object.fromEntries(where.map((w) => [w.key, w.value])),
-    status: r.status as StatStatus,
+    status,
     metric,
+    direction: STAT_DIRECTIONS.includes(r.direction as StatDirection) ? (r.direction as StatDirection) : defaultStatDirection(metric, status),
     createdAt: new Date(Number(r.created_at)).toISOString(),
   };
 }
@@ -90,7 +129,7 @@ export class StatStore {
 
   list(): Stat[] {
     return this.sql
-      .exec<StatRow>(`SELECT id, label, name, filter, status, metric, created_at FROM stats ORDER BY position, created_at, id`)
+      .exec<StatRow>(`SELECT id, label, name, filter, status, metric, direction, created_at FROM stats ORDER BY position, created_at, id`)
       .toArray()
       .map(stat);
   }
@@ -100,15 +139,17 @@ export class StatStore {
     const row = this.sql.exec<{ n: number; p: number | null }>(`SELECT COUNT(*) AS n, MAX(position) AS p FROM stats`).toArray()[0];
     if (Number(row?.n ?? 0) >= MAX_STATS) return null;
     const position = row?.p === null || row?.p === undefined ? 0 : Number(row.p) + 1;
+    const metric = s.metric ?? "total";
     this.sql.exec(
-      `INSERT INTO stats (id, position, label, name, filter, status, metric, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO stats (id, position, label, name, filter, status, metric, direction, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       position,
       s.label,
       s.name,
       JSON.stringify(s.where),
       s.status,
-      s.metric ?? "total",
+      metric,
+      s.direction ?? defaultStatDirection(metric, s.status),
       now,
     );
     return this.list().find((x) => x.id === id)!;
@@ -120,12 +161,13 @@ export class StatStore {
     if (!current) return null;
     const next = { ...statQuery(current), label: current.label, ...s };
     this.sql.exec(
-      `UPDATE stats SET label = ?, name = ?, filter = ?, status = ?, metric = ? WHERE id = ?`,
+      `UPDATE stats SET label = ?, name = ?, filter = ?, status = ?, metric = ?, direction = ? WHERE id = ?`,
       next.label,
       next.name,
       JSON.stringify(next.where),
       next.status,
       next.metric ?? current.metric,
+      s.direction ?? current.direction,
       id,
     );
     return this.list().find((x) => x.id === id)!;
@@ -210,6 +252,11 @@ export function parseStat(body: Record<string, unknown>, partial: boolean): Part
     const metric = body.metric ?? "total";
     if (!STAT_METRICS.includes(metric as StatMetric)) return `metric must be one of ${STAT_METRICS.join(", ")}`;
     out.metric = metric as StatMetric;
+  }
+  if (!partial || body.direction !== undefined) {
+    const direction = body.direction ?? defaultStatDirection((out.metric ?? "total") as StatMetric, (out.status ?? "all") as StatStatus);
+    if (!STAT_DIRECTIONS.includes(direction as StatDirection)) return `direction must be one of ${STAT_DIRECTIONS.join(", ")}`;
+    out.direction = direction as StatDirection;
   }
   if (out.metric !== undefined && out.status !== undefined) {
     const problem = statStatusProblem(out.metric, out.status);

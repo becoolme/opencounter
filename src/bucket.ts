@@ -1,14 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
+import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
+import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
+import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
+import { originAllowed } from "./origins";
 
 const PURGE_BATCH = 10_000;
 const PURGE_EVERY = 6 * HOUR;
@@ -22,6 +25,10 @@ const LIVE_TAG = "live";
 const SHARED_TAG = "shared";
 /** Set by the worker, never by the browser, on a socket a share link opens. */
 export const SHARED_LIVE_HEADER = "x-opencounter-shared-live";
+/** Soft rate controls for a bucket's public ingest keys. */
+export const INGEST_RATE_WINDOW_MS = 60_000;
+export const INGEST_RATE_PER_IP = 120;
+export const INGEST_RATE_PER_KEY = 6_000;
 
 /**
  * One bucket: all events of one product or environment. Each bucket is its own Durable Object
@@ -35,6 +42,27 @@ export class Bucket extends DurableObject<Env> {
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Fixed-window request counters for ingest rate controls, keyed by key and visitor address. */
+  private readonly ingestRate = new Map<string, { windowStart: number; count: number }>();
+
+  private allowIngest(keyId: string, clientIp: string | null, now: number): boolean {
+    if (this.ingestRate.size > 10_000) {
+      for (const [k, v] of this.ingestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.ingestRate.delete(k);
+      if (this.ingestRate.size > 10_000) return false;
+    }
+    const check = (id: string, limit: number): boolean => {
+      const current = this.ingestRate.get(id);
+      if (!current || now - current.windowStart >= INGEST_RATE_WINDOW_MS) {
+        this.ingestRate.set(id, { windowStart: now, count: 1 });
+        return true;
+      }
+      if (current.count >= limit) return false;
+      current.count += 1;
+      return true;
+    };
+    if (clientIp && !check(`ip:${keyId}:${clientIp}`, INGEST_RATE_PER_IP)) return false;
+    return check(`key:${keyId}`, INGEST_RATE_PER_KEY);
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -165,12 +193,12 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** Revokes every ingest key and leaves only the one given. Null when the bucket does not exist. */
-  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null }) {
+  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null }) {
     return this.store.isReady() ? this.store.replaceIngestKeys({ ...k, now: Date.now() }) : null;
   }
 
   /** Null when the bucket does not exist or already has `max` ingest keys. */
-  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; max: number }) {
+  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; max: number }) {
     if (!this.store.isReady() || this.store.countIngestKeys() >= k.max) return null;
     return this.store.createIngestKey({ ...k, now: Date.now() });
   }
@@ -218,17 +246,35 @@ export class Bucket extends DurableObject<Env> {
     anons: (string | null)[] = [],
     name: string | null = null,
     fingerprints?: (string | null)[],
-  ): Promise<{ accepted: number; duplicates: number } | { errors: ValidationError[] } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
-    if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
+    origin: string | null = null,
+    clientIp: string | null = null,
+  ): Promise<
+    | { accepted: number; duplicates: number }
+    | { errors: ValidationError[] }
+    | { conflicts: ValidationError[] }
+    | "unauthorized"
+    | "forbidden"
+    | "rate_limited"
+    | "deleting"
+  > {
+    if (!this.store.isReady()) return "unauthorized";
+    const now = Date.now();
+    const key = this.store.useIngestKeyInfo(keyHash, now);
+    if (!key) return "unauthorized";
+    if (!originAllowed(key.origins, origin)) return "forbidden";
+    if (key.origins) {
+      if (events.some((e) => e.name !== "$pv" || e.expectedIntervalMs !== undefined)) return "forbidden";
+      if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    }
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
-    const now = Date.now();
     const visitors = await this.visitors(events, anons, now);
+    const aliases = await this.activeAliases(events, anons, now);
     // Check again after the async hashing: an ingest that started before deletion was prepared
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
-    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints });
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints, aliases });
     if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
@@ -237,11 +283,42 @@ export class Bucket extends DurableObject<Env> {
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
     }
     const keyed = stored.some((e) => e.idempotencyKey !== undefined);
-    if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+    if ((hasLimit(retention) || outcome.counted || keyed || stored.some((e) => e.type !== "gauge")) && !this.alarmSet) {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
     return { accepted: outcome.accepted, duplicates: outcome.duplicates };
+  }
+
+  /**
+   * Neighbouring-day salted hashes for recent live events near UTC midnight, so the bounded
+   * active overlap counts a visitor crossing midnight once. Null elsewhere and for old events.
+   */
+  private async activeAliases(events: NormalizedEvent[], anons: (string | null)[], now: number): Promise<(string[] | null)[]> {
+    const cache = new Map<string, Promise<string>>();
+    const hashFor = (day: number, id: string) => {
+      const k = `${day}\n${id}`;
+      let h = cache.get(k);
+      if (!h) {
+        h = visitorHash(this.store.uniqueSalt(day), id);
+        cache.set(k, h);
+      }
+      return h;
+    };
+    return Promise.all(
+      events.map((e, i) => {
+        if (e.type === "gauge" || e.ts <= now - MAX_ACTIVE_WINDOW_MS || e.ts > now + ACTIVE_KEEP_MS) return null;
+        const anon = anons[i] ?? null;
+        const id = e.distinctId !== null ? `d:${e.distinctId}` : anon !== null ? `a:${anon}` : null;
+        if (id === null) return null;
+        const day = Math.floor(e.ts / DAY) * DAY;
+        const days: number[] = [];
+        if (e.ts - day < ACTIVE_OVERLAP_MS) days.push(day - DAY);
+        if (day + DAY - e.ts < ACTIVE_OVERLAP_MS) days.push(day + DAY);
+        return days.length ? Promise.all(days.map((d) => hashFor(d, id))) : null;
+      }),
+    );
   }
 
   /**
@@ -272,13 +349,14 @@ export class Bucket extends DurableObject<Env> {
     // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
-    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints });
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints, active: false });
     if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
     if (!outcome.ok) return { conflicts: outcome.errors };
     const stored = outcome.stored.map((i) => events[i]!);
     const keyed = stored.some((e) => e.idempotencyKey !== undefined);
     if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
     return { accepted: outcome.accepted, raw: stored.filter((e) => e.ts >= from.raw).length, duplicates: outcome.duplicates };
@@ -346,8 +424,25 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.names(q) : null;
   }
 
-  async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }) {
+  async listMonitoring() {
+    return this.store.isReady() ? this.store.listMonitoring() : null;
+  }
+
+  async setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }) {
+    return this.store.isReady() ? this.store.setMonitoring(name, settings) : null;
+  }
+
+  async clearMonitoring(name: string) {
+    return this.store.isReady() ? this.store.clearMonitoring(name) : null;
+  }
+
+  async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number; include?: SeriesInclude[] }) {
     return this.store.isReady() ? this.store.series(q) : null;
+  }
+
+  /** Rolling active visitors with their latest pages; null when the bucket does not exist. */
+  async active(q: ActiveAsk & { asOf: number }) {
+    return this.store.isReady() ? this.store.active(q) : null;
   }
 
   async reasons(q: { name: string; from: number; to: number; limit: number }) {
@@ -399,9 +494,12 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.eventDeletions() : null;
   }
 
-  /** Whether `keyHash` is one of this bucket's ingest keys. */
-  async isIngestKey(keyHash: string): Promise<boolean> {
-    return this.store.isReady() && this.store.useIngestKey(keyHash, Date.now());
+  /** Only unrestricted server keys may create deployment marks. */
+  async isIngestKey(keyHash: string): Promise<boolean | "forbidden"> {
+    if (!this.store.isReady()) return false;
+    const key: IngestKey | null = this.store.useIngestKeyInfo(keyHash, Date.now());
+    if (!key) return false;
+    return key.origins ? "forbidden" : true;
   }
 
   /** Null when the bucket does not exist; otherwise what adding the mark did. */
@@ -419,23 +517,66 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * The bucket's stats with their counts over [from, to). `rawFrom` is from when raw events are
-   * kept, which is where counts of stats with property filters start.
+   * The bucket's stats with their counts over [from, to), optionally compared with a baseline.
+   * `rawFrom` is from when raw events are kept, which is where counts of stats with property filters start.
    */
-  async listStats(q: { from: number; to: number }) {
+  async listStats(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
-  private statCounts(q: { from: number; to: number }) {
+  private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
-    const counts = this.store.countStats(stats.map(statQuery), q.from, q.to);
+    const queries = stats.map(statQuery);
+    const counts = this.store.countStats(queries, q.from, q.to);
     const rawFrom = this.rawFrom(q.from, q.to);
+    const mode = q.comparison?.mode ?? "off";
+    // Every stat in a baseline window is read in one countStats call; the week average reuses the
+    // same batch for each of its seven windows rather than querying one stat at a time.
+    const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
+    // A clock change can collapse or reverse a shifted wall-clock interval.
+    // Do not turn an invalid baseline into a measured zero.
+    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
+    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
         const { value, trend, step } = counts[i]!;
         // A stat with property filters has no count for steps that end before raw events start.
         const raw = Object.keys(s.where).length > 0;
-        return { ...s, value, trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)), trendStep: step };
+        let comparison: StatComparison | null = null;
+        if (mode !== "off") {
+          const values = windows.map((w, j) => ({
+            ...w,
+            value: baseline[j]?.[i]?.value ?? null,
+            complete: w.to > w.from && (raw ? rawStarts[j]! : rollupStart) <= w.from,
+          }));
+          const compared = compareStatMetric({
+            mode,
+            metric: s.metric,
+            direction: s.direction,
+            current: value,
+            windows: values,
+            currentComplete: (raw ? rawFrom : rollupStart) <= q.from,
+          });
+          comparison = {
+            mode,
+            ...compared,
+            windows: values.map((w) => ({
+              from: new Date(w.from).toISOString(),
+              to: new Date(w.to).toISOString(),
+              value: w.value,
+              complete: w.complete,
+            })),
+          };
+        }
+        // Without a comparison the answer is exactly what it was before comparisons existed.
+        return {
+          ...s,
+          value,
+          trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)),
+          trendStep: step,
+          ...(comparison ? { comparison } : {}),
+        };
       }),
       rawFrom,
     };
@@ -447,6 +588,7 @@ export class Bucket extends DurableObject<Env> {
     const s = this.store;
     const names = a.names ? s.names(a.names) : null;
     const series = a.series ? s.series(a.series) : null;
+    const active = a.active ? s.activeSummary(a.active) : null;
     let each = a.each ?? null;
     let reasons = a.reasons ?? null;
     if (a.top && names && a.series) {
@@ -458,6 +600,7 @@ export class Bucket extends DurableObject<Env> {
       series,
       prev: a.prev ? s.series(a.prev) : null,
       names,
+      active,
       uv: a.uv ? s.series(a.uv) : null,
       uvNames: a.uvNames ? s.names(a.uvNames) : null,
       pv: a.pv ? s.series(a.pv) : null,
@@ -648,10 +791,12 @@ export class Bucket extends DurableObject<Env> {
     const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
     const more = purged.more || archived.more;
     const nextExpiry = purged.nextExpiry;
-    const next = more ? now + 1000 : nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    const regular = nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
+    const next = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);
-      this.alarmSet = true;
+      this.alarmSet = next <= now + HOUR;
     }
   }
 }
