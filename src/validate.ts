@@ -78,6 +78,55 @@ export interface ValidationError {
 }
 
 /**
+ * A stable, safe classification of a rejected entry for diagnostics. Unlike messages, codes never
+ * interpolate attacker-controlled field names, event names or values.
+ */
+export function validationErrorCode(message: string): string {
+  if (message.startsWith("Send an event")) return "invalid_batch_shape";
+  if (message === "The batch is empty") return "empty_batch";
+  if (message.startsWith("At most ")) return "batch_too_large";
+  if (message === "An event must be an object") return "invalid_event_shape";
+  if (message.startsWith("Unknown field")) return "unknown_field";
+  if (message.startsWith("name must")) return "invalid_name";
+  if (message === "ip must be an IPv4 or IPv6 address") return "invalid_ip";
+  if (message.startsWith("$pv needs ip")) return "missing_ip";
+  if (message === "ts is required when importing") return "missing_ts";
+  if (message.startsWith("ts must") || message === "ts is not a valid time") return "invalid_ts";
+  if (message.startsWith("ts is more than 7 days")) return "ts_too_old_for_live";
+  if (message.startsWith("ts is more than 3650 days")) return "ts_out_of_range";
+  if (message === "ts is in the future") return "ts_in_future";
+  if (message.startsWith("ts is before ")) return "event_before_retention";
+  if (message.startsWith("ok must")) return "invalid_ok";
+  if (message.startsWith("reason must")) return "invalid_reason";
+  if (message.startsWith("value must")) return "invalid_value";
+  if (message.startsWith("type must")) return "invalid_type";
+  if (message === "a gauge needs a value") return "gauge_needs_value";
+  if (message === "a timing needs a value in milliseconds") return "timing_needs_value";
+  if (message.startsWith("a timing value must")) return "invalid_timing_value";
+  if (message === 'unit must be "ms"') return "invalid_timing_unit";
+  if (message === 'histogram must be "v1"') return "invalid_timing_histogram";
+  if (message === "unit is only for timing events") return "unexpected_timing_unit";
+  if (message === "histogram is only for timing events") return "unexpected_timing_histogram";
+  if (message === "$pv is a counter") return "page_view_cannot_be_gauge";
+  if (message === "web is only allowed on $pv") return "unexpected_web_context";
+  if (message.startsWith("web.")) return "invalid_web_context";
+  if (message === "web must be an object" || message === "web has an unknown field") return "invalid_web_context";
+  if (message.startsWith("distinctId must")) return "invalid_distinct_id";
+  if (message.startsWith("idempotencyKey must")) return "invalid_idempotency_key";
+  if (message === "idempotencyKey was already used with different content") return "idempotency_key_conflict";
+  if (message.startsWith("props may have")) return "too_many_props";
+  if (message === "props must be an object") return "invalid_props";
+  if (message.startsWith("props key")) return "invalid_prop_key";
+  if (message.startsWith("props.") && message.includes("longer than")) return "prop_value_too_long";
+  if (message.startsWith("props.")) return "invalid_prop_value";
+  if (message.startsWith("expectedInterval") || message.startsWith("grace")) return "invalid_monitoring_schedule";
+  if (message.startsWith("event \"") && message.includes("is already a")) return "event_type_conflict";
+  if (message.startsWith("event \"") && message.includes("uses histogram")) return "timing_metadata_conflict";
+  if (message.startsWith("timing histograms support only")) return "unsupported_timing_histogram";
+  return "invalid_event";
+}
+
+/**
  * `ips` holds each event's `ip`, or null. An IP address is only hashed for unique visitor counts
  * and is never stored, so it is kept apart from the events.
  */

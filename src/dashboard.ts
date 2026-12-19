@@ -318,6 +318,28 @@ button.ev:hover{background:var(--sel)}
 .rc .o{text-align:right;color:var(--muted)}
 .rc .o.ok{color:var(--green-ink)}
 .rc .o.bad{color:var(--fail-ink)}
+.insp-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
+.insp-controls input{flex:1 1 120px;min-width:0;height:30px;padding:5px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
+.insp-controls select{height:30px;padding:4px 6px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
+.insp-note{padding:0 18px 10px;color:var(--muted);font-size:12px}
+.insp-list{padding:4px 0 8px;font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.45}
+.ix{padding:8px 18px;border-top:1px solid var(--line2)}
+.ix:first-child{border-top:0}
+.ix .xh{display:flex;align-items:center;gap:7px;min-width:0}
+.ix .xn{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ix .xr{margin-left:auto;color:var(--faint);font-size:11px;white-space:nowrap}
+.xtag{flex:none;padding:1px 5px;border-radius:3px;background:var(--chip);color:var(--green-ink);font-size:10.5px}
+.xtag.g{background:var(--track);color:var(--gauge)}
+.xtag.neutral{background:var(--track);color:var(--muted)}
+.xtag.bad{background:var(--warn-bg);color:var(--fail-ink)}
+.xtag.late{background:var(--warn-bg);color:var(--mark)}
+.ix .xt{margin-top:4px;color:var(--muted);overflow-wrap:anywhere}
+.ix .xc{margin-top:4px;color:var(--ink2)}
+.ix .xc b{font-weight:500;color:var(--green-ink)}
+.ix.bad .xc b{color:var(--fail-ink)}
+.ix details{margin-top:5px;color:var(--muted)}
+.ix summary{cursor:pointer;color:var(--faint)}
+.ix pre{margin:5px 0 0;max-height:180px;overflow:auto;padding:7px 8px;border:1px solid var(--line2);border-radius:4px;background:var(--sel);white-space:pre-wrap;overflow-wrap:anywhere;font-size:11.5px}
 .mrow{display:grid;grid-template-columns:76px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 18px;border-top:1px solid var(--line2)}
 .mrow:first-child{border-top:0}
 .mrow .t{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint);padding-top:1px}
@@ -2093,7 +2115,7 @@ function startLive(buckets, onItems, onStatus, onResync) {
           L.retry = 0;
           L.setStatus("live");
           if (again) L.onResync();
-        } else if (m.type === "events") L.onItems(b, m.items || []);
+        } else if (m.type === "events") L.onItems(b, m.items || [], m);
       };
       s.onclose = () => retry();
       return s;
@@ -2148,6 +2170,253 @@ function mergeActivePages(list) {
     .sort((a, b) => b.visitors - a.visitors || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   for (const r of sorted.slice(8)) other += r.visitors;
   return { rows: sorted.slice(0, 8), otherVisitors: other, unknownVisitors: unknown };
+}
+
+/* ---------------- Live Inspector ---------------- */
+
+const INSPECTOR_ROWS = 100;
+/** UTC, with the date visible: inspector rows explain late data as much as current data. */
+function utcFull(t) {
+  if (t === null || t === undefined || !Number.isFinite(t)) return "—";
+  return new Date(t).toISOString().replace("T", " ").replace(".000Z", "Z");
+}
+function timeValue(v) { return typeof v === "number" ? v : Date.parse(v); }
+/** Exact numbers matter when reconciling a submission with a contribution; do not round them like chart tiles. */
+function exactNum(v) { return v === null || v === undefined ? "—" : String(v); }
+
+/**
+ * The manager-only inspector. Initial rows come from the same recent raw events the REST API
+ * reads; after that the manager sockets carry detailed rows with each live push. Rows are kept in
+ * this page only, capped, and deduplicated by raw id so reconnecting does not repeat them.
+ */
+function liveInspector(buckets, seq) {
+  const rows = [];
+  const keys = new Set();
+  const pending = [];
+  let rowSeq = 0;
+  let paused = false;
+  let refreshing = false;
+  let droppedEvents = 0;
+  let droppedRejections = 0;
+
+  const nameInput = el("input", { type: "search", placeholder: "Filter event name", "aria-label": "Filter by event name", autocomplete: "off", spellcheck: "false" });
+  const statusInput = el("select", { "aria-label": "Filter by status" },
+    el("option", { value: "all", text: "All statuses" }),
+    el("option", { value: "ok", text: "Succeeded" }),
+    el("option", { value: "fail", text: "Failed" }),
+    el("option", { value: "none", text: "No status" }),
+    el("option", { value: "rejected", text: "Rejected / deduplicated" }));
+  const pauseBtn = el("button", { class: "btn small", type: "button", text: "Pause", "aria-pressed": "false" });
+  const note = el("div", { class: "insp-note", text: "Loading inspection rows…" });
+  const dropped = el("div", { class: "insp-note", hidden: true });
+  const list = el("div", { class: "insp-list" });
+
+  const keyOf = (r) => {
+    if (r.kind === "rejected") return "rj:" + r.bucket + ":" + r.id + ":" + r.receivedAt;
+    if (r.id !== null) return "ac:" + r.bucket + ":" + r.id;
+    // A live-only row has no raw id (raw retention is off, or this late event is outside it).
+    // There is no stored copy to deduplicate it against, so keep every one, even identical twins.
+    return "ac:" + r.bucket + ":live:" + rowSeq++;
+  };
+  const acceptedRow = (bucket, e) => {
+    const type = e.type === "gauge" || e.type === "counter" || e.type === "timing" ? e.type : null;
+    const c = e.contribution || {};
+    return {
+      kind: "accepted",
+      bucket,
+      id: typeof e.id === "number" ? e.id : null,
+      eventAt: timeValue(e.eventAt),
+      receivedAt: timeValue(e.receivedAt),
+      name: String(e.name || ""),
+      type,
+      status: e.status || (e.payload && e.payload.ok === true ? "ok" : e.payload && e.payload.ok === false ? "fail" : "none"),
+      value: typeof e.value === "number" ? e.value : null,
+      contribution: Object.assign({}, c, { slot: timeValue(c.slot) }),
+      payload: e.payload || {},
+    };
+  };
+  const rejectionRow = (bucket, r) => ({
+    kind: "rejected",
+    bucket,
+    id: String(r.id || ""),
+    batch: String(r.batch || ""),
+    index: typeof r.index === "number" ? r.index : -1,
+    code: String(r.code || "invalid_event"),
+    receivedAt: timeValue(r.receivedAt),
+    eventAt: 0,
+  });
+
+  const shown = () => {
+    const term = nameInput.value.trim();
+    const status = statusInput.value;
+    return rows.filter((r) => {
+      if (term && (r.kind !== "accepted" || !r.name.includes(term))) return false;
+      if (status === "all") return true;
+      if (status === "rejected") return r.kind === "rejected";
+      return r.kind === "accepted" && r.status === status;
+    });
+  };
+  const contributionText = (r) => {
+    const c = r.contribution || {};
+    const gauge = r.type === "gauge";
+    const total = typeof c.total === "number" ? c.total : 1;
+    const parts = [total === 1 ? (gauge ? "+1 report" : "+1 event") : (total < 0 ? "" : "+") + exactNum(total) + " total"];
+    if (c.ok) parts.push("+1 ok");
+    if (c.fail) parts.push("+1 failure");
+    if (c.valueCount) parts.push((c.valueSum < 0 ? "" : "+") + exactNum(c.valueSum) + " value sum");
+    if (gauge) parts.push("reading " + exactNum(c.gaugeReading) + " (latest wins)");
+    if (c.timing) parts.push("timing bin ≥ " + exactNum(c.timing.edge) + " ms");
+    return parts.join(" · ") + " · slot " + utcFull(c.slot);
+  };
+  const payloadDetails = (r) => {
+    // fromEntries keeps even a valid property literally named "__proto__" as data.
+    const clean = Object.fromEntries(Object.entries(r.payload || {}).filter(([, v]) => v !== null && v !== undefined));
+    if (!Object.keys(clean).length) return null;
+    return el("details", {}, el("summary", { text: "sanitized payload" }), el("pre", { text: JSON.stringify(clean, null, 2) }));
+  };
+  const rowEl = (r) => {
+    if (r.kind === "rejected") {
+      const duplicate = r.code === "deduplicated";
+      return el("div", { class: "ix bad" },
+        el("div", { class: "xh" },
+          el("span", { class: "xn", text: duplicate ? "deduplicated input" : "rejected input" }),
+          el("span", { class: "xtag bad", text: duplicate ? "deduplicated" : "rejected" }),
+          buckets.length > 1 ? el("span", { class: "xr", text: r.bucket }) : null),
+        el("div", { class: "xt", text: "received " + utcFull(r.receivedAt) + " · batch " + r.batch + " · index " + (r.index < 0 ? "whole batch" : r.index) }),
+        el("div", { class: "xc" }, el("b", { text: "Contribution" }), duplicate ? " 0 · an identical keyed event was already stored" : " 0 · nothing stored"),
+        el("div", { class: "xt", text: (duplicate ? "code " : "error ") + r.code + " · no request body, key, IP address or invalid payload kept" }));
+    }
+    const late = r.receivedAt - r.eventAt > 300000;
+    const type = r.type || "unknown";
+    return el("div", { class: "ix" },
+      el("div", { class: "xh" },
+        el("span", { class: "xn", text: r.name }),
+        el("span", { class: "xtag" + (r.type === "gauge" ? " g" : ""), title: r.type ? null : "Stored before event types were kept", text: type }),
+        r.status === "ok" ? el("span", { class: "xtag", text: "succeeded" }) : r.status === "fail" ? el("span", { class: "xtag bad", text: "failed" }) : el("span", { class: "xtag neutral", text: "no status" }),
+        late ? el("span", { class: "xtag late", title: "The event time is more than five minutes before its receipt time", text: "late" }) : null,
+        buckets.length > 1 ? el("span", { class: "xr", text: r.bucket }) : null),
+      el("div", { class: "xt", text: "event " + utcFull(r.eventAt) + " · received " + utcFull(r.receivedAt) + " · submitted value " + exactNum(r.value) }),
+      el("div", { class: "xc" }, el("b", { text: "Contribution" }), " " + contributionText(r)),
+      payloadDetails(r));
+  };
+  const drawDropped = () => {
+    dropped.hidden = !droppedEvents && !droppedRejections;
+    dropped.textContent = dropped.hidden ? "" : "Live detail cap reached: " + droppedEvents + " accepted and " + droppedRejections + " rejected rows were omitted. Some rows may be unavailable.";
+  };
+  const draw = () => {
+    const matching = shown();
+    list.replaceChildren(...(matching.length ? matching.map(rowEl) : [el("p", { class: "empty", style: "padding:12px 18px", text: rows.length ? "No rows match these filters." : "No inspection rows yet." })]));
+    drawDropped();
+  };
+  const addRows = (incoming) => {
+    let added = 0;
+    for (const r of incoming) {
+      const key = keyOf(r);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      r.key = key;
+      rows.push(r);
+      added++;
+    }
+    if (!added) return 0;
+    rows.sort((a, b) => b.receivedAt - a.receivedAt || (b.eventAt || 0) - (a.eventAt || 0) || ((typeof b.id === "number" ? b.id : 0) - (typeof a.id === "number" ? a.id : 0)) || String(b.id).localeCompare(String(a.id)));
+    while (rows.length > INSPECTOR_ROWS) keys.delete(rows.pop().key);
+    draw();
+    return added;
+  };
+  const drawMeta = (parts) => {
+    if (!parts.length) {
+      note.textContent = "Inspector unavailable: no bucket answered. Read-only keys cannot use it.";
+      return;
+    }
+    const hs = parts.map((p) => p.history || {});
+    const noRaw = hs.some((h) => h.rawAvailable === false);
+    const bounded = hs.filter((h) => typeof h.rawRetentionDays === "number" && h.rawRetentionDays > 0);
+    const unbounded = hs.some((h) => h.rawUnbounded === true);
+    const dayCounts = [...new Set(bounded.map((h) => h.rawRetentionDays))].sort((a, b) => a - b);
+    const raw = noRaw
+      ? "Some buckets do not keep raw events; their accepted rows appear only while live."
+      : unbounded
+        ? "Accepted history comes from raw events kept without a time limit."
+        : dayCounts.length > 1
+          ? "Accepted history comes from raw events, kept " + dayCounts[0] + " to " + dayCounts[dayCounts.length - 1] + " days depending on the bucket."
+          : dayCounts.length
+            ? "Accepted history comes from raw events, kept about " + dayCounts[0] + " days."
+            : "Accepted history comes from raw events.";
+    const since = Math.min(...hs.map((h) => timeValue(h.diagnosticsSince)).filter(Number.isFinite));
+    const ttl = Math.round(((hs[0] && hs[0].diagnosticsTtlMs) || 900000) / 60000);
+    const cap = (hs[0] && hs[0].diagnosticsMaxEntries) || 100;
+    note.textContent = "At most " + INSPECTOR_ROWS + " rows are shown. " + raw + " Rejection diagnostics are in memory only, up to " + cap + " entries for at most " + ttl + " minutes" + (Number.isFinite(since) ? ", available since " + utcFull(since) : "") + "; older, evicted or pre-restart diagnostics are unavailable. Contribution is what each row added, not the current aggregate.";
+  };
+  const holdRows = (incoming) => {
+    pending.push(...incoming);
+    while (pending.length > INSPECTOR_ROWS) { if (pending.shift().kind === "rejected") droppedRejections++; else droppedEvents++; }
+  };
+  let refreshAgain = false;
+  const refresh = async () => {
+    if (paused) return;
+    if (refreshing) { refreshAgain = true; return; }
+    refreshing = true;
+    try {
+      do {
+        refreshAgain = false;
+        try {
+          const q = new URLSearchParams({ limit: String(INSPECTOR_ROWS) });
+          const parts = (await Promise.all(buckets.map((b) =>
+            api("/v1/buckets/" + encodeURIComponent(b) + "/inspect?" + q).then((r) => Object.assign({ bucket: b }, r), soft)))).filter(Boolean);
+          if (seq !== loadSeq) break;
+          const incoming = [];
+          for (const p of parts) {
+            for (const e of p.events || []) incoming.push(acceptedRow(p.bucket, e));
+            for (const r of p.rejections || []) incoming.push(rejectionRow(p.bucket, r));
+          }
+          // A refresh already in flight when Pause was pressed must not move the rows either.
+          if (paused) holdRows(incoming); else addRows(incoming);
+          drawMeta(parts);
+          draw();
+        } catch (x) {
+          fail(x);
+        }
+      } while (refreshAgain && !paused && seq === loadSeq);
+    } finally {
+      refreshing = false;
+    }
+  };
+  pauseBtn.addEventListener("click", () => {
+    paused = !paused;
+    pauseBtn.textContent = paused ? "Resume" : "Pause";
+    pauseBtn.setAttribute("aria-pressed", String(paused));
+    if (!paused) {
+      const held = pending.splice(0);
+      addRows(held);
+      refresh();
+    }
+    draw();
+  });
+  nameInput.addEventListener("input", draw);
+  statusInput.addEventListener("change", draw);
+
+  const panel = el("section", { class: "panel", "aria-label": "Live Inspector" },
+    el("div", { class: "phead" }, el("span", { class: "t", text: "Live Inspector" }), el("span", { class: "s", text: "accepted rows + rejected input" })),
+    el("div", { class: "insp-controls" }, pauseBtn, nameInput, statusInput),
+    note,
+    dropped,
+    list);
+
+  const saw = (bucket, push) => {
+    if (seq !== loadSeq) return;
+    droppedEvents += push.droppedEvents || 0;
+    droppedRejections += push.droppedRejections || 0;
+    const incoming = [];
+    for (const e of push.events || []) incoming.push(acceptedRow(bucket, e));
+    for (const r of push.rejections || []) incoming.push(rejectionRow(bucket, r));
+    if (paused) holdRows(incoming);
+    else addRows(incoming);
+    draw();
+  };
+
+  refresh();
+  return { panel, saw, refresh };
 }
 
 function change(a, b) { return b ? (a - b) / b : null; }
@@ -2262,6 +2531,8 @@ async function load(main, quiet, keepLive) {
   statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
     ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard, activeControl) : null;
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
+  // Manager-only: public pages and share links keep the small Recent panel instead.
+  const inspectorUi = !PUB && buckets.length ? liveInspector(buckets, seq) : null;
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -2538,7 +2809,7 @@ async function load(main, quiet, keepLive) {
       rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
     placeDrill();
 
-    const right = POLLS ? [reasonsPanel, marksPanel] : [reasonsPanel, recentPanel, marksPanel];
+    const right = POLLS ? [reasonsPanel, marksPanel] : [reasonsPanel, inspectorUi ? inspectorUi.panel : recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {
       right.push(el("section", { class: "panel", "aria-label": "By bucket" },
         el("div", { class: "phead" }, el("span", { class: "t", text: "By bucket" }), el("span", { class: "s", text: v.event || "all events" })),
@@ -2592,8 +2863,9 @@ async function load(main, quiet, keepLive) {
     }, Math.max(250, gaugeAt + GAUGE_MS - Date.now()));
   };
   const isGauge = (it) => it.type === "gauge" || d.names.some((n) => n.name === it.name && n.type === "gauge");
-  const onItems = (bucket, items) => {
+  const onItems = (bucket, items, push) => {
     if (seq !== loadSeq) return;
+    if (inspectorUi) inspectorUi.saw(bucket, push || {});
     for (const it of items) {
       pulse[PULSE_BINS - 1] += it.total;
       if (statsUi) statsUi.saw(it, bucket);
@@ -2658,7 +2930,15 @@ async function load(main, quiet, keepLive) {
     for (const s of box.querySelectorAll(".seen[data-t]")) s.textContent = ago(Number(s.dataset.t));
     for (const s of box.querySelectorAll(".mon-age[data-t]")) s.textContent = ago(Number(s.dataset.t));
   }, CLOCK_MS);
-  const onStatus = () => drawPulse();
+  let inspectorSynced = false;
+  const onStatus = (st) => {
+    drawPulse();
+    // Close the small gap between the first inspection read and the sockets going live.
+    if (st === "live" && inspectorUi && !inspectorSynced) {
+      inspectorSynced = true;
+      inspectorUi.refresh();
+    }
+  };
   const onResync = () => load(main, true);
   // Refresh the rolling active card every 20 s while the tab is visible. Public pages with polling
   // refresh through their overview; a live share reloads its overview quietly to age the window.
@@ -2682,6 +2962,8 @@ async function load(main, quiet, keepLive) {
   } else if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
+    // Kept sockets do not send another ready message, so close the redraw's inspection gap here.
+    if (inspectorUi) inspectorUi.refresh();
     drawPulse();
   } else startLive(buckets, onItems, onStatus, onResync);
 }

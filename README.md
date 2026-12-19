@@ -366,6 +366,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
+| `GET /v1/buckets/:b/inspect?name&limit` | Manager-only ingestion inspection: accepted rows in receipt order with contributions and sanitized payloads, plus short-lived rejection diagnostics |
 | `DELETE /v1/buckets/:b/events?name` | Deletes one exact event name's raw data, rollups, cached gauge reading and type in this bucket; needs manage access. Archive objects are not rewritten, but archive reads hide the deleted rows; usage accounting is unchanged |
 | `GET /v1/buckets/:b/archive?from&to` | [Archive](#archive-to-r2) objects per UTC day (default last 30 days) |
 | `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
@@ -412,6 +413,34 @@ curl "https://<worker>/v1/buckets/myapp/series?name=whois_inserted&interval=1h&i
 #  "summary":{"total":1354,"ok":0,"fail":0,"successRate":null,"valueSum":1354,"valueCount":2,"valueAvg":677,
 #   "submissionCount":2,"valueMin":616,"valueMax":738}}
 ```
+
+## Inspect ingestion
+
+`GET /v1/buckets/:b/inspect` is the manager-only feed behind the dashboard's **Live Inspector**. It returns recent
+accepted rows in ingestion order and short-lived rejection diagnostics. Each accepted row separates the submitted value
+from its `contribution` — what that one event added when stored — so a value is never mistaken for the current aggregate:
+
+```json
+{
+  "name": "export_run",
+  "type": "counter",
+  "value": 738,
+  "contribution": { "total": 1, "valueSum": 738, "valueCount": 1, "slot": "2026-12-09T12:00:00.000Z" }
+}
+```
+
+An event without a `value` is a counter increment: it contributes `total: 1` and `valueCount: 0`. An ordinary numeric
+sample, such as a duration, contributes the same one event plus its own value. Two such events with values 738 and 616
+therefore produce a series aggregate of `total: 2` and `valueSum: 1354`, while each row still shows `total: 1` and its
+own sample. An explicit counter (`type: "counter"`) instead counts its value as the increment, so its `total` is that
+value. A gauge row reports `gaugeReading` (including zero); the latest reading wins. A timing row names the histogram
+`bin` and its lower `edge` in milliseconds. Rows carry UTC `eventAt` and `receivedAt`, type, status and a sanitized
+payload. Values of credential-looking property keys are `[redacted]`; IPs, visitor hashes and keys are never included.
+
+Rejected entries of authenticated ingest or import requests appear only as a batch id, entry index and safe error code —
+including deduplicated retries, which are valid input but contribute nothing. They live in memory only (at most 100
+entries for at most 15 minutes) and vanish when the bucket restarts; failed authentication is never attributed
+to a bucket. The response's `history` object says exactly how far raw events and diagnostics can reach.
 
 ## Unique visitors
 
@@ -1021,7 +1050,10 @@ shows the project, bucket and exact event name (with a bucket choice when severa
 event's data. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
-one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed.
+one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed. Its manager-only
+**Live Inspector** can pause and resume the ingestion stream and filter it by event name or status. Rows show UTC event
+and receipt times, type, submitted value, the contribution that row made (distinct from the current aggregate) and a
+sanitized payload, alongside bounded rejection diagnostics.
 
 ### Live updates
 
@@ -1043,7 +1075,8 @@ setInterval(() => ws.send("ping"), 30_000); // answered with "pong"
 
 A bucket gathers what it stores for a second and pushes it added up per event name and 5-minute `slot` (ms since the
 epoch; `last` is the newest event time in it). Gauge items carry `type: "gauge"`; timing items carry
-`type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). The ticket only matters when connecting; an open socket stays open until
+`type: "timing"` and `timing` (the same fields as a series point, including sparse `bins`). Admin-ticket sockets also carry a bounded sample of detailed accepted
+rows and rejection diagnostics for the inspector; share-link sockets receive only the aggregate `items`. The ticket only matters when connecting; an open socket stays open until
 either side closes it or the bucket is deleted. Changing `ADMIN_TOKEN` voids tickets not yet used. A bucket accepts 50
 live sockets. Sockets use the Durable Object WebSocket hibernation API, so an idle bucket can be evicted while they stay
 open.

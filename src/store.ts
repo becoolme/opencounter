@@ -302,6 +302,10 @@ export interface StoredEvent {
   ts: string;
   receivedAt: string;
   name: string;
+  /** Populated by inspection reads from the type metadata of the event's name. */
+  type?: EventType;
+  /** The amount this row added to `total`; populated by inspection reads. */
+  increment?: number;
   ok: boolean | null;
   reason: string | null;
   value: number | null;
@@ -554,6 +558,8 @@ const MIGRATIONS = [
       type = COALESCE(event_monitoring.type, excluded.type),
       last_seen_at = MAX(COALESCE(event_monitoring.last_seen_at, excluded.last_seen_at), excluded.last_seen_at)`,
   `CREATE INDEX IF NOT EXISTS event_monitoring_active ON event_monitoring (expected_interval_ms) WHERE expected_interval_ms IS NOT NULL`,
+  // Receipt-order inspection of one name: raw-event ids increase in storage order.
+  `CREATE INDEX IF NOT EXISTS events_name_id ON events (name, id)`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -736,6 +742,8 @@ export type InsertResult =
       duplicates: number;
       /** Indexes into the input events that were newly stored. */
       stored: number[];
+      /** The raw row id of each input event, or null for duplicates and events raw retention did not keep. */
+      rawIds: (number | null)[];
     }
   | { ok: false; typeConflict?: boolean; errors: ValidationError[] };
 
@@ -1483,7 +1491,7 @@ export class Store {
         stored.push(i);
       }
       if (errors.length) return { ok: false, errors: errors.slice(0, 20) };
-      if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored };
+      if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored, rawIds: events.map(() => null) };
 
       const storedEvents = stored.map((i) => events[i]!);
       const storedVisitors = stored.map((i) => visitors[i] ?? null);
@@ -1565,6 +1573,7 @@ export class Store {
       }
 
       // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
+      const rawIds: (number | null)[] = events.map(() => null);
       const seen = new Map<string, { day: number; name: string; h: string }>();
       let firstDay: number | null = null;
       storedEvents.forEach((e, i) => {
@@ -1608,9 +1617,11 @@ export class Store {
           if (e.ts < rawFrom) return;
           const h = storedVisitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
+          const id = nextId++;
+          rawIds[stored[i]!] = id;
           this.sql.exec(
             `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            nextId++,
+            id,
             e.ts,
             receivedAt,
             e.name,
@@ -1739,7 +1750,7 @@ export class Store {
         );
       }
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
-      return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored };
+      return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored, rawIds };
     });
   }
 
@@ -2519,6 +2530,53 @@ export class Store {
       )
       .toArray()
       .map((row) => ({ key: String(row.key), total: Number(row.total) }));
+  }
+
+  /** Newest received raw events first: row ids increase in storage order, so late events stay visible. */
+  recentReceived(q: { name: string | null; limit: number }): StoredEvent[] {
+    const where: string[] = [];
+    const bindings: unknown[] = [];
+    if (q.name) {
+      where.push("events.name = ?");
+      bindings.push(q.name);
+    }
+    const rows = this.sql
+      .exec<{
+        id: number;
+        ts: number;
+        received_at: number;
+        name: string;
+        event_type: string | null;
+        increment: number;
+        ok: number | null;
+        reason: string | null;
+        value: number | null;
+        distinct_id: string | null;
+        props: string | null;
+        web: string | null;
+      }>(
+        `SELECT events.id, events.ts, events.received_at, events.name, event_types.type AS event_type, events.increment,
+           events.ok, events.reason, events.value, events.distinct_id, events.props, events.web
+         FROM events LEFT JOIN event_types ON event_types.name = events.name
+         ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY events.id DESC LIMIT ?`,
+        ...bindings,
+        q.limit,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ts: iso(Number(r.ts)),
+      receivedAt: iso(Number(r.received_at)),
+      name: r.name,
+      type: r.event_type === "gauge" ? "gauge" : r.event_type === "timing" ? "timing" : "counter",
+      increment: Number(r.increment ?? 1),
+      ok: r.ok === null ? null : r.ok === 1,
+      reason: r.reason,
+      value: r.value,
+      distinctId: r.distinct_id,
+      props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+      web: r.web ? (JSON.parse(r.web) as WebContext) : null,
+    }));
   }
 
   /** Newest raw events first. Pass the last `ts` you saw as `before` to page. */

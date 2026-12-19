@@ -126,6 +126,13 @@ describe("worker", () => {
     const missingTs = await post(manageKey, [{ name: "signup" }]);
     expect(missingTs.status).toBe(400);
     expect(((await missingTs.json()) as { error: { details: { message: string }[] } }).error.details[0]!.message).toBe("ts is required when importing");
+    const malformed = await fetch(`${base}/v1/buckets/history/import`, { method: "POST", headers: { authorization: `Bearer ${manageKey}` }, body: "not json" });
+    expect(malformed.status).toBe(400);
+    const importInspection = (await (await admin("/v1/buckets/history/inspect")).json()) as { rejections: { index: number; code: string }[] };
+    expect(importInspection.rejections.slice(0, 2)).toEqual([
+      expect.objectContaining({ index: -1, code: "invalid_json" }),
+      expect.objectContaining({ index: 0, code: "missing_ts" }),
+    ]);
 
     const res = await post(manageKey, { events });
     expect(res.status).toBe(200);
@@ -2388,6 +2395,189 @@ describe("worker", () => {
     expect((await admin("/v1/buckets/livebucket", { method: "DELETE" })).status).toBe(200);
     expect(await closed).toBe(1000);
   });
+  it("diagnoses imported events older than retention without storing their input", async () => {
+    expect((await admin("/v1/buckets/oldimport", { method: "PUT" })).status).toBe(201);
+    expect((await admin("/v1/buckets/oldimport/retention", { method: "PUT", body: JSON.stringify({ raw: 30, "5m": 30, "1h": 30, "1d": 30 }) })).status).toBe(200);
+    const tooOld = new Date(Date.now() - 31 * 86_400_000).toISOString();
+    const secretish = "do-not-keep-this-input";
+    const res = await admin("/v1/buckets/oldimport/import", { method: "POST", body: JSON.stringify([{ name: "signup", ts: tooOld, distinctId: secretish }]) });
+    expect(res.status).toBe(400);
+    const inspectionText = await (await admin("/v1/buckets/oldimport/inspect")).text();
+    expect(JSON.parse(inspectionText).rejections).toEqual([expect.objectContaining({ index: 0, code: "event_before_retention" })]);
+    expect(inspectionText).not.toContain(secretish);
+  });
+
+  it("inspects recent ingestion with contributions, redaction, diagnostics and scope checks", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/inspectme", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const firstTs = now - 10 * 60_000;
+    const fixture = [
+      { name: "export_duration", ts: firstTs, ok: true, value: 738, props: { plan: "pro", token: "supersecret" } },
+      { name: "export_duration", ts: firstTs + 1000, ok: true, value: 616 },
+      { name: "users", ts: firstTs + 2000, type: "gauge", value: 0 },
+      { name: "late_counter", ts: firstTs - 5 * 60_000 },
+      { name: "jobs_done", ts: firstTs + 3000, type: "counter", value: 12 },
+    ];
+    const accepted = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(fixture) });
+    expect(accepted.status).toBe(202);
+
+    // Failed authentication is not attributed to the bucket, even when the key names it.
+    const beforeBadAuth = (await (await admin("/v1/buckets/inspectme/inspect")).json()) as { rejections: unknown[] };
+    const wrong = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer oc_inspectme_${"0".repeat(64)}` }, body: JSON.stringify({ name: "bad name" }) });
+    expect(wrong.status).toBe(401);
+    const afterBadAuth = (await (await admin("/v1/buckets/inspectme/inspect")).json()) as { rejections: unknown[] };
+    expect(afterBadAuth.rejections).toHaveLength(beforeBadAuth.rejections.length);
+
+    // Validated bucket requests leave safe diagnostics: batch positions and codes, never bodies.
+    const invalid = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify([{ name: "ok" }, { name: "bad name" }]) });
+    expect(invalid.status).toBe(400);
+    const invalidJson = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: "not json" });
+    expect(invalidJson.status).toBe(400);
+
+    const res = await admin("/v1/buckets/inspectme/inspect?limit=20");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = (await res.json()) as {
+      events: {
+        id: number;
+        eventAt: string;
+        receivedAt: string;
+        name: string;
+        type: string | null;
+        status: string;
+        value: number | null;
+        contribution: { total: number; valueSum: number; valueCount: number; gaugeReading: number | null; slot: string };
+        payload: { props: Record<string, unknown> | null };
+      }[];
+      rejections: { index: number; code: string; batch: string; receivedAt: string }[];
+      history: { rawAvailable: boolean; diagnosticsPersistent: boolean; diagnosticsTtlMs: number };
+    };
+    expect(body.history).toMatchObject({ rawAvailable: true, diagnosticsPersistent: false, diagnosticsTtlMs: 900000 });
+    expect(body.events.map((e) => e.name)).toEqual(["jobs_done", "late_counter", "users", "export_duration", "export_duration"]);
+
+    const samples = body.events.filter((e) => e.name === "export_duration");
+    expect(samples.map((e) => e.contribution)).toEqual([
+      expect.objectContaining({ total: 1, valueSum: 616, valueCount: 1, gaugeReading: null }),
+      expect.objectContaining({ total: 1, valueSum: 738, valueCount: 1, gaugeReading: null }),
+    ]);
+    expect(samples[0]!.eventAt.endsWith("Z")).toBe(true);
+    expect(samples[0]!.receivedAt.endsWith("Z")).toBe(true);
+    expect(samples[1]!.payload.props).toEqual({ plan: "pro", token: "[redacted]" });
+    const counter = body.events.find((e) => e.name === "late_counter")!;
+    expect(counter).toMatchObject({ type: "counter", value: null, contribution: { total: 1, valueSum: 0, valueCount: 0, gaugeReading: null } });
+    const gauge = body.events.find((e) => e.name === "users")!;
+    expect(gauge).toMatchObject({ type: "gauge", value: 0, contribution: { total: 1, gaugeReading: 0, valueSum: 0 } });
+    // An explicit counter's value is its increment: it is what the event adds to `total`.
+    const jobs = body.events.find((e) => e.name === "jobs_done")!;
+    expect(jobs).toMatchObject({ type: "counter", value: 12, contribution: { total: 12, valueSum: 12, valueCount: 1 } });
+
+    // The series proves why the current aggregate differs from either submitted sample.
+    const series = (await (await admin(`/v1/buckets/inspectme/series?name=export_duration&range=1h&interval=5m`)).json()) as { summary: { total: number; valueSum: number } };
+    expect(series.summary).toMatchObject({ total: 2, valueSum: 1354 });
+    const jobsSeries = (await (await admin(`/v1/buckets/inspectme/series?name=jobs_done&range=1h`)).json()) as { summary: { total: number } };
+    expect(jobsSeries.summary.total).toBe(12);
+
+    expect(body.rejections).toHaveLength(2);
+    expect(body.rejections[0]).toMatchObject({ index: -1, code: "invalid_json" });
+    expect(body.rejections[1]).toMatchObject({ index: 1, code: "invalid_name" });
+    expect(body.rejections[0]!.batch).not.toBe(body.rejections[1]!.batch);
+    expect(JSON.stringify(body)).not.toContain("supersecret");
+    expect(JSON.stringify(body)).not.toContain(ingestKey);
+
+    // Detailed inspection is for managers, not read-only keys or share links.
+    const makeKey = async (access: string) => ((await (await admin("/v1/buckets/inspectme/keys", { method: "POST", body: JSON.stringify({ access }) })).json()) as { key: string }).key;
+    const readKey = await makeKey("read");
+    const manageKey = await makeKey("manage");
+    expect((await fetch(`${base}/v1/buckets/inspectme/inspect`, { headers: { authorization: `Bearer ${readKey}` } })).status).toBe(403);
+    expect((await fetch(`${base}/v1/buckets/inspectme/inspect`, { headers: { authorization: `Bearer ${manageKey}` } })).status).toBe(200);
+    await admin("/v1/projects/insp", { method: "PUT", body: JSON.stringify({ buckets: ["inspectme"] }) });
+    const share = (await (await admin("/v1/projects/insp/shares", { method: "POST", body: JSON.stringify({ live: true }) })).json()) as { token: string };
+    expect((await fetch(`${base}/v1/buckets/inspectme/inspect`, { headers: { authorization: `Bearer ocs_${share.token}` } })).status).toBe(403);
+  });
+
+  it("says when raw-event history is unavailable while keeping rejection diagnostics", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/noraw", { method: "PUT" })).json()) as { ingestKey: string };
+    expect((await admin("/v1/buckets/noraw/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "live_only", value: 3 }) })).status).toBe(202);
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "bad name" }) })).status).toBe(400);
+
+    const body = (await (await admin("/v1/buckets/noraw/inspect")).json()) as {
+      events: unknown[];
+      rejections: { code: string }[];
+      history: { rawRetentionDays: number; rawAvailable: boolean; rawUnbounded: boolean; rawFrom: string | null; diagnosticsMaxEntries: number };
+    };
+    expect(body.events).toEqual([]);
+    expect(body.rejections).toEqual([expect.objectContaining({ code: "invalid_name" })]);
+    expect(body.history).toMatchObject({ rawRetentionDays: 0, rawAvailable: false, rawUnbounded: false, rawFrom: null, diagnosticsMaxEntries: 100 });
+    const series = (await (await admin("/v1/buckets/noraw/series?name=live_only&range=1h")).json()) as { summary: { total: number; valueSum: number } };
+    expect(series.summary).toMatchObject({ total: 1, valueSum: 3 });
+  });
+
+  it("sends detailed rows only to manager live sockets, not share-link sockets", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/livedetail", { method: "PUT" })).json()) as { ingestKey: string };
+    await admin("/v1/projects/livedetailp", { method: "PUT", body: JSON.stringify({ buckets: ["livedetail"] }) });
+    const share = (await (await admin("/v1/projects/livedetailp/shares", { method: "POST", body: JSON.stringify({ live: true }) })).json()) as { token: string };
+    const wsBase = base.replace(/^http/, "ws");
+    const open = async (ticket: string) => {
+      const ws = new WebSocket(`${wsBase}/v1/buckets/livedetail/live?ticket=${ticket}`);
+      const messages: string[] = [];
+      ws.addEventListener("message", (e) => messages.push(String(e.data)));
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener("open", () => resolve());
+        ws.addEventListener("error", () => reject(new Error("socket refused")));
+      });
+      const next = (test: (m: string) => boolean) =>
+        new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`no message; got ${messages.join(" | ")}`)), 10_000);
+          const check = () => {
+            const hit = messages.find(test);
+            if (hit) { clearTimeout(timer); resolve(hit); return true; }
+            return false;
+          };
+          if (!check()) ws.addEventListener("message", () => check());
+        });
+      return { ws, next };
+    };
+    const ownerTicket = ((await (await admin("/v1/live/tickets", { method: "POST", body: JSON.stringify({ buckets: ["livedetail"] }) })).json()) as { ticket: string }).ticket;
+    const shareTicket = ((await (await fetch(`${base}/v1/live/tickets`, { method: "POST", headers: { authorization: `Bearer ocs_${share.token}` }, body: JSON.stringify({ buckets: ["livedetail"] }) })).json()) as { ticket: string }).ticket;
+    const owner = await open(ownerTicket);
+    const shared = await open(shareTicket);
+    await owner.next((m) => m.includes('"ready"'));
+    await shared.next((m) => m.includes('"ready"'));
+
+    const valid = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify({ name: "export_run", ok: true, value: 738, props: { plan: "pro", token: "supersecret" } }),
+    });
+    expect(valid.status).toBe(202);
+    const invalid = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "bad name" }) });
+    expect(invalid.status).toBe(400);
+
+    const managerText = await owner.next((m) => m.includes('"events"'));
+    const sharedText = await shared.next((m) => m.includes('"events"'));
+    const manager = JSON.parse(managerText) as {
+      items: unknown[];
+      events: { id: number; name: string; value: number; contribution: { total: number; valueSum: number }; payload: { props: Record<string, unknown> } }[];
+      rejections: { index: number; code: string }[];
+    };
+    expect(manager.items).toHaveLength(1);
+    expect(manager.events).toHaveLength(1);
+    expect(manager.events[0]).toMatchObject({ name: "export_run", value: 738, contribution: { total: 1, valueSum: 738 } });
+    expect(manager.events[0]!.id).toEqual(expect.any(Number));
+    expect(manager.events[0]!.payload.props).toEqual({ plan: "pro", token: "[redacted]" });
+    expect(manager.rejections).toEqual([expect.objectContaining({ index: 0, code: "invalid_name" })]);
+    expect(managerText).not.toContain("supersecret");
+    expect(managerText).not.toContain(ingestKey);
+
+    const sharedPush = JSON.parse(sharedText) as Record<string, unknown>;
+    expect(sharedPush.items).toHaveLength(1);
+    expect(sharedPush).not.toHaveProperty("events");
+    expect(sharedPush).not.toHaveProperty("rejections");
+    owner.ws.close();
+    shared.ws.close();
+  });
+
   it("archives each generation of a reused bucket name in its own namespace", async () => {
     const make = async (label: string) => {
       const created = (await (await admin("/v1/buckets/reused", { method: "PUT" })).json()) as { ingestKey: string };

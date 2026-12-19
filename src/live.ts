@@ -7,6 +7,7 @@
  * Tickets are signed with the admin token, so changing the token voids every ticket not yet used.
  */
 import { HISTOGRAM_UNIT, HISTOGRAM_VERSION, binOf, timingStats, type TimingStats } from "./histogram";
+import { inspectAcceptedEvent, type InspectedEvent, type RejectionDiagnostic } from "./inspection";
 import { safeEqual } from "./keys";
 import { SLOT } from "./store";
 import { totalIncrement, type NormalizedEvent } from "./validate";
@@ -26,6 +27,10 @@ export const MAX_SHARED_LIVE_SOCKETS = 30;
 export const SHARED_SOCKET_MS = 10 * 60_000;
 /** How long a bucket gathers new events before pushing them. */
 export const LIVE_FLUSH_MS = 1000;
+/** Detailed accepted events one push may carry for manager-only inspectors. */
+export const MAX_LIVE_EVENTS = 100;
+/** Rejected-entry diagnostics one push may carry. */
+export const MAX_LIVE_REJECTIONS = 100;
 
 const TICKET_RE = /^olt_([A-Za-z0-9_-]+)\.([0-9a-f]{64})$/;
 
@@ -79,12 +84,34 @@ export interface LiveItem {
   timing?: TimingStats;
 }
 
-/** Adds events up per name and slot until they are taken. */
+/** One detailed accepted event for a manager-only inspector: validated, and without IPs, keys or visitor hashes. */
+export type LiveEvent = InspectedEvent;
+/** One rejected entry diagnostic in a live push. */
+export type LiveRejection = RejectionDiagnostic;
+
+export interface LivePush {
+  items: LiveItem[];
+  events: LiveEvent[];
+  rejections: LiveRejection[];
+  /** Details dropped by the per-push caps, so an inspector can say they are incomplete. */
+  droppedEvents: number;
+  droppedRejections: number;
+}
+
+/**
+ * Adds events up per name and slot until they are taken, and keeps a bounded number of detailed
+ * rows beside them. The detailed rows are what the Live Inspector shows; they stay in memory only
+ * until the next one-second flush and are capped even when a burst is larger than a batch.
+ */
 export class LiveBuffer {
   private items = new Map<string, LiveItem>();
+  private events: LiveEvent[] = [];
+  private rejections: LiveRejection[] = [];
+  private droppedEvents = 0;
+  private droppedRejections = 0;
 
-  add(events: NormalizedEvent[]): void {
-    for (const e of events) {
+  add(events: NormalizedEvent[], receivedAt: number = Date.now(), rawIds: (number | null)[] = []): void {
+    events.forEach((e, index) => {
       const slot = Math.floor(e.ts / SLOT) * SLOT;
       const k = `${e.name}\u0000${slot}`;
       let it = this.items.get(k);
@@ -117,6 +144,22 @@ export class LiveBuffer {
       }
       if (e.type === "gauge") it.type = "gauge";
       if (e.ts > it.last) it.last = e.ts;
+    });
+    this.addDetails(events, receivedAt, rawIds);
+  }
+
+  /** Keeps detailed rows without adding aggregate items, for imports whose backfill is not a live count update. */
+  addDetails(events: NormalizedEvent[], receivedAt: number = Date.now(), rawIds: (number | null)[] = []): void {
+    events.forEach((e, index) => {
+      if (this.events.length < MAX_LIVE_EVENTS) this.events.push(inspectAcceptedEvent(e, receivedAt, rawIds[index] ?? null));
+      else this.droppedEvents++;
+    });
+  }
+
+  addRejections(entries: LiveRejection[]): void {
+    for (const entry of entries) {
+      if (this.rejections.length < MAX_LIVE_REJECTIONS) this.rejections.push(entry);
+      else this.droppedRejections++;
     }
   }
 
@@ -126,11 +169,22 @@ export class LiveBuffer {
 
   discard(name: string): void {
     for (const [key, item] of this.items) if (item.name === name) this.items.delete(key);
+    this.events = this.events.filter((e) => e.name !== name);
   }
 
-  take(): LiveItem[] {
-    const out = [...this.items.values()];
+  take(): LivePush {
+    const out = {
+      items: [...this.items.values()],
+      events: this.events,
+      rejections: this.rejections,
+      droppedEvents: this.droppedEvents,
+      droppedRejections: this.droppedRejections,
+    };
     this.items.clear();
+    this.events = [];
+    this.rejections = [];
+    this.droppedEvents = 0;
+    this.droppedRejections = 0;
     return out;
   }
 }
