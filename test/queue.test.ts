@@ -127,6 +127,92 @@ describe("forecastQueue", () => {
     expect(result.assumptions).toContain("Net drain is completion rate minus arrival rate; both are assumed to continue.");
   });
 
+  it.each([0, 1, 2, 3, 4])("measures steady rates over the whole slots their sums cover at slot minute %d", (minuteOffset) => {
+    const slot = 5 * MIN;
+    const slotStart = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const to = slotStart + minuteOffset * MIN + 59_000;
+    for (const [lookback, lookbackMs] of [
+      ["5m", 5 * MIN],
+      ["15m", 15 * MIN],
+      ["1h", 60 * MIN],
+    ] as const) {
+      const from = to - lookbackMs;
+      const firstStart = Math.floor(from / slot) * slot;
+      const starts: number[] = [];
+      for (let at = firstStart; at < to; at += slot) starts.push(at);
+      const rateSeries = (perSecond: number): QueueSeries => {
+        const pts = starts.map((start) => {
+          const total = perSecond * (Math.min(slot, to - start) / 1000);
+          return { start: new Date(start).toISOString(), total, valueSum: total, valueCount: total ? 1 : 0 };
+        });
+        const total = pts.reduce((sum, point) => sum + point.total, 0);
+        return counter({
+          from: new Date(from).toISOString(),
+          to: new Date(to).toISOString(),
+          points: pts,
+          summary: { total, valueSum: total, valueCount: 1 },
+          lastSeenAt: new Date(to - 1_000).toISOString(),
+        });
+      };
+      const result = forecastQueue(
+        base({
+          lookback,
+          lookbackMs,
+          from,
+          to,
+          backlog: backlog(600, {
+            from: new Date(from).toISOString(),
+            to: new Date(to).toISOString(),
+            points: starts.map((start) => ({ start: new Date(start).toISOString(), total: 0, valueSum: 0, lastValue: 600 })),
+            lastSeenAt: new Date(to - 1_000).toISOString(),
+          }),
+          completion: rateSeries(2),
+          arrival: rateSeries(1),
+        }),
+      );
+      const seconds = (to - firstStart) / 1000;
+      expect(result.status).toBe("ok");
+      expect(result.completionRate).toBeCloseTo(2, 5);
+      expect(result.arrivalRate).toBeCloseTo(1, 5);
+      expect(result.netDrainRate).toBeCloseTo(1, 5);
+      expect(result.estimatedRemainingSeconds).toBeCloseTo(600, 3);
+      expect(result.coverage).toMatchObject({
+        from: new Date(firstStart).toISOString(),
+        to: new Date(to).toISOString(),
+        seconds,
+        requestedSeconds: lookbackMs / 1000,
+        complete: true,
+        partial: false,
+      });
+    }
+  });
+
+  it("uses the first overlapping slot for a summary-only counter series", () => {
+    const to = Date.UTC(2026, 11, 9, 12, 4, 59);
+    const from = to - 5 * MIN;
+    const firstStart = Math.floor(from / (5 * MIN)) * (5 * MIN);
+    const seconds = (to - firstStart) / 1000;
+    const result = forecastQueue(
+      base({
+        lookback: "5m",
+        lookbackMs: 5 * MIN,
+        from,
+        to,
+        backlog: backlog(600, { from: new Date(from).toISOString(), to: new Date(to).toISOString(), points: undefined, lastSeenAt: new Date(to - 1_000).toISOString() }),
+        completion: counter({
+          from: new Date(from).toISOString(),
+          to: new Date(to).toISOString(),
+          points: undefined,
+          summary: { total: seconds * 2, valueSum: seconds * 2, valueCount: 1 },
+          lastSeenAt: new Date(to - 1_000).toISOString(),
+        }),
+        arrival: null,
+      }),
+    );
+    expect(result).toMatchObject({ status: "ok", completionRate: 2, netDrainRate: 2, estimatedRemainingSeconds: 300 });
+    expect(result.coverage).toMatchObject({ from: new Date(firstStart).toISOString(), seconds, requestedSeconds: 300, complete: true, partial: false });
+  });
+
   it("accepts a fresh zero backlog as complete rather than missing data", () => {
     const result = forecastQueue(base({ backlog: backlog(0), arrival: arrival() }));
     expect(result).toMatchObject({

@@ -159,6 +159,8 @@ interface EffectiveQueueWindow {
   points: QueueSeriesPoint[] | null;
   interval: Interval;
   countsFrom: number | null;
+  /** The earliest time covered by the series itself, before indivisible aggregate slots are considered. */
+  coverageFrom: number;
 }
 
 /** The part of a requested window that a series's returned points, from/to and countsFrom actually cover. */
@@ -171,6 +173,7 @@ function effectiveWindow(
   const reportedFrom = timeOf(series.from) ?? requestedFrom;
   const reportedTo = timeOf(series.to) ?? requestedTo;
   const countsFrom = timeOf(series.countsFrom);
+  let coverageFrom = Math.max(reportedFrom > requestedFrom ? reportedFrom : Number.NEGATIVE_INFINITY, countsFrom ?? Number.NEGATIVE_INFINITY);
   let from = Math.max(requestedFrom, reportedFrom, countsFrom ?? requestedFrom);
   let to = Math.min(requestedTo, reportedTo);
   const seriesInterval = intervalOf(series.interval, interval);
@@ -183,13 +186,14 @@ function effectiveWindow(
       const first = Math.min(...starts);
       const lastEnd = Math.max(...starts) + INTERVALS[seriesInterval];
       if (first > from) from = first;
+      if (first > requestedFrom) coverageFrom = Math.max(coverageFrom, first);
       if (lastEnd < to) to = lastEnd;
     }
   }
   from = Math.min(Math.max(from, requestedFrom), requestedTo);
   to = Math.max(Math.min(to, requestedTo), requestedFrom);
   if (to < from) to = from;
-  return { from, to, points, interval: seriesInterval, countsFrom };
+  return { from, to, points, interval: seriesInterval, countsFrom, coverageFrom };
 }
 
 /** Whether a point records any activity of its event, whatever the selected counter metric. */
@@ -243,7 +247,32 @@ function applyFirstActivity(series: QueueSeries, window: EffectiveQueueWindow): 
   if (firstActive === null || firstActive <= window.from) return window;
   if (series.activeBeforeWindow === true) return window;
   const from = Math.min(firstActive, window.to);
-  return { ...window, from: Math.max(window.from, from) };
+  const coverageFrom = Math.max(window.coverageFrom, from);
+  return { ...window, from: Math.max(window.from, from), coverageFrom };
+}
+
+/**
+ * Moves a counter's measurement start to the start of the first aggregate slot included in its sum.
+ * Retention, first activity or a truncated series can still move that start later.
+ */
+function alignCounterWindow(series: QueueSeries, window: EffectiveQueueWindow): EffectiveQueueWindow {
+  const size = INTERVALS[window.interval];
+  const points = window.points;
+  if (!points) {
+    const reportedFrom = timeOf(series.from);
+    if (reportedFrom === null) return window;
+    const first = Math.floor(reportedFrom / size) * size;
+    return { ...window, from: Math.min(Math.max(first, window.coverageFrom), window.to) };
+  }
+  if (!points.length) return window;
+  let first: number | null = null;
+  for (const point of points) {
+    const start = timeOf(point?.start);
+    if (start === null || start + size <= window.from || start >= window.to) continue;
+    if (first === null || start < first) first = start;
+  }
+  if (first === null) return window;
+  return { ...window, from: Math.min(Math.max(first, window.coverageFrom), window.to) };
 }
 
 function seriesCoverage(
@@ -261,7 +290,7 @@ function seriesCoverage(
     seconds: round(Math.max(0, (window.to - window.from) / 1000), 3),
     requestedFrom: iso(requestedFrom),
     requestedTo: iso(requestedTo),
-    complete: window.from === requestedFrom && window.to === requestedTo,
+    complete: window.from <= requestedFrom && window.to >= requestedTo,
     points: window.points?.length ?? null,
     interval: window.interval,
     resolution: typeof series.resolution === "string" ? series.resolution : null,
@@ -302,7 +331,8 @@ function sumCounterMetric(
   if (!summary) return null;
   const reportedFrom = timeOf(series.from);
   const reportedTo = timeOf(series.to);
-  if ((reportedFrom !== null && reportedFrom !== from) || (reportedTo !== null && reportedTo !== to)) return null;
+  const size = INTERVALS[window.interval];
+  if ((reportedFrom !== null && Math.floor(reportedFrom / size) * size !== from) || (reportedTo !== null && reportedTo !== to)) return null;
   const raw = summary[metric];
   const n = typeof raw === "number" ? raw : NaN;
   return Number.isFinite(n) ? n : null;
@@ -408,8 +438,8 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   const requestedSeconds = lookbackMs / 1000;
 
   const backWindow = effectiveWindow(backlog, from, to, interval);
-  const compWindow = applyFirstActivity(completion, effectiveWindow(completion, from, to, interval));
-  const arrWindow = arrival ? applyFirstActivity(arrival, effectiveWindow(arrival, from, to, interval)) : null;
+  const compWindow = alignCounterWindow(completion, applyFirstActivity(completion, effectiveWindow(completion, from, to, interval)));
+  const arrWindow = arrival ? alignCounterWindow(arrival, applyFirstActivity(arrival, effectiveWindow(arrival, from, to, interval))) : null;
 
   // Align the two rate inputs over their common covered window; backlog is a latest reading, not a sum.
   const rateFrom = Math.max(compWindow.from, arrWindow?.from ?? compWindow.from);
@@ -419,7 +449,7 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   const rateWindowTo = hasCommonWindow ? rateTo : from;
   const coveredSeconds = hasCommonWindow ? (rateTo - rateFrom) / 1000 : 0;
   const allPresent = [backlog, completion, ...(arrival ? [arrival] : [])];
-  const complete = [backWindow, compWindow, ...(arrWindow ? [arrWindow] : [])].every((w) => w.from === from && w.to === to);
+  const complete = [backWindow, compWindow, ...(arrWindow ? [arrWindow] : [])].every((w) => w.from <= from && w.to >= to);
   const resolution = coarsestResolution(allPresent);
   const backlogCov = seriesCoverage(backlog, from, to, interval, backWindow);
   const completionCov = { ...seriesCoverage(completion, from, to, interval, compWindow), metric: completionMetric };

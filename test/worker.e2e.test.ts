@@ -1775,8 +1775,6 @@ describe("worker", () => {
     const now = Date.now();
     // Mid-window, so the sample stays inside the 10 minute lookback however the clock falls on 5 minute slots.
     const ts = now - 5 * 60_000;
-    // Earlier activity makes the quiet slots before `ts` real zeros, so the whole lookback is covered.
-    const earlier = now - 2 * 24 * 60 * 60_000;
     const makeBucket = async (name: string) => {
       const created = (await (await admin(`/v1/buckets/${name}`, { method: "PUT" })).json()) as { ingestKey: string };
       const key = ((await (await admin(`/v1/buckets/${name}/keys`, { method: "POST", body: "{}" })).json()) as { key: string }).key;
@@ -1786,7 +1784,12 @@ describe("worker", () => {
           headers: { authorization: `Bearer ${created.ingestKey}` },
           body: JSON.stringify(events),
         });
-      return { send, key };
+      const sendAll = async (events: unknown[]) => {
+        for (let at = 0; at < events.length; at += 450) {
+          expect((await send(events.slice(at, at + 450))).status).toBe(202);
+        }
+      };
+      return { send, sendAll, key };
     };
     let id = 0;
     const rpc = async (token: string, name: string, args: Record<string, unknown>, bucket?: string) => {
@@ -1799,19 +1802,40 @@ describe("worker", () => {
       return ((await res.json()) as any).result;
     };
 
+    // Series counts are whole 5 minute slots. These events put a steady per-second amount in each
+    // slot, including the partial current one, so the forecast is independent of where now falls.
+    const slot = 300_000;
+    const steadyAggregates = (name: string, perSecond: number) => {
+      const first = Math.floor((now - 16 * 60_000) / slot) * slot;
+      const events: Record<string, unknown>[] = [];
+      for (let at = first; at < now; at += slot) {
+        if (at + slot <= now) {
+          events.push({ name, type: "counter", value: perSecond * 300, ts: at + slot - 1_000 });
+        } else {
+          for (let ts = at; ts < now; ts += 1_000) events.push({ name, type: "counter", value: perSecond, ts });
+        }
+      }
+      return events;
+    };
+    const steadySamples = (name: string, value: number) => {
+      const first = Math.floor((now - 16 * 60_000) / slot) * slot;
+      const events: Record<string, unknown>[] = [];
+      for (let ts = first; ts < now; ts += 1_000) events.push({ name, value, ts });
+      return events;
+    };
+    const expectNear = (actual: number, expected: number, tolerance: number) => {
+      expect(actual).toBeGreaterThan(expected - tolerance);
+      expect(actual).toBeLessThan(expected + tolerance);
+    };
+
     // 900 pending, 120 completions/min and 30 arrivals/min: net drain 1.5 per second leaves 600 seconds.
     const main = await makeBucket("queue-main");
-    expect(
-      (await main.send([
-        { name: "whois_pending", type: "gauge", value: 900, expectedInterval: "5m", ts: now },
-        { name: "whois_completed", type: "counter", value: 1200, ts },
-        { name: "whois_arrived", type: "counter", value: 300, ts },
-        { name: "legacy_completed", value: 1200, ts },
-        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
-        { name: "whois_arrived", type: "counter", value: 1, ts: earlier },
-        { name: "legacy_completed", value: 1, ts: earlier },
-      ])).status,
-    ).toBe(202);
+    await main.sendAll([
+      { name: "whois_pending", type: "gauge", value: 900, expectedInterval: "5m", ts: now },
+      ...steadyAggregates("whois_completed", 2),
+      ...steadyAggregates("whois_arrived", 0.5),
+      ...steadySamples("legacy_completed", 2),
+    ]);
     const forecast = await rpc(main.key, "estimate_queue_completion", {
       backlog: "whois_pending",
       completion: "whois_completed",
@@ -1824,14 +1848,16 @@ describe("worker", () => {
       available: true,
       draining: true,
       backlog: 900,
-      completionRate: 2,
-      arrivalRate: 0.5,
-      netDrainRate: 1.5,
-      estimatedRemainingSeconds: 600,
     });
+    expectNear(forecast.structuredContent.completionRate, 2, 0.05);
+    expectNear(forecast.structuredContent.arrivalRate, 0.5, 0.02);
+    expectNear(forecast.structuredContent.netDrainRate, 1.5, 0.07);
+    expectNear(forecast.structuredContent.estimatedRemainingSeconds, 600, 30);
     expect(Date.parse(forecast.structuredContent.completionAt) - now).toBeGreaterThan(590_000);
-    expect(Date.parse(forecast.structuredContent.completionAt) - now).toBeLessThan(620_000);
-    expect(forecast.structuredContent.coverage).toMatchObject({ seconds: 600, requestedSeconds: 600, complete: true, partial: false });
+    expect(Date.parse(forecast.structuredContent.completionAt) - now).toBeLessThan(640_000);
+    expect(forecast.structuredContent.coverage).toMatchObject({ requestedSeconds: 600, complete: true, partial: false });
+    expect(forecast.structuredContent.coverage.seconds).toBeGreaterThanOrEqual(600);
+    expect(forecast.structuredContent.coverage.seconds).toBeLessThan(900);
     expect(forecast.structuredContent.units.rate).toBe("units/second");
 
     // No arrival series: assume no new work arrives and drain at the completion rate.
@@ -1840,7 +1866,10 @@ describe("worker", () => {
       completion: "whois_completed",
       lookback: "10m",
     });
-    expect(noArrival.structuredContent).toMatchObject({ status: "ok", arrivalRate: null, completionRate: 2, netDrainRate: 2, estimatedRemainingSeconds: 450 });
+    expect(noArrival.structuredContent).toMatchObject({ status: "ok", arrivalRate: null });
+    expectNear(noArrival.structuredContent.completionRate, 2, 0.05);
+    expectNear(noArrival.structuredContent.netDrainRate, 2, 0.05);
+    expectNear(noArrival.structuredContent.estimatedRemainingSeconds, 450, 25);
     expect(noArrival.structuredContent.assumptions.join(" ")).toMatch(/no new work/i);
 
     // Legacy sample-style events carry their amount in valueSum; explicit increments use total.
@@ -1850,14 +1879,16 @@ describe("worker", () => {
       completionMetric: "valueSum",
       lookback: "10m",
     });
-    expect(legacy.structuredContent).toMatchObject({ status: "ok", completionRate: 2, estimatedRemainingSeconds: 450 });
+    expect(legacy.structuredContent).toMatchObject({ status: "ok" });
+    expectNear(legacy.structuredContent.completionRate, 2, 0.05);
+    expectNear(legacy.structuredContent.estimatedRemainingSeconds, 450, 25);
     const legacyTotal = await rpc(main.key, "estimate_queue_completion", {
       backlog: "whois_pending",
       completion: "legacy_completed",
       completionMetric: "total",
       lookback: "10m",
     });
-    expect(legacyTotal.structuredContent.completionRate).toBeCloseTo(1 / 600);
+    expectNear(legacyTotal.structuredContent.completionRate, 1, 0.02);
 
     // A fresh zero backlog is complete, not missing data.
     const zero = await makeBucket("queue-zero");
@@ -1891,22 +1922,21 @@ describe("worker", () => {
 
     // Rising backlog: arrivals exceed completions, so the forecast is non-draining and has no completion time.
     const rising = await makeBucket("queue-rising");
-    expect(
-      (await rising.send([
-        { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
-        { name: "whois_completed", type: "counter", value: 600, ts },
-        { name: "whois_arrived", type: "counter", value: 1200, ts },
-        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
-        { name: "whois_arrived", type: "counter", value: 1, ts: earlier },
-      ])).status,
-    ).toBe(202);
+    await rising.sendAll([
+      { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
+      ...steadyAggregates("whois_completed", 1),
+      ...steadyAggregates("whois_arrived", 2),
+    ]);
     const risingForecast = await rpc(rising.key, "estimate_queue_completion", {
       backlog: "whois_pending",
       completion: "whois_completed",
       arrival: "whois_arrived",
       lookback: "10m",
     });
-    expect(risingForecast.structuredContent).toMatchObject({ status: "non_draining", draining: false, completionRate: 1, arrivalRate: 2, netDrainRate: -1 });
+    expect(risingForecast.structuredContent).toMatchObject({ status: "non_draining", draining: false });
+    expectNear(risingForecast.structuredContent.completionRate, 1, 0.03);
+    expectNear(risingForecast.structuredContent.arrivalRate, 2, 0.05);
+    expectNear(risingForecast.structuredContent.netDrainRate, -1, 0.08);
 
     // A stale backlog reading is unavailable.
     const stale = await makeBucket("queue-stale");
@@ -1931,7 +1961,10 @@ describe("worker", () => {
       arrival: "whois_arrived",
       lookback: "10m",
     });
-    expect(projectForecast.structuredContent).toMatchObject({ status: "ok", backlog: 900, completionRate: 2, arrivalRate: 0.5, estimatedRemainingSeconds: 600 });
+    expect(projectForecast.structuredContent).toMatchObject({ status: "ok", backlog: 900 });
+    expectNear(projectForecast.structuredContent.completionRate, 2, 0.05);
+    expectNear(projectForecast.structuredContent.arrivalRate, 0.5, 0.02);
+    expectNear(projectForecast.structuredContent.estimatedRemainingSeconds, 600, 30);
 
     const stalePart = await makeBucket("queue-part-stale");
     expect(
@@ -1961,13 +1994,10 @@ describe("worker", () => {
     expect(staleProjectForecast.structuredContent.reason).toContain('bucket "queue-part-stale"');
 
     const solo = await makeBucket("queue-solo-fresh");
-    expect(
-      (await solo.send([
-        { name: "whois_pending", type: "gauge", value: 50, expectedInterval: "5m", ts: now },
-        { name: "whois_completed", type: "counter", value: 600, ts },
-        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
-      ])).status,
-    ).toBe(202);
+    await solo.sendAll([
+      { name: "whois_pending", type: "gauge", value: 50, expectedInterval: "5m", ts: now },
+      ...steadyAggregates("whois_completed", 1),
+    ]);
     await makeBucket("queue-never-reporting");
     expect(
       (await admin("/v1/buckets/queue-never-reporting/monitoring", {
@@ -1987,7 +2017,9 @@ describe("worker", () => {
       completion: "whois_completed",
       lookback: "10m",
     });
-    expect(missingBucketForecast.structuredContent).toMatchObject({ status: "ok", available: true, backlog: 50, completionRate: 1, estimatedRemainingSeconds: 50 });
+    expect(missingBucketForecast.structuredContent).toMatchObject({ status: "ok", available: true, backlog: 50 });
+    expectNear(missingBucketForecast.structuredContent.completionRate, 1, 0.03);
+    expectNear(missingBucketForecast.structuredContent.estimatedRemainingSeconds, 50, 5);
 
     // A brand-new metric has only the time since its first event, never the whole lookback as zero throughput.
     const fresh = await makeBucket("queue-new-metric");
