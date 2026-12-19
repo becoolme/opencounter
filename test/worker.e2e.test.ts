@@ -4185,8 +4185,9 @@ describe("worker", () => {
     expect((await token({ grant_type: "refresh_token", refresh_token: t1.refresh_token })).status).toBe(400);
     expect((await rpc("ping", {}, t2.access_token)).status).toBe(200);
 
-    // A tampered token gets nothing.
-    expect((await rpc("ping", {}, t2.access_token.slice(0, -2) + "00")).status).toBe(401);
+    // A tampered token gets nothing. The last digit always changes, whatever the signature ends in.
+    const tampered = t2.access_token.slice(0, -1) + (t2.access_token.endsWith("0") ? "1" : "0");
+    expect((await rpc("ping", {}, tampered)).status).toBe(401);
 
     // Deleting the key ends access granted with it.
     expect((await admin(`/v1/buckets/oauthb/keys/${made.id}`, { method: "DELETE" })).status).toBe(200);
