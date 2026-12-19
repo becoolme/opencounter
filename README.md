@@ -445,7 +445,8 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   Dimensions are `hostname` (alias `host`), `pathname` (alias `path`), `route`, `source`, `channel`, `referrer`,
   `utm_source`, `utm_medium`, `utm_campaign` (alias `campaign`), `utm_content`, `utm_term`, `country`, `region`,
   `browser`, `os`, `device`, `language`, `viewport` and validated custom properties as `prop:<key>`.
-  `GET /v1/buckets/:b/web/dimensions` returns the same catalog.
+  `GET /v1/buckets/:b/web/dimensions` returns the same catalog. Built-in dimension values are strings; custom
+  properties keep their stored scalar type, so `true`, `"true"`, `1` and `"1"` are distinct report values.
 - `filters` is a URL-encoded JSON object of up to five exact dimension values, for example
   `filters=%7B%22source%22%3A%22google%22%2C%22utm_campaign%22%3A%22launch%22%7D`. `null` matches a missing value;
   missing dimensions are grouped and filtered as `Unknown`.
@@ -453,7 +454,8 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   or an IANA zone such as `America/New_York`. Named-zone daily points follow local midnight across DST transitions;
   `offsetMinutes` is the zone's effective offset at `from`.
 - `limit` is 1–100 rows per page (default 20). Rows sort by the requested metrics descending, then dimension values
-  ascending, so ties are stable. Pass the response's `paging.nextCursor` as `cursor` for the next page of the same
+  ascending (strings, then numbers, then booleans when a custom property mixes scalar types), so ties are stable.
+  Pass the response's `paging.nextCursor` as `cursor` for the next page of the same
   report query; the cursor pins the first page's absolute time window so a relative range does not drift.
 - `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
   indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 50,000 candidate `$pv`

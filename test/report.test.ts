@@ -108,7 +108,28 @@ describe("web report aggregation", () => {
       query({ ...params, by: "prop:landing", filters: JSON.stringify({ "prop:landing": true }) }),
     );
     expect(landing.summary.pageviews).toBe(1);
-    expect(landing.rows[0]!.dimensions["prop:landing"]).toBe("true");
+    expect(landing.rows[0]!.dimensions["prop:landing"]).toBe(true);
+  });
+
+  it("keeps custom-property scalar types distinct in groups and exact filters", () => {
+    const rows = [
+      pv(1, T0 + 1, "visitor-a", {}, { value: "1" }),
+      pv(2, T0 + 2, "visitor-b", {}, { value: 1 }),
+      pv(3, T0 + 3, "visitor-c", {}, { value: "true" }),
+      pv(4, T0 + 4, "visitor-d", {}, { value: true }),
+    ];
+    const params = { from: new Date(T0).toISOString(), to: new Date(T0 + HOUR).toISOString(), by: "prop:value" };
+    const q = query(params);
+    const part = aggregateWebReportEvents(rows, q);
+    expect(part.rows).toHaveLength(4);
+    expect(sortWebReportRows(part.rows, q).map((row) => row.dimensions["prop:value"])).toEqual(["1", "true", 1, true]);
+
+    const numeric = aggregateWebReportEvents(rows, query({ ...params, filters: JSON.stringify({ "prop:value": 1 }) }));
+    expect(numeric.summary.pageviews).toBe(1);
+    expect(numeric.rows[0]!.dimensions["prop:value"]).toBe(1);
+    const string = aggregateWebReportEvents(rows, query({ ...params, filters: JSON.stringify({ "prop:value": "1" }) }));
+    expect(string.summary.pageviews).toBe(1);
+    expect(string.rows[0]!.dimensions["prop:value"]).toBe("1");
   });
 
   it("keeps delimiter-like property values in separate dimension combinations", () => {
@@ -122,6 +143,13 @@ describe("web report aggregation", () => {
     );
     expect(part.rows).toHaveLength(2);
     expect(part.rows.every((row) => row.pageviews === 1)).toBe(true);
+
+    const exact = aggregateWebReportEvents(
+      [pv(3, T0 + 3, "visitor-c", {}, { first: "x\u0001y", second: "z" }), pv(4, T0 + 4, "visitor-d", {}, { first: "x", second: "y\u0001z" })],
+      query({ ...params, filters: JSON.stringify({ "prop:first": "x\u0001y" }) }),
+    );
+    expect(exact.summary.pageviews).toBe(1);
+    expect(exact.rows[0]!.dimensions["prop:first"]).toBe("x\u0001y");
   });
 
   it("groups missing built-in and property dimensions as Unknown and can filter them", () => {
@@ -164,6 +192,15 @@ describe("web report aggregation", () => {
     expect(decodeReportCursor(cursor, query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), by: "source", limit: "2" }))).toBe(
       "cursor belongs to a different report query",
     );
+    const numericFilter = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), by: "prop:value", filters: JSON.stringify({ "prop:value": 1 }) });
+    const numericCursor = encodeReportCursor(1, numericFilter);
+    expect(decodeReportCursor(numericCursor, numericFilter)).toEqual({ offset: 1, from: numericFilter.from, to: numericFilter.to });
+    expect(
+      decodeReportCursor(
+        numericCursor,
+        query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), by: "prop:value", filters: JSON.stringify({ "prop:value": "1" }) }),
+      ),
+    ).toBe("cursor belongs to a different report query");
     expect(decodeReportCursor("not-a-cursor", q)).toBe("cursor is not a web-report cursor");
   });
 
@@ -259,6 +296,11 @@ describe("web report query parsing", () => {
     expect(q.dimensions.map((d) => d.canonical)).toEqual(["hostname", "utm_campaign"]);
     expect(q.filters[0]).toMatchObject({ value: "news.example" });
     expect(q.limit).toBe(100);
+    expect(query({ filters: JSON.stringify({ "prop:empty": "" }) }).filters[0]!.value).toBe("");
+    expect(query({ filters: JSON.stringify({ "prop:long": "x".repeat(REPORT_LIMITS.maxFilterValueLength) }) }).filters[0]!.value).toHaveLength(REPORT_LIMITS.maxFilterValueLength);
+    expect(parseWebReportQuery(new URLSearchParams({ filters: JSON.stringify({ "prop:long": "x".repeat(REPORT_LIMITS.maxFilterValueLength + 1) }) }), T0)).toEqual(
+      expect.stringMatching(/at most/),
+    );
 
     for (const [input, message] of [
       [{ by: "nope" }, /Unknown dimension/],

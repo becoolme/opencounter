@@ -1084,7 +1084,7 @@ function webReportDimensionsResponse() {
     })),
     props: {
       name: "prop:<key>",
-      description: "A validated exact user-property dimension, such as prop:variant; missing values group as Unknown",
+      description: "A validated exact user-property dimension, such as prop:variant; stored scalar types are kept and missing values group as Unknown",
     },
     maxBreakdownDimensions: 2,
     visitorModel: webReportVisitorModel(),

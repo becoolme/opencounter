@@ -18,8 +18,8 @@ export const REPORT_LIMITS = {
   maxRows: 100,
   /** Exact dimension filters in one report. */
   maxFilters: 5,
-  /** Longest exact filter value. */
-  maxFilterValueLength: 300,
+  /** Longest exact filter value; custom property strings can be this long. */
+  maxFilterValueLength: LIMITS.maxPropStringLength,
   /** Aligned series points, matching the existing series endpoint. */
   maxPoints: 2000,
 } as const;
@@ -27,6 +27,8 @@ export const REPORT_LIMITS = {
 export const REPORT_METRICS = ["pageviews", "visitors"] as const;
 export type ReportMetric = (typeof REPORT_METRICS)[number];
 export type ReportSource = "auto" | "raw" | "archive";
+/** Built-in dimensions are strings; custom-property dimensions keep the stored scalar type. */
+export type ReportDimensionValue = string | number | boolean;
 
 export interface ReportDimensionDefinition {
   /** Canonical report dimension name. */
@@ -71,8 +73,8 @@ export interface ReportDimensionRef {
 
 export interface ReportFilter {
   ref: ReportDimensionRef;
-  /** Dimension string to match; `Unknown` also matches a missing value. */
-  value: string;
+  /** Dimension scalar to match; `Unknown` also matches a missing value. */
+  value: ReportDimensionValue;
   /** The exact scalar the caller supplied, echoed in the response. */
   input: string | number | boolean | null;
 }
@@ -229,14 +231,11 @@ function timezoneParam(raw: string | null, at: number): TimeZoneChoice | string 
   }
 }
 
-function scalarDimensionValue(value: string | number | boolean | null, prop: boolean): string | { error: string } {
+function scalarDimensionValue(value: string | number | boolean | null, prop: boolean): ReportDimensionValue | { error: string } {
   if (!prop && typeof value !== "string" && value !== null) return { error: "built-in dimension filters must be strings or null" };
   if (value === null) return UNKNOWN_DIMENSION;
-  if (typeof value !== "string") return String(value);
-  if (!value) return { error: "filter values must not be empty" };
-  if (value.length > REPORT_LIMITS.maxFilterValueLength || /[\u0000-\u001f\u007f\uffff]/.test(value)) {
-    return { error: `filter values must be at most ${REPORT_LIMITS.maxFilterValueLength} characters without control characters` };
-  }
+  if (typeof value !== "string") return value;
+  if (value.length > REPORT_LIMITS.maxFilterValueLength) return { error: `filter values must be at most ${REPORT_LIMITS.maxFilterValueLength} characters` };
   return value;
 }
 
@@ -362,15 +361,15 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
 }
 
 /** The value a stored event has for a report dimension, with missing values in the Unknown group. */
-export function reportDimensionValue(event: WebReportEventRow, dimension: ReportDimensionRef): string {
+export function reportDimensionValue(event: WebReportEventRow, dimension: ReportDimensionRef): ReportDimensionValue {
   if (dimension.propKey !== null) {
     const value = event.props?.[dimension.propKey];
     if (value === null || value === undefined) return UNKNOWN_DIMENSION;
-    return typeof value === "string" ? value : String(value);
+    return value;
   }
   const value = dimension.field ? event.web?.[dimension.field] : null;
   if (value === null || value === undefined) return UNKNOWN_DIMENSION;
-  return String(value);
+  return value;
 }
 
 function matches(event: WebReportEventRow, filters: ReportFilter[]): boolean {
@@ -384,8 +383,8 @@ interface CountAccumulator {
 
 export interface WebReportRowCounts {
   key: string;
-  values: string[];
-  dimensions: Record<string, string>;
+  values: ReportDimensionValue[];
+  dimensions: Record<string, ReportDimensionValue>;
   pageviews: number;
   visitors: number;
 }
@@ -459,7 +458,7 @@ export function aggregateWebReportEvents(events: WebReportEventRow[], query: Web
   const first = starts[0] ?? floorTo(query.from + offset, size) - offset;
   const points = starts.map(newCount);
   const summary = newCount();
-  const groups = new Map<string, CountAccumulator & { values: string[]; dimensions: Record<string, string> }>();
+  const groups = new Map<string, CountAccumulator & { values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>();
   const countVisitors = query.metrics.includes("visitors");
 
   for (const event of events) {
@@ -557,6 +556,17 @@ export function mergeWebReportParts(parts: WebReportPart[]): WebReportPart {
   return out;
 }
 
+/** Deterministic order across the scalar types a custom-property dimension can carry. */
+function compareDimensionValues(a: ReportDimensionValue, b: ReportDimensionValue): number {
+  if (a === b) return 0;
+  const rank = (value: ReportDimensionValue) => (typeof value === "string" ? 0 : typeof value === "number" ? 1 : 2);
+  const diff = rank(a) - rank(b);
+  if (diff) return diff;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
+  return a < b ? -1 : 1;
+}
+
 /** Deterministic row order: the requested metrics descending, then every dimension value ascending. */
 export function sortWebReportRows(rows: WebReportRowCounts[], query: WebReportQuery): WebReportRowCounts[] {
   return [...rows].sort((a, b) => {
@@ -565,10 +575,8 @@ export function sortWebReportRows(rows: WebReportRowCounts[], query: WebReportQu
       if (diff) return diff;
     }
     for (let i = 0; i < query.dimensions.length; i++) {
-      const av = a.values[i] ?? "";
-      const bv = b.values[i] ?? "";
-      if (av < bv) return -1;
-      if (av > bv) return 1;
+      const diff = compareDimensionValues(a.values[i] ?? UNKNOWN_DIMENSION, b.values[i] ?? UNKNOWN_DIMENSION);
+      if (diff) return diff;
     }
     return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
   });
@@ -587,7 +595,7 @@ function canonicalQuery(query: WebReportQuery, scope: string): string {
     timeZoneName: query.timeZoneName,
     metrics: query.metrics,
     dimensions: query.dimensions.map((d) => [d.canonical, d.name]),
-    filters: query.filters.map((f) => [f.ref.canonical, f.ref.name, f.value]).sort(),
+    filters: query.filters.map((f) => JSON.stringify([f.ref.canonical, f.ref.name, f.value])).sort(),
     limit: query.limit,
     source: query.source,
   });
