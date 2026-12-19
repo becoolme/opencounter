@@ -1684,10 +1684,10 @@ present. Event `ip` values are used only for visitor hashes and are never stored
 
 `query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
 events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
-property keys. Raw-event results and raw breakdowns reach only as far as raw retention; their `rawFrom` fields expose that
-boundary, with a current-retention cutoff inside the range and no more than 10 seconds after its start reported as the
-start because the request and bucket clocks are read moments apart. Series continue through the 5-minute, hourly and daily
-rollups according to their configured retention.
+property keys. Raw property breakdowns and property-key results reach only as far as raw retention; their `rawFrom`
+fields expose that boundary, with a current-retention cutoff inside the range and no more than 10 seconds after its
+start reported as the start because the request and bucket clocks are read moments apart. Series continue through the
+5-minute, hourly and daily rollups according to their configured retention.
 Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
 pushed to existing buckets when changed.
 
