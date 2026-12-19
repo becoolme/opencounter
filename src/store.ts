@@ -14,7 +14,8 @@ import { monitorState, type Freshness, type MonitorState, type MonitorStatus } f
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { ensureAlertSchema } from "./alerts";
 import { ensureStatDirection, ensureStatFormula, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
-import { PAGE_VIEW, totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import { ENGAGEMENT_EVENT, PAGE_VIEW, totalIncrement, eventFingerprintSet, type EventFingerprintSet, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import type { EngagementUpdate } from "./engagement";
 import {
   HISTOGRAM_UNIT,
   HISTOGRAM_VERSION,
@@ -198,6 +199,14 @@ export function combineSeriesCoverage(states: SeriesCoverage[]): SeriesCoverage 
 export interface NameSummary extends Counts {
   name: string;
   type: EventType;
+  /**
+   * True when accepted events under this name include both an explicit counter
+   * (`type: "counter"`) and an untyped event with a `value`. Names stored before these
+   * kinds were recorded stay false until new events show the mix.
+   */
+  mixed: boolean;
+  /** The kinds of counter-like uses recorded for this name; empty for names from before kinds were kept. */
+  kinds: EventKind[];
   lastSeen: string | null;
   lastSeenAt: string | null;
   staleAt: string | null;
@@ -231,6 +240,10 @@ export interface SeriesLastValueContributor {
 export interface SeriesResult extends Freshness {
   /** The event's type; `counter` when the series covers every event name. */
   type: EventType;
+  /** True when this event name has received both explicit counters and untyped values. */
+  mixed: boolean;
+  /** The kinds of counter-like uses recorded for this name; empty for names from before kinds were kept. */
+  kinds: EventKind[];
   interval: Interval;
   /**
    * The stored counts the series was read from: `5m`, or `1h`/`1d` when finer counts for the
@@ -467,7 +480,7 @@ function coarserTier(tier: "1h" | "1d"): string[] {
     `CREATE INDEX IF NOT EXISTS ${t.reasons}_slot ON ${t.reasons} (slot)`,
     // With MAX(), SQLite takes the bare value_last from the row holding the latest reading.
     `INSERT INTO ${t.rollups} (name, slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts)
-     SELECT name, slot - slot % ${t.size} AS s, SUM(total), SUM(ok), SUM(fail), SUM(value_sum), SUM(value_count),
+     SELECT name, slot - slot % ${t.size} AS s, SUM(total), SUM(ok), SUM(fail), COALESCE(SUM(value_sum), 0), SUM(value_count),
        value_last, MAX(value_last_ts)
      FROM rollups GROUP BY name, s`,
     `INSERT INTO ${t.reasons} (name, slot, reason, total)
@@ -738,6 +751,28 @@ function statusOfMonitor(row: EventMonitorRow, now: number): MonitorStatus {
   };
 }
 
+/** Counter-like uses recorded for an event name, apart from gauge/timing type metadata. */
+export type EventKind = "explicit_counter" | "untyped_value" | "untyped" | "gauge" | "timing";
+
+const EVENT_KIND_ORDER: EventKind[] = ["explicit_counter", "untyped_value", "untyped", "gauge", "timing"];
+
+function eventKind(e: Pick<NormalizedEvent, "type" | "value">): EventKind {
+  if (e.type === "counter") return "explicit_counter";
+  if (e.type === "gauge" || e.type === "timing") return e.type;
+  return e.value !== null ? "untyped_value" : "untyped";
+}
+
+/** Sorts and deduplicates recorded kinds into a stable API order. */
+export function normalizeKinds(kinds: Iterable<EventKind>): EventKind[] {
+  const seen = new Set(kinds);
+  return EVENT_KIND_ORDER.filter((kind) => seen.has(kind));
+}
+
+/** Whether recorded kinds mix explicit counter increments and untyped measurements. */
+export function mixedKinds(kinds: readonly EventKind[]): boolean {
+  return kinds.includes("explicit_counter") && kinds.includes("untyped_value");
+}
+
 /** Thrown by `Store.insert` when events conflict with stored event types, before any write. */
 export class TypeConflictError extends Error {
   constructor(readonly errors: ValidationError[]) {
@@ -746,11 +781,20 @@ export class TypeConflictError extends Error {
   }
 }
 
+/** The largest finite double; sums saturate here so stored and returned values stay JSON-safe. */
+const MAX_FINITE = Number.MAX_VALUE;
+
+/** A sum kept in the finite range: infinities saturate and NaN becomes zero. */
+function clampFinite(n: number): number {
+  if (Number.isFinite(n)) return n;
+  return n === Infinity ? MAX_FINITE : n === -Infinity ? -MAX_FINITE : 0;
+}
+
 export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const total = Number(row.total ?? 0);
   const ok = Number(row.ok ?? 0);
   const fail = Number(row.fail ?? 0);
-  const valueSum = Number(row.value_sum ?? 0);
+  const valueSum = clampFinite(Number(row.value_sum ?? 0));
   const valueCount = Number(row.value_count ?? 0);
   return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
 }
@@ -797,7 +841,20 @@ export interface InsertOptions extends ActiveInsertOptions {
   /** Bucket generation that scopes idempotency keys; defaults to the bucket's stored generation. */
   generation?: string;
   /** Precomputed event fingerprints (see eventFingerprints), for events crossing a Durable Object RPC. */
-  fingerprints?: (string | null)[];
+  fingerprints?: (EventFingerprintSet | null)[];
+}
+
+/** Compare a stored acceptance, using the current column once a row has been upgraded. */
+function fingerprintMatch(
+  row: { fingerprint: string; fingerprint_v2: string | null; fingerprint_v2_legacy: string | null },
+  candidate: EventFingerprintSet,
+): "current" | "legacy" | null {
+  // Old releases overwrite `fingerprint` without knowing the v2 columns. Only trust v2 while it
+  // is still beside the legacy digest it was written for; otherwise compare as a pre-change row.
+  if (row.fingerprint_v2 !== null && row.fingerprint_v2_legacy === row.fingerprint) {
+    return row.fingerprint_v2 === candidate.current ? "current" : null;
+  }
+  return row.fingerprint === candidate.current || row.fingerprint === candidate.legacy ? "legacy" : null;
 }
 
 /** Thrown by `insert` when a batch reuses an idempotency key with different content. */
@@ -961,6 +1018,8 @@ export class Store {
     ensureStatFormula(this.sql);
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
+    this.ensureIdempotencyFingerprintV2();
+    this.ensureEventKinds();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
@@ -1040,6 +1099,33 @@ export class Store {
     if (!columns.some((c) => c.name === "origins")) {
       this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN origins TEXT`);
     }
+  }
+
+  /** The current idempotency fingerprint and the legacy digest it belongs to, beside the original one for rollback. */
+  private ensureIdempotencyFingerprintV2(): void {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(idempotency_keys)`).toArray();
+    if (!columns.length) return;
+    if (!columns.some((c) => c.name === "fingerprint_v2")) {
+      this.sql.exec(`ALTER TABLE idempotency_keys ADD COLUMN fingerprint_v2 TEXT`);
+    }
+    if (!columns.some((c) => c.name === "fingerprint_v2_legacy")) {
+      this.sql.exec(`ALTER TABLE idempotency_keys ADD COLUMN fingerprint_v2_legacy TEXT`);
+    }
+  }
+
+  /**
+   * Which counter-like kinds each event name has received since event kinds were recorded.
+   * Older names have no rows and stay unknown, so they do not warn until new events show a mix.
+   * Kept apart from event_types, which drives gauge/timing conflict rejection.
+   */
+  private ensureEventKinds(): void {
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS event_kinds (
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        PRIMARY KEY (name, kind)
+      ) WITHOUT ROWID`,
+    );
   }
 
   /**
@@ -1125,6 +1211,39 @@ export class Store {
       return { type: "counter", unit: null, histogram: null };
     }
     return null;
+  }
+
+  /** Recorded kinds per event name, in stable kind order. */
+  private kindsByName(): Map<string, EventKind[]> {
+    const out = new Map<string, Set<EventKind>>();
+    for (const row of this.sql
+      .exec<{ name: string; kind: string }>(`SELECT name, kind FROM event_kinds`)
+      .toArray()) {
+      const kinds = out.get(row.name) ?? new Set<EventKind>();
+      kinds.add(row.kind as EventKind);
+      out.set(row.name, kinds);
+    }
+    return new Map([...out].map(([name, kinds]) => [name, normalizeKinds(kinds)]));
+  }
+
+  private kindsOf(name: string): EventKind[] {
+    return normalizeKinds(
+      this.sql
+        .exec<{ kind: string }>(`SELECT kind FROM event_kinds WHERE name = ?`, name)
+        .toArray()
+        .map((r) => r.kind as EventKind),
+    );
+  }
+
+  private recordEventKinds(events: NormalizedEvent[]): void {
+    const seen = new Set<string>();
+    for (const e of events) {
+      const kind = eventKind(e);
+      const key = `${e.name}\u0000${kind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.sql.exec(`INSERT INTO event_kinds (name, kind) VALUES (?, ?) ON CONFLICT DO NOTHING`, e.name, kind);
+    }
   }
 
   /**
@@ -1217,6 +1336,18 @@ export class Store {
         throughId,
       );
       this.sql.exec(`DELETE FROM events WHERE name = ?`, name);
+      if (name === PAGE_VIEW) {
+        // Engagement rows are measurement evidence for page views, so deleting page views also
+        // retires every measurement that existed at this point. Later rows belong to new page views.
+        this.sql.exec(
+          `INSERT INTO event_deletions (name, deleted_at, through_id) VALUES (?, ?, ?)
+           ON CONFLICT (name) DO UPDATE SET deleted_at = excluded.deleted_at, through_id = excluded.through_id`,
+          ENGAGEMENT_EVENT,
+          now,
+          throughId,
+        );
+        this.sql.exec(`DELETE FROM events WHERE name = ?`, ENGAGEMENT_EVENT);
+      }
       for (const tier of ROLLUP_TIERS) {
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].rollups} WHERE name = ?`, name);
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].reasons} WHERE name = ?`, name);
@@ -1229,6 +1360,7 @@ export class Store {
       this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
       for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].bins} WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM event_types WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM event_kinds WHERE name = ?`, name);
 
       // The bucket-wide visitor count overlaps other events, so rebuild it while who was seen is
       // still known. Older days keep their count: only the daily numbers remain by design, and
@@ -1537,6 +1669,42 @@ export class Store {
   }
 
   /**
+   * Stores internal engagement updates as raw rows only. They deliberately bypass rollups,
+   * unique-visitor state, monitoring, live notifications and active-visitor state: an update is
+   * measurement evidence for an existing `$pv`, never a page view, conversion or activity signal.
+   * Usage accounting still counts accepted updates because they are received measurement traffic.
+   * Returns how many rows raw retention kept.
+   */
+  insertEngagementUpdates(updates: EngagementUpdate[], receivedAt: number, keepRaw: boolean, rawFrom: number = -Infinity): number {
+    return this.transaction(() => {
+      const kept = keepRaw ? updates.filter((update) => update.ts >= rawFrom) : [];
+      if (kept.length) {
+        let nextId = this.takeEventIds(kept.length);
+        for (const update of kept) {
+          const props = {
+            token: update.token,
+            path: update.path,
+            seq: update.seq,
+            visibleMs: update.visibleMs,
+            maxDepth: update.maxDepth,
+            final: update.final,
+          };
+          this.sql.exec(
+            `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
+            nextId++,
+            update.ts,
+            receivedAt,
+            ENGAGEMENT_EVENT,
+            JSON.stringify(props),
+          );
+        }
+      }
+      this.addUsage(usageMonth(receivedAt), updates.length, receivedAt);
+      return kept.length;
+    });
+  }
+
+  /**
    * Adds events to the 5-minute, hourly and daily counts, to the raw table when `keepRaw` is
    * set, and to the month's usage accounting. `visitors[i]` is the salted hash of who sent event
    * `i`, or null to leave it out of the unique counts. An event goes into a tier only from
@@ -1576,8 +1744,9 @@ export class Store {
       if (invalid.length) return { ok: false, typeConflict: true, errors: invalid };
       const generation = options.generation ?? this.getMeta("generation") ?? "";
       const conflict = "idempotencyKey was already used with different content";
-      const batchKeys = new Map<string, string>();
-      const newKeys = new Map<string, { fingerprint: string; name: string }>();
+      const batchKeys = new Map<string, EventFingerprintSet>();
+      const newKeys = new Map<string, { fingerprint: string; fingerprintV2: string; name: string }>();
+      const migrateKeys = new Map<string, { current: string; legacy: string }>();
       const stored: number[] = [];
       const errors: ValidationError[] = [];
       let duplicates = 0;
@@ -1588,32 +1757,45 @@ export class Store {
           continue;
         }
         if (!options.fingerprints?.[i] && e.idempotencyIp) throw new Error("Expected a precomputed digest");
-        const fingerprint = options.fingerprints?.[i] ?? eventFingerprint(e);
+        const fingerprint = options.fingerprints?.[i] ?? eventFingerprintSet(e);
         const key = e.idempotencyKey;
         const earlier = batchKeys.get(key);
         if (earlier !== undefined) {
-          if (earlier !== fingerprint) errors.push({ index: i, message: conflict });
+          if (earlier.current !== fingerprint.current) errors.push({ index: i, message: conflict });
           else duplicates++;
           continue;
         }
         const row = this.sql
-          .exec<{ fingerprint: string; expires_at: number }>(
-            `SELECT fingerprint, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`,
+          .exec<{ fingerprint: string; fingerprint_v2: string | null; fingerprint_v2_legacy: string | null; expires_at: number }>(
+            `SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`,
             generation,
             key,
           )
           .toArray()[0];
         if (row && Number(row.expires_at) > receivedAt) {
-          if (row.fingerprint !== fingerprint) errors.push({ index: i, message: conflict });
-          else duplicates++;
-          batchKeys.set(key, row.fingerprint);
+          const match = fingerprintMatch(row, fingerprint);
+          if (match === null) errors.push({ index: i, message: conflict });
+          else {
+            duplicates++;
+            if (match === "legacy") migrateKeys.set(key, { current: fingerprint.current, legacy: row.fingerprint });
+          }
+          batchKeys.set(key, fingerprint);
           continue;
         }
         batchKeys.set(key, fingerprint);
-        newKeys.set(key, { fingerprint, name: e.name });
+        newKeys.set(key, { fingerprint: fingerprint.legacy ?? fingerprint.current, fingerprintV2: fingerprint.current, name: e.name });
         stored.push(i);
       }
       if (errors.length) return { ok: false, errors: errors.slice(0, 20) };
+      for (const [key, fingerprint] of migrateKeys) {
+        this.sql.exec(
+          `UPDATE idempotency_keys SET fingerprint_v2 = ?, fingerprint_v2_legacy = ? WHERE generation = ? AND key = ?`,
+          fingerprint.current,
+          fingerprint.legacy,
+          generation,
+          key,
+        );
+      }
       if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored, rawIds: events.map(() => null) };
 
       const storedEvents = stored.map((i) => events[i]!);
@@ -1672,7 +1854,7 @@ export class Store {
           if (e.ok === true) r.ok += 1;
           if (e.ok === false) r.fail += 1;
           if (e.value !== null) {
-            r.value_sum += e.value;
+            r.value_sum = clampFinite(r.value_sum + e.value);
             r.value_count += 1;
             r.min = r.min === null ? e.value : Math.min(r.min, e.value);
             r.max = r.max === null ? e.value : Math.max(r.max, e.value);
@@ -1812,7 +1994,7 @@ export class Store {
                total = total + excluded.total,
                ok = ok + excluded.ok,
                fail = fail + excluded.fail,
-               value_sum = value_sum + excluded.value_sum,
+               value_sum = MAX(?, MIN(?, value_sum + excluded.value_sum)),
                value_count = value_count + excluded.value_count,
                value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
                  THEN excluded.value_last ELSE value_last END,
@@ -1835,6 +2017,8 @@ export class Store {
             r.submissions,
             r.min,
             r.max,
+            -MAX_FINITE,
+            MAX_FINITE,
           );
           for (const [bin, count] of Object.entries(r.bins)) {
             this.sql.exec(
@@ -1864,17 +2048,20 @@ export class Store {
         });
       }
       const expiresAt = receivedAt + IDEMPOTENCY_WINDOW_MS;
-      for (const [key, { fingerprint, name }] of newKeys) {
+      for (const [key, { fingerprint, fingerprintV2, name }] of newKeys) {
         this.sql.exec(
-          `INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (generation, key) DO UPDATE SET fingerprint = excluded.fingerprint, expires_at = excluded.expires_at, name = excluded.name`,
+          `INSERT INTO idempotency_keys (generation, key, fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at, name) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (generation, key) DO UPDATE SET fingerprint = excluded.fingerprint, fingerprint_v2 = excluded.fingerprint_v2, fingerprint_v2_legacy = excluded.fingerprint_v2_legacy, expires_at = excluded.expires_at, name = excluded.name`,
           generation,
           key,
+          fingerprint,
+          fingerprintV2,
           fingerprint,
           expiresAt,
           name,
         );
       }
+      this.recordEventKinds(storedEvents);
       this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
       return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored, rawIds };
     });
@@ -2091,6 +2278,7 @@ export class Store {
       }
     }
     const now = Date.now();
+    const kindsByName = this.kindsByName();
     const monitors = new Map<string, EventMonitorRow>(
       this.sql
         .exec<EventMonitorRow>(
@@ -2108,7 +2296,7 @@ export class Store {
         type === "timing"
           ? timingStats(
               Number(row.value_count ?? 0),
-              row.value_sum === null || row.value_sum === undefined ? null : Number(row.value_sum),
+              row.value_sum === null || row.value_sum === undefined ? null : clampFinite(Number(row.value_sum)),
               binsByName.get(row.name) ?? {},
               { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null },
             )
@@ -2125,9 +2313,12 @@ export class Store {
       const full = monitor
         ? statusOfMonitor(monitor, now)
         : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" as const };
+      const kinds = kindsByName.get(row.name) ?? [];
       return {
         name: row.name,
         type,
+        mixed: mixedKinds(kinds),
+        kinds,
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
         lastSeenAt: full.lastSeenAt,
@@ -2144,9 +2335,12 @@ export class Store {
       if (row.expected_interval_ms === null || present.has(row.name)) continue;
       const status = this.monitorStatus(row, now);
       const zero = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+      const kinds = kindsByName.get(row.name) ?? [];
       out.push({
         name: row.name,
-        type: status.type, timing: null,
+        type: status.type,
+        mixed: mixedKinds(kinds),
+        kinds, timing: null,
         ...counts(zero, status.type === "gauge" ? this.latestBefore(row.name, q.to) : null),
         lastSeen: status.lastSeenAt,
         lastSeenAt: status.lastSeenAt,
@@ -2283,9 +2477,14 @@ export class Store {
       const point = raw.get(at);
       if (!point) continue;
       for (const k of countKeys) {
-        const v = Number(row[k] ?? 0);
-        point[k] += v;
-        sum[k] += v;
+        const v = k === "value_sum" ? clampFinite(Number(row[k] ?? 0)) : Number(row[k] ?? 0);
+        if (k === "value_sum") {
+          point[k] = clampFinite(point[k] + v);
+          sum[k] = clampFinite(sum[k] + v);
+        } else {
+          point[k] += v;
+          sum[k] += v;
+        }
       }
       addRow(point, row);
       addRow(sum, row);
@@ -2348,8 +2547,11 @@ export class Store {
       : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" };
     const timingMeta = { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null };
     const timing = timingName !== null;
+    const kinds = q.name === null ? [] : this.kindsOf(q.name);
     return {
       type,
+      mixed: mixedKinds(kinds),
+      kinds,
       interval,
       resolution,
       countsFrom: this.rollupCoverageFrom() ? iso(this.rollupCoverageFrom()) : null,
@@ -2526,7 +2728,7 @@ export class Store {
             rows: Number(r.rows ?? 0),
             ok: Number(r.ok ?? 0),
             fail: Number(r.fail ?? 0),
-            value_sum: Number(r.value_sum ?? 0),
+            value_sum: clampFinite(Number(r.value_sum ?? 0)),
             value_count: Number(r.value_count ?? 0),
             last: null,
           });
@@ -2549,7 +2751,9 @@ export class Store {
           const beforeRaw = noRows || at + size <= rawFrom;
           const raw = slots.get(at) ?? { total: 0, rows: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null };
           const c = { ...outcome(spec, raw), last: raw.last };
-          for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += c[k];
+          for (const k of Object.keys(sum) as (keyof typeof sum)[]) {
+            sum[k] = k === "value_sum" ? clampFinite(sum[k] + c[k]) : sum[k] + c[k];
+          }
           if (c.last !== null) carried = c.last;
           const value = beforeRaw ? null : metricOf(c, c.last, spec.metric, type);
           return pointOf(at, value, beforeRaw ? null : c.total);
@@ -2738,7 +2942,7 @@ export class Store {
           b.total += Number(r.total ?? 0);
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
-          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueSum = clampFinite(b.valueSum + clampFinite(Number(r.value_sum ?? 0)));
           b.valueCount += Number(r.value_count ?? 0);
         }
         if (wantLast) {
@@ -2802,7 +3006,7 @@ export class Store {
           b.total += total;
           b.ok += Number(r.ok ?? 0);
           b.fail += Number(r.fail ?? 0);
-          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueSum = clampFinite(b.valueSum + clampFinite(Number(r.value_sum ?? 0)));
           b.valueCount += Number(r.value_count ?? 0);
           if (r.value_last !== null && r.value_last_ts !== null) {
             const ts = Number(r.value_last_ts);
@@ -2832,7 +3036,7 @@ export class Store {
         total += b.total;
         ok += b.ok;
         fail += b.fail;
-        valueSum += b.valueSum;
+        valueSum = clampFinite(valueSum + b.valueSum);
         valueCount += b.valueCount;
         if (b.lastValue !== null) carried = b.lastValue;
         return carried;
@@ -2877,8 +3081,9 @@ export class Store {
   /**
    * Reads one stat over exactly [from, to) when its partial edge slots can be counted from raw
    * events, with whole slots between them read from rollups. `complete` is false when a partial
-   * edge slot needs raw events that are not kept (or were purged), leaving the caller to fall
-   * back to aligned rollup windows; filtered queries already read raw events and are complete.
+   * edge slot needs raw events that are not kept (or were purged), or when the rollup history
+   * itself was purged; callers can then fall back to aligned rollup windows. Filtered queries
+   * already read raw events, and are complete only when raw events cover the whole window.
    */
   countStatsExact(queries: StatQuery[], from: number, to: number, rawCompleteFrom = this.rawCompleteFrom(to)): StatWindowCount[] {
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
@@ -2908,7 +3113,7 @@ export class Store {
         total: Number(row?.total ?? 0),
         ok: Number(row?.ok ?? 0),
         fail: Number(row?.fail ?? 0),
-        valueSum: Number(row?.value_sum ?? 0),
+        valueSum: clampFinite(Number(row?.value_sum ?? 0)),
         valueCount: Number(row?.value_count ?? 0),
       };
     };
@@ -2936,7 +3141,7 @@ export class Store {
         total: Number(row?.total ?? 0),
         ok: Number(row?.ok ?? 0),
         fail: Number(row?.fail ?? 0),
-        valueSum: Number(row?.value_sum ?? 0),
+        valueSum: clampFinite(Number(row?.value_sum ?? 0)),
         valueCount: Number(row?.value_count ?? 0),
       };
     };
@@ -2967,12 +3172,23 @@ export class Store {
       }
       return best ? best.value : null;
     };
+    // A range exactly as long as raw retention can start moments before the cutoff because the
+    // request took time before this clock was read; that is full coverage, not a gap.
+    const rawCovered = (start: number, end: number): boolean =>
+      start >= rawCompleteFrom || (rawCompleteFrom < end && rawCompleteFrom - start <= RAW_EDGE_MS);
+    const incomplete = (): StatWindowCount => ({
+      value: null,
+      samples: 0,
+      parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
+      complete: false,
+    });
     return queries.map((rawQuery) => {
       if (rawQuery.where.length) {
         const counted = this.countStats([rawQuery], from, to)[0]!;
-        return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: true };
+        return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: from < to ? rawCovered(from, to) : true };
       }
       const q = { ...rawQuery, metric: rawQuery.metric ?? "total" } as Query;
+      if (from < to && from < this.rollupCoverageFrom()) return incomplete();
       const segments: Segment[] = [];
       if (from < to) {
         const startSlot = floorTo(from, SLOT);
@@ -2992,18 +3208,12 @@ export class Store {
           if (trailing) segments.push({ kind: "raw", lo: endSlot, hi: to });
         }
       }
-      const incomplete = (): StatWindowCount => ({
-        value: null,
-        samples: 0,
-        parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
-        complete: false,
-      });
       if (segments.some((s) => {
         if (s.kind !== "rollup") return false;
         const size = this.statSlotSize(s.lo);
         return s.lo % size !== 0 || s.hi % size !== 0;
       })) return incomplete();
-      if (segments.some((s) => s.kind === "raw" && s.lo < rawCompleteFrom)) return incomplete();
+      if (segments.some((s) => s.kind === "raw" && !rawCovered(s.lo, s.hi))) return incomplete();
       const totals = emptyTotals();
       for (const segment of segments) {
         const part = segment.kind === "raw" ? addRaw(q.name, segment.lo, segment.hi) : addRollup(q.name, segment.lo, segment.hi);
@@ -3011,7 +3221,7 @@ export class Store {
         totals.total += part.total;
         totals.ok += part.ok;
         totals.fail += part.fail;
-        totals.valueSum += part.valueSum;
+        totals.valueSum = clampFinite(totals.valueSum + part.valueSum);
         totals.valueCount += part.valueCount;
       }
       const gauge = q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
@@ -3036,18 +3246,18 @@ export class Store {
   }
 
   /**
-   * Distinct visitors in [from, to), per event name and for the bucket as a whole, read from raw
-   * events. A distinctId counts once over the range; a visitor without one once per UTC day, since
+   * Distinct visitors in [from, to), per user event name and for the bucket as a whole, read from
+   * raw events. A distinctId counts once over the range; a visitor without one once per UTC day, since
    * their hash changes daily. Gauges are not counted. It reads every raw event in the range, so it
    * is meant for short ranges; longer ones add up the daily counts.
    */
   rangeUniques(from: number, to: number): { total: number; names: { name: string; uniques: number }[] } {
-    const where = `ts >= ? AND ts < ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
+    const where = `ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
     const names = this.sql
-      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to)
+      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to, ENGAGEMENT_EVENT)
       .toArray()
       .map((r) => ({ name: r.name, uniques: Number(r.n) }));
-    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to).toArray()[0]?.n ?? 0);
+    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to, ENGAGEMENT_EVENT).toArray()[0]?.n ?? 0);
     return { total, names };
   }
 
@@ -3058,11 +3268,11 @@ export class Store {
   }
 
   /**
-   * Up to `limit` raw `$pv` rows in [from, to) and `maxBytes` of their `fields`, for a web report.
+   * Up to `limit` raw rows of one event name in [from, to) and `maxBytes` of their `fields`.
    * `truncated` means there was at least one further row, so the caller must refuse or widen the
    * budget rather than answer partial aggregates as if they were complete.
    */
-  webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields }): {
+  webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; name?: string }): {
     events: WebReportEventRow[];
     bytes: number;
     truncated: boolean;
@@ -3075,7 +3285,7 @@ export class Store {
     const events: WebReportEventRow[] = [];
     let bytes = 0;
     // Read row by row: a full result could be more than the object can hold.
-    for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, PAGE_VIEW, q.from, q.to, q.limit + 1)) {
+    for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, q.name ?? PAGE_VIEW, q.from, q.to, q.limit + 1)) {
       const event: WebReportEventRow = {
         id: Number(r.id),
         ts: Number(r.ts),
@@ -3157,6 +3367,8 @@ export class Store {
       where.push("events.name = ?");
       bindings.push(q.name);
     }
+    where.push("events.name != ?");
+    bindings.push(ENGAGEMENT_EVENT);
     const rows = this.sql
       .exec<{
         id: number;
@@ -3208,6 +3420,8 @@ export class Store {
       where.push("ts < ?");
       bindings.push(q.before);
     }
+    where.push("name != ?");
+    bindings.push(ENGAGEMENT_EVENT);
     const rows = this.sql
       .exec<{
         id: number;

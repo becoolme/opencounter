@@ -29,8 +29,9 @@ import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention }
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
+import type { EngagementUpdate } from "./engagement";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
-import { validationErrorCode, type NormalizedEvent, type ValidationError } from "./validate";
+import { validationErrorCode, type EventFingerprintSet, type NormalizedEvent, type ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 import { originAllowed } from "./origins";
 
@@ -329,7 +330,7 @@ export class Bucket extends DurableObject<Env> {
     events: NormalizedEvent[],
     anons: (string | null)[] = [],
     name: string | null = null,
-    fingerprints?: (string | null)[],
+    fingerprints?: (EventFingerprintSet | null)[],
     origin: string | null = null,
     clientIp: string | null = null,
   ): Promise<
@@ -383,6 +384,33 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
+   * Stores validated engagement measurement updates for an ingest key. They use raw-event
+   * retention and archiving, but bypass every event aggregate and short-lived visitor structure.
+   */
+  async ingestEngagement(
+    keyHash: string,
+    updates: EngagementUpdate[],
+    origin: string | null,
+    clientIp: string | null,
+  ): Promise<{ accepted: number; raw: number } | "unauthorized" | "forbidden" | "rate_limited" | "deleting"> {
+    if (!this.store.isReady()) return "unauthorized";
+    const now = Date.now();
+    const key = this.store.useIngestKeyInfo(keyHash, now);
+    if (!key) return "unauthorized";
+    if (!originAllowed(key.origins, origin)) return "forbidden";
+    if (key.origins && !this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    const retention = this.retention();
+    if (this.store.isDeleting()) return "deleting";
+    const raw = this.store.insertEngagementUpdates(updates, now, retention.raw !== 0, this.store.keptFrom(retention, now).raw);
+    if (hasLimit(retention) && !this.alarmSet) {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+      this.alarmSet = true;
+    }
+    return { accepted: updates.length, raw };
+  }
+
+  /**
    * Neighbouring-day salted hashes for recent live events near UTC midnight, so the bounded
    * active overlap counts a visitor crossing midnight once. Null elsewhere and for old events.
    */
@@ -420,7 +448,7 @@ export class Bucket extends DurableObject<Env> {
   async importEvents(
     events: NormalizedEvent[],
     anons: (string | null)[] = [],
-    fingerprints?: (string | null)[],
+    fingerprints?: (EventFingerprintSet | null)[],
   ): Promise<
     | { accepted: number; raw: number; duplicates: number }
     | { tooOld: ValidationError[] }
@@ -538,14 +566,13 @@ export class Bucket extends DurableObject<Env> {
   async compareMetric(q: MetricQuery & { from: number; to: number; comparison: { mode: Exclude<StatComparisonMode, "off">; timeZone: string } }): Promise<MetricComparisonRead | null> {
     if (!this.store.isReady()) return null;
     const query = { name: q.name, where: q.where, status: q.status, metric: q.metric };
-    const raw = q.where.length > 0;
-    const rollupStart = this.store.rollupCoverageFrom();
+    const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
     const read = (from: number, to: number) => {
-      const counted = this.store.countStats([query], from, to)[0]!;
+      const counted = this.store.countStatsExact([query], from, to, rawCompleteFrom)[0]!;
       return {
-        value: counted.value,
-        parts: counted.parts,
-        complete: (raw ? this.rawFrom(from, to) : rollupStart) <= from,
+        value: counted.complete ? counted.value : null,
+        parts: counted.complete ? counted.parts : { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
+        complete: counted.complete,
       };
     };
     const empty = { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null };
@@ -775,13 +802,13 @@ export class Bucket extends DurableObject<Env> {
   /** Rows from raw events, with the time those start for this bucket: see `rawFrom`. */
   async byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
     if (!this.store.isReady()) return null;
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const rawFrom = this.rawCoverageFrom(q.from, q.to);
     const since = this.store.rawUniquesFrom(q.from, q.to);
     return { rows: this.store.byProp(q), rawFrom, uniquesFrom: since === null ? null : Math.max(since, rawFrom) };
   }
 
   async propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
-    return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
+    return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawCoverageFrom(q.from, q.to) } : null;
   }
 
   /**
@@ -789,24 +816,24 @@ export class Bucket extends DurableObject<Env> {
    * the current retention and not removed under an earlier one. Before `lostBefore` the archive may
    * lack events too. Null when there is no bucket.
    */
-  async webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; scan: boolean }) {
+  async webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; scan: boolean; name?: string }) {
     if (!this.store.isReady()) return null;
     const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
     const gap = this.store.rawGap();
-    return { ...scanned, rawFrom: Math.min(q.to, Math.max(this.rawFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
+    return { ...scanned, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
 
-  /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
   /**
    * Visitors over exactly [from, to), or null when raw events do not cover the whole range. None
    * when no raw event ever recorded who sent it, as the daily counts would also have none.
    */
   private rangeUniques(from: number, to: number) {
-    if (this.rawFrom(from, to) > from) return null;
+    if (this.rawCoverageFrom(from, to) > from) return null;
     if (this.store.rawUniquesFrom(from, to) === null) return { total: 0, names: [] };
     return this.store.rangeUniques(from, to);
   }
 
+  /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
   private rawFrom(from: number, to: number): number {
     const days = this.retention().raw;
     if (days === null) return from;
@@ -815,10 +842,10 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * `rawFrom` for stats. A range as long as raw retention starts moments before the cutoff, because
-   * the request took its own time before this clock was read; that is full coverage, not a gap.
+   * `rawFrom` as range coverage. A range as long as raw retention starts moments before the cutoff,
+   * because the request took its own time before this clock was read; that is full coverage, not a gap.
    */
-  private statsRawFrom(from: number, to: number): number {
+  private rawCoverageFrom(from: number, to: number): number {
     const at = this.rawFrom(from, to);
     return at < to && at - from <= RAW_EDGE_MS ? from : at;
   }
@@ -916,11 +943,19 @@ export class Bucket extends DurableObject<Env> {
 
   /**
    * Evaluates every pinned stat over one range. Metric stats are passed to `countStats` in one
-   * batch, including the transitive metric inputs of every formula, so shared reads are reused.
+   * batch for trends, including the transitive metric inputs of every formula, so shared reads are
+   * reused. With `exactCompleteFrom`, their headline values are read over the exact [from, to) from
+   * raw edges and whole rollup slots, falling back to the aligned count when it is incomplete.
    * Formula headlines evaluate the whole-range input aggregates; trend points evaluate the aligned
    * input points with that point's own duration in seconds.
    */
-  private evaluateStats(stats: Stat[], from: number, to: number, rawFrom: number): {
+  private evaluateStats(
+    stats: Stat[],
+    from: number,
+    to: number,
+    rawFrom: number,
+    options: { exactCompleteFrom?: number; headlineOnly?: boolean } = {},
+  ): {
     value: number | null;
     trend: (number | null)[];
     step: number;
@@ -928,6 +963,7 @@ export class Bucket extends DurableObject<Env> {
     unavailable: FormulaUnavailable | null;
     input?: string;
     pointUnavailable: (FormulaUnavailable | null)[];
+    complete: boolean;
   }[] {
     type Evaluated = {
       value: number | null;
@@ -937,6 +973,7 @@ export class Bucket extends DurableObject<Env> {
       unavailable: FormulaUnavailable | null;
       input?: string;
       pointUnavailable: (FormulaUnavailable | null)[];
+      complete: boolean;
     };
     const failed = (unavailable: FormulaUnavailable, input?: string): Evaluated => ({
       value: null,
@@ -946,6 +983,7 @@ export class Bucket extends DurableObject<Env> {
       unavailable,
       ...(input ? { input } : {}),
       pointUnavailable: [],
+      complete: true,
     });
     const byId = new Map(stats.map((s) => [s.id, s]));
     const parsed = new Map<string, FormulaNode | string>();
@@ -974,22 +1012,31 @@ export class Bucket extends DurableObject<Env> {
     for (const s of stats) collect(s.id, []);
 
     const shape = this.store.statTrendShape(from, to);
-    const counted = this.store.countStats(queries, from, to);
+    const counted = options.headlineOnly ? null : this.store.countStats(queries, from, to);
+    const exact =
+      options.exactCompleteFrom === undefined ? null : this.store.countStatsExact(queries, from, to, options.exactCompleteFrom);
     const base = new Map<string, Evaluated>();
     queryOwners.forEach((id, i) => {
       const s = byId.get(id)!;
-      const c = counted[i]!;
+      const c = counted?.[i];
+      const x = exact?.[i];
+      const useExact = x?.complete === true;
+      const trend = c?.trend ?? [];
+      const step = c?.step ?? 0;
+      const raw = Object.keys(s.where).length > 0;
       // A filtered stat itself keeps its partial count, marked by `since`. Within formulas, a headline
       // or point that raw events cover only in part is unavailable, because it would be combined with
       // inputs and a duration of the whole span. A latest reading stands for itself whenever there is one.
-      const raw = Object.keys(s.where).length > 0;
       const covered = (start: number): FormulaUnavailable | null =>
         raw && s.metric !== "lastValue" && rawFrom > start ? "input_unavailable" : null;
       base.set(id, {
-        ...c,
-        trend: c.trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * c.step) <= rawFrom ? null : v)),
+        value: useExact ? x!.value : (c?.value ?? null),
+        trend: trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * step) <= rawFrom ? null : v)),
+        step,
+        samples: useExact ? x!.samples : (c?.samples ?? 0),
         unavailable: covered(from),
-        pointUnavailable: c.trend.map((_, j) => covered(from + j * c.step)),
+        pointUnavailable: trend.map((_, j) => covered(from + j * step)),
+        complete: x ? x.complete : true,
       });
     });
 
@@ -1021,21 +1068,26 @@ export class Bucket extends DurableObject<Env> {
       const length = shape.points;
       const trend: (number | null)[] = [];
       const pointUnavailable: (FormulaUnavailable | null)[] = [];
-      for (let i = 0; i < length; i++) {
-        const start = from + i * step;
-        const end = Math.min(to, start + step);
-        const result = evaluateFormula(ast, resolveAt(i), Math.max(0, end - start) / 1000);
-        trend.push(result.value);
-        pointUnavailable.push(result.unavailable);
+      if (!options.headlineOnly) {
+        for (let i = 0; i < length; i++) {
+          const start = from + i * step;
+          const end = Math.min(to, start + step);
+          const result = evaluateFormula(ast, resolveAt(i), Math.max(0, end - start) / 1000);
+          trend.push(result.value);
+          pointUnavailable.push(result.unavailable);
+        }
       }
+      // A formula's coverage is that of every metric input it evaluates.
+      const complete = inputIds.every((input, index) => !byId.has(input) || inputStates[index]?.complete !== false);
       const out: Evaluated = {
         value: headline.value,
         trend,
-        step,
+        step: options.headlineOnly ? 0 : step,
         samples: 0,
         unavailable: headline.unavailable,
         ...(headline.input ? { input: headline.input } : {}),
         pointUnavailable,
+        complete,
       };
       memo.set(id, out);
       return out;
@@ -1046,30 +1098,34 @@ export class Bucket extends DurableObject<Env> {
   private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
     const byId = new Map(stats.map((s) => [s.id, s]));
-    const rawFrom = this.statsRawFrom(q.from, q.to);
-    const counts = this.evaluateStats(stats, q.from, q.to, rawFrom);
+    const rawFrom = this.rawCoverageFrom(q.from, q.to);
+    const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
+    const counts = this.evaluateStats(stats, q.from, q.to, rawFrom, { exactCompleteFrom: rawCompleteFrom });
     const mode = q.comparison?.mode ?? "off";
     // Every stat in a baseline window is read in one batch; the week average reuses the same batch
     // for each of its seven windows rather than querying one stat at a time.
     const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
-    const rawStarts = windows.map((w) => this.statsRawFrom(w.from, w.to));
+    const rawStarts = windows.map((w) => this.rawCoverageFrom(w.from, w.to));
     // A clock change can collapse or reverse a shifted wall-clock interval.
     // Do not turn an invalid baseline into a measured zero.
-    const baseline = windows.map((w, j) => (w.to > w.from ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!) : null));
-    const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
+    const baseline = windows.map((w, j) =>
+      w.to > w.from
+        ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!, { exactCompleteFrom: rawCompleteFrom, headlineOnly: true })
+        : null,
+    );
     return {
       stats: stats.map((s, i) => {
-        const { value, trend, step, unavailable, input, pointUnavailable } = counts[i]!;
+        const { value, trend, step, unavailable, input, pointUnavailable, complete } = counts[i]!;
         // A stat with property filters, or a formula using one, has no input for steps that end
         // before raw events start.
         const raw = statUsesRaw(s, byId);
         let comparison: StatComparison | null = null;
         if (mode !== "off") {
-          const values = windows.map((w, j) => ({
-            ...w,
-            value: baseline[j]?.[i]?.value ?? null,
-            complete: w.to > w.from && (raw ? rawStarts[j]! : rollupStart) <= w.from,
-          }));
+          const values = windows.map((w, j) => {
+            const read = baseline[j]?.[i];
+            const covered = w.to > w.from && read?.complete === true;
+            return { ...w, value: covered ? (read?.value ?? null) : null, complete: covered };
+          });
           const compared = compareStatMetric({
             mode,
             // Formula values are plain numbers in whatever unit the owner wrote; the API does
@@ -1078,7 +1134,7 @@ export class Bucket extends DurableObject<Env> {
             direction: s.direction,
             current: value,
             windows: values,
-            currentComplete: (raw ? rawFrom : rollupStart) <= q.from,
+            currentComplete: complete,
           });
           comparison = {
             mode,
@@ -1174,7 +1230,7 @@ export class Bucket extends DurableObject<Env> {
       else missing.push(id);
     }
     chosen.push(...ask.charts);
-    const rawFrom = this.rawFrom(q.from, q.to);
+    const rawFrom = this.rawCoverageFrom(q.from, q.to);
     return {
       missing,
       charts: chosen.map((c) => {

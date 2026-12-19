@@ -92,7 +92,7 @@ export default {
     const key = ingestKey(env);
     const snippet =
       req.method === "GET" && key
-        ? `<script defer src="${escapeHtml(endpoint(env))}/tracker.js" data-key="${escapeHtml(key)}" data-origins="${escapeHtml(site)}"></script>`
+        ? `<script defer src="${escapeHtml(endpoint(env))}/tracker.js" data-key="${escapeHtml(key)}" data-origins="${escapeHtml(site)}" data-engagement data-engagement-sample-rate="0.1" data-engagement-interval="30000"></script>`
         : "";
 
     if (req.method === "GET" && url.pathname === "/") {

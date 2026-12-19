@@ -348,7 +348,8 @@ function automaticDeploymentInterval(windowMs: number, warmupMs: number): Interv
 }
 
 function metricUnit(metric: StatMetric, series?: { summary?: { timing?: { unit?: string | null } | null } }): string {
-  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "ok" || metric === "fail") return "events";
+  if (metric === "total") return "total";
   if (metric === "successRate") return "ratio";
   if (metric === "lastValue") return "gauge-reading";
   return series?.summary?.timing?.unit ?? "event-value";
@@ -1070,7 +1071,7 @@ const TOOLS: Tool[] = [
     name: "list_events",
     chart: true,
     description:
-      "Every event name seen in the range with its type (counter, gauge or timing), totals, ok and fail counts, success rate, value sum and average, freshness (lastSeenAt, staleAt and state), uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
+      "Every event name seen in the range with its type (counter, gauge or timing), mixed (true when it has received both explicit counters and untyped events with a value), kinds (recorded uses: explicit_counter, untyped_value, untyped, gauge, timing), totals, ok and fail counts, success rate, value sum and average, freshness (lastSeenAt, staleAt and state), uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
     inputSchema: {
       type: "object",
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 100 } },
@@ -1082,7 +1083,7 @@ const TOOLS: Tool[] = [
     name: "query_series",
     chart: true,
     description:
-      "Counts over time for one event, or for all events when name is left out: total, ok, fail, success rate, value sum and average per point, plus a summary of the whole range. For a gauge, lastValue is the reading at the end of each point. For a timing event, each point and the summary carry timing: count, sum, mean, p50, p95, p99 (approximate histogram bin lower edges in ms, null when empty or incompatible), unit, histogram and bins. uniques is unique visitors (a person once per UTC day): per point with interval 1d in UTC, and summed over the days in the summary.",
+      "Counts over time for one event, or for all events when name is left out: total, ok, fail, success rate, value sum and average per point, plus a summary of the whole range. mixed is true when the named event has received both explicit counter increments and untyped values, and kinds lists its recorded uses. For a gauge, lastValue is the reading at the end of each point. For a timing event, each point and the summary carry timing: count, sum, mean, p50, p95, p99 (approximate histogram bin lower edges in ms, null when empty or incompatible), unit, histogram and bins. uniques is unique visitors (a person once per UTC day): per point with interval 1d in UTC, and summed over the days in the summary.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1227,6 +1228,57 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "web_engagement",
+    chart: true,
+    description:
+      "Opt-in page engagement by canonical path, joined to $pv page views by ephemeral per-view tokens: summary, aligned time series and path rows. pageviews is unchanged web traffic; instrumentedViews carried a measurement token; measuredViews have usable cumulative updates and are the only views in averages and reach rates. measuredCoverage, reach and rates are percentages 0-100. missingViews means measurement data never arrived (for example offline loss), not a measured zero; partialViews lack a final update and contribute their best cumulative values. averageVisibleMs sums only visible intervals; simultaneous visible tabs are independent measured page views. averageMaxDepth and reach[25/50/75/100] use each view's maximum depth. coverage and cost semantics match web_report; narrow the scope on truncation rather than trusting partial aggregates.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: { ...RANGE, default: "24h" },
+        from: { type: "string", description: "Absolute start as an ISO 8601 time or epoch milliseconds. Overrides the range start." },
+        to: { type: "string", description: "Absolute end as an ISO 8601 time or epoch milliseconds. Defaults to now." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
+        tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
+        timezone: { type: "string", description: "Alias of tz; pass one, not both." },
+        limit: { ...LIMIT(100), default: 20 },
+        cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
+        source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured and authorized; read-only keys use raw only. raw: retained measurement rows only. archive: archived rows only, requires manage access", default: "auto" },
+        buckets: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: MAX_PROJECT_BUCKETS,
+          description: "For a project target only, narrow the report to some of its buckets.",
+        },
+      },
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const bucketSubset = list(args, "buckets", MAX_PROJECT_BUCKETS);
+      if (args.buckets !== undefined && args.buckets !== null) {
+        if (!bucketSubset) throw new ToolError("buckets must not be empty");
+        if (!ctx.at.startsWith("projects/")) throw new ToolError("buckets only narrows a project report");
+      }
+      return ok(
+        ctx,
+        "web/engagement",
+        params({
+          range: str(args, "range", "24h"),
+          from: str(args, "from"),
+          to: str(args, "to"),
+          interval: str(args, "interval"),
+          tz: str(args, "tz"),
+          timezone: str(args, "timezone"),
+          limit: int(args, "limit"),
+          cursor: str(args, "cursor"),
+          source: str(args, "source"),
+          buckets: bucketSubset,
+        }),
+      );
+    },
+  },
+  {
     name: "list_properties",
     description:
       "The property keys sent with one event in the range, with how many events carried each, most used first. Read from raw events, so only as far back as they are kept (rawFrom). Pass where to see what is left to split by after narrowing, then use breakdown with by: \"prop:<key>\".",
@@ -1261,7 +1313,7 @@ const TOOLS: Tool[] = [
   {
     name: "list_stats",
     description:
-      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves, with its value over the range and a trend. A metric stat aggregates an event name, optional property values in where and status all, ok or fail with metric total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail. A formula stat has metric formula, name null, its formula source, the input stat ids it uses and an optional display unit; seconds in a formula is the range or trend-point duration in seconds. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Formula division by zero, missing inputs and non-finite results are also null, with unavailable, unavailableInput and pointUnavailable saying why; a real zero stays zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where, or a formula using one, counts raw events only for filtered input points; since is when that count starts when raw events do not reach back over the whole range. The filtered stat then gives a partial count, while a formula using it is null with unavailable input_unavailable (a latest gauge reading is still used). With compare, each stat also carries a comparison with a baseline window: its baseline value, the signed difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction the stat calls better, and whether kept history covers both windows; a null baseline means there is nothing sound to compare with.",
+      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves, with its value over the range and a trend. A metric stat aggregates an event name, optional property values in where and status all, ok or fail with metric total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail. A formula stat has metric formula, name null, its formula source, the input stat ids it uses and an optional display unit; seconds in a formula is the range or trend-point duration in seconds. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Formula division by zero, missing inputs and non-finite results are also null, with unavailable, unavailableInput and pointUnavailable saying why; a real zero stays zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where, or a formula using one, counts raw events only for filtered input points; since is when that count starts when raw events do not reach back over the whole range. The filtered stat then gives a partial count, while a formula using it is null with unavailable input_unavailable (a latest gauge reading is still used). With compare, each stat also carries a comparison with baseline windows counted over the same exact boundaries as the current value (raw events for partial rollup slots where kept, whole slots in between): its baseline value, the signed difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction the stat calls better, and whether kept history can represent both windows exactly; a null baseline means there is nothing sound to compare with, including when only a coarser tier covers a baseline without lining up with its ends.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1483,7 +1535,7 @@ const TOOLS: Tool[] = [
   {
     name: "compare_periods",
     description:
-      "Compares one event's metric over a range with a baseline, the way the dashboard compares pinned stats: total (default), valueSum, valueAvg, lastValue for gauges, successRate, ok or fail, with optional property filters in where and status all, ok or fail. Modes: previous (the equal period just before), yesterday or lastWeek (the same elapsed window a day or a week before, calendar days in timeZone), weekAverage (the average of the seven matching daily windows before). Returns both windows with their values and coverage, the absolute difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction direction calls better (inferred from the metric and outcome when omitted), and caveats. A null baseline means there is nothing sound to compare with: incomplete or missing windows are never treated as zero, so a metric that just started reporting has no baseline until history reaches back far enough.",
+      "Compares one event's metric over a range with a baseline, the way the dashboard compares pinned stats: total (default), valueSum, valueAvg, lastValue for gauges, successRate, ok or fail, with optional property filters in where and status all, ok or fail. Modes: previous (the equal period just before), yesterday or lastWeek (the same elapsed window a day or a week before, calendar days in timeZone), weekAverage (the average of the seven matching daily windows before). Returns both windows with their values and coverage, the absolute difference, the relative change for counts and sums (percentage points for successRate, never a relative percentage there), whether the movement is in the direction direction calls better (inferred from the metric and outcome when omitted), and caveats. A null baseline means there is nothing sound to compare with: incomplete or missing windows are never treated as zero, so a metric that just started reporting has no baseline until history reaches back far enough. Current and baseline windows are counted over the same exact boundaries, using raw events for partial rollup slots where kept and whole slots in between; a baseline that kept history can only cover with coarser slots that do not line up with its ends is incomplete.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1652,7 +1704,7 @@ const TOOLS: Tool[] = [
     target: "bucket",
     manage: true,
     description:
-      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default event count), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
+      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default; the sum of increments, one for an ordinary event), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1660,7 +1712,7 @@ const TOOLS: Tool[] = [
         name: NAME,
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"], description: "Outcome filter for a metric stat; total defaults to all." },
-        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total event count (the default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
+        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total, the default sum of increments (one for an ordinary event); valueSum; valueAvg; lastValue for gauges; successRate from 0 to 1; ok or fail." },
         formula: {
           type: "string",
           maxLength: 500,
