@@ -624,12 +624,14 @@ describe("raw coverage at the retention edge", () => {
       vi.setSystemTime(T0);
       const { bucket } = await bucketHarness();
       await bucket.setRetention({ raw: 0 });
-      await bucket.ingest("hash", [view(T0)], [null]);
-      await bucket.setRetention({ raw: 90 });
-      vi.setSystemTime(T0 + 60 * 1000);
-      // The unrecorded event ended at T0 + 1, only five seconds after this query starts. That is
-      // evidence of a real gap and must not be absorbed by the request clock edge.
-      expect(await read(bucket, T0 - 5000)).toMatchObject({ rawFrom: T0 + 1, lostBefore: T0 + 1 });
+      vi.setSystemTime(T0 + 4999);
+      await bucket.ingest("hash", [view(T0 + 4999)], [null]);
+      await bucket.setRetention({ raw: 1 });
+      vi.setSystemTime(T0 + DAY + 37);
+      // The current retention cutoff is only 37 ms into this exact-retention query, but the
+      // unrecorded event is evidence of a real gap five seconds into it. The clock edge must
+      // apply to the cutoff before that evidence is combined, not absorb the evidence afterwards.
+      expect(await read(bucket, T0)).toMatchObject({ rawFrom: T0 + 5000, lostBefore: T0 + 5000 });
     } finally {
       vi.useRealTimers();
     }
@@ -687,9 +689,11 @@ describe("raw coverage at the retention edge", () => {
       const { bucket } = await bucketHarness();
       const workerNow = T0 + 200;
       const from = workerNow - 90 * DAY;
+      const readRaw = () => bucket.webReportEvents({ from, to: workerNow, limit: 100, maxBytes: 1_000_000, fields: { web: [], props: [], visitors: true }, scan: true });
+      vi.setSystemTime(workerNow + 10_000);
+      expect((await readRaw())!.rawFrom).toBe(from);
       vi.setSystemTime(workerNow + 10_001);
-      const raw = (await bucket.webReportEvents({ from, to: workerNow, limit: 100, maxBytes: 1_000_000, fields: { web: [], props: [], visitors: true }, scan: true }))!;
-      expect(raw.rawFrom).toBe(from + 10_001);
+      expect((await readRaw())!.rawFrom).toBe(from + 10_001);
     } finally {
       vi.useRealTimers();
     }
