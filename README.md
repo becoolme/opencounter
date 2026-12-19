@@ -1040,7 +1040,7 @@ Keep Workers Traces disabled for alert delivery, as this repository's default co
 spans can record outbound URLs, including webhook query strings, Slack webhook secret paths and Telegram's required bot-token path.
 
 Webhook payloads contain `project`, `bucket`, the sanitized `rule` snapshot, `observedValue`, `threshold`,
-`sampleCount`, UTC `window`, `incidentId`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
+`sampleCount`, UTC `window`, `incidentId`, `incidentStartedAt`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
 Webhook requests carry `x-opencounter-timestamp` and `x-opencounter-signature` as
 `t=<unix seconds>,v1=<hex HMAC-SHA256>`; the signed string is `<timestamp>.<raw request body>`. Receivers should use
 the timestamp for replay tolerance and deduplicate retried attempts by `deliveryId`. Telegram messages carry the same

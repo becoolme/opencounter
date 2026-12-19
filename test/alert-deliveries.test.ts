@@ -448,6 +448,7 @@ describe("alert delivery transport", () => {
       ["E_RATE_LIMIT_EXCEEDED", "email_unavailable", "pending"],
       ["E_EMAIL_SENDING_NOT_READY", "email_unavailable", "pending"],
       ["E_DELIVERY_FAILED", "email_unavailable", "pending"],
+      ["", "email_send_failed", "pending"],
     ] as const) {
       const { deliveries } = setup();
       await createEmail(deliveries);
@@ -464,6 +465,18 @@ describe("alert delivery transport", () => {
       expect(rendered).not.toContain("provider secret detail");
       expect(rendered).not.toContain("ops@example.com");
     }
+  });
+
+  it("times out a stuck email provider as a retryable failure without fetching", async () => {
+    const { deliveries } = setup();
+    await createEmail(deliveries);
+    const emailProvider: AlertEmailProvider = { send: () => new Promise(() => {}) };
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+    deliveries.enqueue([deliveryEvent("firing", ["ad_email"], "inc_timeout")], T0);
+    await deliveries.processDue(T0, 10, context(fetcher, 20, { emailProvider, emailFrom: "alerts@example.com" }));
+    expect(calls).toEqual([]);
+    expect(deliveries.listDeliveries()[0]).toMatchObject({ status: "pending", error: "email_timeout", attempts: 1 });
+    expect(deliveries.getDestination("ad_email")).toMatchObject({ status: "failing", lastFailure: "email_timeout" });
   });
 
   it("applies delivery success and retry state independently across webhook, Slack and email", async () => {
