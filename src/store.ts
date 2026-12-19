@@ -318,6 +318,8 @@ export interface IngestKey {
   label: string | null;
   /** The start of the key, to tell keys apart. */
   prefix: string;
+  /** Site origins allowed to send with this key; null allows any origin. */
+  origins: string[] | null;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -326,8 +328,21 @@ interface IngestKeyRow {
   id: string;
   prefix: string;
   label: string | null;
+  origins?: string | null;
   created_at: number;
   last_used_at: number | null;
+}
+
+function parseStoredOrigins(raw: string | null | undefined): string[] | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const list = parsed.filter((x): x is string => typeof x === "string");
+    return list.length ? list : null;
+  } catch {
+    return null;
+  }
 }
 
 function ingestKey(row: IngestKeyRow): IngestKey {
@@ -335,6 +350,7 @@ function ingestKey(row: IngestKeyRow): IngestKey {
     id: row.id,
     label: row.label,
     prefix: row.prefix,
+    origins: parseStoredOrigins(row.origins),
     createdAt: iso(Number(row.created_at)),
     lastUsedAt: row.last_used_at === null ? null : iso(Number(row.last_used_at)),
   };
@@ -887,7 +903,17 @@ export class Store {
     // Optional idempotency key for marks, added after marks first shipped.
     ensureMarkIdempotency(this.sql);
     this.ensureSeriesColumns();
+    this.ensureIngestKeyOrigins();
     this.ensureEventIdCounter();
+  }
+
+  /** Browser-key origins were added after named ingest keys; older keys keep null (any origin). */
+  private ensureIngestKeyOrigins(): void {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(ingest_keys)`).toArray();
+    if (!columns.length) return;
+    if (!columns.some((c) => c.name === "origins")) {
+      this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN origins TEXT`);
+    }
   }
 
   /**
@@ -1259,13 +1285,22 @@ export class Store {
     this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, key, value);
   }
 
-  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; now: number }): IngestKey {
-    this.sql.exec(`INSERT INTO ingest_keys (id, hash, prefix, label, created_at) VALUES (?, ?, ?, ?, ?)`, k.id, k.hash, k.prefix, k.label, k.now);
-    return { id: k.id, label: k.label, prefix: k.prefix, createdAt: iso(k.now), lastUsedAt: null };
+  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; now: number }): IngestKey {
+    const origins = k.origins && k.origins.length ? k.origins : null;
+    this.sql.exec(
+      `INSERT INTO ingest_keys (id, hash, prefix, label, origins, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      k.id,
+      k.hash,
+      k.prefix,
+      k.label,
+      origins ? JSON.stringify(origins) : null,
+      k.now,
+    );
+    return { id: k.id, label: k.label, prefix: k.prefix, origins, createdAt: iso(k.now), lastUsedAt: null };
   }
 
   /** Revokes every ingest key and leaves only this one. */
-  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; now: number }): IngestKey {
+  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; now: number }): IngestKey {
     return this.transaction(() => {
       this.sql.exec(`DELETE FROM ingest_keys`);
       return this.createIngestKey(k);
@@ -1278,7 +1313,7 @@ export class Store {
 
   listIngestKeys(): IngestKey[] {
     return this.sql
-      .exec<IngestKeyRow>(`SELECT id, prefix, label, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
       .toArray()
       .map(ingestKey);
   }
@@ -1289,14 +1324,26 @@ export class Store {
     return found;
   }
 
+  /**
+   * The ingest key matching `hash`, with its configured origins, recording the use at most once
+   * a minute per key. Null when the bucket has no such key.
+   */
+  useIngestKeyInfo(hash: string, now: number): IngestKey | null {
+    const row = this.sql
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM ingest_keys WHERE hash = ?`, hash)
+      .toArray()[0];
+    if (!row) return null;
+    let lastUsedAt = row.last_used_at;
+    if (lastUsedAt === null || now - Number(lastUsedAt) > 60_000) {
+      this.sql.exec(`UPDATE ingest_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
+      lastUsedAt = now;
+    }
+    return { ...ingestKey({ ...row, last_used_at: lastUsedAt }) };
+  }
+
   /** Whether `hash` is one of the bucket's ingest keys; records the use at most once a minute per key. */
   useIngestKey(hash: string, now: number): boolean {
-    const row = this.sql.exec<{ id: string; last_used_at: number | null }>(`SELECT id, last_used_at FROM ingest_keys WHERE hash = ?`, hash).toArray()[0];
-    if (!row) return false;
-    if (row.last_used_at === null || now - Number(row.last_used_at) > 60_000) {
-      this.sql.exec(`UPDATE ingest_keys SET last_used_at = ? WHERE id = ?`, now, row.id);
-    }
-    return true;
+    return this.useIngestKeyInfo(hash, now) !== null;
   }
 
   createApiKey(k: { id: string; hash: string; prefix: string; label: string | null; origins: string[] | null; access: Access; now: number }): ApiKey {

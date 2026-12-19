@@ -40,6 +40,8 @@ export interface WebContext {
   region?: string | null;
 }
 
+export type PageviewOptions = Omit<TrackOptions, "ok" | "value">;
+
 export interface TrackOptions {
   /** true for success, false for failure; leave out for plain counts. */
   ok?: boolean;
@@ -198,6 +200,15 @@ export class OpenCounter {
 
   track(name: string, options: TrackOptions = {}): void {
     this.push({ ...options, name });
+  }
+
+  /**
+   * Sends the built-in `$pv` page view. From a server pass `ip` and the original visitor's
+   * `web` context (never the server's own user agent or geography); from a browser the request
+   * supplies the IP and user agent automatically.
+   */
+  pageview(options: PageviewOptions = {}): void {
+    this.track("$pv", options);
   }
 
   private push(e: TrackOptions & { name: string; type?: "counter" | "gauge" | "timing"; histogram?: "v1"; expectedIntervalMs?: number; graceMs?: number; unit?: "ms" }): void {

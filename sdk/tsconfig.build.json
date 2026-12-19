@@ -11,5 +11,5 @@
     "outDir": "dist",
     "skipLibCheck": true
   },
-  "files": ["index.ts"]
+  "files": ["index.ts", "tracker.ts"]
 }

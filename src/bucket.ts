@@ -5,10 +5,11 @@ import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
-import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
+import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
+import { originAllowed } from "./origins";
 
 const PURGE_BATCH = 10_000;
 const PURGE_EVERY = 6 * HOUR;
@@ -22,6 +23,10 @@ const LIVE_TAG = "live";
 const SHARED_TAG = "shared";
 /** Set by the worker, never by the browser, on a socket a share link opens. */
 export const SHARED_LIVE_HEADER = "x-opencounter-shared-live";
+/** Soft rate controls for a bucket's public ingest keys. */
+export const INGEST_RATE_WINDOW_MS = 60_000;
+export const INGEST_RATE_PER_IP = 120;
+export const INGEST_RATE_PER_KEY = 6_000;
 
 /**
  * One bucket: all events of one product or environment. Each bucket is its own Durable Object
@@ -34,6 +39,27 @@ export class Bucket extends DurableObject<Env> {
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Fixed-window request counters for ingest rate controls, keyed by key and visitor address. */
+  private readonly ingestRate = new Map<string, { windowStart: number; count: number }>();
+
+  private allowIngest(keyId: string, clientIp: string | null, now: number): boolean {
+    if (this.ingestRate.size > 10_000) {
+      for (const [k, v] of this.ingestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.ingestRate.delete(k);
+      if (this.ingestRate.size > 10_000) return false;
+    }
+    const check = (id: string, limit: number): boolean => {
+      const current = this.ingestRate.get(id);
+      if (!current || now - current.windowStart >= INGEST_RATE_WINDOW_MS) {
+        this.ingestRate.set(id, { windowStart: now, count: 1 });
+        return true;
+      }
+      if (current.count >= limit) return false;
+      current.count += 1;
+      return true;
+    };
+    if (clientIp && !check(`ip:${keyId}:${clientIp}`, INGEST_RATE_PER_IP)) return false;
+    return check(`key:${keyId}`, INGEST_RATE_PER_KEY);
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -163,12 +189,12 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** Revokes every ingest key and leaves only the one given. Null when the bucket does not exist. */
-  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null }) {
+  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null }) {
     return this.store.isReady() ? this.store.replaceIngestKeys({ ...k, now: Date.now() }) : null;
   }
 
   /** Null when the bucket does not exist or already has `max` ingest keys. */
-  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; max: number }) {
+  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; max: number }) {
     if (!this.store.isReady() || this.store.countIngestKeys() >= k.max) return null;
     return this.store.createIngestKey({ ...k, now: Date.now() });
   }
@@ -216,11 +242,28 @@ export class Bucket extends DurableObject<Env> {
     anons: (string | null)[] = [],
     name: string | null = null,
     fingerprints?: (string | null)[],
-  ): Promise<{ accepted: number; duplicates: number } | { errors: ValidationError[] } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
-    if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
+    origin: string | null = null,
+    clientIp: string | null = null,
+  ): Promise<
+    | { accepted: number; duplicates: number }
+    | { errors: ValidationError[] }
+    | { conflicts: ValidationError[] }
+    | "unauthorized"
+    | "forbidden"
+    | "rate_limited"
+    | "deleting"
+  > {
+    if (!this.store.isReady()) return "unauthorized";
+    const now = Date.now();
+    const key = this.store.useIngestKeyInfo(keyHash, now);
+    if (!key) return "unauthorized";
+    if (!originAllowed(key.origins, origin)) return "forbidden";
+    if (key.origins) {
+      if (events.some((e) => e.name !== "$pv" || e.expectedIntervalMs !== undefined)) return "forbidden";
+      if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    }
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
-    const now = Date.now();
     const visitors = await this.visitors(events, anons, now);
     const aliases = await this.activeAliases(events, anons, now);
     // Check again after the async hashing: an ingest that started before deletion was prepared
@@ -447,9 +490,12 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.eventDeletions() : null;
   }
 
-  /** Whether `keyHash` is one of this bucket's ingest keys. */
-  async isIngestKey(keyHash: string): Promise<boolean> {
-    return this.store.isReady() && this.store.useIngestKey(keyHash, Date.now());
+  /** Only unrestricted server keys may create deployment marks. */
+  async isIngestKey(keyHash: string): Promise<boolean | "forbidden"> {
+    if (!this.store.isReady()) return false;
+    const key: IngestKey | null = this.store.useIngestKeyInfo(keyHash, Date.now());
+    if (!key) return false;
+    return key.origins ? "forbidden" : true;
   }
 
   /** Null when the bucket does not exist; otherwise what adding the mark did. */

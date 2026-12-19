@@ -1652,7 +1652,7 @@ function ingestPanel() {
   const panel = (...kids) => el("section", { class: "panel", "aria-label": "Ingest keys" }, ...kids);
   const head = (...right) => el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Ingest keys" }), count), ...right);
   const count = el("span", { class: "s", text: "" });
-  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once." });
+  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once. Adding origins creates a public, pageview-only key." });
   if (!names.length) return panel(head(), el("p", { class: "empty", style: "padding:12px 18px", text: "No buckets yet." }), note);
 
   const pick = el("select", { "aria-label": "Bucket" }, names.map((n) => el("option", { value: n, text: projectOf.has(n) ? projectOf.get(n) + " / " + n : n })));
@@ -1662,6 +1662,7 @@ function ingestPanel() {
   const fresh = el("div", { class: "fresh", hidden: true });
   const msg = el("span", { class: "msg" });
   const label = el("input", { type: "text", maxlength: "100", placeholder: "web, server, deploy script… (optional)" });
+  const origins = el("textarea", { placeholder: "https://example.com, one per line (optional, for browser keys)" });
   const add = el("button", { class: "btn primary small", type: "submit", text: "Create ingest key" });
   const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
     e.preventDefault();
@@ -1669,10 +1670,15 @@ function ingestPanel() {
     msg.className = "msg";
     msg.textContent = "Creating…";
     try {
-      const made = await api(url(), "POST", label.value.trim() ? { label: label.value.trim() } : {});
+      const body = {};
+      if (label.value.trim()) body.label = label.value.trim();
+      const os = origins.value.split(/[\\s,]+/).filter(Boolean);
+      if (os.length) body.origins = os;
+      const made = await api(url(), "POST", body);
       form.hidden = true;
       toggle.hidden = false;
       label.value = "";
+      origins.value = "";
       msg.textContent = "";
       const copy = el("button", { class: "btn small", type: "button", text: "Copy", onclick: async () => {
         try { await navigator.clipboard.writeText(made.ingestKey); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
@@ -1691,6 +1697,7 @@ function ingestPanel() {
     add.disabled = false;
   } },
     el("label", {}, "Label", label),
+    el("label", {}, "Allowed browser origins (optional)", origins),
     el("div", { class: "row" }, add, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { form.hidden = true; toggle.hidden = false; } }), msg));
   const toggle = el("button", { class: "btn small", type: "button", text: "New ingest key", onclick: () => { form.hidden = false; toggle.hidden = true; label.focus(); } });
 

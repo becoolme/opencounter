@@ -20,6 +20,8 @@ import {
 } from "./authz";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
+import { TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
+import { ORIGIN_RE, normalizeOrigin } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
 import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
@@ -124,7 +126,6 @@ const MAX_INGEST_KEYS = 20;
 const MAX_ALL_KEYS = 100;
 /** At most this many projects, and this many buckets, in one limited key's scope. */
 const MAX_KEY_SCOPE = 100;
-const ORIGIN_RE = /^https?:\/\/(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/;
 
 export default {
   fetch: (request, env) => handleRequest(request, env),
@@ -244,6 +245,19 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     });
   }
 
+  // The browser page-view tracker: served deferred by the copyable snippet, with or without ?v=.
+  if (path === "/tracker.js" && (req.method === "GET" || req.method === "HEAD")) {
+    const versioned = url.searchParams.get("v") === TRACKER_VERSION;
+    return new Response(req.method === "HEAD" ? null : TRACKER_JS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "x-content-type-options": "nosniff",
+        "cross-origin-resource-policy": "cross-origin",
+        "cache-control": versioned ? "public, max-age=31536000, immutable" : "public, max-age=300",
+      },
+    });
+  }
+
   if (path === "/dashboard" && (req.method === "GET" || req.method === "HEAD")) return dashboardPage(url, null, options.dashboard ?? null);
 
   // A public project's dashboard, read-only and open to anyone.
@@ -341,7 +355,9 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     }
     if (ingestKey.bucket !== bucket) return error(401, "unauthorized", "Unknown ingest key");
     const stub = env.BUCKET.get(env.BUCKET.idFromName(bucket));
-    if (!(await stub.isIngestKey(await sha256Hex(token)))) return error(401, "unauthorized", "Unknown ingest key");
+    const allowed = await stub.isIngestKey(await sha256Hex(token));
+    if (allowed === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
+    if (!allowed) return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
     return bucketAction(req, stub, registry, bucket, "POST /marks", url, env.ARCHIVE);
   }
   if (!as && token?.startsWith(SHARE_PREFIX)) return sharedRecent(req, env, url, parts, token);
@@ -1194,12 +1210,19 @@ async function bucketAction(
 }
 
 /** The fields of a new key, from a `POST …/keys` body. `access` is "read" (the default) or "manage". */
-/** A new ingest key's stored fields; the body may name it with `label`. */
+/** A new ingest key's stored fields; the body may name it with `label` and allowed browser `origins`. */
 async function ingestKeyRequest(req: Request, key: string) {
   const body = await readJson(req);
   const label = body.label ?? null;
   if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
-  return { id: `ing_${randomHex(8)}`, hash: await sha256Hex(key), prefix: keyPrefix(key), label: label === null ? null : (label as string).trim() || null };
+  const origins = parseOrigins(body.origins);
+  return {
+    id: `ing_${randomHex(8)}`,
+    hash: await sha256Hex(key),
+    prefix: keyPrefix(key),
+    label: label === null ? null : (label as string).trim() || null,
+    origins,
+  };
 }
 
 async function keyRequest(req: Request, key: string, scoped = false) {
@@ -1870,9 +1893,21 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
+  const result = await stub.ingest(
+    await sha256Hex(key),
+    batch.events,
+    anons,
+    parsed.bucket,
+    await eventFingerprints(batch.events),
+    req.headers.get("origin"),
+    ip,
+  );
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if (result === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
+  if (result === "rate_limited") {
+    return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
+  }
   if ("errors" in result) return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
   if ("conflicts" in result) {
     return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
@@ -2144,7 +2179,7 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 function parseOrigins(raw: unknown): string[] | null {
   if (raw === undefined || raw === null) return null;
   if (!Array.isArray(raw) || raw.length > 10) throw bad("origins must be a list of at most 10 origins");
-  const origins = raw.map((o) => (typeof o === "string" ? o.trim().toLowerCase().replace(/\/+$/, "") : ""));
+  const origins = raw.map((o) => (typeof o === "string" ? normalizeOrigin(o) : ""));
   for (const o of origins) {
     if (!ORIGIN_RE.test(o)) throw bad(`"${o}" is not an origin like https://example.com or https://*.example.com`);
   }
