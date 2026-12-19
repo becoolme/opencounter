@@ -84,20 +84,61 @@ await counter.shutdown(); // flush before a short-lived process exits
 
 Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx. `key` is
 required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
+Pass an `idempotencyKey` in the event options (`track`, `success`, `failure`, `result` or `gauge`) to collapse
+retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:
 
 ```json
 { "name": "export_run", "ok": false, "reason": "timeout", "value": 1240,
-  "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z" }
+  "distinctId": "u_123", "props": { "format": "pdf" }, "ts": "2026-12-09T08:00:00Z",
+  "idempotencyKey": "export-7f3a" }
 ```
 
 `ip` (the visitor's address, from a server) is used only to count [unique visitors](#unique-visitors): it is hashed
 and never stored.
 
-Only `name` is required. Returns `202 {"accepted": n}`; an invalid event rejects the whole batch with `400` and the
-index of each bad event.
+Only `name` is required. Returns `202 {"accepted": n, "duplicates": m}`; an invalid event rejects the whole batch with
+`400` and the index of each bad event.
+
+### Idempotency keys
+
+An event may carry an optional `idempotencyKey`: an opaque string of 1 to 200 characters. The key is scoped to the
+bucket and its current generation, and its acceptance is remembered for 24 hours from the first time it is stored
+(the default deduplication window). Within that window:
+
+- Retrying the same event with the same key and the same normalized content is collapsed. `accepted` counts the
+  events newly stored and `duplicates` counts the retries; a batch of retries answers `202 {"accepted": 0,
+  "duplicates": n}`. The duplicate adds no rollup, raw event, archive entry, live notification or usage receipt.
+- Reusing a key with different content is rejected with `400 invalid_events` and an indexed `details` entry for the
+  conflicting event; nothing in that batch is stored.
+- Content is compared after normalization: property key order, omitted versus null fields, and explicit `ts` formats
+  do not matter, while a server-assigned `ts` (an event sent without `ts`) is ignored so retries at different times
+  still match.
+- After the 24-hour window the key may be used again as a new event. Deleting a bucket removes its accepted keys and
+  recreating the name starts a new generation and window.
+
+Events without `idempotencyKey` are unchanged and count every time they are sent. Browser and server SDK calls
+accept `idempotencyKey` in their options. Imports (`POST /v1/buckets/:b/import`) follow the same key rules; an import
+without keys still counts every event each time it is sent. Existing buckets gain the deduplication table
+automatically the next time they are opened; no data rewrite or configuration is needed.
+
+### Counters and measurements
+
+Without `type`, every event counts once in `total`. Its `value` is then a measurement, such as a duration in ms, and is
+summed and averaged without changing the count. Send `"type": "counter"` when `value` itself is the amount to count:
+`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. This choice is per event, so one
+batch can hold counted events, explicit counters and gauges.
+
+`ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
+carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
+count.
+
+Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from
+untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event
+counts before the upgrade and increment sums after it. A client that explicitly sends `"type": "counter"` but uses
+`value` as a measurement should omit `type`; one that wants the amount accumulated can keep sending it.
 
 ### With or without an outcome
 
@@ -141,6 +182,7 @@ latest reading per slot, so gauge history lasts as long as the counts.
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
+| `idempotencyKey` | 1 to 200 characters; optional |
 
 ### Import past events
 
@@ -154,14 +196,16 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
   {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
   {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
 ]'
-# {"bucket":"myapp","accepted":2,"raw":0}
+# {"bucket":"myapp","accepted":2,"raw":0,"duplicates":0}
 ```
 
 - Each event goes into every tier of counts that still covers its time; charts of older ranges read the coarser tier.
 - It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
 - A `distinctId` counts as a unique visitor only within the last 7 days.
 - An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
-- Imports add to the counts: sending the same events twice counts them twice, so import each range once.
+- Imports add to the counts: without `idempotencyKey`, sending the same events twice counts them twice, so import
+  each range once. Keyed events are deduplicated across live ingest and imports within the same 24-hour window, and
+  `duplicates` reports the collapsed retries.
 
 ## Query
 
@@ -344,23 +388,36 @@ application-to-target mapping, completion-time placement and retry deduplication
 
 ## Stats
 
-A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally
-only those whose properties match and only those that succeeded or failed, under a label you pick. On the dashboard,
+A stat is a number pinned above a bucket's chart: an event of one name in the range on screen, optionally only those
+whose properties match and only those that succeeded or failed, and a `metric` under a label you pick. `metric` is
+`total` (the event count, the default), `valueSum`, `valueAvg`, `lastValue` (gauges only), `successRate`, `ok` or `fail`.
+Values use the Series API's units and semantics: `successRate` is `ok / (ok + fail)` from 0 to 1, and a missing value
+(empty denominator, no values, or no gauge reading) is `null`, not zero. Metrics other than `total` need `status: "all"`,
+and `lastValue` is only for gauges; incompatible combinations answer `400 invalid_stat`. On the dashboard,
 **Add stat** opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path
 offers **Add to stats**, which fills the form in. A
-project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. Each stat draws a small trend line of its count across
-the range under the number.
+project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there. The panel's order menu
+sorts its cards by name or displayed value, ascending or descending, or returns them to their custom order; the browser remembers the
+choice for each project. In custom order, open a stat and use its keyboard-accessible Move left and Move right buttons. Cards without a
+reading sort after numbered cards in either direction. Each stat draws a small trend line of its metric across the range under the number.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
+curl -X POST https://<worker>/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"label": "Average export size", "name": "export", "metric": "valueAvg"}'
 ```
 
 `label` (1 to 60 characters) and `name` are required. `where` matches up to 3 properties exactly, by JSON value, so
-`8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`. `GET /v1/buckets/:b/stats` (`range` or
-`from`/`to`, default 24 hours) returns each stat with its `value` and its `trend` (the same count in about 24 equal
-steps of `trendStep` ms from `from` on), with the admin token or an API key;
-`GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads them. A stat without
+`8080` and `"8080"` differ. `status` is `all` (the default), `ok` or `fail`; only `total` accepts `ok` or `fail`.
+`metric` defaults to `total`; requests from before it existed keep counting events, and stats stored without it load as
+`total`. `GET /v1/buckets/:b/stats` (`range` or
+`from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
+steps of `trendStep` ms from `from` on), with the admin token or an API key. Ratios combine numerators and denominators,
+so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample
+counts; missing values are `null`, distinct from zero, and a `where` stat's steps before raw events start are also
+`null`. `GET /v1/projects/:p/stats` lists the stats of each of a project's buckets, and the MCP tool `list_stats` reads
+them. A stat without
 `where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
 raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets

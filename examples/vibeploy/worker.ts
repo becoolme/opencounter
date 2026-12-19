@@ -68,7 +68,7 @@ function parseEndpoint(raw: string | undefined): string | null {
   if (!raw) return null;
   try {
     const url = new URL(raw);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) return null;
     if (url.username || url.password || url.search || url.hash) return null;
     const path = url.pathname.replace(/\/+$/, "");
     return `${url.origin}${path === "/" ? "" : path}`;
@@ -217,8 +217,25 @@ export async function handleVibeployWebhook(request: Request, env: VibeployEnv, 
 
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > MAX_BODY_BYTES) return error(413, "too_large", "The webhook body is too large");
-  const raw = await request.text();
-  if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) return error(413, "too_large", "The webhook body is too large");
+  const reader = request.body?.getReader();
+  const bytes = new Uint8Array(MAX_BODY_BYTES);
+  let length = 0;
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (length + value.byteLength > MAX_BODY_BYTES) {
+      void reader.cancel().catch(() => {});
+      return error(413, "too_large", "The webhook body is too large");
+    }
+    bytes.set(value, length);
+    length += value.byteLength;
+  }
+  let raw: string;
+  try {
+    raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+  } catch {
+    return error(400, "invalid_payload", "Invalid UTF-8");
+  }
 
   if (!(await verifyVibeploySignature(config.secret, raw, request.headers.get(SIGNATURE_HEADER)))) {
     return error(401, "unauthorized", "Missing or invalid webhook signature");

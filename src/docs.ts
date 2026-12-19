@@ -123,25 +123,26 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
   {"name": "user_signed_up", "distinctId": "u_123", "props": {"plan": "free"}},
   {"name": "export_run", "ok": false, "reason": "timeout", "value": 1240}
 ]'
-{"accepted":2}</code></pre>
+{"accepted":2,"duplicates":0}</code></pre>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
-<tr><td><code>type</code></td><td><code>"gauge"</code> or <code>"counter"</code></td><td><code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave out (or send <code>counter</code>) for counted events</td></tr>
+<tr><td><code>type</code></td><td><code>"gauge"</code> or <code>"counter"</code></td><td><code>counter</code>: <code>value</code> is the increment to count; see <a href="#counters">counters and measurements</a>. <code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave <code>type</code> out for an event counted once whose <code>value</code> is a measurement</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, 1 to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
-<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms; summed and averaged</td></tr>
+<tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms, summed and averaged; on an explicit counter, also the increment added to <code>total</code></td></tr>
 <tr><td><code>distinctId</code></td><td>string</td><td>User or entity id, up to ${LIMITS.maxDistinctIdLength} characters; kept on raw events and counted once per UTC day as a <a href="#uniques">unique visitor</a></td></tr>
 <tr><td><code>ip</code></td><td>string</td><td>The visitor's IPv4 or IPv6 address, for counting <a href="#uniques">unique visitors</a> from a server. Hashed with the day's salt and then dropped, never stored. Required on <code>$pv</code> sent from a server</td></tr>
 <tr><td><code>props</code></td><td>object</td><td>Up to ${LIMITS.maxProps} flat keys (<code>[A-Za-z0-9_-]</code>); values are strings (up to ${LIMITS.maxPropStringLength} characters), numbers, booleans or null</td></tr>
 <tr><td><code>ts</code></td><td>time</td><td>When it happened; up to 7 days back and 5 minutes ahead. Defaults to receive time. Older events go to <a href="#import">import</a></td></tr>
+<tr><td><code>idempotencyKey</code></td><td>string</td><td>Optional opaque key of 1 to ${LIMITS.maxIdempotencyKeyLength} characters. Collapses identical retries for 24 hours from first acceptance, scoped to the bucket and its current generation, and reports them in <code>duplicates</code>. Reusing a key with different normalized content is a <code>400 invalid_events</code> error with an indexed <code>details</code> entry, and nothing in the batch is stored. A server-assigned <code>ts</code> is ignored when comparing. Events without a key are unchanged.</td></tr>
 </table>
-<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n}</code>.</p>
+<p>Up to ${LIMITS.maxBatch} events and ${kb} KB per request. Unknown fields are rejected. If any event is invalid, <strong>nothing in the batch is stored</strong> and the response lists each bad event's <code>index</code> (the first 20). A bucket being deleted answers <code>409 bucket_deleting</code>. Returns <code>202 {"accepted": n, "duplicates": m}</code>: <code>accepted</code> counts newly stored events and <code>duplicates</code> counts identical keyed retries collapsed into earlier acceptances. Duplicates add no rollups, raw events, archive entries, live notifications or usage receipts. The deduplication window is 24 hours from first acceptance; after it a key may be used again, and deleting and recreating a bucket starts a new generation and window. Imports use the same key rules; unkeyed imports still count each time. Existing buckets create the deduplication table automatically when opened, with no rewrite or configuration; events without a key behave exactly as before.</p>
 <p>The <a href="https://www.npmjs.com/package/opencounter"><code>opencounter</code></a> package (Node 18+, Workers, Deno, Bun, browsers; no dependencies) batches, retries on network errors, 429 and 5xx, and flushes on shutdown. <code>key</code> is required; <code>endpoint</code> defaults to <code>https://opencounter.app</code>, so set it when you run your own Worker:</p>
 <pre><code>npm install opencounter</code></pre>
 <pre><code>import { createClient } from "opencounter";
 const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" ? "" : `, endpoint: "${o}"`} });
-counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" }, idempotencyKey: "signup-123" });
 counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
 counter.gauge("users_total", 12873);
@@ -159,6 +160,11 @@ await counter.shutdown();</code></pre>
 <tr><td><code>fetch</code></td><td>global <code>fetch</code></td><td>A custom fetch</td></tr>
 </table>
 <p><code>await counter.flush()</code> sends what is queued now. In a Worker, set <code>flushIntervalMs: 0</code> and call <code>ctx.waitUntil(counter.flush())</code> at the end of each request.</p>
+
+<h3 id="counters">Counters and measurements</h3>
+<p>Without <code>type</code>, every event counts once in <code>total</code>. Its <code>value</code> is then a measurement, such as a duration in ms, and is summed and averaged without changing the count. Send <code>"type": "counter"</code> when <code>value</code> itself is the amount to count: <code>total</code> increases by <code>value</code>, or by 1 when <code>value</code> is omitted. A zero value adds zero. This choice is per event, so one batch can hold counted events, explicit counters and gauges.</p>
+<p><code>ok</code>, <code>fail</code> and <code>successRate</code> still count the events that carried an outcome, averages still use the events that carried a value, and usage accounting still counts received events; none of them uses the weighted <code>total</code> as a sample count.</p>
+<p>Aggregate data written before this change is not rewritten: explicit counter events were then indistinguishable from untyped ones in the stored counts, so their old totals remain event counts. A long-lived series can therefore show event counts before the upgrade and increment sums after it. A client that explicitly sends <code>"type": "counter"</code> but uses <code>value</code> as a measurement should omit <code>type</code>; one that wants the amount accumulated can keep sending it.</p>
 
 <h3 id="outcomes">With or without an outcome</h3>
 <p><code>ok</code> is optional. Send it for things that can succeed or fail (a payment, an export, a job); leave it out for things that simply happen (a page view, a click, a signup). <code>counter.track()</code> sends no <code>ok</code>; <code>success()</code>, <code>failure()</code> and <code>result()</code> do.</p>
@@ -183,15 +189,15 @@ await counter.shutdown();</code></pre>
   {"name": "user_signed_up", "ts": "2026-03-02T09:30:00Z"},
   {"name": "export_run", "ok": false, "reason": "timeout", "ts": "2026-03-02T10:05:00Z"}
 ]'
-{"bucket":"myapp","accepted":2,"raw":0}</code></pre>
+{"bucket":"myapp","accepted":2,"raw":0,"duplicates":0}</code></pre>
 <ul>
 <li>Each event is counted into every tier that still covers its time: 5-minute counts within their retention, hourly within theirs, daily as far back as they reach. Charts of older ranges read the coarser tier, and hourly or daily intervals read the hourly or daily counts, with the partial hours at either end of the range taken from the finer counts.</li>
 <li>It is kept as a raw event, for breakdowns by property, only within raw retention. <code>raw</code> in the response is how many were.</li>
 <li>A <code>distinctId</code> counts as a <a href="#uniques">unique visitor</a> only within the last 7 days; older days get no visitor counts.</li>
 <li>An event older than the bucket's daily counts is refused with its <code>index</code>, and then nothing in the batch is stored.</li>
-<li>Imports add to the counts. Sending the same events twice counts them twice, so import each range once.</li>
+<li>Imports add to the counts. Without <code>idempotencyKey</code>, sending the same events twice counts them twice, so import each range once. Keyed events share the same 24-hour deduplication as live ingest (across both endpoints) and are reported in <code>duplicates</code>; a conflicting key is rejected with an indexed <code>details</code> error and nothing is stored.</li>
 </ul>
-<p>Returns <code>200 {"bucket", "accepted", "raw"}</code>. Send more than ${LIMITS.maxBatch} events in several requests.</p>
+<p>Returns <code>200 {"bucket", "accepted", "raw", "duplicates"}</code>, where <code>accepted</code> and <code>raw</code> count newly stored events and <code>duplicates</code> counts collapsed retries. Send more than ${LIMITS.maxBatch} events in several requests.</p>
 
 <h2 id="query">Query</h2>
 <p>All read endpoints take the admin token. Those marked <em>API key</em> also take a read-only key for the same bucket. Time ranges are <code>from</code> / <code>to</code>, or <code>range</code> (<code>30m</code>, <code>6h</code>, <code>24h</code>, <code>7d</code>, up to <code>400d</code>) counting back from <code>to</code> or now.</p>
@@ -385,22 +391,25 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>Deletes one mark, or <code>404 mark_not_found</code>.</p>
 
 <h2 id="stats">Stats</h2>
-<p>A stat is a number pinned above a bucket's chart: how many events of one name fell in the range on screen, optionally only those whose properties match and only those that succeeded or failed, under a label you pick. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path offers <b>Add to stats</b>, which fills the form in. A project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there; a new stat is added to the bucket picked in the form. Each stat shows a small trend line of its count across the range. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats.</p>
+<p>A stat is a number pinned above a bucket's chart: an event of one name, optionally only those whose properties match and only those that succeeded or failed, and a <code>metric</code> that turns the matching events into the number, under a label you pick. <code>metric</code> is <code>total</code> (the event count, the default), <code>valueSum</code>, <code>valueAvg</code>, <code>lastValue</code> (for gauge events), <code>successRate</code>, <code>ok</code> or <code>fail</code>; values use the <a href="#series">Series</a> units and semantics, so <code>successRate</code> is from 0 to 1 and a missing value is <code>null</code>, not zero. Metrics other than <code>total</code> need <code>status: "all"</code>, and <code>lastValue</code> is only for gauges; incompatible combinations answer <code>400 invalid_stat</code>. On the <a href="/dashboard">dashboard</a>, <b>Add stat</b> opens the form, and right-clicking an event, a value in its breakdown or a step of the breakdown's path offers <b>Add to stats</b>, which fills the form in. A project's view shows the stats of the buckets on screen, each marked with its bucket, and edits them there; a new stat is added to the bucket picked in the form. Each stat shows a small trend line of its metric across the range. The <a href="#mcp">MCP</a> tool <code>list_stats</code> gives them to an agent. A bucket keeps up to ${MAX_STATS} stats. Stats saved before <code>metric</code> existed load as <code>total</code>, and requests that leave it out still create event counts. Use the order menu to sort by name or value, or choose Custom order to move cards.</p>
 <div class="ep"><span class="m POST">POST</span>/v1/buckets/:bucket/stats<span class="who">admin</span></div>
-<p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>.</p>
+<p>Adds a stat at the end (<code>201</code>), or <code>409 too_many_stats</code>; an invalid metric or incompatible combination answers <code>400 invalid_stat</code>.</p>
 <table>
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>label</code></td><td>string</td><td>Required, 1 to 60 characters</td></tr>
-<tr><td><code>name</code></td><td>string</td><td>Required. The event to count</td></tr>
+<tr><td><code>name</code></td><td>string</td><td>Required. The event to aggregate</td></tr>
 <tr><td><code>where</code></td><td>object</td><td>Up to ${MAX_STAT_WHERE} property values to match exactly, by JSON value: <code>8080</code> and <code>"8080"</code> differ, and <code>null</code> matches events without that property</td></tr>
-<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code> or <code>fail</code></td></tr>
+<tr><td><code>status</code></td><td>string</td><td><code>all</code> (the default), <code>ok</code> or <code>fail</code>; only <code>total</code> accepts <code>ok</code> or <code>fail</code></td></tr>
+<tr><td><code>metric</code></td><td>string</td><td><code>total</code> (the default), <code>valueSum</code>, <code>valueAvg</code>, <code>lastValue</code> (gauges only), <code>successRate</code>, <code>ok</code> or <code>fail</code></td></tr>
 </table>
 <pre><code>curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \\
   -d '{"label": "Webshare failures", "name": "fetch", "where": {"provider": "webshare"}, "status": "fail"}'
-{"bucket":"myapp","id":"st_…","label":"Webshare failures","name":"fetch","where":{"provider":"webshare"},"status":"fail","createdAt":"…"}</code></pre>
+{"bucket":"myapp","id":"st_…","label":"Webshare failures","name":"fetch","where":{"provider":"webshare"},"status":"fail","metric":"total","createdAt":"…"}
+curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN" \\
+  -d '{"label": "Average export size", "name": "export", "metric": "valueAvg"}'</code></pre>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/stats<span class="who">admin · API key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/stats<span class="who">admin · project key</span></div>
-<p>The stats in their order, each with its <code>value</code> over the range and <code>trend</code>, the same count in about 24 equal steps of <code>trendStep</code> milliseconds from <code>from</code> on; the dashboard draws it under the number. For a stat with <code>where</code>, a step that ends before raw events start is <code>null</code>. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 24 hours). A stat without <code>where</code> counts from the stored totals, so it covers any range; one with <code>where</code> counts raw events, so it starts no earlier than raw events are kept, and its <code>since</code> says from when if that is later than <code>from</code>. A project lists the stats of each of its buckets, with <code>bucket</code> on each.</p>
+<p>The stats in their order, each with its <code>metric</code>, its <code>value</code> over the range and <code>trend</code>, the same metric in about 24 equal steps of <code>trendStep</code> milliseconds from <code>from</code> on; the dashboard draws it under the number. Ratios use combined numerators and denominators: <code>successRate</code> is <code>ok / (ok + fail)</code> over the events, and <code>valueAvg</code> is the sum of values divided by the number of events carrying one. A value with no data (an empty success-rate denominator, no values, or no gauge reading yet) is <code>null</code>, distinct from zero; for a stat with <code>where</code>, a step that ends before raw events start is also <code>null</code>. Takes <code>range</code> or <code>from</code>/<code>to</code> (default the last 24 hours). A stat without <code>where</code> reads from the stored totals, so it covers any range; one with <code>where</code> counts raw events, so it starts no earlier than raw events are kept, and its <code>since</code> says from when if that is later than <code>from</code>. A project lists the stats of each of its buckets, with <code>bucket</code> on each.</p>
 <div class="ep"><span class="m PATCH">PATCH</span>/v1/buckets/:bucket/stats/:id<span class="who">admin</span></div>
 <p>Changes the fields given and keeps the rest.</p>
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/stats/order<span class="who">admin</span></div>
@@ -438,7 +447,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
 <tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property, with visitors per value; <code>where</code> narrows to property values, to split several levels deep; <code>source: "archive"</code> reads the R2 archive</td><td>bars</td></tr>
 <tr><td><code>list_properties</code></td><td>The property keys sent with one event, most used first</td><td>—</td></tr>
-<tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label and value over the range</td><td>—</td></tr>
+<tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label, metric and value over the range</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
 <tr><td><code>compare_ranges</code></td><td>The last range against the one before it, to check whether a change helped</td><td>before and after</td></tr>
 <tr><td><code>list_buckets</code>, <code>list_projects</code></td><td>Every bucket or project the key reaches (all-scope keys)</td><td>—</td></tr>
@@ -447,7 +456,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <p>A manage key, or an OAuth grant with the <code>manage</code> scope, also gets these. They are marked as not read-only, and those that remove or replace something as destructive, so a client can ask before calling them. Deleting buckets or projects, rotating ingest keys and managing keys stay in the REST API and the dashboard.</p>
 <table>
 <tr><th>Tool</th><th>What it does</th><th>Scope</th></tr>
-<tr><td><code>create_stat</code>, <code>update_stat</code>, <code>delete_stat</code>, <code>reorder_stats</code></td><td>Edit a bucket's <a href="#stats">stats</a></td><td>a bucket</td></tr>
+<tr><td><code>create_stat</code>, <code>update_stat</code>, <code>delete_stat</code>, <code>reorder_stats</code></td><td>Edit a bucket's <a href="#stats">stats</a>, including each stat's <code>metric</code></td><td>a bucket</td></tr>
 <tr><td><code>add_mark</code>, <code>delete_mark</code></td><td>Add or remove a <a href="#marks">mark</a></td><td>a bucket or project</td></tr>
 <tr><td><code>get_retention</code>, <code>set_retention</code></td><td>Read or replace a level's <a href="#retention">retention</a>; <code>global: true</code> for the global setting</td><td>any; global with an all-scope key</td></tr>
 <tr><td><code>set_public</code></td><td>Open or close a project's public dashboard</td><td>a project</td></tr>

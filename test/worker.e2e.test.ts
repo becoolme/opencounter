@@ -107,7 +107,7 @@ describe("worker", () => {
     const res = await post(manageKey, { events });
     expect(res.status).toBe(200);
     // The 120-day-old events are past raw retention (90 days), so only the recent one is a raw event.
-    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1 });
+    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1, duplicates: 0 });
 
     const from = new Date(old - 3_600_000).toISOString();
     const to = new Date(old + 2 * 3_600_000).toISOString();
@@ -125,6 +125,132 @@ describe("worker", () => {
     expect(((await tooOld.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([0]);
     const names = (await (await admin(`/v1/buckets/history/names?from=${new Date(now - 800 * day).toISOString()}`)).json()) as { names: { name: string }[] };
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
+  });
+
+  it("deduplicates retried event submissions by idempotencyKey", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, key = ingestKey) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    type Summary = { total: number; valueSum: number };
+    const summary = async (name: string, bucket = "idem") =>
+      ((await (await admin(`/v1/buckets/${bucket}/series?name=${name}&interval=1h&range=24h`)).json()) as { summary: Summary }).summary;
+
+    // Concurrent identical requests collapse to one increment of 618.
+    const job = { name: "increment", value: 618, idempotencyKey: "job-1" };
+    const concurrent = await Promise.all([send(job), send(job), send(job)]);
+    expect(concurrent.map((r) => r.status)).toEqual([202, 202, 202]);
+    const bodies = (await Promise.all(concurrent.map((r) => r.json()))) as { accepted: number; duplicates: number }[];
+    expect(bodies.reduce((n, b) => n + b.accepted, 0)).toBe(1);
+    expect(bodies.reduce((n, b) => n + b.duplicates, 0)).toBe(2);
+    expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    expect((await send({ ...job, type: "counter" })).status).toBe(400);
+    // Mixed new, duplicate and unkeyed events are reported separately.
+    const mixed = await send({
+      events: [
+        job,
+        { name: "increment", value: 618, idempotencyKey: "job-2" },
+        { name: "increment", value: 618, idempotencyKey: "job-2" },
+        { name: "unkeyed", value: 1 },
+      ],
+    });
+    expect(mixed.status).toBe(202);
+    expect(await mixed.json()).toEqual({ accepted: 2, duplicates: 2 });
+    expect(await summary("increment")).toMatchObject({ total: 2, valueSum: 1236 });
+    expect(await summary("unkeyed")).toMatchObject({ total: 1 });
+
+    // A conflicting payload rejects the whole batch with an indexed validation error and stores nothing.
+    const conflict = await send({
+      events: [
+        { name: "fresh", idempotencyKey: "fresh-1" },
+        { name: "increment", value: 999, idempotencyKey: "job-1" },
+      ],
+    });
+    expect(conflict.status).toBe(400);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 1, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect((await summary("fresh")).total).toBe(0);
+    expect(await summary("increment")).toMatchObject({ total: 2, valueSum: 1236 });
+
+    // Explicit time formats normalize, while server-assigned timestamps do not break retries.
+    const at = Date.now() - 60_000;
+    expect(await (await send({ name: "normalized", ts: new Date(at).toISOString(), idempotencyKey: "ts-1" })).json()).toMatchObject({
+      accepted: 1,
+      duplicates: 0,
+    });
+    expect(await (await send({ name: "normalized", ts: at, idempotencyKey: "ts-1" })).json()).toMatchObject({
+      accepted: 0,
+      duplicates: 1,
+    });
+    expect((await (await send({ name: "server-ts", idempotencyKey: "server-1" })).json())).toMatchObject({ accepted: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await (await send({ name: "server-ts", idempotencyKey: "server-1" })).json())).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect(await summary("server-ts")).toMatchObject({ total: 1 });
+
+    // No duplicate raw events were kept.
+    const raw = (await (await admin("/v1/buckets/idem/events?name=increment&limit=50")).json()) as { events: { value: number }[] };
+    expect(raw.events.map((e) => e.value)).toEqual([618, 618]);
+
+    // Another bucket, and a recreated version of this one, start their own key scope.
+    const other = (await (await admin("/v1/buckets/idem-other", { method: "PUT" })).json()) as { ingestKey: string };
+    expect(await (await send(job, other.ingestKey)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await summary("increment", "idem-other")).toMatchObject({ total: 1, valueSum: 618 });
+    expect((await admin("/v1/buckets/idem", { method: "DELETE" })).status).toBe(200);
+    const recreated = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
+    expect(await (await send(job, recreated.ingestKey)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    // Imports share the same key semantics: retries collapse, conflicts reject the batch.
+    await admin("/v1/buckets/idem-import", { method: "PUT" });
+    const importEvents = (body: unknown) =>
+      admin("/v1/buckets/idem-import/import", { method: "POST", body: JSON.stringify(body) });
+    const importedTs = new Date(Date.now() - 3_600_000).toISOString();
+    const imported = await importEvents([{ name: "history", ts: importedTs, idempotencyKey: "import-1" }]);
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toEqual({ bucket: "idem-import", accepted: 1, raw: 1, duplicates: 0 });
+    const importRetry = await importEvents([
+      { name: "history", ts: importedTs, idempotencyKey: "import-1" },
+      { name: "history", ts: importedTs, idempotencyKey: "import-1" },
+    ]);
+    expect(await importRetry.json()).toEqual({ bucket: "idem-import", accepted: 0, raw: 0, duplicates: 2 });
+    const importConflict = await importEvents([
+      { name: "history", ts: importedTs, value: 5, idempotencyKey: "import-1" },
+    ]);
+    expect(importConflict.status).toBe(400);
+    expect(await importConflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect(await summary("history", "idem-import")).toMatchObject({ total: 1 });
+  });
+
+  it("uses value as the increment for explicitly typed counters", async () => {
+    const created = (await (await admin("/v1/buckets/explicit-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    expect((await send([{ name: "jobs", type: "counter", value: 738, ts }, { name: "jobs", type: "counter", value: 0, ts: ts + 1 }, { name: "jobs", type: "counter", ts: ts + 2 }, { name: "jobs_exact", type: "counter", value: 738, ts }, { name: "latency", value: 100, ts }])).status).toBe(202);
+    expect((await send([{ name: "jobs", type: "counter", value: 616, ts: ts + 1000 }, { name: "jobs_exact", type: "counter", value: 616, ts: ts + 1000 }, { name: "latency", value: 200, ts: ts + 1000 }])).status).toBe(202);
+
+    for (const interval of ["1h", "1d"]) {
+      const series = (await (await admin(`/v1/buckets/explicit-counter/series?name=jobs&range=24h&interval=${interval}`)).json()) as {
+        summary: { total: number; valueSum: number; valueCount: number };
+      };
+      expect(series.summary).toMatchObject({ total: 1355, valueSum: 1354, valueCount: 3 });
+    }
+    // The reported regression, isolated from the zero and omitted-value cases: 738 + 616.
+    const exact = (await (await admin("/v1/buckets/explicit-counter/series?name=jobs_exact&range=24h&interval=1h")).json()) as { summary: { total: number } };
+    expect(exact.summary.total).toBe(1354);
+    const names = (await (await admin("/v1/buckets/explicit-counter/names?range=24h")).json()) as { names: { name: string; total: number }[] };
+    expect(names.names.find((n) => n.name === "jobs")).toMatchObject({ total: 1355 });
+    expect(names.names.find((n) => n.name === "jobs_exact")).toMatchObject({ total: 1354 });
+
+    // An untyped value is still a measurement: two latency events count as two, however large their values are.
+    const latency = (await (await admin("/v1/buckets/explicit-counter/series?name=latency&range=24h&interval=1h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
   });
 
   it("serves the favicon as ICO and SVG", async () => {
@@ -1297,6 +1423,118 @@ describe("worker", () => {
     expect(viaProjectKey.status).toBe(200);
   });
 
+  it("applies each stat's metric to its value and trend across bucket, project and MCP views", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/statmetrics", { method: "PUT" })).json()) as { ingestKey: string };
+    const at = Math.floor(Date.now() / 60_000) * 60_000 - 120_000;
+    const events = [
+      { name: "job", ts: at, value: 738 },
+      { name: "job", ts: at, value: 616 },
+      { name: "outcome", ts: at, ok: true, value: 2 },
+      { name: "outcome", ts: at, ok: true, value: 4 },
+      { name: "outcome", ts: at, ok: true, value: 6 },
+      { name: "outcome", ts: at, ok: true },
+      { name: "outcome", ts: at, ok: false, value: 10 },
+      { name: "queue", ts: at, type: "gauge", value: 12 },
+      { name: "queue", ts: at, type: "gauge", value: 0 },
+    ];
+    const ingest = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    expect(ingest.status).toBe(202);
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/statmetrics${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: Record<string, unknown>) => {
+      const res = await send("POST", "/stats", body);
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string; metric: string };
+    };
+    const count = await add({ label: "Job count", name: "job" });
+    expect(count.metric).toBe("total");
+    await add({ label: "Job sum", name: "job", metric: "valueSum" });
+    await add({ label: "Job average", name: "job", metric: "valueAvg" });
+    await add({ label: "Outcome rate", name: "outcome", metric: "successRate" });
+    await add({ label: "Outcome ok", name: "outcome", metric: "ok" });
+    await add({ label: "Outcome fail", name: "outcome", metric: "fail" });
+    await add({ label: "Queue latest", name: "queue", metric: "lastValue" });
+    const editable = await add({ label: "Editable", name: "job", metric: "valueAvg" });
+
+    for (const bad of [
+      { label: "x", name: "job", metric: "median" },
+      { label: "x", name: "job", metric: "successRate", status: "fail" },
+      { label: "x", name: "job", metric: "ok", status: "ok" },
+      { label: "x", name: "job", metric: "lastValue" },
+    ]) {
+      const res = await send("POST", "/stats", bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      const body = (await res.json()) as { error: { code: string; message: string } };
+      expect(body.error.code).toBe("invalid_stat");
+      expect(body.error.message.length).toBeGreaterThan(0);
+    }
+    expect(((await (await send("POST", "/stats", { label: "x", name: "job", metric: "lastValue" })).json()) as { error: { message: string } }).error.message).toContain("gauge");
+
+    type Listed = {
+      stats: { id: string; label: string; name: string; status: string; metric: string; where: Record<string, unknown>; value: number | null; trend: (number | null)[]; trendStep: number }[];
+    };
+    const read = async () => {
+      const res = await admin("/v1/buckets/statmetrics/stats?range=24h");
+      expect(res.status).toBe(200);
+      return (await res.json()) as Listed;
+    };
+    const listed = await read();
+    const byLabel = new Map(listed.stats.map((st) => [st.label, st]));
+    expect(byLabel.get("Job count")).toMatchObject({ metric: "total", value: 2 });
+    expect(byLabel.get("Job sum")).toMatchObject({ metric: "valueSum", value: 1354 });
+    expect(byLabel.get("Job average")).toMatchObject({ metric: "valueAvg", value: 677 });
+    expect(byLabel.get("Outcome ok")).toMatchObject({ metric: "ok", value: 4 });
+    expect(byLabel.get("Outcome fail")).toMatchObject({ metric: "fail", value: 1 });
+    expect(byLabel.get("Outcome rate")!.metric).toBe("successRate");
+    expect(byLabel.get("Outcome rate")!.value).toBeCloseTo(0.8);
+    expect(byLabel.get("Queue latest")).toMatchObject({ metric: "lastValue", value: 0 });
+    for (const st of listed.stats) {
+      expect(st.trend).toHaveLength(24);
+      expect(st.trendStep).toBe(60 * 60 * 1000);
+    }
+    // Additive metrics sum over the steps; ratios and averages use their combined numerator and denominator.
+    expect(byLabel.get("Job count")!.trend.reduce<number>((a, v) => a + (v ?? 0), 0)).toBe(2);
+    expect(byLabel.get("Job sum")!.trend.reduce<number>((a, v) => a + (v ?? 0), 0)).toBe(1354);
+    expect(byLabel.get("Outcome rate")!.trend.filter((v) => v !== null)).toEqual([0.8]);
+    expect(byLabel.get("Job average")!.trend.filter((v) => v !== null)).toEqual([677]);
+    expect(byLabel.get("Queue latest")!.trend.filter((v) => v !== null).at(-1)).toBe(0);
+
+    // Editing an existing card changes only the metric named and keeps its identity and other fields.
+    const patched = await send("PATCH", `/stats/${editable.id}`, { metric: "valueSum" });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ id: editable.id, bucket: "statmetrics", label: "Editable", name: "job", status: "all", metric: "valueSum" });
+    expect(byLabel.get("Editable")!.value).toBe(677);
+    expect((await read()).stats.find((st) => st.id === editable.id)).toMatchObject({ metric: "valueSum", value: 1354 });
+    expect((await send("PATCH", `/stats/${editable.id}`, { status: "fail" })).status).toBe(400);
+
+    // A project lists each bucket's stats with the same metrics and values.
+    expect((await admin("/v1/projects/statmetricsproj", { method: "PUT", body: JSON.stringify({ buckets: ["statmetrics"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin("/v1/projects/statmetricsproj/stats?range=24h")).json()) as Listed & { stats: { bucket: string }[] };
+    const projectedQueue = projected.stats.find((st) => st.label === "Queue latest")!;
+    expect(projectedQueue).toMatchObject({ bucket: "statmetrics", metric: "lastValue", value: 0 });
+
+    // MCP list_stats carries the same metric and value, and manage calls accept the selector.
+    const { key } = (await (await admin("/v1/buckets/statmetrics/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
+    const mcpCall = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as any).result.structuredContent;
+    };
+    const tool = await mcpCall("list_stats", { range: "24h" });
+    expect(tool.stats.find((st: { label: string }) => st.label === "Queue latest")).toMatchObject({ metric: "lastValue", value: 0 });
+    expect(tool.stats.find((st: { label: string }) => st.label === "Job sum")).toMatchObject({ metric: "valueSum", value: 1354 });
+    const made = await mcpCall("create_stat", { label: "MCP average", name: "job", metric: "valueAvg" });
+    expect(made).toMatchObject({ label: "MCP average", metric: "valueAvg" });
+    const changed = await mcpCall("update_stat", { id: made.id, metric: "valueSum" });
+    expect(changed).toMatchObject({ id: made.id, metric: "valueSum" });
+    const afterMcp = await mcpCall("list_stats", { range: "24h" });
+    expect(afterMcp.stats.find((st: { label: string }) => st.label === "MCP average")).toMatchObject({ metric: "valueSum", value: 1354 });
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
@@ -1400,14 +1638,42 @@ describe("worker", () => {
       method: "POST",
       headers: { authorization: `Bearer ${ingestKey}` },
       body: JSON.stringify([
-        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString() },
-        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString() },
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString(), idempotencyKey: "live-1" },
+        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString(), idempotencyKey: "live-2" },
       ]),
     });
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
       { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+    ]);
+
+    // A duplicate keyed event is not pushed again; a new one beside it is.
+    messages.length = 0;
+    const retried = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString(), idempotencyKey: "live-1" },
+        { name: "signup", ok: true, value: 5, ts: new Date(ts + 2000).toISOString(), idempotencyKey: "live-3" },
+      ]),
+    });
+    expect(await retried.json()).toEqual({ accepted: 1, duplicates: 1 });
+    const pushed2 = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
+    expect(pushed2.items).toEqual([
+      { name: "signup", slot: hour, total: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
+    ]);
+
+    // An explicit counter reaches a live push as a weighted increment, not as one event.
+    const counterRes = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([{ name: "jobs", type: "counter", value: 738, ts: new Date(ts + 2000).toISOString() }]),
+    });
+    expect(counterRes.status).toBe(202);
+    const counterPush = JSON.parse(await next((m) => m.includes('"jobs"'))) as { items: unknown[] };
+    expect(counterPush.items).toEqual([
+      { name: "jobs", slot: hour, total: 738, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.

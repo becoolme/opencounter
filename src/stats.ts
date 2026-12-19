@@ -2,8 +2,8 @@ import { LIMITS, NAME_RE, PROP_KEY_RE } from "./validate";
 import type { PropFilter, SqlLike } from "./store";
 
 /**
- * Stats: numbers pinned above a bucket's chart. Each is a label and a saved count: the events of
- * one name, optionally only those whose properties match, optionally only successes or failures.
+ * Stats: numbers pinned above a bucket's chart. Each is a label and a saved aggregation: the events
+ * of one name, optionally only those whose properties match, optionally only successes or failures.
  */
 
 export const MAX_STATS = 24;
@@ -11,10 +11,16 @@ export const MAX_STAT_WHERE = 3;
 
 export type StatStatus = "all" | "ok" | "fail";
 
+/** How a stat turns matching events into its number. Names and units match the Series API metrics. */
+export const STAT_METRICS = ["total", "valueSum", "valueAvg", "lastValue", "successRate", "ok", "fail"] as const;
+export type StatMetric = (typeof STAT_METRICS)[number];
+
 export interface StatQuery {
   name: string;
   where: PropFilter[];
   status: StatStatus;
+  /** Optional only for callers from before metric existed; defaults to total. */
+  metric?: StatMetric;
 }
 
 export interface Stat {
@@ -23,6 +29,7 @@ export interface Stat {
   name: string;
   where: Record<string, PropFilter["value"]>;
   status: StatStatus;
+  metric: StatMetric;
   createdAt: string;
 }
 
@@ -31,6 +38,8 @@ export interface StatInput {
   name: string;
   where: PropFilter[];
   status: StatStatus;
+  /** Defaults to total for callers from before metric existed. */
+  metric?: StatMetric;
 }
 
 export const STATS_SCHEMA = [
@@ -45,29 +54,35 @@ export const STATS_SCHEMA = [
   )`,
 ];
 
+/** Added after the first stats release; existing rows keep counting events (`total`). */
+export const STATS_MIGRATIONS = [`ALTER TABLE stats ADD COLUMN metric TEXT NOT NULL DEFAULT 'total'`];
+
 interface StatRow {
   id: string;
   label: string;
   name: string;
   filter: string;
   status: string;
+  metric: string | null;
   created_at: number;
 }
 
 function stat(r: StatRow): Stat {
   const where = JSON.parse(r.filter) as PropFilter[];
+  const metric = STAT_METRICS.includes(r.metric as StatMetric) ? (r.metric as StatMetric) : "total";
   return {
     id: r.id,
     label: r.label,
     name: r.name,
     where: Object.fromEntries(where.map((w) => [w.key, w.value])),
     status: r.status as StatStatus,
+    metric,
     createdAt: new Date(Number(r.created_at)).toISOString(),
   };
 }
 
 export function statQuery(s: Stat): StatQuery {
-  return { name: s.name, where: Object.entries(s.where).map(([key, value]) => ({ key, value })), status: s.status };
+  return { name: s.name, where: Object.entries(s.where).map(([key, value]) => ({ key, value })), status: s.status, metric: s.metric };
 }
 
 export class StatStore {
@@ -75,7 +90,7 @@ export class StatStore {
 
   list(): Stat[] {
     return this.sql
-      .exec<StatRow>(`SELECT id, label, name, filter, status, created_at FROM stats ORDER BY position, created_at, id`)
+      .exec<StatRow>(`SELECT id, label, name, filter, status, metric, created_at FROM stats ORDER BY position, created_at, id`)
       .toArray()
       .map(stat);
   }
@@ -86,13 +101,14 @@ export class StatStore {
     if (Number(row?.n ?? 0) >= MAX_STATS) return null;
     const position = row?.p === null || row?.p === undefined ? 0 : Number(row.p) + 1;
     this.sql.exec(
-      `INSERT INTO stats (id, position, label, name, filter, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO stats (id, position, label, name, filter, status, metric, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       position,
       s.label,
       s.name,
       JSON.stringify(s.where),
       s.status,
+      s.metric ?? "total",
       now,
     );
     return this.list().find((x) => x.id === id)!;
@@ -104,11 +120,12 @@ export class StatStore {
     if (!current) return null;
     const next = { ...statQuery(current), label: current.label, ...s };
     this.sql.exec(
-      `UPDATE stats SET label = ?, name = ?, filter = ?, status = ? WHERE id = ?`,
+      `UPDATE stats SET label = ?, name = ?, filter = ?, status = ?, metric = ? WHERE id = ?`,
       next.label,
       next.name,
       JSON.stringify(next.where),
       next.status,
+      next.metric ?? current.metric,
       id,
     );
     return this.list().find((x) => x.id === id)!;
@@ -131,6 +148,18 @@ export class StatStore {
 }
 
 const STATUSES: StatStatus[] = ["all", "ok", "fail"];
+
+/** Why a metric and status cannot be combined, or null when they can. Outcome metrics select their own outcome. */
+export function statStatusProblem(metric: StatMetric, status: StatStatus): string | null {
+  return metric !== "total" && status !== "all" ? `metric "${metric}" needs status "all"` : null;
+}
+
+/** Why a stat cannot be saved as given, or null when it can. Only gauges have a latest reading. */
+export function statProblem(metric: StatMetric, status: StatStatus, gauge: boolean): string | null {
+  const problem = statStatusProblem(metric, status);
+  if (problem) return problem;
+  return metric === "lastValue" && !gauge ? 'metric "lastValue" is only for gauge events' : null;
+}
 
 /** Property filters from a JSON object, or an error message. */
 export function parseWhere(obj: unknown, field = "where"): PropFilter[] | string {
@@ -176,6 +205,15 @@ export function parseStat(body: Record<string, unknown>, partial: boolean): Part
     const status = body.status ?? "all";
     if (!STATUSES.includes(status as StatStatus)) return 'status must be "all", "ok" or "fail"';
     out.status = status as StatStatus;
+  }
+  if (!partial || body.metric !== undefined) {
+    const metric = body.metric ?? "total";
+    if (!STAT_METRICS.includes(metric as StatMetric)) return `metric must be one of ${STAT_METRICS.join(", ")}`;
+    out.metric = metric as StatMetric;
+  }
+  if (out.metric !== undefined && out.status !== undefined) {
+    const problem = statStatusProblem(out.metric, out.status);
+    if (problem) return problem;
   }
   return out;
 }

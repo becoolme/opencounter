@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIMITS, parseBatch, parseIp } from "../src/validate";
+import { eventFingerprint, LIMITS, parseBatch, parseIp } from "../src/validate";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 
@@ -26,14 +26,14 @@ describe("parseBatch", () => {
     });
   });
 
-  it("marks gauges, which need a value", () => {
+  it("keeps explicit types and marks gauges, which need a value", () => {
     expect(parseBatch({ name: "users", type: "gauge", value: 12873 }, NOW)).toEqual({
       ok: true,
       events: [{ name: "users", type: "gauge", ts: NOW, ok: null, reason: null, value: 12873, distinctId: null, props: null }],
       ips: [null],
     });
     const counter = parseBatch({ name: "a", type: "counter" }, NOW);
-    expect(counter.ok && counter.events[0]).not.toHaveProperty("type");
+    expect(counter.ok && counter.events[0]).toMatchObject({ type: "counter" });
     expect(parseBatch({ name: "users", type: "gauge" }, NOW)).toMatchObject({ ok: false, errors: [{ message: "a gauge needs a value" }] });
     expect(parseBatch({ name: "a", type: "sum" }, NOW)).toMatchObject({ ok: false });
   });
@@ -86,6 +86,38 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "$other" }, NOW)).toMatchObject({ ok: false });
   });
 
+  it("accepts a bounded opaque idempotencyKey and marks server-assigned timestamps", () => {
+    const keyed = parseBatch({ name: "a", idempotencyKey: "order-42", props: { b: 2, a: 1 } }, NOW);
+    expect(keyed).toMatchObject({
+      ok: true,
+      events: [{ name: "a", ts: NOW, idempotencyKey: "order-42", props: { b: 2, a: 1 } }],
+    });
+    expect(keyed.ok && keyed.events[0]).not.toHaveProperty("ip");
+    // The internal timestamp marker is not enumerable, and server-assigned times are ignored.
+    if (keyed.ok) expect(Object.keys(keyed.events[0]!)).not.toContain("serverTs");
+    const later = parseBatch({ name: "a", idempotencyKey: "order-42", props: { b: 2, a: 1 } }, NOW + 5000);
+    expect(keyed.ok && later.ok && eventFingerprint(keyed.events[0]!)).toBe(later.ok && eventFingerprint(later.events[0]!));
+    const explicit = parseBatch({ name: "a", ts: "2026-12-09T11:00:00Z", idempotencyKey: "order-43" }, NOW);
+    const explicitLater = parseBatch({ name: "a", ts: "2026-12-09T12:00:00Z", idempotencyKey: "order-43" }, NOW);
+    expect(explicit.ok && explicitLater.ok && eventFingerprint(explicit.events[0]!)).not.toBe(
+      explicitLater.ok && eventFingerprint(explicitLater.events[0]!),
+    );
+    // Unkeyed events stay exactly as before, and null means no key.
+    expect(parseBatch({ name: "a", idempotencyKey: null }, NOW)).toEqual({
+      ok: true,
+      events: [{ name: "a", ts: NOW, ok: null, reason: null, value: null, distinctId: null, props: null }],
+      ips: [null],
+    });
+    expect(parseBatch({ name: "a", idempotencyKey: "" }, NOW)).toMatchObject({ ok: false, errors: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] });
+    expect(parseBatch({ name: "a", idempotencyKey: 7 }, NOW)).toMatchObject({ ok: false });
+    expect(parseBatch({ name: "a", idempotencyKey: "k".repeat(LIMITS.maxIdempotencyKeyLength) }, NOW).ok).toBe(true);
+    expect(parseBatch({ name: "a", idempotencyKey: "k".repeat(LIMITS.maxIdempotencyKeyLength + 1) }, NOW).ok).toBe(false);
+    const pv = parseBatch({ name: "$pv", ip: "203.0.113.7", idempotencyKey: "pv-1" }, NOW);
+    const pvOther = parseBatch({ name: "$pv", ip: "203.0.113.8", idempotencyKey: "pv-1" }, NOW);
+    expect(pv.ok && pv.events[0]).not.toHaveProperty("ip");
+    expect(pv.ok && pvOther.ok && eventFingerprint(pv.events[0]!)).not.toBe(pvOther.ok && eventFingerprint(pvOther.events[0]!));
+  });
+
   it("reads IPv4 and IPv6 addresses", () => {
     expect(parseIp("192.168.0.1")).toBe("192.168.0.1");
     expect(parseIp("256.1.1.1")).toBeNull();
@@ -93,4 +125,10 @@ describe("parseBatch", () => {
     expect(parseIp("FE80::1")).toBe("fe80::1");
     expect(parseIp("1.2.3")).toBeNull();
   });
+});
+
+it("passes only digests of keyed payloads to storage",async()=>{
+  const {eventFingerprints}=await import("../src/validate");
+  const parsed=parseBatch({name:"$pv",ip:"203.0.113.7",idempotencyKey:"pv"},Date.now());
+  expect(parsed.ok && (await eventFingerprints(parsed.events))[0]).toMatch(/^[0-9a-f]{64}$/);
 });

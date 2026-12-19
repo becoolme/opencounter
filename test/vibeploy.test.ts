@@ -290,3 +290,10 @@ describe("Vibeploy adapter handler", () => {
     expect(mock.calls).toHaveLength(0);
   });
 });
+
+it("bounds unsigned bodies and refuses plaintext remote credentials", async () => {
+  const mock = counterFetch();
+  expect((await handleVibeployWebhook(webhookRequest("x".repeat(65537)), env, mock.fetch)).status).toBe(413);
+  expect((await handleVibeployWebhook(webhookRequest(fixture), {...env, OPENCOUNTER_ENDPOINT:"http://counter.test"}, mock.fetch)).status).toBe(503);
+  expect(mock.calls).toHaveLength(0);
+});

@@ -3,6 +3,8 @@ export const LIMITS = {
   maxBodyBytes: 256 * 1024,
   maxReasonLength: 200,
   maxDistinctIdLength: 200,
+  /** Opaque client key for collapsing retries, up to this many characters. */
+  maxIdempotencyKeyLength: 200,
   maxProps: 25,
   maxPropStringLength: 500,
   /** Events may arrive up to this late (queued SDKs, offline clients). */
@@ -32,14 +34,25 @@ export type EventType = "counter" | "gauge";
 
 export interface NormalizedEvent {
   name: string;
-  /** Present only on gauges, so counter events stay as small as they were. */
-  type?: "gauge";
+  /** Present only when the event was sent with an explicit type. */
+  type?: EventType;
   ts: number;
   ok: boolean | null;
   reason: string | null;
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  /** Optional opaque key that collapses identical retries within the deduplication window. */
+  idempotencyKey?: string;
+  /** Internal: `ts` was filled by the server because the event named none; it is not part of the event's content. */
+  serverTs?: true;
+  /** Internal: the explicit visitor IP, kept only to compare keyed content; never stored. */
+  idempotencyIp?: string;
+}
+
+/** What one event adds to `total`: an explicit counter's increment, otherwise one event or reading. */
+export function totalIncrement(e: Pick<NormalizedEvent, "type" | "value">): number {
+  return e.type === "counter" ? (e.value ?? 1) : 1;
 }
 
 export interface ValidationError {
@@ -59,7 +72,7 @@ export interface BatchOptions {
   browser?: boolean;
 }
 
-const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip"]);
+const FIELDS = new Set(["name", "type", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "idempotencyKey"]);
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
@@ -97,7 +110,8 @@ export function parseBatch(body: unknown, now: number, mode: BatchMode = "live",
   list.forEach((raw, index) => {
     const result = normalizeEvent(raw, now, mode);
     if (typeof result === "string") return errors.push({ index, message: result });
-    const { ip, ...event } = result;
+    const { ip, ...fields } = result;
+    const event = attachInternal(fields, result);
     if (event.name === PAGE_VIEW && ip === undefined && !options.browser) {
       return errors.push({ index, message: "$pv needs ip, the visitor's IP address; from a browser it is taken from the request" });
     }
@@ -118,7 +132,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, type, ts, ok, reason, value, distinctId, props, ip } = raw;
+  const { name, type, ts, ok, reason, value, distinctId, props, ip, idempotencyKey } = raw;
   if (typeof name !== "string" || !NAME_RE.test(name)) {
     return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
   }
@@ -129,6 +143,7 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
   }
 
   let time = now;
+  let tsDefaulted = false;
   if (mode === "import" && (ts === undefined || ts === null)) return "ts is required when importing";
   if (ts !== undefined && ts !== null) {
     if (typeof ts === "number") time = ts;
@@ -141,6 +156,20 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     if (time < now - LIMITS.maxImportPastMs) return "ts is more than 3650 days in the past";
     if (time > now + LIMITS.maxFutureMs) return "ts is in the future";
     time = Math.floor(time);
+  } else {
+    tsDefaulted = true;
+  }
+
+  let key: string | null = null;
+  if (idempotencyKey !== undefined && idempotencyKey !== null) {
+    if (
+      typeof idempotencyKey !== "string" ||
+      idempotencyKey.length === 0 ||
+      idempotencyKey.length > LIMITS.maxIdempotencyKeyLength
+    ) {
+      return `idempotencyKey must be a string of 1-${LIMITS.maxIdempotencyKeyLength} characters`;
+    }
+    key = idempotencyKey;
   }
 
   if (ok !== undefined && ok !== null && typeof ok !== "boolean") return "ok must be true or false";
@@ -182,9 +211,9 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     }
   }
 
-  return {
+  const event = {
     name,
-    ...(type === "gauge" ? { type: "gauge" as const } : {}),
+    ...(type === "counter" || type === "gauge" ? { type } : {}),
     ts: time,
     ok: typeof ok === "boolean" ? ok : null,
     reason: typeof reason === "string" ? reason : null,
@@ -192,5 +221,57 @@ export function normalizeEvent(raw: unknown, now: number, mode: BatchMode = "liv
     distinctId: typeof distinctId === "string" ? distinctId : null,
     props: cleanProps,
     ...(cleanIp !== null ? { ip: cleanIp } : {}),
-  };
+    ...(key !== null ? { idempotencyKey: key } : {}),
+  } as NormalizedEvent & { ip?: string };
+  return attachInternal(event, {
+    serverTs: key !== null && tsDefaulted,
+    idempotencyIp: key !== null && cleanIp !== null ? cleanIp : undefined,
+  });
+}
+
+/** Copies non-enumerable idempotency metadata onto an event (spreads and RPC clone drop it). */
+function attachInternal<T extends NormalizedEvent>(
+  event: T,
+  meta: { serverTs?: boolean; idempotencyIp?: string },
+): T {
+  if (meta.serverTs) {
+    Object.defineProperty(event, "serverTs", { value: true, enumerable: false, configurable: true });
+  }
+  if (meta.idempotencyIp !== undefined) {
+    Object.defineProperty(event, "idempotencyIp", { value: meta.idempotencyIp, enumerable: false, configurable: true });
+  }
+  return event;
+}
+
+/**
+ * Canonical content of a normalized event for idempotency comparisons. Property key order,
+ * omitted-versus-null fields and explicit time formats normalize away; the server-assigned `ts`
+ * of an event that named no time is ignored. The key itself is identity, not content.
+ */
+export function eventFingerprint(event: NormalizedEvent): string {
+  const props =
+    event.props === null
+      ? null
+      : Object.fromEntries(Object.keys(event.props).sort().map((key) => [key, event.props![key]]));
+  return JSON.stringify([
+    event.name,
+    event.type ?? null,
+    event.serverTs ? null : event.ts,
+    event.ok,
+    event.reason,
+    event.value,
+    event.distinctId,
+    props,
+    event.idempotencyIp ?? null,
+  ]);
+}
+
+/** Fingerprints for a whole batch, preserving metadata that RPC arguments would otherwise drop. */
+export async function eventFingerprints(events: NormalizedEvent[]): Promise<(string | null)[]> {
+  // Never persist the canonical input, which can contain an IP or arbitrary props.
+  return Promise.all(events.map(async (event) => {
+    if (event.idempotencyKey === undefined) return null;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(eventFingerprint(event)));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }));
 }
