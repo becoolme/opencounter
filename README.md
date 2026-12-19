@@ -121,9 +121,11 @@ The SDK helpers keep the common paths explicit: `track` records an ordinary even
 explicit counter amount (`increment("whois_inserted", 618)`, default 1, zero preserved); `gauge` records a sample
 reading whose latest value wins; `heartbeat` records liveness with a freshness monitor (use one stable event name per
 service or worker role, never one per process ID); and `result(name, ok, options)` records an outcome and its optional
-failure reason. **Counts**, **sample values** and **success rates** are separate: `total` counts events or explicit
-increment amounts; an ordinary event's `value` is a sample that is summed and averaged without changing `total`; a
-gauge's value is its latest reading; and `successRate` is `ok / (ok + fail)` over only the events that carried `ok`.
+failure reason. An increment amount must be a finite nonnegative number: zero and fractions are allowed, while a
+negative amount throws a `TypeError`; use `gauge` for a number that goes up and down. **Counts**, **sample values** and
+**success rates** are separate: `total` counts events or explicit increment amounts; an ordinary event's `value` is a
+sample that is summed and averaged without changing `total`; a gauge's value is its latest reading; and `successRate`
+is `ok / (ok + fail)` over only the events that carried `ok`.
 A runnable example is in [`examples/metrics`](examples/metrics).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
@@ -171,6 +173,12 @@ summed and averaged without changing the count. Send `"type": "counter"` when `v
 `counter.track(name)` for an ordinary counted event and `counter.increment(name, amount)` for an explicit counter;
 a duration on an ordinary event is a sample value and does not inflate `total`. This choice is per event, so one
 batch can hold counted events, explicit counters and gauges.
+
+On live ingest, an explicit counter's `value` must be a finite nonnegative number: zero and fractions are allowed,
+while a negative value is rejected with `400 invalid_events` and the SDK's `increment()` throws a `TypeError`. For a
+number that can go up and down, such as queue depth or account balance, send a `gauge` instead. Negative values remain
+valid on untyped measurements and on gauge readings. Imports keep historical negative counter increments so existing
+data restores with its original totals.
 
 `ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
 carried a value, and usage accounting still counts received events; none of them uses the weighted `total` as a sample
@@ -277,7 +285,7 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
-| `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); timing values are also nonnegative; applies to ingest, imports and explicit counter increments |
+| `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); on live ingest an explicit counter's value is nonnegative (zero and fractions allowed), negative measurements and gauge readings are allowed, and imports keep historical negative counter increments; timing values are also nonnegative |
 | `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
@@ -352,6 +360,8 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
 - It is kept as a raw event (for property breakdowns) only within raw retention; `raw` in the response says how many were.
 - A `distinctId` counts as a unique visitor only within the last 7 days.
 - An event older than the bucket's daily counts is refused with its index, and then nothing in the batch is stored.
+- Imports accept historical explicit counters with negative values, so existing data restores with its original
+  totals instead of failing or being clamped; live ingest and the SDK still reject negative increments.
 - Imports add to the counts: without `idempotencyKey`, sending the same events twice counts them twice, so import
   each range once. Keyed events are deduplicated across live ingest and imports within the same 24-hour window, and
   `duplicates` reports the collapsed retries.

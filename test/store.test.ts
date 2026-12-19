@@ -656,11 +656,18 @@ describe("Store", () => {
     expect(store.countStats([{ name: "amount", where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value).toBe(0);
 
     const positiveCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: max })), T0);
-    const negativeCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max })), T0 + 1);
+    // Live ingest rejects negative counters; imports keep them so historical data can be restored.
+    const rejectedCounter = parseBatch({ name: "weighted", type: "counter", value: -max }, T0);
+    expect(rejectedCounter).toMatchObject({ ok: false, errors: [{ index: 0, message: expect.stringContaining("gauge") }] });
+    const negativeCounters = parseBatch(
+      Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max, ts: T0 + 1 })),
+      T0 + 1,
+      "import",
+    );
     expect(positiveCounters.ok && negativeCounters.ok).toBe(true);
     if (!positiveCounters.ok || !negativeCounters.ok) return;
     store.insert(positiveCounters.events, T0, false);
-    store.insert(negativeCounters.events, T0, false);
+    store.insert(negativeCounters.events, T0 + 1, false);
     const weighted = store.series({ ...q, name: "weighted" });
     expect(weighted.summary).toMatchObject({ total: 0, valueSum: 0 });
     expect(JSON.parse(JSON.stringify(weighted.summary))).toMatchObject({ total: 0, valueSum: 0 });
@@ -713,6 +720,18 @@ describe("Store", () => {
     store.insert([ev("usage_units", T0, { type: "counter", value: 1.5 })], T0, false);
     store.insert([ev("usage_units", T0 + 1, { type: "counter", value: 0.25 })], T0, false);
     expect(store.series({ name: "usage_units", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.total).toBe(1.75);
+  });
+
+  it("keeps existing negative increments readable and archivable without changing totals", () => {
+    const store = readyStore();
+    // Rows stored before this rule bypass parseBatch, as older data does.
+    store.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { type: "counter", value: -30 })], T0, true);
+    const q = { name: "rows", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    expect(store.series(q).summary).toMatchObject({ total: -20, valueSum: -20, valueCount: 2 });
+    expect(store.recentReceived({ name: "rows", limit: 10 }).map((e) => e.increment)).toEqual([-30, 10]);
+    expect(store.recent({ name: "rows", before: null, limit: 10 }).map((e) => e.value)).toEqual([-30, 10]);
+    const archived = store.archivable(T0 + DAY, 0, 10);
+    expect(archived.map((e) => [e.increment, e.value])).toEqual([[10, 10], [-30, -30]]);
   });
 
   it("answers 5, 15 and 30 minute intervals from the same counts", () => {
