@@ -151,6 +151,24 @@ describe("AlertStore evaluation", () => {
     }
   });
 
+  it("previews noData from the last sample, or as just started when nothing was ever sent", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      const draft = { ...body(), name: "heartbeat" };
+      expect(alerts.preview(draft, T0)).toMatchObject({ evaluation: { outcome: "ok", observedValue: 0 } });
+      store.insert([ev("heartbeat", T0 - 30 * MIN)], T0, true);
+      const stale = alerts.preview(draft, T0);
+      expect(stale).toMatchObject({ evaluation: { outcome: "violation", violated: true, observedValue: 30 * MIN, threshold: 15 * MIN } });
+      expect(stale).not.toHaveProperty("rule.silenceFrom");
+      store.insert([ev("heartbeat", T0 - 5 * MIN)], T0, true);
+      expect(alerts.preview(draft, T0)).toMatchObject({ evaluation: { outcome: "ok", observedValue: 5 * MIN } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("restarts noData silence on a rename so an old rule waits a full window", () => {
     vi.useFakeTimers();
     try {

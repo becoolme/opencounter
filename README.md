@@ -1105,6 +1105,8 @@ it. When the event name or condition changes or the watched event's data is dele
 next evaluation while the new window has not elapsed, and a fresh incident can open after a full window. Pausing and
 resuming does not reset the baseline: the silence clock keeps running while paused, so a rule already silent past its
 window may fire on the first check after resume.
+A preview of a `noData` draft measures from the last sample, so it shows how long the event has been silent now; the saved
+rule still waits a full window from its baseline.
 A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long

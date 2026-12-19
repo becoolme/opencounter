@@ -1373,6 +1373,8 @@ export class AlertStore {
     };
     let evaluation: AlertEvaluation;
     try {
+      // A saved rule waits a full window from its baseline; a preview reports the silence so far.
+      if (parsed.condition === "noData") draft.silenceFrom = this.metrics.monitoring(parsed.name, now)?.lastSeenAt ?? draft.silenceFrom;
       evaluation = evaluateAlert(draft, this.metrics, now);
     } catch {
       evaluation = unavailable("evaluation_failed", now - parsed.windowMs, now, parsed.threshold, null);
