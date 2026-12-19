@@ -2,6 +2,7 @@ import type { Bucket } from "./bucket";
 import type { Registry } from "./registry";
 import { newArchiveGeneration } from "./archive";
 import {
+  accessAllowsAction,
   coversBucket,
   coversProject,
   ownerConstraint,
@@ -356,8 +357,13 @@ const iso = (t: number): string => new Date(t).toISOString();
 const MAX_POINTS = 2000;
 const MAX_WHERE = 3;
 
-function validTimeRange(from: number, to: number): boolean {
-  return Number.isFinite(from) && Number.isFinite(to) && from < to;
+/** The farthest a JavaScript date reaches from the epoch, either way. */
+const MAX_TIME = 8.64e15;
+
+function timeRangeProblem(from: number, to: number): string | null {
+  // Written so that NaN fails too.
+  if (!(Math.abs(from) <= MAX_TIME && Math.abs(to) <= MAX_TIME)) return `from and to must be milliseconds since the epoch, at most ${MAX_TIME} either way`;
+  return from < to ? null : "from must be before to";
 }
 
 function validLimit(limit: number | undefined, fallback: number, max: number): number | null {
@@ -453,6 +459,21 @@ async function deleteBucketStorage(
  * the Bucket and Registry implementations; callers only see the typed facade returned here.
  */
 export function createCore(bindings: CoreBindings): OpenCounterCore {
+  return createCheckedCore(bindings, null);
+}
+
+/** A resource whose owner the REST router has already checked for this exact caller. */
+export interface CheckedOwner {
+  caller: Principal | null;
+  bucket?: string;
+  project?: string;
+}
+
+/**
+ * Core for the REST router, which skips the owner lookup it has just made itself. Every other
+ * caller or resource is still looked up. Not part of the package: `core-entry.ts` leaves it out.
+ */
+export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner | null): OpenCounterCore {
   const bucketNamespace = bindings.BUCKET as DurableObjectNamespace<Bucket>;
   const registryNamespace = bindings.REGISTRY as DurableObjectNamespace<Registry>;
   const registry = () => registryNamespace.get(registryNamespace.idFromName("registry"));
@@ -467,6 +488,8 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     operation: "list" | "create" | "read" | "update" | "delete" | "retention",
     name: string,
     retentionMode: "read" | "write" = "read",
+    // The endpoint action a read answers. Read-only keys may not use `GET /`, so leaving it out refuses them.
+    readAction = "GET /",
   ): CoreError | null => {
     const covered = operation === "list" || resource === "global" ? true : resource === "project" ? coversProject(caller, name) : coversBucket(caller, name);
     if (!covered) {
@@ -475,8 +498,8 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
       return { code: "forbidden", message: `This key does not cover ${resource} "${name}"` };
     }
     const decision = permissionDecision(caller, resource, operation, retentionMode);
-    if (decision === "allow") return null;
-    if (decision === "manage-required") return { code: "forbidden", message: "This key is read-only" };
+    if (decision === "allow" && (operation !== "read" || accessAllowsAction(caller, readAction))) return null;
+    if (decision === "allow" || decision === "manage-required") return { code: "forbidden", message: "This key is read-only" };
     return { code: "forbidden", message: `This key cannot ${operation} ${resource} "${name}"` };
   };
 
@@ -485,12 +508,13 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     bucket: string,
     operation: "create" | "read" | "update" | "delete" | "retention",
     retentionMode: "read" | "write" = "read",
+    readAction?: string,
   ): Promise<CoreError | null> => {
     if (!BUCKET_RE.test(bucket)) return { code: "invalid_bucket", message: "Bucket names are 1-63 lowercase letters, digits or dashes" };
-    const denied = permissionFailure(caller, "bucket", operation, bucket, retentionMode);
+    const denied = permissionFailure(caller, "bucket", operation, bucket, retentionMode, readAction);
     if (denied) return denied;
     const owner = ownerConstraint(caller);
-    if (owner === null) return null;
+    if (owner === null || (checked?.caller === caller && checked.bucket === bucket)) return null;
     const held = (await registry().ownerOf(bucket)).bucket;
     if (operation === "create") {
       return held !== null && held !== owner ? { code: "bucket_taken", message: `The name "${bucket}" is taken; pick another` } : null;
@@ -508,7 +532,7 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     const denied = permissionFailure(caller, "project", operation, project, retentionMode);
     if (denied) return denied;
     const owner = ownerConstraint(caller);
-    if (owner === null) return null;
+    if (owner === null || (checked?.caller === caller && checked.project === project)) return null;
     const held = (await registry().ownerOf(project)).project;
     if (operation === "create") {
       return held !== null && held !== owner ? { code: "project_taken", message: `The project name "${project}" is taken; pick another` } : null;
@@ -516,7 +540,7 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     return held === owner ? null : { code: "project_not_found", message: `Project "${project}" does not exist` };
   };
 
-  const queryBucket = async (caller: Principal, bucket: string): Promise<CoreError | null> => bucketAccess(caller, bucket, "read");
+  const queryBucket = async (caller: Principal, bucket: string, action: string): Promise<CoreError | null> => bucketAccess(caller, bucket, "read", "read", action);
 
   const manage: OpenCounterCore["manage"] = {
     async createBucket(caller, input) {
@@ -611,18 +635,18 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     },
 
     async listMonitoring(caller, bucket) {
-      const denied = await bucketAccess(caller, bucket, "read");
+      const denied = await queryBucket(caller, bucket, "GET /monitoring");
       if (denied) return { ok: false, error: denied };
       const monitors = await bucketStub(bucket).listMonitoring();
       return monitors ? ok(monitors) : fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
     },
 
     async getMonitoring(caller, bucket, name) {
-      const denied = await bucketAccess(caller, bucket, "read");
+      const denied = await queryBucket(caller, bucket, "GET /monitoring");
       if (denied) return { ok: false, error: denied };
-      if (!NAME_RE.test(name)) return fail("invalid_monitoring", "name must be an event name");
       const monitors = await bucketStub(bucket).listMonitoring();
       if (!monitors) return fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
+      if (!NAME_RE.test(name)) return fail("invalid_monitoring", "name must be an event name");
       const monitor = monitors.find((m) => m.name === name);
       return monitor ? ok(monitor) : fail("monitoring_not_found", `No freshness monitor for "${name}"`);
     },
@@ -774,9 +798,10 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
 
   const query: OpenCounterCore["query"] = {
     async summaries(caller, q) {
-      const denied = await queryBucket(caller, q.bucket);
+      const denied = await queryBucket(caller, q.bucket, "GET /names");
       if (denied) return { ok: false, error: denied };
-      if (!validTimeRange(q.from, q.to)) return fail("invalid_query", "from must be before to");
+      const rangeProblem = timeRangeProblem(q.from, q.to);
+      if (rangeProblem) return fail("invalid_query", rangeProblem);
       const limit = validLimit(q.limit, 100, 1000);
       if (limit === null) return fail("invalid_query", "limit must be a whole number from 1 to 1000");
       const names = await bucketStub(q.bucket).names({ from: q.from, to: q.to, limit });
@@ -784,10 +809,11 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     },
 
     async series(caller, q) {
-      const denied = await queryBucket(caller, q.bucket);
+      const denied = await queryBucket(caller, q.bucket, "GET /series");
       if (denied) return { ok: false, error: denied };
       if (!validEventName(q.name)) return fail("invalid_query", "name is not a valid event name");
-      if (!validTimeRange(q.from, q.to)) return fail("invalid_query", "from must be before to");
+      const rangeProblem = timeRangeProblem(q.from, q.to);
+      if (rangeProblem) return fail("invalid_query", rangeProblem);
       if (!Object.hasOwn(INTERVALS, q.interval)) return fail("invalid_query", `interval must be one of ${Object.keys(INTERVALS).join(", ")}`);
       const badInclude = q.include?.find((part) => !(SERIES_INCLUDES as readonly string[]).includes(part));
       if (badInclude !== undefined) return fail("invalid_query", `Unknown include "${badInclude}"; use ${SERIES_INCLUDES.join(", ")}`);
@@ -810,7 +836,7 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     },
 
     async recent(caller, q) {
-      const denied = await queryBucket(caller, q.bucket);
+      const denied = await queryBucket(caller, q.bucket, "GET /events");
       if (denied) return { ok: false, error: denied };
       if (!validEventName(q.name)) return fail("invalid_query", "name is not a valid event name");
       if (q.before !== undefined && q.before !== null && !Number.isFinite(q.before)) return fail("invalid_query", "before must be milliseconds since the epoch");
@@ -821,10 +847,11 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     },
 
     async breakdown(caller, q) {
-      const denied = await queryBucket(caller, q.bucket);
+      const denied = await queryBucket(caller, q.bucket, "GET /breakdown");
       if (denied) return { ok: false, error: denied };
       if (!NAME_RE.test(q.name)) return fail("invalid_query", "name is not a valid event name");
-      if (!validTimeRange(q.from, q.to)) return fail("invalid_query", "from must be before to");
+      const rangeProblem = timeRangeProblem(q.from, q.to);
+      if (rangeProblem) return fail("invalid_query", rangeProblem);
       const limit = validLimit(q.limit, 50, 500);
       if (limit === null) return fail("invalid_query", "limit must be a whole number from 1 to 500");
       if (q.by === "reason") {
@@ -851,10 +878,11 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
     },
 
     async properties(caller, q) {
-      const denied = await queryBucket(caller, q.bucket);
+      const denied = await queryBucket(caller, q.bucket, "GET /props");
       if (denied) return { ok: false, error: denied };
       if (!NAME_RE.test(q.name)) return fail("invalid_query", "name is not a valid event name");
-      if (!validTimeRange(q.from, q.to)) return fail("invalid_query", "from must be before to");
+      const rangeProblem = timeRangeProblem(q.from, q.to);
+      if (rangeProblem) return fail("invalid_query", rangeProblem);
       const whereProblem = validWhere(q.where);
       if (whereProblem) return fail("invalid_query", whereProblem);
       const limit = validLimit(q.limit, 25, 100);

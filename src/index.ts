@@ -4,6 +4,7 @@ import { renderDashboard, type DashboardSession, type PublicView } from "./dashb
 import { renderDocs } from "./docs";
 import { renderLanding } from "./landing";
 import {
+  accessAllowsAction,
   allKey,
   coversBucket,
   coversProject,
@@ -88,7 +89,7 @@ import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
-import { createCore, type CoreError, type CoreEventBatchInput } from "./core";
+import { createCheckedCore, createCore, type CoreError, type CoreEventBatchInput } from "./core";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -108,9 +109,6 @@ const READ_CORS: Record<string, string> = {
   "access-control-allow-headers": "authorization",
   "access-control-max-age": "86400",
 };
-
-/** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -439,7 +437,7 @@ function bucketDenied(who: Principal, bucket: string, action: string): Response 
     if (who.kind === "project") return error(403, "forbidden", `Project "${who.name}" does not hold bucket "${bucket}"`, {}, READ_CORS);
     if (who.kind === "multi") return error(403, "forbidden", `This key does not cover bucket "${bucket}"`, {}, READ_CORS);
   }
-  if (who.kind !== "admin" && who.access === "read" && !API_KEY_ACTIONS.has(action)) return readOnly();
+  if (!accessAllowsAction(who, action)) return readOnly();
   const { operation, retentionMode } = actionOperation(action);
   const decision = permissionDecision(who, "bucket", operation, retentionMode);
   if (decision === "allow") return null;
@@ -458,7 +456,7 @@ function projectDenied(who: Principal, project: string, action: string): Respons
     if (who.kind === "project") return error(401, "unauthorized", "Unknown project key", {}, READ_CORS);
     if (who.kind === "multi") return error(403, "forbidden", `This key does not cover project "${project}"`, {}, READ_CORS);
   }
-  if (who.kind !== "admin" && who.access === "read" && !API_KEY_ACTIONS.has(action)) return readOnly();
+  if (!accessAllowsAction(who, action)) return readOnly();
   const { operation, retentionMode } = actionOperation(action);
   const decision = permissionDecision(who, "project", operation, retentionMode);
   if (decision === "allow") return null;
@@ -882,6 +880,8 @@ async function bucketAction(
 ): Promise<Response> {
   const q = url.searchParams;
   const now = Date.now();
+  // The route checked the owner already, so Core does not ask the registry again.
+  const core = createCheckedCore(env, { caller: who, bucket });
   const missing = () => error(404, "bucket_not_found", `Bucket "${bucket}" does not exist`);
 
   const ingestMatch = /^DELETE \/ingest-keys\/([a-z0-9_]+)$/.exec(action);
@@ -941,25 +941,25 @@ async function bucketAction(
       if (named !== null && !BUCKET_RE.test(named)) {
         return error(400, "invalid_project", "Project names are 1-63 lowercase letters, digits or dashes");
       }
-      const created = await createCore(env).manage.createBucket(who!, { name: bucket, ...(named !== null ? { project: named } : {}) });
+      const created = await core.manage.createBucket(who!, { name: bucket, ...(named !== null ? { project: named } : {}) });
       if (!created.ok) return coreFailure(created.error);
       return json(201, created.value);
     }
     case "GET /": {
-      const info = await createCore(env).manage.getBucket(who!, bucket);
+      const info = await core.manage.getBucket(who!, bucket);
       return info.ok ? json(200, info.value) : coreFailure(info.error);
     }
     case "GET /monitoring": {
       const name = q.get("name") ?? undefined;
       const monitor = name === undefined
-        ? await createCore(env).manage.listMonitoring(who!, bucket)
-        : await createCore(env).manage.getMonitoring(who!, bucket, name);
+        ? await core.manage.listMonitoring(who!, bucket)
+        : await core.manage.getMonitoring(who!, bucket, name);
       if (!monitor.ok) return coreFailure(monitor.error);
       return Array.isArray(monitor.value) ? json(200, { bucket, monitors: monitor.value }) : json(200, { bucket, ...monitor.value });
     }
     case "PUT /monitoring": {
       const input = await parseMonitorWrite(req, url);
-      const monitor = await createCore(env).manage.setMonitoring(who!, { bucket, ...input });
+      const monitor = await core.manage.setMonitoring(who!, { bucket, ...input });
       return monitor.ok ? json(200, { bucket, ...monitor.value }) : coreFailure(monitor.error);
     }
     case "DELETE /monitoring": {
@@ -968,19 +968,19 @@ async function bucketAction(
         if (key !== "name") throw monitorBad(`Unknown field "${key}"`);
       }
       const name = monitorName(body, url);
-      const cleared = await createCore(env).manage.clearMonitoring(who!, bucket, name);
+      const cleared = await core.manage.clearMonitoring(who!, bucket, name);
       return cleared.ok ? json(200, { bucket, ...cleared.value }) : coreFailure(cleared.error);
     }
     case "DELETE /": {
-      const deleted = await createCore(env).manage.deleteBucket(who!, bucket);
+      const deleted = await core.manage.deleteBucket(who!, bucket);
       return deleted.ok ? json(200, deleted.value) : coreFailure(deleted.error);
     }
     case "GET /retention": {
-      const retention = await createCore(env).manage.getBucketRetention(who!, bucket);
+      const retention = await core.manage.getBucketRetention(who!, bucket);
       return retention.ok ? json(200, { bucket, ...retention.value }) : coreFailure(retention.error);
     }
     case "PUT /retention": {
-      const retention = await createCore(env).manage.setBucketRetention(who!, bucket, await retentionBody(req));
+      const retention = await core.manage.setBucketRetention(who!, bucket, await retentionBody(req));
       return retention.ok ? json(200, { bucket, ...retention.value }) : coreFailure(retention.error);
     }
     case "POST /rotate-key": {
@@ -1018,12 +1018,12 @@ async function bucketAction(
     }
     case "GET /names": {
       const { from, to } = range(q, now, 7 * DAY);
-      const names = await createCore(env).query.summaries(who!, { bucket, from, to, limit: intParam(q, "limit", 100, 1, 1000) });
+      const names = await core.query.summaries(who!, { bucket, from, to, limit: intParam(q, "limit", 100, 1, 1000) });
       return names.ok ? json(200, names.value) : coreFailure(names.error);
     }
     case "GET /series": {
       const params = seriesParams(q, now, false);
-      const series = await createCore(env).query.series(who!, { bucket, ...params });
+      const series = await core.query.series(who!, { bucket, ...params });
       return series.ok ? json(200, series.value) : coreFailure(series.error);
     }
     case "GET /charts": {
@@ -1078,7 +1078,7 @@ async function bucketAction(
       if (by === "reason") {
         if (q.has("where")) throw bad("where works with by=prop:<key> only");
         if (source === "archive") throw bad("source=archive works with by=prop:<key> only");
-        const rows = await createCore(env).query.breakdown(who!, { bucket, name, from, to, limit, by: "reason" });
+        const rows = await core.query.breakdown(who!, { bucket, name, from, to, limit, by: "reason" });
         return rows.ok ? json(200, rows.value) : coreFailure(rows.error);
       }
       const key = by.startsWith("prop:") ? by.slice(5) : "";
@@ -1092,7 +1092,7 @@ async function bucketAction(
         const rows = await archiveBreakdown(r2, objects, { name, key, where, from, to, limit, deletedThrough: (await stub.eventDeletions()) ?? {} });
         return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source, objects: objects.length, rows });
       }
-      const r = await createCore(env).query.breakdown(who!, { bucket, name, from, to, limit, by: { property: key, where } });
+      const r = await core.query.breakdown(who!, { bucket, name, from, to, limit, by: { property: key, where } });
       return r.ok ? json(200, r.value) : coreFailure(r.error);
     }
     case "GET /archive": {
@@ -1117,7 +1117,7 @@ async function bucketAction(
       const name = nameParam(q, true)!;
       const { from, to } = range(q, now, 7 * DAY);
       const where = whereParam(q);
-      const r = await createCore(env).query.properties(who!, { bucket, name, where, from, to, limit: intParam(q, "limit", 25, 1, 100) });
+      const r = await core.query.properties(who!, { bucket, name, where, from, to, limit: intParam(q, "limit", 25, 1, 100) });
       return r.ok ? json(200, r.value) : coreFailure(r.error);
     }
     case "POST /import": {
@@ -1294,7 +1294,7 @@ async function bucketAction(
     }
     case "GET /events": {
       const before = q.has("before") ? timeParam(q, "before") : null;
-      const events = await createCore(env).query.recent(who!, { bucket, name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
+      const events = await core.query.recent(who!, { bucket, name: nameParam(q, false), before, limit: intParam(q, "limit", 50, 1, 500) });
       return events.ok ? json(200, events.value) : coreFailure(events.error);
     }
     default:
@@ -1455,6 +1455,8 @@ async function projectAction(
   url: URL,
   who: Principal,
 ): Promise<Response> {
+  // The route checked the owner already, so Core does not ask the registry again.
+  const core = createCheckedCore(env, { caller: who, project });
   const missing = () => error(404, "project_not_found", `Project "${project}" does not exist`);
 
   const markMatch = /^DELETE \/marks\/([a-z0-9_]+)$/.exec(action);
@@ -1490,16 +1492,16 @@ async function projectAction(
       for (const b of raw) {
         if (typeof b !== "string" || !BUCKET_RE.test(b)) throw bad(`${JSON.stringify(b)} is not a bucket name`);
       }
-      const result = await createCore(env).manage.putProject(who, { name: project, buckets: [...new Set(raw as string[])] });
+      const result = await core.manage.putProject(who, { name: project, buckets: [...new Set(raw as string[])] });
       if (!result.ok) return coreFailure(result.error);
       return json(result.value.created ? 201 : 200, result.value.project);
     }
     case "GET /": {
-      const found = await createCore(env).manage.getProject(who, project);
+      const found = await core.manage.getProject(who, project);
       return found.ok ? json(200, found.value) : coreFailure(found.error);
     }
     case "DELETE /": {
-      const result = await createCore(env).manage.deleteProject(who, project);
+      const result = await core.manage.deleteProject(who, project);
       return result.ok ? json(200, result.value) : coreFailure(result.error);
     }
     case "PUT /public": {
@@ -1511,15 +1513,15 @@ async function projectAction(
         if (typeof parsed === "string") throw bad(parsed);
         ranges = parsed;
       }
-      const p = await createCore(env).manage.setProjectPublic(who, project, body.public, ranges);
+      const p = await core.manage.setProjectPublic(who, project, body.public, ranges);
       return p.ok ? json(200, p.value) : coreFailure(p.error);
     }
     case "GET /retention": {
-      const r = await createCore(env).manage.getProjectRetention(who, project);
+      const r = await core.manage.getProjectRetention(who, project);
       return r.ok ? json(200, { project, ...r.value }) : coreFailure(r.error);
     }
     case "PUT /retention": {
-      const result = await createCore(env).manage.setProjectRetention(who, project, await retentionBody(req));
+      const result = await core.manage.setProjectRetention(who, project, await retentionBody(req));
       return result.ok ? json(200, { project, ...result.value }) : coreFailure(result.error);
     }
     case "GET /shares": {

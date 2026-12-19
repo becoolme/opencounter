@@ -1254,9 +1254,20 @@ pnpm typecheck
 ### Embedding the Core
 
 A Worker can run OpenCounter's engine in its own process instead of calling a separate OpenCounter HTTP service. The
-importable entry point is `opencounter/core` (an internal source entry point; publishing it as an npm package is not part
-of this deployment). It is separate from the browser/server ingest SDK: it does not parse HTTP requests, and it never
-calls OpenCounter over HTTP.
+importable entry point is `opencounter/core`. It is separate from the browser/server ingest SDK: it does not parse HTTP
+requests, and it never calls OpenCounter over HTTP.
+
+Core is not published to npm. The npm package `opencounter` is the ingest SDK only and has no `opencounter/core`. Install
+Core from this repository instead, pinned to a commit. Under the name `opencounter`, the imports below work as written:
+
+```jsonc
+"dependencies": { "opencounter": "github:becoolme/opencounter#<commit>" }
+```
+
+A host that also uses the npm SDK needs a different name for one of them, for example
+`"opencounter-core": "github:becoolme/opencounter#<commit>"`, and then imports `opencounter-core/core` and
+`opencounter-core/core/objects`. Core ships as TypeScript source, so the host's bundler compiles it (Wrangler does) and
+type-checking it needs `@cloudflare/workers-types`.
 
 ```ts
 import { createCore, systemAdmin, type CoreBindings } from "opencounter/core";
@@ -1350,8 +1361,10 @@ multiKey(["storefront"], ["shop"], "read", systemTenancy());
 
 Owner-scoped callers cannot see other owners' buckets, projects, retention or usage; another owner's resource is reported
 as missing, while a conflicting create reports its name as taken. Bucket, project and limited multi-resource callers keep
-their existing membership rules, and read-only callers cannot mutate. The host is responsible for authenticating before it
-constructs one of these callers: possession of the `core` object is not itself authentication.
+their existing membership rules. Read-only callers cannot mutate, and they read only what a read-only API key can: raw
+events (`query.recent`), `getBucket`, `getProject` and bucket or project retention need `manage`. The host is responsible
+for authenticating before it constructs one of these callers: possession of the `core` object is not itself
+authentication.
 
 The public ingest surface is deliberately separate. `core.ingest` has only `record` and `recordBatch`, authenticates the
 ingest key inside the destination bucket and has no management or query methods. An ingest key never authorizes
@@ -1370,7 +1383,9 @@ the same ISO strings as the standalone API. Ingest uses its own result union bec
 | `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
 
 `recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
-public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. Its result is:
+public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. It takes parsed input, so it
+does not apply that endpoint's 256 KB limit on the request body: a host that accepts events from outside must cap the body
+size before parsing it. Its result is:
 
 - `{ kind: "accepted", accepted, duplicates }` — new events and collapsed retries;
 - `{ kind: "invalid", errors }` — schema validation failed and nothing was stored;
