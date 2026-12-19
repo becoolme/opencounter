@@ -25,7 +25,7 @@ import {
 } from "./histogram";
 import type { WebContext } from "./web";
 import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
-import type { WebReportEventRow } from "./report";
+import type { WebReportEventRow, WebReportFields } from "./report";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -45,7 +45,7 @@ export function parseInterval(raw: string): Interval | null {
 
 /** The slice of Durable Object `ctx.storage.sql` the store uses, so tests can run it on node:sqlite. */
 export interface SqlLike {
-  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): { toArray(): T[] };
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): Iterable<T> & { toArray(): T[] };
 }
 export type Transaction = <T>(fn: () => T) => T;
 
@@ -734,12 +734,25 @@ export function counts(row: CountRow, lastValue: number | null = null): Counts {
   return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
 }
 
+/** The most a row takes when serialized: two bytes per character, with room for keys and numbers. */
+export function webReportRowBytes(event: WebReportEventRow): number {
+  let chars = (event.distinctId?.length ?? 0) + (event.visitor?.length ?? 0);
+  for (const part of [event.web, event.props]) {
+    for (const [key, value] of Object.entries(part ?? {})) chars += key.length + 8 + (typeof value === "string" ? value.length : 0);
+  }
+  return 128 + 2 * chars;
+}
+
 /**
  * The bounded raw scan behind web reports. It uses the `(name, ts)` index and never returns more
  * than the caller's row budget plus one row, which is how the caller learns there was more.
  */
-export const WEB_REPORT_SCAN_SQL = `SELECT id, ts, distinct_id, visitor, props, web FROM events INDEXED BY events_name_ts
-  WHERE name = ? AND ts >= ? AND ts < ? ORDER BY ts LIMIT ?`;
+export function webReportScanSql(fields: WebReportFields): string {
+  // One JSON path is bound per field. `->` gives JSON text, which keeps booleans apart from numbers.
+  const columns = [...fields.web.map((_, i) => `web -> ? AS w${i}`), ...fields.props.map((_, i) => `props -> ? AS p${i}`)];
+  return `SELECT ${["id", "ts", ...(fields.visitors ? ["distinct_id", "visitor"] : []), ...columns].join(", ")}
+  FROM events INDEXED BY events_name_ts WHERE name = ? AND ts >= ? AND ts < ? ORDER BY ts LIMIT ?`;
+}
 
 /** What an insert did with a batch, including duplicate and conflict reporting for idempotency keys. */
 export type InsertResult =
@@ -932,6 +945,46 @@ export class Store {
       this.setMeta("alerts_schema", "1");
     }
     this.ensureEventIdCounter();
+    this.ensureRawGap(now);
+  }
+
+  /**
+   * Where raw events may be missing was not recorded at first. An older bucket starts at 0 only
+   * when nothing can be missing: every id handed out is still there, and no count is older than
+   * the first raw event. Otherwise it starts at the first raw event stored within an hour of its
+   * time (raw retention is at least a day, so no purge reached past it), leaving out imports,
+   * which may be older than events already removed.
+   */
+  private ensureRawGap(now: number): void {
+    if (this.getMeta("purged_raw") !== null) return;
+    const one = (query: string) => {
+      const n = this.sql.exec<{ n: number | null }>(query).toArray()[0]?.n;
+      return n === null || n === undefined ? null : Number(n);
+    };
+    const taken = Number(this.getMeta(EVENT_ID_COUNTER)) - 1;
+    // A purged bucket has usually lost its first event, so only an intact one counts its rows.
+    const intact = taken === 0 || (one(`SELECT id AS n FROM events WHERE id = 1`) !== null && one(`SELECT COUNT(*) AS n FROM events`) === taken);
+    const firstCount = one(`SELECT MIN(slot) AS n FROM rollups_1d`);
+    const firstRaw = one(`SELECT MIN(ts) AS n FROM events`);
+    const missing = !intact || (firstCount !== null && (firstRaw === null || firstCount < floorTo(firstRaw, DAY)));
+    const before = missing ? (one(`SELECT ts AS n FROM events WHERE ts >= received_at - ${HOUR} ORDER BY ts LIMIT 1`) ?? now) : 0;
+    this.setMeta("purged_raw", String(before));
+    this.setMeta("lost_raw", String(this.getMeta("archived_id") === null ? before : 0));
+  }
+
+  /** Records that raw events before `before` may be missing, and whether the archive lacks them too. */
+  private recordRawGap(before: number, lost: boolean): void {
+    for (const key of lost ? ["purged_raw", "lost_raw"] : ["purged_raw"]) {
+      if (before > Number(this.getMeta(key) ?? 0)) this.setMeta(key, String(before));
+    }
+  }
+
+  /**
+   * Before `purged` raw events may have been removed or never stored, whatever retention is now;
+   * before `lost` they may be missing from the archive as well. 0 when nothing is missing.
+   */
+  rawGap(): { purged: number; lost: number } {
+    return { purged: Number(this.getMeta("purged_raw") ?? 0), lost: Number(this.getMeta("lost_raw") ?? 0) };
   }
 
   /** Browser-key origins were added after named ingest keys; older keys keep null (any origin). */
@@ -1632,9 +1685,12 @@ export class Store {
         const since = this.getMeta("uniques_since");
         if (since === null || firstDay! < Number(since)) this.setMeta("uniques_since", String(firstDay));
       }
+      const rawFrom = keepRaw ? (from.raw ?? -Infinity) : Infinity;
+      const dropped = storedEvents.reduce((t, e) => (e.ts < rawFrom ? Math.max(t, e.ts) : t), -Infinity);
+      // Counted but never stored raw, so never archived either.
+      if (dropped !== -Infinity) this.recordRawGap(dropped + 1, true);
       if (keepRaw) {
         let firstTs: number | null = null;
-        const rawFrom = from.raw ?? -Infinity;
         const kept = storedEvents.reduce((n, e) => n + (e.ts >= rawFrom ? 1 : 0), 0);
         let nextId = kept ? this.takeEventIds(kept) : 0;
         storedEvents.forEach((e, i) => {
@@ -2772,32 +2828,37 @@ export class Store {
   }
 
   /**
-   * Up to `limit` raw `$pv` rows in [from, to) for a web report. `truncated` means there was at
-   * least one further row, so the caller must refuse or widen the budget rather than answer partial
-   * aggregates as if they were complete.
+   * Up to `limit` raw `$pv` rows in [from, to) and `maxBytes` of their `fields`, for a web report.
+   * `truncated` means there was at least one further row, so the caller must refuse or widen the
+   * budget rather than answer partial aggregates as if they were complete.
    */
-  webReportEvents(q: { from: number; to: number; limit: number }): { events: WebReportEventRow[]; truncated: boolean } {
-    const rows = this.sql
-      .exec<{
-        id: number;
-        ts: number;
-        distinct_id: string | null;
-        visitor: string | null;
-        props: string | null;
-        web: string | null;
-      }>(WEB_REPORT_SCAN_SQL, PAGE_VIEW, q.from, q.to, q.limit + 1)
-      .toArray();
-    return {
-      truncated: rows.length > q.limit,
-      events: rows.slice(0, q.limit).map((r) => ({
+  webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields }): {
+    events: WebReportEventRow[];
+    bytes: number;
+    truncated: boolean;
+  } {
+    const { web, props } = q.fields;
+    // Keys are report dimensions or match PROP_KEY_RE, so quoting them in a path is safe.
+    const paths = [...web, ...props].map((key) => `$."${key}"`);
+    const read = (row: Record<string, unknown>, column: string, keys: readonly string[]) =>
+      Object.fromEntries(keys.flatMap((key, i) => (typeof row[`${column}${i}`] === "string" ? [[key, JSON.parse(row[`${column}${i}`] as string)]] : [])));
+    const events: WebReportEventRow[] = [];
+    let bytes = 0;
+    // Read row by row: a full result could be more than the object can hold.
+    for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, PAGE_VIEW, q.from, q.to, q.limit + 1)) {
+      const event: WebReportEventRow = {
         id: Number(r.id),
         ts: Number(r.ts),
-        distinctId: r.distinct_id,
-        visitor: r.visitor,
-        props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
-        web: r.web ? (JSON.parse(r.web) as WebContext) : null,
-      })),
-    };
+        distinctId: (r.distinct_id as string | null | undefined) ?? null,
+        visitor: (r.visitor as string | null | undefined) ?? null,
+        props: props.length ? (read(r, "p", props) as Record<string, PropValue>) : null,
+        web: web.length ? (read(r, "w", web) as Partial<WebContext>) : null,
+      };
+      bytes += webReportRowBytes(event);
+      if (events.length >= q.limit || bytes > q.maxBytes) return { events, bytes, truncated: true };
+      events.push(event);
+    }
+    return { events, bytes, truncated: false };
   }
 
   /** Raw events older than `before` that were not archived yet (id above `afterId`), oldest id first. */
@@ -2984,8 +3045,17 @@ export class Store {
     this.transaction(() => {
       const raw = retention.raw;
       if (raw !== null) {
+        const cutoff = rawCutoff(raw, now);
+        const last = this.sql
+          .exec<{ ts: number }>(
+            `SELECT ts FROM events WHERE ts < ?${rawThroughId === null ? "" : ` AND id <= ${Math.floor(rawThroughId)}`} ORDER BY ts DESC LIMIT 1`,
+            cutoff,
+          )
+          .toArray()[0];
+        // As for the counts, record the gap before opening it. Without an archive the events are gone.
+        if (last) this.recordRawGap(Number(last.ts) + 1, rawThroughId === null);
         // When archiving, only what was archived goes.
-        deleteSome("events", "id", "ts", rawCutoff(raw, now), rawThroughId);
+        deleteSome("events", "id", "ts", cutoff, rawThroughId);
         const first = raw > 0 ? oldest("events", "ts") : null;
         if (first !== null) soonest(first + raw * DAY);
       }

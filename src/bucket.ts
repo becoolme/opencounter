@@ -11,6 +11,7 @@ import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, S
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
+import type { WebReportFields } from "./report";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import { validationErrorCode, type NormalizedEvent, type ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
@@ -626,11 +627,16 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
   }
 
-  /** Bounded raw `$pv` rows for a web report, with the raw-retention boundary. Null when there is no bucket. */
-  async webReportEvents(q: { from: number; to: number; limit: number; scan: boolean }) {
+  /**
+   * Bounded raw `$pv` rows for a web report. `rawFrom` is from when raw events are complete: kept by
+   * the current retention and not removed under an earlier one. Before `lostBefore` the archive may
+   * lack events too. Null when there is no bucket.
+   */
+  async webReportEvents(q: { from: number; to: number; limit: number; maxBytes: number; fields: WebReportFields; scan: boolean }) {
     if (!this.store.isReady()) return null;
-    const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], truncated: false };
-    return { ...scanned, rawFrom: this.rawFrom(q.from, q.to) };
+    const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
+    const gap = this.store.rawGap();
+    return { ...scanned, rawFrom: Math.min(q.to, Math.max(this.rawFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
 
   /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */

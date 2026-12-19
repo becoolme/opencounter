@@ -24,7 +24,7 @@ import { TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
 import { ORIGIN_RE, normalizeOrigin } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
-import { METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
+import { MAX_QUERY_TIME, METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
   generateAllKey,
   generateApiKey,
@@ -39,7 +39,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
-import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, archivedReportEvents, listArchive, newArchiveGeneration } from "./archive";
+import { ArchiveTooLarge, archiveBreakdown, archiveCoverageStart, archiveReadCost, archivedNdjson, archivedReportEvents, listArchive, newArchiveGeneration } from "./archive";
 import { ACTIVE_EVENT, ACTIVE_WINDOW_MS, mergeActiveSummaries, parseActiveWindow } from "./active";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
@@ -101,7 +101,9 @@ import {
   reportMetrics,
   reportPointStarts,
   sortWebReportRows,
+  webReportFields,
   type WebReportEventRow,
+  type WebReportPart,
   type WebReportQuery,
 } from "./report";
 
@@ -892,7 +894,7 @@ async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: st
 
 interface WebReportBucketScan {
   bucket: string;
-  events: WebReportEventRow[];
+  part: WebReportPart;
   rawFrom: number;
   archiveUsed: boolean;
   archiveObjects: number;
@@ -904,24 +906,36 @@ interface WebReportBucketScan {
 function reportCostError(): ReportError {
   return new ReportError(
     "report_cost_exceeded",
-    `The report scans more than ${REPORT_LIMITS.maxScanEvents} page views (at most ${REPORT_LIMITS.maxScanEventsPerBucket} in one bucket); narrow the range or read fewer buckets`,
+    `The report scans more than ${REPORT_LIMITS.maxScanEvents} page views (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields in one bucket), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
   );
 }
 
-/** Reads one bucket's raw and, when asked and available, archived `$pv` rows within the report cost budget. */
+/** What is left of a report's cost budget after the buckets read so far. */
+interface WebReportBudget {
+  events: number;
+  archiveEvents: number;
+  archiveBytes: number;
+}
+
+/**
+ * Reads one bucket's raw and, when asked and available, archived `$pv` rows within the report cost
+ * budget, and aggregates them, so a project report never holds the rows of more than one bucket.
+ */
 async function scanWebReportBucket(
   r2: R2Bucket | undefined,
   registry: RegistryStub,
   target: { bucket: string; stub: BucketStub },
   query: WebReportQuery,
-  budget: { remaining: number },
+  budget: WebReportBudget,
 ): Promise<WebReportBucketScan | null> {
   const scanRaw = query.source !== "archive";
-  const rawLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket, budget.remaining);
-  const raw = await target.stub.webReportEvents({ from: query.from, to: query.to, limit: Math.max(1, rawLimit), scan: scanRaw });
+  const fields = webReportFields(query);
+  const rawLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket, budget.events);
+  const maxBytes = REPORT_LIMITS.maxScanBytesPerBucket;
+  const raw = await target.stub.webReportEvents({ from: query.from, to: query.to, limit: Math.max(1, rawLimit), maxBytes, fields, scan: scanRaw });
   if (!raw) return null;
-  if (raw.truncated || raw.events.length > budget.remaining) throw reportCostError();
-  budget.remaining -= raw.events.length;
+  if (raw.truncated || raw.events.length > budget.events) throw reportCostError();
+  budget.events -= raw.events.length;
 
   let archiveUsed = false;
   let archiveCount = 0;
@@ -934,19 +948,22 @@ async function scanWebReportBucket(
     const objects = await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo, true);
     if (objects !== null) archiveUsed = true;
     if (objects !== null && objects.length) {
-      const firstTimes = objects.map((object) => (object.first ? Date.parse(object.first) : NaN)).filter(Number.isFinite);
-      archiveStart = firstTimes.length ? Math.min(...firstTimes) : Date.parse(`${objects[0]!.day}T00:00:00.000Z`);
-      const archiveLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket - raw.events.length, budget.remaining);
+      archiveStart = archiveCoverageStart(objects, query.from);
+      const archiveLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket - raw.events.length, budget.events);
       const rows = await archivedReportEvents(
         r2,
         objects,
         { name: PAGE_VIEW, where: [], from: query.from, to: archiveTo, deletedThrough: (await target.stub.eventDeletions()) ?? {} },
-        Math.max(1, archiveLimit),
+        fields,
+        { limit: Math.max(1, archiveLimit), maxBytes: maxBytes - raw.bytes, objectEvents: budget.archiveEvents, objectBytes: budget.archiveBytes },
       );
-      if (rows.truncated || rows.events.length > archiveLimit || rows.events.length > budget.remaining) throw reportCostError();
+      if (rows.truncated || rows.events.length > archiveLimit) throw reportCostError();
       archived = rows.events;
       archiveCount = objects.length;
-      budget.remaining -= rows.events.length;
+      budget.events -= rows.events.length;
+      const cost = archiveReadCost(objects);
+      budget.archiveEvents -= cost.events;
+      budget.archiveBytes -= cost.bytes;
     }
   }
 
@@ -961,17 +978,16 @@ async function scanWebReportBucket(
   }
 
   const archiveEvidence = useArchive ? archiveStart : null;
+  // Where events reached neither raw nor the archive, objects from before do not make up for them.
   const evidence =
     query.source === "raw"
       ? raw.rawFrom
-      : query.source === "archive"
-        ? (archiveEvidence ?? Infinity)
-        : Math.min(raw.rawFrom, archiveEvidence ?? Infinity);
+      : Math.max(raw.lostBefore, query.source === "archive" ? (archiveEvidence ?? Infinity) : Math.min(raw.rawFrom, archiveEvidence ?? Infinity));
   const complete = evidence <= query.from;
   const coverageStart = complete ? query.from : Math.min(evidence, query.to);
   return {
     bucket: target.bucket,
-    events,
+    part: aggregateWebReportEvents(events, query),
     rawFrom: raw.rawFrom,
     archiveUsed,
     archiveObjects: archiveCount,
@@ -1012,13 +1028,17 @@ async function webReportRead(
   if (query.timeZoneName) query.offsetMinutes = namedTimeZoneOffsetMinutes(query.timeZoneName, query.from);
   if (reportPointStarts(query).length > REPORT_LIMITS.maxPoints) throw bad(`At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`);
 
-  const scans: WebReportBucketScan[] = [];
-  const budget = { remaining: REPORT_LIMITS.maxScanEvents };
+  const scans: Omit<WebReportBucketScan, "part">[] = [];
+  let merged: WebReportPart | null = null;
+  const budget = { events: REPORT_LIMITS.maxScanEvents, archiveEvents: REPORT_LIMITS.maxArchiveEvents, archiveBytes: REPORT_LIMITS.maxArchiveBytes };
   for (const target of targets) {
     const scan = await scanWebReportBucket(archive, registry, target, query, budget);
-    if (scan) scans.push(scan);
+    if (!scan) continue;
+    const { part, ...rest } = scan;
+    merged = merged ? mergeWebReportParts([merged, part]) : part;
+    scans.push(rest);
   }
-  const merged = scans.length ? mergeWebReportParts(scans.map((scan) => aggregateWebReportEvents(scan.events, query))) : aggregateWebReportEvents([], query);
+  merged ??= aggregateWebReportEvents([], query);
   const sorted = sortWebReportRows(merged.rows, query);
   const offset = cursor.offset;
   const pageRows = sorted.slice(offset, offset + query.limit);
@@ -2447,7 +2467,7 @@ function iso(t: number): string {
 function timeParam(q: URLSearchParams, key: string): number {
   const raw = q.get(key)!;
   const t = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
-  if (!Number.isFinite(t)) throw bad(`${key} must be milliseconds since the epoch or an ISO 8601 time`);
+  if (!(Math.abs(t) <= MAX_QUERY_TIME)) throw bad(`${key} must be milliseconds since the epoch or an ISO 8601 time`);
   return t;
 }
 

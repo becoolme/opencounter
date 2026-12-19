@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ARCHIVE_QUARANTINE_PREFIX, archiveBreakdown, archiveKey, archivedNdjson, archivedReportEvents, gzipLines, listArchive, migrateLegacyArchive } from "../src/archive";
+import { ARCHIVE_QUARANTINE_PREFIX, archiveBreakdown, archiveCoverageStart, archiveKey, archivedNdjson, archivedReportEvents, gzipLines, listArchive, migrateLegacyArchive } from "../src/archive";
 import type { ArchiveBucket } from "../src/archive";
+import type { WebReportFields } from "../src/report";
 import type { ArchivedEvent } from "../src/store";
 
 type R2Bucket = ArchiveBucket;
@@ -62,6 +63,9 @@ async function putLegacy(r2: R2Bucket, bucket: string, day: string, events: Arch
 
 const GEN_A = `gen_${"a".repeat(32)}`;
 const GEN_B = `gen_${"b".repeat(32)}`;
+
+const FIELDS: WebReportFields = { web: ["path"], props: [], visitors: true };
+const BUDGET = { limit: 10, maxBytes: 1_000_000, objectEvents: 1_000, objectBytes: 1_000_000 };
 
 describe("archive", () => {
   it("lists, exports and breaks down archived days", async () => {
@@ -181,7 +185,7 @@ describe("archive", () => {
     const from = Date.parse("2026-11-01T00:00:00Z");
     const to = Date.parse("2026-11-02T00:00:00Z");
     const objects = await listArchive(r2, "site", GEN_A, from, to);
-    const all = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to }, 10);
+    const all = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to }, FIELDS, { ...BUDGET, limit: 10 });
     expect(all.truncated).toBe(false);
     expect(all.events.map((e) => [e.id, e.visitor])).toEqual([
       [1, "a"],
@@ -189,11 +193,11 @@ describe("archive", () => {
       [4, "b"],
     ]);
 
-    const bounded = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to }, 2);
+    const bounded = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to }, FIELDS, { ...BUDGET, limit: 2 });
     expect(bounded.truncated).toBe(true);
     expect(bounded.events.map((e) => e.id)).toEqual([1, 3]);
 
-    const filtered = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to, deletedThrough: { $pv: 3 } }, 10);
+    const filtered = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to, deletedThrough: { $pv: 3 } }, FIELDS, { ...BUDGET, limit: 10 });
     expect(filtered.events.map((e) => e.id)).toEqual([4]);
 
     const legacy = page(5, "2026-11-01T12:30:00.000Z", "legacy") as Partial<ArchivedEvent>;
@@ -201,8 +205,50 @@ describe("archive", () => {
     delete legacy.visitor;
     await put(r2, "site", GEN_A, "2026-11-01", [legacy as ArchivedEvent]);
     const oldObjects = await listArchive(r2, "site", GEN_A, from, to);
-    const legacyRows = await archivedReportEvents(r2, oldObjects, { name: "$pv", where: [], from: Date.parse("2026-11-01T12:15:00Z"), to }, 10);
+    const legacyRows = await archivedReportEvents(r2, oldObjects, { name: "$pv", where: [], from: Date.parse("2026-11-01T12:15:00Z"), to }, FIELDS, { ...BUDGET, limit: 10 });
     expect(legacyRows.events[0]).toMatchObject({ id: 5, distinctId: null, visitor: null });
+  });
+
+  it("refuses a report by the size of its archive objects before fetching any", async () => {
+    const { r2 } = fakeR2();
+    const day = "2026-11-01";
+    await put(r2, "site", GEN_A, day, [1, 2, 3].map((id) => ev(id, `${day}T10:00:0${id}.000Z`, null, { visitor: "a" })));
+    const from = Date.parse(`${day}T00:00:00Z`);
+    const objects = await listArchive(r2, "site", GEN_A, from, from + 86_400_000);
+    let fetched = 0;
+    const counting = { ...r2, get: (key: string) => (fetched++, r2.get(key)) } as R2Bucket;
+    const read = (budget: Partial<typeof BUDGET>) =>
+      archivedReportEvents(counting, objects, { name: "$pv", where: [], from, to: from + 86_400_000 }, FIELDS, { ...BUDGET, ...budget });
+    // None of these is a page view, so a limit on matching rows alone would unpack them all.
+    expect((await read({ objectEvents: 2 })).truncated).toBe(true);
+    expect((await read({ objectBytes: objects[0]!.size - 1 })).truncated).toBe(true);
+    expect(fetched).toBe(0);
+    expect(await read({ objectEvents: 3, objectBytes: objects[0]!.size })).toEqual({ events: [], truncated: false });
+    expect(fetched).toBe(1);
+  });
+
+  it("keeps only the asked fields of archived rows, within a byte budget", async () => {
+    const { r2 } = fakeR2();
+    const day = "2026-11-01";
+    const rows = [1, 2].map((id) => ({ ...ev(id, `${day}T10:00:0${id}.000Z`, { plan: "pro", unused: "x".repeat(400) }, { visitor: "a" }), name: "$pv" }));
+    await put(r2, "site", GEN_A, day, rows);
+    const from = Date.parse(`${day}T00:00:00Z`);
+    const filter = { name: "$pv", where: [], from, to: from + 86_400_000 };
+    const objects = await listArchive(r2, "site", GEN_A, from, filter.to);
+    const read = (maxBytes: number) => archivedReportEvents(r2, objects, filter, { web: [], props: ["plan"], visitors: false }, { ...BUDGET, maxBytes });
+    expect((await read(BUDGET.maxBytes)).events[0]).toEqual({ id: 1, ts: from + 10 * 3_600_000 + 1000, distinctId: null, visitor: null, props: { plan: "pro" }, web: null });
+    expect(await read(200)).toMatchObject({ truncated: true, events: [{ id: 1 }] });
+  });
+
+  it("counts archived coverage from the start of the oldest object's day", async () => {
+    const { r2 } = fakeR2();
+    await put(r2, "site", GEN_A, "2026-11-01", [ev(1, "2026-11-01T00:00:05.000Z", null)]);
+    const day = Date.parse("2026-11-01T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, day, day + 86_400_000);
+    expect(archiveCoverageStart(objects, day)).toBe(day);
+    expect(archiveCoverageStart(objects, day + 3_600_000)).toBe(day + 3_600_000);
+    expect(archiveCoverageStart(objects, day - 86_400_000)).toBe(day);
+    expect(archiveCoverageStart([], day)).toBeNull();
   });
 
   it("copies proven legacy objects into the generation and leaves rollback originals", async () => {

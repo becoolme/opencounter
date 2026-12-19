@@ -3467,6 +3467,45 @@ describe("worker", () => {
     expect(await (await rpc("auto")).json()).toMatchObject({ result: { structuredContent: { source: "raw", summary: { pageviews: 0 } } } });
   });
 
+  it("keeps reading purged days from the archive after raw retention is raised", async () => {
+    const path = "/v1/buckets/webraise";
+    expect((await admin(path, { method: "PUT" })).status).toBe(201);
+    const day = 86_400_000;
+    const first = Math.floor(Date.now() / day) * day - 5 * day;
+    const page = (ts: number, plan: boolean) => ({ name: "$pv", ts, ip: "203.0.113.30", web: { url: "https://shop.example/a" }, props: { plan } });
+    const imported = await admin(`${path}/import`, {
+      method: "POST",
+      body: JSON.stringify([page(first + 5_000, true), page(first + day, false), page(Date.now() - 60_000, true)]),
+    });
+    expect(imported.ok).toBe(true);
+    expect((await admin(`${path}/retention`, { method: "PUT", body: JSON.stringify({ raw: 1 }) })).status).toBe(200);
+    const report = async (query: string) => (await (await admin(`${path}/web/report?${query}`)).json()) as any;
+    for (let i = 0; i < 40; i++) {
+      if ((await report(`from=${first}&source=raw`)).summary.pageviews === 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    expect((await admin(`${path}/retention`, { method: "PUT", body: JSON.stringify({ raw: 30 }) })).status).toBe(200);
+
+    // Midnight of the first archived day is covered, though its first event came five seconds later.
+    const auto = await report(`from=${first}&by=prop:plan&metrics=pageviews`);
+    expect(auto.summary).toEqual({ pageviews: 3 });
+    expect(auto.rows).toEqual([
+      { dimensions: { "prop:plan": true }, pageviews: 2 },
+      { dimensions: { "prop:plan": false }, pageviews: 1 },
+    ]);
+    expect(auto.coverage).toMatchObject({ complete: true, start: new Date(first).toISOString(), archive: { used: true }, rawGap: { reason: "raw_retention" } });
+    expect((await report(`from=${first - day}`)).coverage).toMatchObject({ complete: false, start: new Date(first).toISOString() });
+    expect((await report(`from=${first}&source=raw`)).coverage).toMatchObject({ complete: false });
+  });
+
+  it("answers 400 for times no date can hold", async () => {
+    expect((await admin("/v1/buckets/hugetime", { method: "PUT" })).status).toBe(201);
+    for (const read of ["web/report", "series"]) {
+      const res = await admin(`/v1/buckets/hugetime/${read}?to=9000000000000000&range=1h`);
+      expect([read, res.status]).toEqual([read, 400]);
+    }
+  });
+
   it("archives each generation of a reused bucket name in its own namespace", async () => {
     const make = async (label: string) => {
       const created = (await (await admin("/v1/buckets/reused", { method: "PUT" })).json()) as { ingestKey: string };

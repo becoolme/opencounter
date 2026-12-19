@@ -10,10 +10,12 @@ import {
   parseWebReportQuery,
   reportPointStarts,
   sortWebReportRows,
+  webReportFields,
   type WebReportEventRow,
+  type WebReportFields,
   type WebReportQuery,
 } from "../src/report";
-import { Store, WEB_REPORT_SCAN_SQL } from "../src/store";
+import { Store, webReportScanSql } from "../src/store";
 import { parseBatch } from "../src/validate";
 import type { WebContext } from "../src/web";
 import { memorySql, memoryTransaction } from "./memory-store";
@@ -363,7 +365,9 @@ describe("raw web-report scan", () => {
     if (!parsed.ok) return;
     store.insert(parsed.events, T0, true, ["va", null, "vb", "va"]);
 
-    const scan = store.webReportEvents({ from: T0, to: T0 + 4, limit: 10 });
+    const fields: WebReportFields = { web: ["path", "utmSource", "source"], props: ["variant"], visitors: true };
+    const maxBytes = REPORT_LIMITS.maxScanBytesPerBucket;
+    const scan = store.webReportEvents({ from: T0, to: T0 + 4, limit: 10, maxBytes, fields });
     expect(scan.truncated).toBe(false);
     expect(scan.events.map((e) => [e.ts, e.web?.path, e.visitor])).toEqual([
       [T0 + 1, "/b", "vb"],
@@ -372,17 +376,75 @@ describe("raw web-report scan", () => {
     ]);
     expect(scan.events[2]).toMatchObject({ distinctId: "user-a", props: { variant: "a" }, web: { utmSource: "google", source: "google" } });
 
-    const bounded = store.webReportEvents({ from: T0, to: T0 + 4, limit: 2 });
+    const bounded = store.webReportEvents({ from: T0, to: T0 + 4, limit: 2, maxBytes, fields });
     expect(bounded.truncated).toBe(true);
     expect(bounded.events).toHaveLength(2);
 
-    const plan = db.prepare(`EXPLAIN QUERY PLAN ${WEB_REPORT_SCAN_SQL}`).all("$pv", T0, T0 + 4, 3) as { detail: string }[];
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${webReportScanSql(fields)}`).all("$.path", "$.utmSource", "$.source", "$.variant", "$pv", T0, T0 + 4, 3) as { detail: string }[];
     expect(plan.some((row) => row.detail.includes("events_name_ts") && row.detail.startsWith("SEARCH events"))).toBe(true);
 
     db.prepare(
       `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
        INSERT INTO events (ts, received_at, name) SELECT x, x, '$pv' FROM seq`,
     ).run(REPORT_LIMITS.maxScanEventsPerBucket + 1);
-    expect(store.webReportEvents({ from: 0, to: REPORT_LIMITS.maxScanEventsPerBucket + 2, limit: REPORT_LIMITS.maxScanEventsPerBucket }).truncated).toBe(true);
+    expect(store.webReportEvents({ from: 0, to: REPORT_LIMITS.maxScanEventsPerBucket + 2, limit: REPORT_LIMITS.maxScanEventsPerBucket, maxBytes, fields }).truncated).toBe(true);
+  });
+
+  it("returns only the fields a report reads and stops at the byte budget", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    store.initialize("hash", T0, `gen_${"c".repeat(32)}`);
+    const props = { plan: true, seats: 3, unused: "x".repeat(400) };
+    const parsed = parseBatch(
+      Array.from({ length: 3 }, (_, i) => ({ name: "$pv", ip: "203.0.113.10", ts: T0 + i, distinctId: "user-a", web: { url: "https://shop.example/a" }, props })),
+      T0,
+    );
+    if (!parsed.ok) throw new Error("invalid fixture");
+    store.insert(parsed.events, T0, true, ["va", "va", "va"]);
+
+    const q = query({ metrics: "pageviews", by: "pathname,prop:plan", filters: JSON.stringify({ "prop:seats": 3 }) });
+    const fields = webReportFields(q);
+    const scan = (maxBytes: number) => store.webReportEvents({ from: T0, to: T0 + 3, limit: 10, maxBytes, fields });
+    const { events, bytes, truncated } = scan(REPORT_LIMITS.maxScanBytesPerBucket);
+    expect(truncated).toBe(false);
+    expect(events[0]).toEqual({ id: 1, ts: T0, distinctId: null, visitor: null, web: { path: "/a" }, props: { plan: true, seats: 3 } });
+    expect(bytes).toBeGreaterThanOrEqual(JSON.stringify(events).length);
+    expect(scan(bytes).truncated).toBe(false);
+    expect(scan(bytes - 1)).toMatchObject({ truncated: true });
+    expect(scan(bytes - 1).events).toHaveLength(2);
+  });
+});
+
+describe("web report input checks", () => {
+  it("accepts only a cursor window the query could have had", () => {
+    const now = T0 + 2 * 24 * HOUR;
+    const tamper = (q: WebReportQuery, change: { from?: number; to?: number }) => encodeReportCursor(20, q).replace(/_[^_]+_[^_]+$/, `_${(change.from ?? q.from).toString(36)}_${(change.to ?? q.to).toString(36)}`);
+    const relative = query({ range: "1h" }, now);
+    const later = query({ range: "1h" }, now + HOUR);
+    expect(decodeReportCursor(encodeReportCursor(20, relative), later)).toEqual({ offset: 20, from: relative.from, to: relative.to });
+    expect(decodeReportCursor(tamper(relative, { from: relative.to - 80 * 24 * HOUR }), later)).toMatch(/does not match the report window/);
+
+    const fixed = query({ from: String(T0), to: String(T0 + HOUR) }, now);
+    expect(decodeReportCursor(encodeReportCursor(20, fixed), fixed)).toMatchObject({ from: T0, to: T0 + HOUR });
+    expect(decodeReportCursor(tamper(fixed, { from: T0 - HOUR, to: T0 }), fixed)).toMatch(/does not match the report window/);
+
+    // With only `from` given the window grows with the clock, so its size is checked by arithmetic.
+    const open = query({ from: String(T0), interval: "5m" }, now);
+    expect(decodeReportCursor(encodeReportCursor(20, open), query({ from: String(T0), interval: "5m" }, now + HOUR))).toMatchObject({ from: T0, to: open.to });
+    expect(decodeReportCursor(tamper(open, { to: T0 + 3000 * 24 * HOUR }), open)).toMatch(/At most 2000 points/);
+  });
+
+  it("reads only an event's own properties", () => {
+    const events = [pv(1, T0, "a", {}, { plan: "pro" }), pv(2, T0 + 1, "b", {}, { constructor: "own" })];
+    const q = query({ from: String(T0), to: String(T0 + HOUR), by: "prop:constructor" });
+    expect(aggregateWebReportEvents(events, q).rows.map((r) => r.dimensions["prop:constructor"])).toEqual(["Unknown", "own"]);
+    const none = query({ from: String(T0), to: String(T0 + HOUR), filters: JSON.stringify({ "prop:constructor": null }) });
+    expect(aggregateWebReportEvents(events, none).summary.pageviews).toBe(1);
+  });
+
+  it("refuses times no date can hold", () => {
+    for (const input of ["to=9000000000000000&range=1h", "from=9000000000000000&to=9000000000000001", "to=-8640000000000000&range=1h", "to=8640000000000000&range=1h"]) {
+      expect(parseWebReportQuery(new URLSearchParams(input), T0)).toMatch(/must be milliseconds since the epoch/);
+    }
   });
 });

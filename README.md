@@ -459,14 +459,18 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   report query; the cursor pins the first page's absolute time window so a relative range does not drift.
 - `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
   indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 50,000 candidate `$pv`
-  rows overall or 25,000 in one bucket, or group more than 5,000 dimension combinations, fails with a 400 cost or
-  cardinality error instead of returning partial aggregates.
+  rows overall, or 25,000 rows or 24 MiB of the fields it reads in one bucket, or group more than 5,000 dimension
+  combinations, fails with a 400 cost or cardinality error instead of returning partial aggregates. So does one whose
+  archive objects hold more than 200,000 events of any name or 32 MiB compressed; this is checked from each bucket's
+  object listing before its objects are fetched.
 
 The response carries `summary`, `series` (aligned points with empty intervals as zeros), `rows`, `paging`,
 `resolution` (`raw` because reports aggregate event rows rather than materialized cross-products), `timezone`,
 `offsetMinutes`, `coverage` and `truncated`. `coverage.start`, `coverage.complete`, `coverage.rawFrom` and
-`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. `truncated.rows` says whether
-more breakdown rows remain behind `nextCursor`.
+`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. They follow what was actually
+removed, so raising raw retention later does not make a purged range complete; a bucket from before this was recorded
+may report less coverage than it has. Archived coverage counts from the start of the first archived UTC day.
+`truncated.rows` says whether more breakdown rows remain behind `nextCursor`.
 
 Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
 bucket-scoped salt that changes every UTC day, so that person counts once per UTC day represented in the report scope,

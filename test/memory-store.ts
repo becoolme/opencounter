@@ -7,7 +7,7 @@ export function memorySql(db = new DatabaseSync(":memory:")): SqlLike {
   return {
     exec<T>(query: string, ...bindings: unknown[]) {
       const rows = db.prepare(query).all(...(bindings as SQLInputValue[]));
-      return { toArray: () => rows as T[] };
+      return { toArray: () => rows as T[], [Symbol.iterator]: () => (rows as T[])[Symbol.iterator]() };
     },
   };
 }

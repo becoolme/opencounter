@@ -1,4 +1,4 @@
-import { parseRange } from "./embed";
+import { MAX_QUERY_TIME, parseRange } from "./embed";
 import { DAY, floorTo, INTERVALS, type Interval } from "./store";
 import { LIMITS, PROP_KEY_RE, type PropValue } from "./validate";
 import type { WebContext } from "./web";
@@ -12,6 +12,12 @@ export const REPORT_LIMITS = {
   maxScanEvents: 50_000,
   /** Rows read in any one bucket, also bounding a single-bucket report. */
   maxScanEventsPerBucket: 25_000,
+  /** Estimated size of the fields read in one bucket, kept under the 32 MiB one RPC result may have. */
+  maxScanBytesPerBucket: 24 * 1024 * 1024,
+  /** Archived events of any name one report may unpack, going by the counts stored with the objects. */
+  maxArchiveEvents: 200_000,
+  /** Compressed bytes of archive objects one report may fetch. */
+  maxArchiveBytes: 32 * 1024 * 1024,
   /** Distinct dimension combinations after merging all buckets. */
   maxGroups: 5_000,
   /** Rows one page returns; cursoring can walk the rest. */
@@ -101,14 +107,33 @@ export interface WebReportQuery {
   timeInput: { range: string | null; from: string | null; to: string | null };
 }
 
-/** The event slice reports aggregate. It is aggregate input only and never leaves the bucket/API boundary. */
+/**
+ * The event slice reports aggregate: only the `web` fields, properties and visitor the query needs.
+ * It is aggregate input only and never leaves the bucket/API boundary.
+ */
 export interface WebReportEventRow {
   id: number;
   ts: number;
   distinctId: string | null;
   visitor: string | null;
   props: Record<string, PropValue> | null;
-  web: WebContext | null;
+  web: Partial<WebContext> | null;
+}
+
+/** The stored `$pv` fields one report reads, so a scan carries nothing else. */
+export interface WebReportFields {
+  web: (keyof WebContext)[];
+  props: string[];
+  visitors: boolean;
+}
+
+export function webReportFields(query: Pick<WebReportQuery, "metrics" | "dimensions" | "filters">): WebReportFields {
+  const refs = [...query.dimensions, ...query.filters.map((filter) => filter.ref)];
+  return {
+    web: [...new Set(refs.flatMap((ref) => (ref.field === null ? [] : [ref.field])))],
+    props: [...new Set(refs.flatMap((ref) => (ref.propKey === null ? [] : [ref.propKey])))],
+    visitors: query.metrics.includes("visitors"),
+  };
 }
 
 export class ReportError extends Error {
@@ -152,7 +177,7 @@ function timezoneLabel(offsetMinutes: number): string {
 
 function timeParam(raw: string, key: string): number | string {
   const t = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
-  return Number.isFinite(t) ? t : `${key} must be milliseconds since the epoch or an ISO 8601 time`;
+  return Math.abs(t) <= MAX_QUERY_TIME ? t : `${key} must be milliseconds since the epoch or an ISO 8601 time`;
 }
 
 interface TimeZoneChoice {
@@ -240,6 +265,14 @@ function scalarDimensionValue(value: string | number | boolean | null, prop: boo
 }
 
 /**
+ * Whether a window is far over the point limit, worked out before any point is allocated. Named-zone
+ * day boundaries can add one point around a transition; reportPointStarts is exact.
+ */
+function tooManyPoints(from: number, to: number, interval: Interval): boolean {
+  return (to - from) / INTERVALS[interval] > REPORT_LIMITS.maxPoints + 2;
+}
+
+/**
  * Parses the public web-report query. The return type is deliberately independent of the router so
  * REST and MCP use the same contract; a string is the validation error.
  */
@@ -248,7 +281,7 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
   if (q.has("interval")) {
     const raw = q.get("interval")!;
     const aliased = raw === "hour" ? "1h" : raw === "day" ? "1d" : raw;
-    if (!(aliased in INTERVALS)) return `interval must be one of ${Object.keys(INTERVALS).join(", ")}`;
+    if (!Object.hasOwn(INTERVALS, aliased)) return `interval must be one of ${Object.keys(INTERVALS).join(", ")}`;
     interval = aliased as Interval;
   }
 
@@ -263,8 +296,7 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
   const from = q.has("from") ? timeParam(q.get("from")!, "from") : to - back;
   if (typeof from === "string") return from;
   if (from >= to) return "from must be before to";
-  // Named-zone day boundaries can add one point around a transition; reportPointStarts below is exact.
-  if ((to - from) / INTERVALS[interval] > REPORT_LIMITS.maxPoints + 2) {
+  if (tooManyPoints(from, to, interval)) {
     return `At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`;
   }
 
@@ -363,7 +395,7 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
 /** The value a stored event has for a report dimension, with missing values in the Unknown group. */
 export function reportDimensionValue(event: WebReportEventRow, dimension: ReportDimensionRef): ReportDimensionValue {
   if (dimension.propKey !== null) {
-    const value = event.props?.[dimension.propKey];
+    const value = event.props && Object.hasOwn(event.props, dimension.propKey) ? event.props[dimension.propKey] : null;
     if (value === null || value === undefined) return UNKNOWN_DIMENSION;
     return value;
   }
@@ -650,6 +682,19 @@ export function decodeReportCursor(raw: string | null, query: WebReportQuery, sc
   if (!Number.isSafeInteger(offset) || offset <= 0 || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to) {
     return "cursor does not carry a valid page and report window";
   }
+  // The window is the caller's input too: it must be one this query could have had.
+  const fromPinned = query.timeInput.from !== null;
+  const toPinned = query.timeInput.to !== null;
+  if (
+    Math.abs(from) > MAX_QUERY_TIME ||
+    Math.abs(to) > MAX_QUERY_TIME ||
+    (fromPinned && from !== query.from) ||
+    (toPinned && to !== query.to) ||
+    (!fromPinned && to - from !== query.to - query.from)
+  ) {
+    return "cursor does not match the report window of this query";
+  }
+  if (tooManyPoints(from, to, query.interval)) return `At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`;
   return { offset, from, to };
 }
 

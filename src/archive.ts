@@ -1,6 +1,6 @@
 import { randomHex } from "./keys";
-import type { ArchivedEvent, BreakdownRow, PropFilter } from "./store";
-import type { WebReportEventRow } from "./report";
+import { webReportRowBytes, type ArchivedEvent, type BreakdownRow, type PropFilter } from "./store";
+import type { WebReportEventRow, WebReportFields } from "./report";
 import type { PropValue } from "./validate";
 
 /**
@@ -241,32 +241,67 @@ export async function eachArchived(
   }
 }
 
+/** Only `keys` of a stored object; null when none is asked for. */
+function pick<T extends object>(from: T | null | undefined, keys: readonly string[]): Partial<T> | null {
+  if (!from || !keys.length) return null;
+  return Object.fromEntries(keys.filter((key) => Object.hasOwn(from, key)).map((key) => [key, from[key as keyof T]])) as Partial<T>;
+}
+
+/** From when `objects` cover [from, …): the UTC day of the oldest one, as each holds events of one whole day. Null without any. */
+export function archiveCoverageStart(objects: ArchiveObject[], from: number): number | null {
+  return objects.length ? Math.max(from, Date.parse(`${objects[0]!.day}T00:00:00.000Z`)) : null;
+}
+
+/** What reading `objects` takes, from their listing alone. Older objects without a count add only their size. */
+export function archiveReadCost(objects: ArchiveObject[]): { events: number; bytes: number } {
+  return {
+    events: objects.reduce((n, o) => n + (o.events ?? 0), 0),
+    bytes: objects.reduce((n, o) => n + o.size, 0),
+  };
+}
+
+/** What one archive read for a web report may take. */
+export interface ArchiveReportBudget {
+  /** Matching rows, and the size of the `fields` kept of them. */
+  limit: number;
+  maxBytes: number;
+  /** Events of any name in the objects and their compressed size, checked before fetching any. */
+  objectEvents: number;
+  objectBytes: number;
+}
+
 /**
  * Archived rows for a web report, bounded in the same way as the raw scan. `truncated` means at
- * least one matching row was left unread, so an aggregate over `events` must not be presented as
- * covering the requested scope.
+ * least one matching row was or could be left unread, so an aggregate over `events` must not be
+ * presented as covering the requested scope.
  */
 export async function archivedReportEvents(
   r2: ArchiveBucket,
   objects: ArchiveObject[],
   filter: ArchiveFilter,
-  limit: number,
+  fields: WebReportFields,
+  budget: ArchiveReportBudget,
 ): Promise<{ events: WebReportEventRow[]; truncated: boolean }> {
+  const cost = archiveReadCost(objects);
+  if (cost.events > budget.objectEvents || cost.bytes > budget.objectBytes) return { events: [], truncated: true };
   const events: WebReportEventRow[] = [];
+  let bytes = 0;
   let truncated = false;
   await eachArchived(r2, objects, filter, (e) => {
-    if (events.length >= limit) {
+    const event: WebReportEventRow = {
+      id: e.id,
+      ts: Date.parse(e.ts),
+      distinctId: (fields.visitors ? e.distinctId : null) ?? null,
+      visitor: (fields.visitors ? e.visitor : null) ?? null,
+      props: pick(e.props, fields.props) as Record<string, PropValue> | null,
+      web: pick(e.web, fields.web),
+    };
+    bytes += webReportRowBytes(event);
+    if (events.length >= budget.limit || bytes > budget.maxBytes) {
       truncated = true;
       return false;
     }
-    events.push({
-      id: e.id,
-      ts: Date.parse(e.ts),
-      distinctId: e.distinctId ?? null,
-      visitor: e.visitor ?? null,
-      props: e.props ?? null,
-      web: e.web ?? null,
-    });
+    events.push(event);
     return true;
   });
   return { events, truncated };

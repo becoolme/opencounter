@@ -216,6 +216,12 @@ header{margin-bottom:10px}
 .error{align-items:center;justify-content:center;color:var(--muted);text-align:center;padding:16px}`;
 }
 
+/**
+ * The furthest a query time may be from the epoch: what a Date can hold, less room for the longest
+ * `range` and for aligning to a day, so no time worked out from it is out of range either.
+ */
+export const MAX_QUERY_TIME = 8.64e15 - 500 * DAY;
+
 /** `1h`, `6h`, `24h`, `7d`, `90d`, `30m`: a span ending now. */
 export function parseRange(raw: string): number | null {
   const m = /^(\d{1,4})(m|h|d)$/.exec(raw);
