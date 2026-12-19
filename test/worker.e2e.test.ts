@@ -320,8 +320,29 @@ describe("worker", () => {
     const created = await call(manageKey, "/v1/buckets/alerted/alerts", "POST", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
     expect(created.status).toBe(201);
     const rule = (await created.json()) as Record<string, unknown>;
-    expect(rule).toMatchObject({ id: expect.stringMatching(/^al_/), label: "Silent worker", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", paused: false, state: "healthy" });
+    expect(rule).toMatchObject({ id: expect.stringMatching(/^al_/), label: "Silent worker", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", destinationIds: [], paused: false, state: "healthy" });
     const id = rule.id as string;
+
+    // Destinations are manager-only, even for their redacted status. Secrets never come back.
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
+    const blocked = await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Local", url: "https://127.0.0.1/hook", secret: "12345678" });
+    expect([blocked.status, (await blocked.json()).error.code]).toEqual([400, "invalid_destination"]);
+    const destinationRes = await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "POST", { kind: "webhook", label: "Operations", url: "https://hooks.example.com/opencounter?tenant=a", secret: "webhook-secret" });
+    expect(destinationRes.status).toBe(201);
+    const destination = (await destinationRes.json()) as Record<string, unknown>;
+    expect(destination).toMatchObject({ id: expect.stringMatching(/^ad_/), kind: "webhook", target: "https://hooks.example.com/…", status: "never_used" });
+    expect(JSON.stringify(destination)).not.toContain("webhook-secret");
+    expect(JSON.stringify(destination)).not.toContain("tenant=a");
+    const destinationId = destination.id as string;
+    expect(await call(readKey, `/v1/buckets/alerted/alerts/destinations/${destinationId}/test`, "POST").then((r) => r.status)).toBe(403);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
+    expect(await call(manageKey, "/v1/buckets/alerted/alerts/destinations/ad_missing/test", "POST").then((r) => r.status)).toBe(404);
+
+    const withDestination = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { destinationIds: [destinationId] });
+    expect(withDestination.status).toBe(200);
+    expect(await withDestination.json()).toMatchObject({ destinationIds: [destinationId] });
+    const badSelection = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { destinationIds: ["ad_missing"] });
+    expect([badSelection.status, (await badSelection.json()).error.code]).toEqual([400, "invalid_alert"]);
 
     const preview = await call(manageKey, "/v1/buckets/alerted/alerts/preview", "POST", { label: "Low ready IPs", name: "ready_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" });
     expect(preview.status).toBe(200);
@@ -348,6 +369,13 @@ describe("worker", () => {
     // An event can be ingested normally and the rule's state stays readable; no delivery is required.
     expect(await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "heartbeat" }) }).then((r) => r.status)).toBe(202);
     expect(await call(readKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { paused: true }).then((r) => r.status)).toBe(403);
+
+    const destinations = (await call(manageKey, "/v1/buckets/alerted/alerts/destinations", "GET").then((r) => r.json())) as { destinations: Record<string, unknown>[] };
+    expect(destinations.destinations).toHaveLength(1);
+    expect(destinations.destinations[0]).toMatchObject({ id: destinationId, target: "https://hooks.example.com/…" });
+    expect(JSON.stringify(destinations)).not.toContain("webhook-secret");
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/destinations/${destinationId}`, "DELETE").then((r) => r.status)).toBe(200);
+    expect((await call(readKey, "/v1/buckets/alerted/alerts", "GET").then((r) => r.json())).alerts[0].destinationIds).toEqual([]);
 
     expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "DELETE").then((r) => r.status)).toBe(200);
     const gone = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { label: "Gone" });

@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertTransitionQuery } from "./alerts";
+import { ALERT_DELIVERY_BATCH, AlertDeliveryStore } from "./alert-deliveries";
 import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
@@ -42,7 +43,9 @@ export class Bucket extends DurableObject<Env> {
   private readonly marks: MarkStore;
   private readonly stats: StatStore;
   private readonly alerts: AlertStore;
+  private readonly deliveries: AlertDeliveryStore;
   private readonly charts: ChartStore;
+  private alertDeliveriesRunning = false;
   private alarmSet = false;
   private readonly live = new LiveBuffer();
   private readonly rejections = new RejectionDiagnostics();
@@ -76,7 +79,17 @@ export class Bucket extends DurableObject<Env> {
     this.store = new Store(sql, transaction);
     this.marks = new MarkStore(sql);
     this.stats = new StatStore(sql);
-    this.alerts = new AlertStore(ctx.storage.sql as unknown as SqlLike, transaction, this.store, (ruleId) => this.alertDashboardLink(ruleId));
+    const secretKeys = () => [this.env.ALERTS_SECRET_KEY, this.env.ADMIN_TOKEN].filter((x): x is string => typeof x === "string" && x.length > 0);
+    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys);
+    this.alerts = new AlertStore(
+      sql,
+      transaction,
+      this.store,
+      (ruleId) => this.alertDashboardLink(ruleId),
+      // Queue the notification in the same transaction as the incident transition. A restart can
+      // therefore never hold a committed transition whose delivery exists only in memory.
+      (event) => this.deliveries.enqueue([event], Date.now(), true),
+    );
     this.charts = new ChartStore(sql);
     // Keep-alive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -545,9 +558,77 @@ export class Bucket extends DurableObject<Env> {
     return `/dashboard#b/${encodeURIComponent(name)}/alerts?rule=${encodeURIComponent(ruleId)}`;
   }
 
-  /** Moves the bucket alarm earlier when a new or changed alert needs evaluating sooner. */
+  /** Remembers the deployment origin seen on an alert management call for absolute notification links. */
+  private noteAlertOrigin(origin: string | null | undefined): void {
+    if (!origin || this.env.PUBLIC_BASE_URL) return;
+    try {
+      const url = new URL(origin);
+      if ((url.protocol !== "https:" && url.protocol !== "http:") || this.store.getMeta("public_origin") === url.origin) return;
+      this.store.setMeta("public_origin", url.origin);
+    } catch {
+      // A relative or malformed caller URL simply leaves notifications with relative links.
+    }
+  }
+
+  private absoluteDashboardLink(path: string): string {
+    const configured = this.env.PUBLIC_BASE_URL ?? this.store.getMeta("public_origin");
+    if (!configured) return path;
+    try {
+      return new URL(path, configured).toString();
+    } catch {
+      return path;
+    }
+  }
+
+  /** Project and link context added to every outbound notification. */
+  private async alertDeliveryContext() {
+    const id = this.ctx.id as unknown as { name?: string };
+    const bucket = this.store.getMeta("name") ?? id.name ?? this.ctx.id.toString();
+    let project: string | null = null;
+    try {
+      const registry = this.env.REGISTRY.get(this.env.REGISTRY.idFromName("registry"));
+      project = await registry.projectOf(bucket);
+    } catch (err) {
+      console.error("alert project lookup failed", err);
+    }
+    return { bucket, project, dashboardLink: (path: string) => this.absoluteDashboardLink(path) };
+  }
+
+  /**
+   * Starts network delivery after the synchronous alarm work. `waitUntil` lets the notification
+   * finish without making rule evaluation wait for a webhook or Telegram; the queue and its stable
+   * delivery ids are already durable, so a crash only delays the attempt.
+   */
+  private startAlertDeliveries(): void {
+    if (this.alertDeliveriesRunning || !this.store.isReady()) return;
+    const due = this.deliveries.nextDeliveryAt();
+    if (due === null || due > Date.now()) return;
+    this.alertDeliveriesRunning = true;
+    const task = (async () => {
+      try {
+        const context = await this.alertDeliveryContext();
+        await this.deliveries.processDue(Date.now(), ALERT_DELIVERY_BATCH, context);
+      } catch (err) {
+        console.error("alert delivery failed", err);
+      } finally {
+        this.alertDeliveriesRunning = false;
+        try {
+          await this.scheduleAlertAlarm();
+          const next = this.deliveries.nextDeliveryAt();
+          if (next !== null && next <= Date.now()) this.startAlertDeliveries();
+        } catch (err) {
+          console.error("alert delivery scheduling failed", err);
+        }
+      }
+    })();
+    this.ctx.waitUntil(task);
+  }
+
+  /** Moves the bucket alarm earlier when an alert evaluation or delivery retry needs it sooner. */
   private async scheduleAlertAlarm(now: number = Date.now()): Promise<void> {
-    const next = this.alerts.nextCheckAt();
+    const evaluation = this.alerts.nextCheckAt();
+    const delivery = this.deliveries.nextDeliveryAt();
+    const next = evaluation === null ? delivery : delivery === null ? evaluation : Math.min(evaluation, delivery);
     if (next === null) return;
     const at = next <= now ? now + 1_000 : next;
     const scheduled = await this.ctx.storage.getAlarm();
@@ -555,6 +636,32 @@ export class Bucket extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(at);
       if (at <= now + HOUR) this.alarmSet = true;
     }
+  }
+
+  async listAlertDestinations() {
+    return this.store.isReady() ? this.deliveries.listDestinations() : null;
+  }
+
+  async createAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.createDestination(id, body, Date.now());
+  }
+
+  async updateAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.updateDestination(id, body, Date.now());
+  }
+
+  async deleteAlertDestination(id: string): Promise<boolean> {
+    return this.store.isReady() && this.deliveries.deleteDestination(id);
+  }
+
+  async testAlertDestination(id: string, origin?: string) {
+    if (!this.store.isReady()) return null;
+    this.noteAlertOrigin(origin);
+    return this.deliveries.testDestination(id, await this.alertDeliveryContext(), Date.now());
   }
 
   async listAlerts() {
@@ -586,7 +693,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async deleteAlert(id: string): Promise<boolean> {
-    return this.store.isReady() && this.alerts.remove(id);
+    return this.store.isReady() && this.alerts.remove(id, () => this.deliveries.cancelRule(id, Date.now()));
   }
 
   async previewAlert(body: Record<string, unknown>) {
@@ -1016,7 +1123,9 @@ export class Bucket extends DurableObject<Env> {
     // Wake for the earliest alert check too, even on an idle bucket.
     let alertNext: number | null = null;
     try {
-      alertNext = this.alerts.nextCheckAt();
+      const evaluation = this.alerts.nextCheckAt();
+      const delivery = this.deliveries.nextDeliveryAt();
+      alertNext = evaluation === null ? delivery : delivery === null ? evaluation : Math.min(evaluation, delivery);
     } catch (err) {
       console.error("alert schedule read failed", err);
       alertNext = now + 60_000;
@@ -1028,6 +1137,7 @@ export class Bucket extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(next);
       this.alarmSet = next <= now + HOUR;
     }
+    this.startAlertDeliveries();
   }
 }
 

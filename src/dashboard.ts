@@ -3234,7 +3234,9 @@ function alertsPage(v, main) {
   const seq = loadSeq;
   const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
   let rows = [];
+  let destinations = [];
   let editing = null;
+  let editingDestination = null;
   let historyKey = "";
   let historyOpen = null;
   const count = el("span", { class: "s", text: "" });
@@ -3276,6 +3278,146 @@ function alertsPage(v, main) {
     el("option", { value: "ok", text: "Succeeded only" }),
     el("option", { value: "fail", text: "Failed only" }));
 
+  /* Destinations are managed beside the rules: only redacted targets ever reach this page. */
+  const destinationCount = el("span", { class: "s", text: "" });
+  const destinationRowsBox = el("div", {});
+  const dMsg = el("span", { class: "msg" });
+  const dBucketSelect = el("select", { "aria-label": "Destination bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
+  const dKindSel = el("select", {},
+    el("option", { value: "webhook", text: "HTTPS webhook" }),
+    el("option", { value: "telegram", text: "Telegram" }));
+  const dLabelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Operations" });
+  const dUrlInput = el("input", { type: "url", placeholder: "https://hooks.example.com/opencounter" });
+  const dSecretInput = el("input", { type: "password", autocomplete: "new-password", placeholder: "Signing secret" });
+  const dTokenInput = el("input", { type: "password", autocomplete: "off", placeholder: "123456:…" });
+  const dChatInput = el("input", { type: "text", placeholder: "-100… or @channel" });
+  const dUrlLabel = el("label", {}, "Webhook URL", dUrlInput);
+  const dSecretLabel = el("label", {}, "Signing secret", dSecretInput);
+  const dTokenLabel = el("label", {}, "Bot token", dTokenInput);
+  const dChatLabel = el("label", {}, "Chat or channel", dChatInput);
+  const syncDestinationFields = () => {
+    const telegram = dKindSel.value === "telegram";
+    dUrlLabel.hidden = telegram;
+    dSecretLabel.hidden = telegram;
+    dTokenLabel.hidden = !telegram;
+    dChatLabel.hidden = !telegram;
+  };
+  dKindSel.addEventListener("change", syncDestinationFields);
+  const buildDestinationBody = () => {
+    const label = dLabelInput.value.trim();
+    if (!label) return "Give the destination a label.";
+    const kind = dKindSel.value;
+    if (kind === "webhook") {
+      const url = dUrlInput.value.trim();
+      if (!url && !editingDestination) return "Enter the HTTPS webhook URL.";
+      const secret = dSecretInput.value;
+      if (!secret && !editingDestination) return "Enter the webhook signing secret.";
+      return { bucket: dBucketSelect.value, body: { kind, label, ...(url ? { url } : {}), ...(secret ? { secret } : {}) } };
+    }
+    const botToken = dTokenInput.value.trim();
+    const chatId = dChatInput.value.trim();
+    if (!botToken && !editingDestination) return "Enter the Telegram bot token.";
+    if (!chatId && !editingDestination) return "Enter the Telegram chat id or @channel username.";
+    return { bucket: dBucketSelect.value, body: { kind, label, ...(chatId ? { chatId } : {}), ...(botToken ? { botToken } : {}) } };
+  };
+  const closeDestinationForm = () => {
+    editingDestination = null;
+    destinationForm.hidden = true;
+    addDestinationBtn.hidden = false;
+    dMsg.className = "msg";
+    dMsg.textContent = "";
+  };
+  const fillDestinationForm = (d) => {
+    editingDestination = d && d.id ? d : null;
+    dBucketSelect.value = d && d.bucket ? d.bucket : buckets[0];
+    dBucketSelect.disabled = !!editingDestination;
+    dKindSel.value = d && d.kind ? d.kind : "webhook";
+    dKindSel.disabled = !!editingDestination;
+    dLabelInput.value = d && d.label ? d.label : "";
+    dUrlInput.value = "";
+    dSecretInput.value = "";
+    dTokenInput.value = "";
+    dChatInput.value = "";
+    syncDestinationFields();
+    destinationForm.hidden = false;
+    addDestinationBtn.hidden = true;
+    saveDestinationBtn.textContent = editingDestination ? "Save destination" : "Add destination";
+    dMsg.className = "msg";
+    dMsg.textContent = editingDestination ? "Secrets and targets are never shown. Leave those fields empty to keep the current values." : "";
+    dLabelInput.focus();
+  };
+  const saveDestinationBtn = el("button", { class: "btn primary small", type: "submit", text: "Add destination" });
+  const destinationForm = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    const built = buildDestinationBody();
+    if (typeof built === "string") { dMsg.className = "msg bad"; dMsg.textContent = built; return; }
+    saveDestinationBtn.disabled = true;
+    dMsg.className = "msg";
+    dMsg.textContent = "Saving…";
+    try {
+      if (editingDestination) await api("/v1/buckets/" + enc(editingDestination.bucket) + "/alerts/destinations/" + editingDestination.id, "PATCH", built.body);
+      else await api("/v1/buckets/" + enc(built.bucket) + "/alerts/destinations", "POST", built.body);
+      saveDestinationBtn.disabled = false;
+      closeDestinationForm();
+      await reload();
+    } catch (x) {
+      saveDestinationBtn.disabled = false;
+      if (fail(x)) return;
+      dMsg.className = "msg bad";
+      dMsg.textContent = x.message;
+    }
+  } },
+    el("div", { class: "two" }, el("label", {}, "Bucket", dBucketSelect), el("label", {}, "Kind", dKindSel)),
+    el("label", {}, "Label", dLabelInput),
+    el("div", { class: "two" }, dUrlLabel, dSecretLabel, dTokenLabel, dChatLabel),
+    el("div", { class: "row" }, saveDestinationBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeDestinationForm }), dMsg),
+    el("span", { class: "msg", text: "Webhook endpoints must be public HTTPS and redirects are not followed. Telegram content is escaped. Targets are shown here only redacted." }));
+
+  const destinationRow = (d) => {
+    const state = d.status === "never_used" ? "not used" : d.status;
+    const detail = [
+      d.kind + " · " + d.target,
+      d.lastSuccessAt ? "last success " + stamp(Date.parse(d.lastSuccessAt)) : null,
+      d.lastFailureAt ? "last failure " + stamp(Date.parse(d.lastFailureAt)) + (d.lastFailure ? " · " + d.lastFailure : "") : null,
+    ].filter(Boolean).join(" · ");
+    return el("div", { class: "arow" },
+      el("div", { class: "an" }, el("b", { text: d.label }), el("span", { text: (buckets.length > 1 ? d.bucket + " · " : "") + detail })),
+      el("span", { class: "astate " + (d.status === "failing" ? "firing" : d.status === "ok" ? "healthy" : ""), text: state }),
+      el("div", { class: "ad" }, el("span", { text: d.lastDeliveryId ? "delivery " + d.lastDeliveryId : "no delivery yet" })),
+      el("div", { class: "aacts" },
+        el("button", { class: "btn small", type: "button", text: "Test", onclick: async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const r = await api("/v1/buckets/" + enc(d.bucket) + "/alerts/destinations/" + d.id + "/test", "POST");
+            await notice(r.ok ? "Test notification delivered (" + r.deliveryId + ")." : "Test delivery failed: " + (r.error || "unknown error") + ".");
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+          btn.disabled = false;
+        } }),
+        el("button", { class: "btn small", type: "button", text: "Edit", onclick: () => fillDestinationForm(d) }),
+        el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
+          if (!(await ask('Delete the destination "' + d.label + '" and remove it from every alert?', "Delete"))) return;
+          try {
+            await api("/v1/buckets/" + enc(d.bucket) + "/alerts/destinations/" + d.id, "DELETE");
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+        } })));
+  };
+  const addDestinationBtn = el("button", { class: "btn small", type: "button", text: "Add destination", onclick: () => fillDestinationForm(null) });
+
+  const ruleDestBox = el("div", { class: "reach" });
+  const currentRuleDestinations = () => [...ruleDestBox.querySelectorAll("input")].filter((x) => x.checked).map((x) => x.value);
+  const renderRuleDestinations = (selected) => {
+    const chosen = new Set(selected === undefined ? currentRuleDestinations() : selected || []);
+    const list = destinations.filter((d) => d.bucket === bucketSelect.value);
+    ruleDestBox.replaceChildren(...(list.length ? list.map((d) => {
+      const input = el("input", { type: "checkbox", value: d.id });
+      input.checked = chosen.has(d.id);
+      return el("label", { class: "chk" }, input, el("span", { text: d.label + " · " + d.kind + " · " + d.target }));
+    }) : [el("small", { text: "No destinations on this bucket yet. Add one below; without a selection the alert only records history." })]));
+  };
+
   const fixedMetric = () => {
     const c = conditionSel.value;
     return c === "noData" ? "total" : c === "staleGauge" ? "lastValue" : c === "lowSuccessRate" ? "successRate" : null;
@@ -3296,7 +3438,7 @@ function alertsPage(v, main) {
   conditionSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
   metricSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
   conditionSel.value = "noData";
-  bucketSelect.addEventListener("change", () => { loadNames(); });
+  bucketSelect.addEventListener("change", () => { loadNames(); if (!editing) renderRuleDestinations([]); });
 
   const fmtAlert = (r, value) => {
     if (value === null || value === undefined) return "—";
@@ -3366,7 +3508,13 @@ function alertsPage(v, main) {
     }
     const metric = fixedMetric() || metricSel.value;
     const status = noThreshold || metric !== "total" ? "all" : statusSel.value;
-    return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status } };
+    const destinationIds = currentRuleDestinations();
+    // If the destination list has not loaded, keep existing selections rather than silently clearing them.
+    if (editing) {
+      const rendered = [...ruleDestBox.querySelectorAll("input")].map((x) => x.value);
+      for (const id of editing.destinationIds || []) if (!rendered.includes(id) && !destinationIds.includes(id)) destinationIds.push(id);
+    }
+    return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status, destinationIds } };
   };
 
   const closeForm = () => {
@@ -3392,6 +3540,7 @@ function alertsPage(v, main) {
     cooldownInput.value = durationText(r.cooldownMs === undefined ? 5 * 60000 : r.cooldownMs);
     filterInput.value = r.where && Object.keys(r.where).length ? JSON.stringify(r.where) : "";
     statusSel.value = r.status || "all";
+    renderRuleDestinations(r.destinationIds || []);
     syncFields();
     previewBox.hidden = true;
     msg.className = "msg";
@@ -3461,6 +3610,7 @@ function alertsPage(v, main) {
     el("div", { class: "two" }, el("label", {}, "Minimum samples", minInput), el("label", {}, "Consecutive violations", consecutiveInput)),
     el("div", { class: "two" }, el("label", {}, "Cooldown", cooldownInput), el("label", {}, "Outcome filter", statusSel)),
     el("label", {}, "Property filter (optional JSON object)", filterInput),
+    el("div", { class: "fl" }, "Notify", ruleDestBox),
     previewBox,
     el("div", { class: "row" }, saveBtn, previewBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), msg),
     el("span", { class: "msg", text: "Condition noData watches silence for the event; staleGauge uses its freshness monitor. Thresholds use the metric's units, except lowSuccessRate and drop which take percentages. Property filters read raw events, so only as far back as raw events are kept." }));
@@ -3533,13 +3683,22 @@ function alertsPage(v, main) {
   const addBtn = el("button", { class: "btn small", type: "button", text: "Add alert", onclick: openNew });
   const reload = async () => {
     try {
-      const lists = await Promise.all(buckets.map((b) =>
-        api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; })));
+      const [lists, destinationLists] = await Promise.all([
+        Promise.all(buckets.map((b) =>
+          api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
+        Promise.all(buckets.map((b) =>
+          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => r.destinations.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
+      ]);
       if (seq !== loadSeq) return;
       rows = lists.flat();
+      destinations = destinationLists.flat();
       rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+      destinations.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       count.textContent = String(rows.length);
+      destinationCount.textContent = String(destinations.length);
+      destinationRowsBox.replaceChildren(...(destinations.length ? destinations.map(destinationRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No destinations yet. Add a webhook or Telegram destination, test it, then select it on alert rules." })]));
       rowsBox.replaceChildren(...(rows.length ? rows.map(alertRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No alerts yet. Add one to watch for silence, stale gauges, thresholds, drops or low success rates." })]));
+      if (!form.hidden) renderRuleDestinations();
       if (wanted && !historyKey && !historyOpen) {
         const hit = rows.find((r) => r.id === wanted);
         if (hit) showHistory(hit);
@@ -3554,7 +3713,10 @@ function alertsPage(v, main) {
     el("div", { style: "max-width:820px" },
       el("div", { class: "crumb", text: "Alerts" }),
       el("h1", { text: "Alerts" }),
-      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once. Delivery is separate; the REST history carries the delivery event fields." })),
+      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once, and selected destinations receive signed webhooks or Telegram messages with retries." })),
+    el("section", { class: "panel", "aria-label": "Alert destinations" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Destinations" }), destinationCount), addDestinationBtn),
+      destinationRowsBox, destinationForm),
     el("section", { class: "panel", "aria-label": "Alerts" },
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Alert rules" }), count), addBtn),
       rowsBox, form),

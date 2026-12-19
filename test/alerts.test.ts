@@ -46,6 +46,7 @@ describe("parseAlertInput", () => {
       cooldownMs: 0,
       where: {},
       status: "all",
+      destinationIds: [],
       paused: false,
     });
     expect(parseAlertInput({ label: "Low ready IPs", name: "ready_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" }, null)).toMatchObject({

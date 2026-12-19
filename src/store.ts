@@ -12,7 +12,7 @@ import {
 } from "./active";
 import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
-import { ALERTS_SCHEMA } from "./alerts";
+import { ensureAlertSchema } from "./alerts";
 import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
@@ -919,10 +919,8 @@ export class Store {
     this.ensureIngestKeyOrigins();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
     // when they next open, and existing counts, marks and stats are untouched.
-    if (this.getMeta("alerts_schema") === null) {
-      for (const statement of ALERTS_SCHEMA) this.sql.exec(statement);
-      this.setMeta("alerts_schema", "1");
-    }
+    if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
+    ensureAlertSchema(this.sql);
     this.ensureEventIdCounter();
   }
 

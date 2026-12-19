@@ -61,6 +61,7 @@ import {
   type StatStatus,
 } from "./stats";
 import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "./compare";
+import { MAX_ALERT_DESTINATIONS } from "./alert-deliveries";
 import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
 import {
   authorizationServerMetadata,
@@ -419,6 +420,7 @@ const readOnly = () => error(403, "forbidden", "This key is read-only; it can re
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
   if (action === "PUT /") return { operation: "create", retentionMode: "write" };
   if (action.endsWith(" /retention")) return { operation: "retention", retentionMode: action.startsWith("GET ") ? "read" : "write" };
+  if (action.includes("/alerts/destinations")) return { operation: "update", retentionMode: "write" };
   if (action.startsWith("GET ") || action === "POST /charts/data") return { operation: "read", retentionMode: "read" };
   if (action === "DELETE /") return { operation: "delete", retentionMode: "write" };
   // Deleting a child object, such as a stat or key, updates its bucket or project.
@@ -939,6 +941,33 @@ async function bucketAction(
     if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
+  const destinationMatch = /^(PATCH|DELETE) \/alerts\/destinations\/([a-z0-9_]+)$/.exec(action);
+  if (destinationMatch) {
+    const id = destinationMatch[2]!;
+    if (destinationMatch[1] === "DELETE") {
+      return (await stub.deleteAlertDestination(id)) ? json(200, { deleted: id }) : error(404, "destination_not_found", "No such alert destination");
+    }
+    const updated = await stub.updateAlertDestination(id, await readJson(req), url.origin);
+    if (updated === "not_configured") return error(503, "alerts_not_configured", "ADMIN_TOKEN or ALERTS_SECRET_KEY must be set before destination secrets can be stored");
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_destination", updated.error);
+    return updated ? json(200, { bucket, ...updated }) : error(404, "destination_not_found", "No such alert destination");
+  }
+  const destinationTest = /^POST \/alerts\/destinations\/([a-z0-9_]+)\/test$/.exec(action);
+  if (destinationTest) {
+    const result = await stub.testAlertDestination(destinationTest[1]!, url.origin);
+    if (!result) return error(404, "destination_not_found", "No such alert destination");
+    return json(200, {
+      bucket,
+      destination: destinationTest[1],
+      deliveryId: result.deliveryId,
+      ok: result.ok,
+      responseStatus: result.responseStatus,
+      error: result.error,
+      retryable: result.retryable,
+      retryAfterMs: result.retryAfterMs,
+    });
+  }
+
   const alertMatch = /^(PATCH|DELETE) \/alerts\/([a-z0-9_]+)$/.exec(action);
   if (alertMatch) {
     const id = alertMatch[2]!;
@@ -1231,6 +1260,18 @@ async function bucketAction(
       ];
       marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
       return json(200, { marks: marks.slice(-mq.limit) });
+    }
+    case "GET /alerts/destinations": {
+      const destinations = await stub.listAlertDestinations();
+      return destinations ? json(200, { bucket, destinations }) : missing();
+    }
+    case "POST /alerts/destinations": {
+      const result = await stub.createAlertDestination(`ad_${randomHex(8)}`, await readJson(req), url.origin);
+      if (result === null) return missing();
+      if (result === "full") return error(409, "too_many_destinations", `A bucket can have at most ${MAX_ALERT_DESTINATIONS} alert destinations`);
+      if (result === "not_configured") return error(503, "alerts_not_configured", "ADMIN_TOKEN or ALERTS_SECRET_KEY must be set before destination secrets can be stored");
+      if ("error" in result) throw new HttpError(400, "invalid_destination", result.error);
+      return json(201, { bucket, ...result });
     }
     case "GET /alerts": {
       const alerts = await stub.listAlerts();

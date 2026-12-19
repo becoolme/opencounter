@@ -21,5 +21,6 @@
     // Days to keep raw events (5-minute counts: 90 days, or as long as raw if longer). 0 stores no raw events.
     "RAW_RETENTION_DAYS": "90"
   }
-  // Secret: ADMIN_TOKEN (wrangler secret put ADMIN_TOKEN; .dev.vars for local dev)
+  // Secrets: ADMIN_TOKEN, optional ALERTS_SECRET_KEY (wrangler secret put …; .dev.vars for local dev).
+  // Optional var: PUBLIC_BASE_URL, the public origin used in alert notification links.
 }
