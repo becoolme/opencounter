@@ -31,6 +31,8 @@ export function queueInterval(span: number): Interval {
 export interface QueueSeriesPoint {
   start?: unknown;
   total?: unknown;
+  ok?: unknown;
+  fail?: unknown;
   valueSum?: unknown;
   submissionCount?: unknown;
   valueCount?: unknown;
@@ -49,6 +51,14 @@ export interface QueueSeries {
   expectedIntervalMs?: unknown;
   graceMs?: unknown;
   lastValueContributors?: unknown;
+  /** From when aggregate counts are complete after retention removals, or null when none were removed. */
+  countsFrom?: unknown;
+  /**
+   * Whether the event had activity before the requested window (from the caller's earlier daily
+   * read, as in detect_anomalies). Null or absent means no earlier activity is known, so time
+   * before the first active point is treated as missing rather than as zero throughput.
+   */
+  activeBeforeWindow?: unknown;
   points?: QueueSeriesPoint[];
   summary?: Record<string, unknown>;
 }
@@ -143,16 +153,25 @@ function intervalOf(v: unknown, fallback: Interval): Interval {
   return typeof v === "string" && v in INTERVALS ? (v as Interval) : fallback;
 }
 
-/** The part of a requested window that a series's returned points and from/to actually cover. */
+interface EffectiveQueueWindow {
+  from: number;
+  to: number;
+  points: QueueSeriesPoint[] | null;
+  interval: Interval;
+  countsFrom: number | null;
+}
+
+/** The part of a requested window that a series's returned points, from/to and countsFrom actually cover. */
 function effectiveWindow(
   series: QueueSeries,
   requestedFrom: number,
   requestedTo: number,
   interval: Interval,
-): { from: number; to: number; points: QueueSeriesPoint[] | null; interval: Interval } {
+): EffectiveQueueWindow {
   const reportedFrom = timeOf(series.from) ?? requestedFrom;
   const reportedTo = timeOf(series.to) ?? requestedTo;
-  let from = Math.max(requestedFrom, reportedFrom);
+  const countsFrom = timeOf(series.countsFrom);
+  let from = Math.max(requestedFrom, reportedFrom, countsFrom ?? requestedFrom);
   let to = Math.min(requestedTo, reportedTo);
   const seriesInterval = intervalOf(series.interval, interval);
   const points = Array.isArray(series.points) ? series.points : null;
@@ -170,7 +189,61 @@ function effectiveWindow(
   from = Math.min(Math.max(from, requestedFrom), requestedTo);
   to = Math.max(Math.min(to, requestedTo), requestedFrom);
   if (to < from) to = from;
-  return { from, to, points, interval: seriesInterval };
+  return { from, to, points, interval: seriesInterval, countsFrom };
+}
+
+/** Whether a point records any activity of its event, whatever the selected counter metric. */
+function pointActive(point: QueueSeriesPoint | undefined): boolean {
+  if (!point || typeof point !== "object") return false;
+  for (const key of ["total", "ok", "fail", "valueCount"] as const) {
+    const n = point[key];
+    if (typeof n === "number" && Number.isFinite(n) && n !== 0) return true;
+  }
+  return false;
+}
+
+function firstActiveStart(points: QueueSeriesPoint[], countsFrom: number | null, before: number): number | null {
+  let first: number | null = null;
+  for (const point of points) {
+    const start = timeOf(point?.start);
+    if (start === null || start >= before) continue;
+    if (countsFrom !== null && start < countsFrom) continue;
+    if (!pointActive(point)) continue;
+    if (first === null || start < first) first = start;
+  }
+  return first;
+}
+
+/**
+ * Whether the caller should read earlier daily history to tell whether quiet slots before the
+ * first active point are real zeros or time before the event existed, as detect_anomalies does.
+ */
+export function queueSeriesNeedsActivityLookback(series: QueueSeries): boolean {
+  const points = Array.isArray(series.points) ? series.points : [];
+  if (!points.length) return false;
+  const countsFrom = timeOf(series.countsFrom);
+  const firstActive = firstActiveStart(points, countsFrom, Infinity);
+  if (firstActive === null) {
+    return points.some((point) => {
+      const start = timeOf(point?.start);
+      return start !== null && (countsFrom === null || start >= countsFrom);
+    });
+  }
+  return points.some((point) => {
+    const start = timeOf(point?.start);
+    return start !== null && start < firstActive && (countsFrom === null || start >= countsFrom);
+  });
+}
+
+/** Shortens a rate series window to the first active point unless earlier activity is known. */
+function applyFirstActivity(series: QueueSeries, window: EffectiveQueueWindow): EffectiveQueueWindow {
+  const points = window.points;
+  if (!points || !points.length) return window;
+  const firstActive = firstActiveStart(points, window.countsFrom, window.to);
+  if (firstActive === null || firstActive <= window.from) return window;
+  if (series.activeBeforeWindow === true) return window;
+  const from = Math.min(firstActive, window.to);
+  return { ...window, from: Math.max(window.from, from) };
 }
 
 function seriesCoverage(
@@ -178,7 +251,7 @@ function seriesCoverage(
   requestedFrom: number,
   requestedTo: number,
   interval: Interval,
-  window: { from: number; to: number; points: QueueSeriesPoint[] | null; interval: Interval },
+  window: EffectiveQueueWindow,
 ) {
   const state = typeof series.state === "string" ? series.state : null;
   return {
@@ -192,6 +265,7 @@ function seriesCoverage(
     points: window.points?.length ?? null,
     interval: window.interval,
     resolution: typeof series.resolution === "string" ? series.resolution : null,
+    countsFrom: typeof series.countsFrom === "string" ? series.countsFrom : null,
     state,
     lastSeenAt: typeof series.lastSeenAt === "string" ? series.lastSeenAt : null,
     staleAt: typeof series.staleAt === "string" ? series.staleAt : null,
@@ -206,7 +280,7 @@ function sumCounterMetric(
   metric: QueueCounterMetric,
   from: number,
   to: number,
-  window: { from: number; to: number; points: QueueSeriesPoint[] | null; interval: Interval },
+  window: EffectiveQueueWindow,
 ): number | null {
   if (window.points) {
     let matched = 0;
@@ -334,8 +408,8 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   const requestedSeconds = lookbackMs / 1000;
 
   const backWindow = effectiveWindow(backlog, from, to, interval);
-  const compWindow = effectiveWindow(completion, from, to, interval);
-  const arrWindow = arrival ? effectiveWindow(arrival, from, to, interval) : null;
+  const compWindow = applyFirstActivity(completion, effectiveWindow(completion, from, to, interval));
+  const arrWindow = arrival ? applyFirstActivity(arrival, effectiveWindow(arrival, from, to, interval)) : null;
 
   // Align the two rate inputs over their common covered window; backlog is a latest reading, not a sum.
   const rateFrom = Math.max(compWindow.from, arrWindow?.from ?? compWindow.from);
@@ -448,8 +522,11 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   if ((completionSum !== null && completionSum < 0) || (arrivalSum !== null && arrivalSum < 0)) {
     return unavailable(base, "invalid_rate", "Completion and arrival counts must be nonnegative.", { backlog: lastValue });
   }
-  const completionSeen = hasHistory(completion, completionSum);
-  const arrivalSeen = arrival ? hasHistory(arrival, arrivalSum) : false;
+  const completionSeen = completion.activeBeforeWindow === true || hasHistory(completion, completionSum);
+  const arrivalSeen = arrival ? arrival.activeBeforeWindow === true || hasHistory(arrival, arrivalSum) : false;
+  const rateAssumption = complete
+    ? "Rates are averages over the covered lookback window and assume completions continue at that rate."
+    : `Rates are averages over the ${round(coveredSeconds, 3)} seconds of covered history, not the full requested lookback, and assume completions continue at that rate.`;
 
   // An already-empty queue needs no throughput; still keep rates numeric and report fresh zero separately.
   if (lastValue === 0) {
@@ -459,7 +536,7 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
     const arrivalRate = arrival ? round(rawArrival ?? 0) : null;
     const netDrainRate = round(rawCompletion - (rawArrival ?? 0));
     const assumptions = [
-      "Rates are averages over the covered lookback window and assume completions continue at that rate.",
+      rateAssumption,
       arrival
         ? "Net drain is completion rate minus arrival rate; both are assumed to continue."
         : "No arrival series was given; the forecast assumes no new work arrives.",
@@ -488,6 +565,16 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   if (arrival && (!arrivalSeen || arrivalSum === null)) {
     return unavailable(base, "insufficient_history", "Insufficient arrival history over the lookback window to estimate arrivals.", { backlog: lastValue });
   }
+  const rateIntervalMs = Math.max(INTERVALS[compWindow.interval], arrWindow ? INTERVALS[arrWindow.interval] : 0);
+  const minimumHistoryMs = Math.min(rateIntervalMs, lookbackMs);
+  if (coveredSeconds * 1000 < minimumHistoryMs) {
+    return unavailable(
+      base,
+      "insufficient_history",
+      `Insufficient covered history (${round(coveredSeconds, 3)}s); at least ${round(minimumHistoryMs / 1000, 3)}s are required to estimate a rate.`,
+      { backlog: lastValue },
+    );
+  }
 
   const rawCompletion = completionSum / coveredSeconds;
   const rawArrival = arrival ? (arrivalSum ?? 0) / coveredSeconds : null;
@@ -496,7 +583,7 @@ export function forecastQueue(input: QueueForecastInput): QueueForecast {
   const rawNetDrain = rawCompletion - (rawArrival ?? 0);
   const netDrainRate = round(rawNetDrain);
   const assumptions = [
-    "Rates are averages over the covered lookback window and assume completions continue at that rate.",
+    rateAssumption,
     arrival
       ? "Net drain is completion rate minus arrival rate; both are assumed to continue."
       : "No arrival series was given; the forecast assumes no new work arrives.",

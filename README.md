@@ -1091,7 +1091,7 @@ tests and even redacted destination status are manager-only.
 
 | `condition` | Violates when | `metric` / threshold |
 | --- | --- | --- |
-| `noData` | No sample for the event in the trailing `window`; with no earlier sample, silence starts at rule creation | fixed `total` / `null`; observed is age in ms |
+| `noData` | No sample for the event in the trailing `window`; silence starts at the later of the last sample and the rule's baseline | fixed `total` / `null`; observed is age in ms |
 | `staleGauge` | The event's freshness monitor is `stale` (`never_seen` and `unmonitored` cannot decide) | fixed `lastValue` / `null`; observed is staleness age in ms, threshold expected interval plus grace |
 | `above`, `below` | The metric is strictly above or strictly below `threshold` | any metric; a true zero reading is zero, not missing |
 | `drop` | The percentage drop versus the previous equal window is at least `threshold` (greater than 0, at most 100) | any metric; a zero/non-positive baseline cannot decide |
@@ -1099,6 +1099,14 @@ tests and even redacted destination status are manager-only.
 
 Metrics and their value semantics match [Stats](#stats): `total`, `valueSum`, `valueAvg`, `lastValue` (gauges),
 `successRate`, `ok`, `fail`. Only `total` accepts a `status` of `ok` or `fail`; others need `status: "all"`.
+A `noData` rule stores a `silenceFrom` baseline: it starts at creation, and is reset when the event name or condition
+changes or when the watched event's data is deleted. Editing only the label, destinations, window or other fields keeps
+it. When the event name or condition changes or the watched event's data is deleted, an open incident recovers on the
+next evaluation while the new window has not elapsed, and a fresh incident can open after a full window. Pausing and
+resuming does not reset the baseline: the silence clock keeps running while paused, so a rule already silent past its
+window may fire on the first check after resume.
+A preview of a `noData` draft measures from the last sample, so it shows how long the event has been silent now; the saved
+rule still waits a full window from its baseline.
 A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long
@@ -1121,7 +1129,7 @@ cannot be evaluated from rollups alone and answers `unavailable` with reason `wi
 previous equal window ends where the current one starts, so the two never share events.
 
 ```bash
-# No samples for 15m (silence starts at rule creation if the event was never seen)
+# No samples for 15m (silence starts at creation, a name/condition change or event-data deletion)
 curl -X POST https://<worker>/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label":"Silent workers","name":"worker_heartbeat","condition":"noData","window":"15m"}'
 # Ready IPs gauge below 10
@@ -1220,7 +1228,8 @@ so idle buckets detect silence and stale gauges. Alert evaluations and delivery 
 work continues on later wakes. The dashboard **Alerts** tab has destination setup and tests, per-rule destination
 selection, the rule editor, preview, pause/resume, history and delete. Storage is additive: opening an existing bucket
 creates or upgrades `alerts`, `alert_transitions`, `alert_incidents`, `alert_destinations` and `alert_deliveries`
-automatically; existing rules start with no destinations, transitions written before incident-start tracking have `incidentStartedAt: null`, and existing clients, counts, marks, stats, monitors and
+automatically; existing rules start with no destinations and with their creation time as their silence baseline,
+transitions written before incident-start tracking have `incidentStartedAt: null`, and existing clients, counts, marks, stats, monitors and
 scoped access are unchanged. A runnable curl walkthrough lives in [examples/alerts](examples/alerts/README.md).
 
 ## Charts
@@ -1331,16 +1340,24 @@ tools. Each tool goes through the key's own endpoints, so it can do no more than
 
 **Queue forecasts.** `estimate_queue_completion` answers questions such as "When will the WHOIS backlog clear?" from a
 `backlog` gauge, a `completion` counter and an optional `arrival` counter, with an optional `lookback` (default `1h`, at
-most `30d`, alias `range`). It reads only those event series over one aligned window (at most three series reads, no
-raw events and no writes) and returns `backlog`, `completionRate`, `arrivalRate`, `netDrainRate` (units per second),
-`estimatedRemainingSeconds`, a UTC `completionAt`, `assumptions`, `units` and `coverage`. It uses the latest fresh
-backlog reading: a fresh zero is complete rather than missing, while a stale backlog or insufficient history answers
-`status: "unavailable"`. In a project, every bucket whose reading is part of the backlog sum is judged with the same
-freshness rules as a single bucket; any stale contributor makes the forecast unavailable, while a bucket that never
-recorded the gauge contributes nothing. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`);
-when arrivals meet or exceed completions it answers `status: "non_draining"` with no completion time. `coverage`
-names the aligned window, covered `seconds` versus `requestedSeconds`, whether the inputs covered it completely, and
-each series's resolution and freshness.
+most `30d`, alias `range`). It reads only those event series over one aligned window (at most three event series reads,
+plus up to two daily activity lookups when a rate window starts quiet; no raw events and no writes) and returns
+`backlog`, `completionRate`, `arrivalRate`, `netDrainRate` (units per second), `estimatedRemainingSeconds`, a UTC
+`completionAt`, `assumptions`, `units` and `coverage`. It uses the latest fresh backlog reading: a fresh zero is
+complete rather than missing, while a stale backlog or insufficient history answers `status: "unavailable"`. Rates
+average only the part of the lookback with data: the rate window starts at the later of the requested start, the
+series's `countsFrom` retention boundary and the first known activity of each counter, and completion and arrival use
+their common window. Quiet time after the first activity stays in the average; time before it is missing unless an
+earlier daily activity check (up to 400 days back) proves the event was already active. A forecast needs at least one
+returned series interval of covered history (or the whole lookback when shorter), so a new metric with less history is
+unavailable. In a project, every bucket whose reading is part of the backlog sum is judged with the same freshness
+rules as a single bucket; any stale contributor makes the forecast unavailable, while a bucket that never recorded the
+gauge contributes nothing. Buckets with different coverage are measured only over their common covered window and
+marked partial. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`); when
+arrivals meet or exceed completions it answers `status: "non_draining"` with no completion time. `coverage` reports
+the actual rate window as `from`, `to` and `seconds` versus `requestedSeconds`, with `complete: false` and `partial:
+true` when retention or missing early history shortened it, and each series's own window, `seconds`, `countsFrom`,
+resolution and freshness.
 
 For `completion` and `arrival`, `completionMetric` and `arrivalMetric` choose the numeric sum read from the series:
 `total` (default) sums explicit counter increments (`"type": "counter"`, such as the SDK's `counter.increment`; an

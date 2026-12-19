@@ -902,8 +902,10 @@ export class Bucket extends DurableObject<Env> {
 
   async deleteEvent(name: string) {
     if (!this.store.isReady()) return null;
-    const deleted = this.store.deleteEvent(name, Date.now());
+    const now = Date.now();
+    const deleted = this.store.deleteEvent(name, now);
     this.live.discard(name);
+    if (this.alerts.eventDeleted(name, now)) await this.scheduleAlertAlarm(now);
     return deleted;
   }
 
