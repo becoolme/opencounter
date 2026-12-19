@@ -1782,6 +1782,7 @@ function route() {
   if (!view || !target || view.kind !== target.kind || view.name !== target.name || view.sel.join() !== target.sel.join()) view = target ? Object.assign({ event }, target) : null;
   else view.tab = target.tab;
   narrow = null;
+  overviewSections = null;
   renderBar();
   mainEl = el("main", {});
   app.replaceChildren(mainEl);
