@@ -1773,7 +1773,10 @@ describe("worker", () => {
 
   it("estimates queue completion over MCP from fresh backlog and counter rates", async () => {
     const now = Date.now();
+    // Mid-window, so the sample stays inside the 10 minute lookback however the clock falls on 5 minute slots.
     const ts = now - 5 * 60_000;
+    // Earlier activity makes the quiet slots before `ts` real zeros, so the whole lookback is covered.
+    const earlier = now - 2 * 24 * 60 * 60_000;
     const makeBucket = async (name: string) => {
       const created = (await (await admin(`/v1/buckets/${name}`, { method: "PUT" })).json()) as { ingestKey: string };
       const key = ((await (await admin(`/v1/buckets/${name}/keys`, { method: "POST", body: "{}" })).json()) as { key: string }).key;
@@ -1804,6 +1807,9 @@ describe("worker", () => {
         { name: "whois_completed", type: "counter", value: 1200, ts },
         { name: "whois_arrived", type: "counter", value: 300, ts },
         { name: "legacy_completed", value: 1200, ts },
+        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
+        { name: "whois_arrived", type: "counter", value: 1, ts: earlier },
+        { name: "legacy_completed", value: 1, ts: earlier },
       ])).status,
     ).toBe(202);
     const forecast = await rpc(main.key, "estimate_queue_completion", {
@@ -1868,7 +1874,7 @@ describe("worker", () => {
     expect(
       (await stalled.send([
         { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
-        { name: "whois_completed", type: "counter", value: 0, ts: now },
+        { name: "whois_completed", type: "counter", value: 0, ts },
       ])).status,
     ).toBe(202);
     const stalledForecast = await rpc(stalled.key, "estimate_queue_completion", { backlog: "whois_pending", completion: "whois_completed", lookback: "10m" });
@@ -1890,6 +1896,8 @@ describe("worker", () => {
         { name: "whois_pending", type: "gauge", value: 100, expectedInterval: "5m", ts: now },
         { name: "whois_completed", type: "counter", value: 600, ts },
         { name: "whois_arrived", type: "counter", value: 1200, ts },
+        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
+        { name: "whois_arrived", type: "counter", value: 1, ts: earlier },
       ])).status,
     ).toBe(202);
     const risingForecast = await rpc(rising.key, "estimate_queue_completion", {
@@ -1957,6 +1965,7 @@ describe("worker", () => {
       (await solo.send([
         { name: "whois_pending", type: "gauge", value: 50, expectedInterval: "5m", ts: now },
         { name: "whois_completed", type: "counter", value: 600, ts },
+        { name: "whois_completed", type: "counter", value: 1, ts: earlier },
       ])).status,
     ).toBe(202);
     await makeBucket("queue-never-reporting");
@@ -1979,6 +1988,31 @@ describe("worker", () => {
       lookback: "10m",
     });
     expect(missingBucketForecast.structuredContent).toMatchObject({ status: "ok", available: true, backlog: 50, completionRate: 1, estimatedRemainingSeconds: 50 });
+
+    // A brand-new metric has only the time since its first event, never the whole lookback as zero throughput.
+    const fresh = await makeBucket("queue-new-metric");
+    expect(
+      (await fresh.send([
+        { name: "new_pending", type: "gauge", value: 3600, ts: now },
+        { name: "new_completed", value: 600, ts: now - 60_000 },
+      ])).status,
+    ).toBe(202);
+    const freshForecast = await rpc(fresh.key, "estimate_queue_completion", {
+      backlog: "new_pending",
+      completion: "new_completed",
+      completionMetric: "valueSum",
+      lookback: "30d",
+    });
+    expect(freshForecast.isError).toBeFalsy();
+    const freshContent = freshForecast.structuredContent;
+    expect(freshContent.coverage).toMatchObject({ requestedSeconds: 30 * 86_400, complete: false, partial: true });
+    expect(freshContent.coverage.seconds).toBeLessThan(30 * 86_400);
+    if (freshContent.status === "ok") {
+      expect(freshContent.coverage.seconds).toBeLessThan(86_400);
+      expect(freshContent.estimatedRemainingSeconds).toBeLessThan(30 * 86_400);
+    } else {
+      expect(freshContent).toMatchObject({ status: "unavailable", available: false, reasonCode: "insufficient_history", completionRate: null });
+    }
   });
 
   it("finds stale metrics and compares periods over MCP without writing", async () => {
