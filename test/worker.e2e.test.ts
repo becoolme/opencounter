@@ -171,6 +171,106 @@ describe("worker", () => {
     expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null, lastSeenAt: beforeImport });
   });
 
+  it("ingests SDK increments, heartbeats, outcomes and ordinary measurements", async () => {
+    const created = (await (await admin("/v1/buckets/instrumented", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const beats = [now - 3 * 60_000, now - 2 * 60_000, now - 60_000];
+    const batches: { events: unknown[] }[] = [];
+    const recordingFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      batches.push(JSON.parse(String(init?.body)) as { events: unknown[] });
+      return fetch(input, init);
+    };
+    const counter = createClient({
+      endpoint: base,
+      key: created.ingestKey,
+      flushAt: 4,
+      flushIntervalMs: 0,
+      fetch: recordingFetch as typeof fetch,
+    });
+
+    for (const ts of beats) counter.heartbeat("whois_worker", { expectedInterval: "5m", ts });
+    counter.heartbeat("overdue_worker", { expectedInterval: "10s", ts: now - 120_000 });
+    await counter.flush();
+    counter.increment("whois_inserted", 618);
+    counter.increment("single_inserted");
+    counter.result("whois_job", false, { reason: "timeout" });
+    counter.result("whois_job", true);
+    await counter.flush();
+    counter.gauge("queue_depth", 12);
+    counter.track("scroll_depth", { value: 850, idempotencyKey: "scroll-1" });
+    await counter.shutdown();
+
+    // Explicit flushes send each batch, and shutdown sends the remaining queued events.
+    expect(batches.map((b) => b.events.length)).toEqual([4, 4, 2]);
+    const names = (await (await admin("/v1/buckets/instrumented/names?range=24h")).json()) as {
+      names: { name: string; type: string; total: number; ok: number; fail: number; lastSeenAt: string; staleAt: string | null; state: string; expectedIntervalMs: number | null; graceMs: number | null; lastValue: number | null }[];
+    };
+    const byName = new Map(names.names.map((n) => [n.name, n]));
+
+    const worker = byName.get("whois_worker")!;
+    expect(worker).toMatchObject({ type: "counter", total: 3, expectedIntervalMs: 300_000, graceMs: 0, state: "fresh" });
+    expect(worker.lastSeenAt).toBe(new Date(beats[2]!).toISOString());
+    expect(worker.staleAt).toBe(new Date(beats[2]! + 300_000).toISOString());
+    const overdue = byName.get("overdue_worker")!;
+    expect(overdue).toMatchObject({ type: "counter", total: 1, expectedIntervalMs: 10_000, graceMs: 0, state: "stale" });
+    expect(overdue.lastSeenAt).toBe(new Date(now - 120_000).toISOString());
+    expect(overdue.staleAt).toBe(new Date(now - 110_000).toISOString());
+    // The latest activity is exposed through overview too, for the dashboard row.
+    const overview = (await (await admin("/v1/buckets/instrumented/overview?range=24h&interval=15m")).json()) as {
+      names: { name: string; lastSeenAt: string; state: string }[];
+    };
+    expect(overview.names.find((n) => n.name === "whois_worker")).toMatchObject({
+      lastSeenAt: new Date(beats[2]!).toISOString(),
+      state: "fresh",
+    });
+
+    // Repeating the same heartbeat configuration keeps a manager's manual setting and advances only activity.
+    expect((await admin("/v1/buckets/instrumented/monitoring?name=whois_worker", { method: "PUT", body: JSON.stringify({ expectedInterval: "10m" }) })).status).toBe(200);
+    const later = beats[2]! + 2_000;
+    const again = createClient({ endpoint: base, key: created.ingestKey, flushIntervalMs: 0 });
+    again.heartbeat("whois_worker", { expectedInterval: "5m", ts: later });
+    again.heartbeat("whois_worker", { expectedInterval: "5m", ts: later + 1_000 });
+    await again.shutdown();
+    const managed = ((await (await admin("/v1/buckets/instrumented/names?range=24h")).json()) as {
+      names: { name: string; total: number; expectedIntervalMs: number | null; graceMs: number | null; lastSeenAt: string; staleAt: string | null; state: string }[];
+    }).names.find((n) => n.name === "whois_worker")!;
+    expect(managed).toMatchObject({
+      total: 5,
+      expectedIntervalMs: 600_000,
+      graceMs: 0,
+      lastSeenAt: new Date(later + 1_000).toISOString(),
+      staleAt: new Date(later + 1_000 + 600_000).toISOString(),
+      state: "fresh",
+    });
+
+    const inserted = (await (await admin("/v1/buckets/instrumented/series?name=whois_inserted&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number | null };
+    };
+    expect(inserted.summary).toMatchObject({ total: 618, valueSum: 618, valueAvg: 618 });
+    const single = (await (await admin("/v1/buckets/instrumented/series?name=single_inserted&interval=1h&range=24h")).json()) as {
+      summary: { total: number };
+    };
+    expect(single.summary.total).toBe(1);
+
+    const job = (await (await admin("/v1/buckets/instrumented/series?name=whois_job&interval=1h&range=24h")).json()) as {
+      summary: { total: number; ok: number; fail: number; successRate: number | null };
+    };
+    expect(job.summary).toMatchObject({ total: 2, ok: 1, fail: 1, successRate: 0.5 });
+    const reasons = (await (await admin("/v1/buckets/instrumented/breakdown?name=whois_job")).json()) as { rows: { key: string; total: number }[] };
+    expect(reasons.rows).toEqual([{ key: "timeout", total: 1, ok: 0, fail: 0, successRate: null }]);
+
+    const gauge = (await (await admin("/v1/buckets/instrumented/series?name=queue_depth&interval=1h&range=24h")).json()) as {
+      type: string;
+      summary: { total: number; lastValue: number | null };
+    };
+    expect(gauge).toMatchObject({ type: "gauge", summary: { total: 1, lastValue: 12 } });
+    // A duration on an ordinary track event is a sample value: one event, not 850.
+    const scroll = (await (await admin("/v1/buckets/instrumented/series?name=scroll_depth&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueCount: number; valueAvg: number | null };
+    };
+    expect(scroll.summary).toMatchObject({ total: 1, valueSum: 850, valueCount: 1, valueAvg: 850 });
+  });
+
   it("deduplicates retried event submissions by idempotencyKey", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
     const send = (body: unknown, key = ingestKey) =>

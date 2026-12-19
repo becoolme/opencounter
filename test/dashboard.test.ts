@@ -40,6 +40,11 @@ describe("dashboard", () => {
     expect(scripts[0]).toContain(STATS_ORDER_SCRIPT);
     expect(scripts[0]).toContain("Custom order");
     expect(scripts[0]).toContain("Move stat left");
+    // Monitored events expose their latest activity and an explicit overdue state.
+    expect(scripts[0]).toContain("Last seen");
+    expect(scripts[0]).toContain("Overdue (stale) since ");
+    expect(scripts[0]).toContain('class: "seen"');
+    expect(html).toContain(".ev .seen.stale");
   });
 
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {

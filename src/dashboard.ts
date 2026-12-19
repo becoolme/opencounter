@@ -2512,7 +2512,7 @@ async function load(main, quiet, keepLive) {
           const seen = n.lastSeenAt || n.lastSeen;
           const t = seen ? Date.parse(seen) : NaN;
           return el("span", { class: "seen" + (freshness === "stale" ? " stale" : ""), "data-t": Number.isNaN(t) ? null : String(t),
-            title: freshness === "stale" && n.staleAt ? "Stale since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
+            title: freshness === "stale" && n.staleAt ? "Overdue (stale) since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
             text: freshness === "never_seen" ? "never seen" : Number.isNaN(t) ? "—" : ago(t) });
         })());
       onCtx(row, n.name, () => {

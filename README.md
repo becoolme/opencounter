@@ -77,11 +77,13 @@ import { createClient } from "opencounter";
 // Sends to https://opencounter.app. Self-hosted: add endpoint: "https://<worker>".
 const counter = createClient({ key: process.env.OPENCOUNTER_KEY! });
 
-counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } });
-counter.success("export_run", { value: 1240 });          // value: e.g. duration in ms
-counter.failure("export_run", "timeout");
-counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
-counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // a reading, monitored for freshness
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } }); // ordinary event: counts once; value is a sample
+counter.increment("whois_inserted", 618);                // explicit counter: adds 618 (omitted = 1, 0 is kept)
+counter.heartbeat("whois_worker", { expectedInterval: "5m" }); // liveness: dashboard shows last activity and overdue state
+counter.success("export_run", { value: 1240 });          // outcome with a sample value in ms
+counter.failure("export_run", "timeout");                // one failure with a reason
+counter.result("import_csv", ok, { reason: ok ? undefined : err.code }); // outcome helper, boolean in hand
+counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // sample value: latest reading, never summed
 counter.timing("request_duration", 350);                  // ms sample: count, mean, P50, P95, P99
 counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
 // From a server, pass the original visitor's context; the server's own UA and location are never used.
@@ -104,8 +106,17 @@ await counter.shutdown(); // flush before a short-lived process exits
 
 Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx. `key` is
 required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
-Pass an `idempotencyKey` in the event options (`track`, `success`, `failure`, `result` or `gauge`) to collapse
-retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
+Pass an `idempotencyKey` in the event options (`track`, `increment`, `heartbeat`, `success`, `failure`, `result` or
+`gauge`) to collapse retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
+
+The SDK helpers keep the common paths explicit: `track` records an ordinary event once; `increment` records an
+explicit counter amount (`increment("whois_inserted", 618)`, default 1, zero preserved); `gauge` records a sample
+reading whose latest value wins; `heartbeat` records liveness with a freshness monitor (use one stable event name per
+service or worker role, never one per process ID); and `result(name, ok, options)` records an outcome and its optional
+failure reason. **Counts**, **sample values** and **success rates** are separate: `total` counts events or explicit
+increment amounts; an ordinary event's `value` is a sample that is summed and averaged without changing `total`; a
+gauge's value is its latest reading; and `successRate` is `ok / (ok + fail)` over only the events that carried `ok`.
+A timed higher-level example is in [`examples/metrics`](examples/metrics).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:
@@ -148,7 +159,9 @@ automatically the next time they are opened; no data rewrite or configuration is
 
 Without `type`, every event counts once in `total`. Its `value` is then a measurement, such as a duration in ms, and is
 summed and averaged without changing the count. Send `"type": "counter"` when `value` itself is the amount to count:
-`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. This choice is per event, so one
+`total` increases by `value`, or by 1 when `value` is omitted. A zero value adds zero. The SDK spellings are
+`counter.track(name)` for an ordinary counted event and `counter.increment(name, amount)` for an explicit counter;
+a duration on an ordinary event is a sample value and does not inflate `total`. This choice is per event, so one
 batch can hold counted events, explicit counters and gauges.
 
 `ok`, `fail` and `successRate` still count the events that carried an outcome, averages still use the events that
@@ -211,9 +224,13 @@ A reading of `0` is different from a reading that stopped arriving. Any event ca
 
 ```ts
 counter.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" });
+counter.heartbeat("whois_worker", { expectedInterval: "5m" });
 ```
 
 A sample at 12:00 with those settings becomes `stale` at 12:06 and becomes `fresh` again on the next live sample.
+`heartbeat()` sends an ordinary counted liveness event with the monitor fields; keep one stable name per service or
+worker role rather than one per process ID, and repeated identical configuration stays cheap because the monitor is
+updated only when its settings change.
 `GET /v1/buckets/:b/names` (and therefore the dashboard's overview) returns `lastSeenAt`, `staleAt` and `state`
 (`never_seen`, `fresh`, `stale` or `unmonitored`) for each event. `lastSeenAt` uses event time, only moves forward,
 and is kept independently of raw-event retention, so importing older data neither moves it backwards nor makes old
@@ -232,7 +249,8 @@ curl -X DELETE "https://<worker>/v1/buckets/myapp/monitoring?name=pool_size" \
 
 Durations accept milliseconds or compact strings such as `"30s"`, `"5m"`, `"1h"` and `"7d"`, up to 3650 days; invalid settings are
 rejected. Read keys can list monitors with `GET /v1/buckets/:b/monitoring`; manage keys can change them. The dashboard
-shows a dash before the first sample, a real zero for a fresh zero, and a muted last value with its age when stale.
+shows a dash before the first sample, a real zero for a fresh zero, a muted last value with its age when stale, and
+for every monitored event exposes the last activity in its **Last seen** column with an overdue state once stale.
 It recomputes freshness on a timer even when no live traffic arrives. In a project, a stale or missing bucket makes the merged event stale, or `never_seen` when none of its
 monitored buckets has reported yet; the tightest interval and grace are shown.
 
