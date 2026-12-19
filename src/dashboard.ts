@@ -4696,7 +4696,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   let inflight = null;
   const refresh = async (force) => {
     if (!force) {
-      if (!current()) return;
+      if (!list.length || !current()) return;
       if (holdWhileHidden()) return;
       if (busy) { again = true; return; }
       const wait = lastAt ? STATS_MS - (Date.now() - lastAt) : 0;

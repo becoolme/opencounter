@@ -966,6 +966,12 @@ describe("Live stat cards", () => {
     expect(statCardValue(harness.grid, "Double")).toBe("24");
   });
 
+  it("does not fetch stats on a slide when no stat cards are shown", async () => {
+    const harness = makeStatsSection({ stats: [] });
+    await harness.ui.refresh();
+    expect(harness.requests).toHaveLength(0);
+  });
+
   it("asks for a stats refresh when the clock or a pushed point slides the window", () => {
     const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
     expect(script).toContain("The stats window moves with the chart: fetch their values, trends and baselines again.");
