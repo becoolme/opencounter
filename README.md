@@ -1388,19 +1388,22 @@ plus up to two daily activity lookups when a rate window starts quiet; no raw ev
 `backlog`, `completionRate`, `arrivalRate`, `netDrainRate` (units per second), `estimatedRemainingSeconds`, a UTC
 `completionAt`, `assumptions`, `units` and `coverage`. It uses the latest fresh backlog reading: a fresh zero is
 complete rather than missing, while a stale backlog or insufficient history answers `status: "unavailable"`. Rates
-average only the part of the lookback with data: the rate window starts at the later of the requested start, the
-series's `countsFrom` retention boundary and the first known activity of each counter, and completion and arrival use
-their common window. Quiet time after the first activity stays in the average; time before it is missing unless an
-earlier daily activity check (up to 400 days back) proves the event was already active. A forecast needs at least one
+average the time their indivisible aggregate slots actually sum: the first slot overlapping the lookback is counted
+whole, so the rate window starts at that slot's start, or later at the series's `countsFrom` retention boundary or the
+first known activity of each counter, and completion and arrival use their common window. Quiet time after the first
+activity stays in the average; time before it is missing unless an earlier daily activity check (up to 400 days back)
+proves the event was already active. A forecast needs at least one
 returned series interval of covered history (or the whole lookback when shorter), so a new metric with less history is
 unavailable. In a project, every bucket whose reading is part of the backlog sum is judged with the same freshness
 rules as a single bucket; any stale contributor makes the forecast unavailable, while a bucket that never recorded the
 gauge contributes nothing. Buckets with different coverage are measured only over their common covered window and
 marked partial. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`); when
 arrivals meet or exceed completions it answers `status: "non_draining"` with no completion time. `coverage` reports
-the actual rate window as `from`, `to` and `seconds` versus `requestedSeconds`, with `complete: false` and `partial:
-true` when retention or missing early history shortened it, and each series's own window, `seconds`, `countsFrom`,
-resolution and freshness.
+the actual rate window as `from`, `to` and `seconds` versus `requestedSeconds`; because the first overlapping slot is
+measured whole, `seconds` can be up to one series interval longer than the lookback while coverage is still complete.
+Coverage is `complete: false` and `partial: true` when retention, missing early history or a truncated series leaves
+part of the requested lookback uncovered. It also reports each series's own window, `seconds`, `countsFrom`, resolution
+and freshness.
 
 For `completion` and `arrival`, `completionMetric` and `arrivalMetric` choose the numeric sum read from the series:
 `total` (default) sums explicit counter increments (`"type": "counter"`, such as the SDK's `counter.increment`; an

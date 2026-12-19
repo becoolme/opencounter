@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { handleMcp, type McpCall, type McpScope } from "../src/mcp";
+import { parseInterval } from "../src/store";
+import { memoryStore } from "./memory-store";
 
 const SIZE: Record<string, number> = { "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "1d": 86_400_000 };
 
@@ -65,45 +67,51 @@ function harness(
 
 describe("estimate_queue_completion MCP tool", () => {
   it("is a read-only tool that reads only aligned series and returns a structured forecast", async () => {
-    const scope: McpScope = { kind: "bucket", name: "q", access: "read" };
-    const { calls, rpc, invoke } = harness(scope);
-    const list = await rpc("tools/list");
-    const tool = list.result.tools.find((t: { name: string }) => t.name === "estimate_queue_completion");
-    expect(tool).toBeDefined();
-    expect(tool.annotations).toMatchObject({ readOnlyHint: true });
-    expect(tool.description).toMatch(/valueSum/);
-    expect(tool.description).toMatch(/explicit increment/i);
-    expect(tool.inputSchema.required).toEqual(["backlog", "completion"]);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 9, 12, 0, 0));
+      const scope: McpScope = { kind: "bucket", name: "q", access: "read" };
+      const { calls, rpc, invoke } = harness(scope);
+      const list = await rpc("tools/list");
+      const tool = list.result.tools.find((t: { name: string }) => t.name === "estimate_queue_completion");
+      expect(tool).toBeDefined();
+      expect(tool.annotations).toMatchObject({ readOnlyHint: true });
+      expect(tool.description).toMatch(/valueSum/);
+      expect(tool.description).toMatch(/explicit increment/i);
+      expect(tool.inputSchema.required).toEqual(["backlog", "completion"]);
 
-    const result = await invoke("estimate_queue_completion", {
-      backlog: "pending",
-      completion: "done",
-      arrival: "arrived",
-      lookback: "10m",
-    });
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toMatchObject({
-      status: "ok",
-      available: true,
-      backlog: 900,
-      completionRate: 2,
-      arrivalRate: 0.5,
-      netDrainRate: 1.5,
-      estimatedRemainingSeconds: 600,
-    });
-    expect(result.structuredContent.coverage).toMatchObject({ seconds: 600, requestedSeconds: 600, complete: true, partial: false });
-    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ backlog: 900, estimatedRemainingSeconds: 600 });
+      const result = await invoke("estimate_queue_completion", {
+        backlog: "pending",
+        completion: "done",
+        arrival: "arrived",
+        lookback: "10m",
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        status: "ok",
+        available: true,
+        backlog: 900,
+        completionRate: 2,
+        arrivalRate: 0.5,
+        netDrainRate: 1.5,
+        estimatedRemainingSeconds: 600,
+      });
+      expect(result.structuredContent.coverage).toMatchObject({ seconds: 600, requestedSeconds: 600, complete: true, partial: false });
+      expect(JSON.parse(result.content[0]!.text)).toMatchObject({ backlog: 900, estimatedRemainingSeconds: 600 });
 
-    expect(calls).toHaveLength(3);
-    for (const c of calls) {
-      expect(c.method).toBe("GET");
-      expect(c.path).toBe("buckets/q/series");
-      expect(c.body).toBeUndefined();
-      expect(c.query?.name).toBeTruthy();
+      expect(calls).toHaveLength(3);
+      for (const c of calls) {
+        expect(c.method).toBe("GET");
+        expect(c.path).toBe("buckets/q/series");
+        expect(c.body).toBeUndefined();
+        expect(c.query?.name).toBeTruthy();
+      }
+      // All rate series are read over one identical window and interval, and nothing touches raw events or writes.
+      expect(new Set(calls.map((c) => `${c.query?.from}|${c.query?.to}|${c.query?.interval}`)).size).toBe(1);
+      expect(calls.every((c) => !c.path.includes("/events"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
     }
-    // All rate series are read over one identical window and interval, and nothing touches raw events or writes.
-    expect(new Set(calls.map((c) => `${c.query?.from}|${c.query?.to}|${c.query?.interval}`)).size).toBe(1);
-    expect(calls.every((c) => !c.path.includes("/events"))).toBe(true);
   });
 
   it("reuses one series call when two labels name the same event and accepts the range alias", async () => {
@@ -231,6 +239,83 @@ describe("estimate_queue_completion MCP tool", () => {
         completionRate: 2,
         coverage: { from: new Date(now - 10 * 60_000).toISOString(), seconds: 600, complete: true, partial: false },
       });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps steady rates true over a real store at every minute offset in a slot", async () => {
+    vi.useFakeTimers();
+    try {
+      for (let minuteOffset = 0; minuteOffset < 5; minuteOffset++) {
+        const minute = 60_000;
+        const slot = 300_000;
+        const slotStart = Date.UTC(2026, 11, 9, 12, 0, 0);
+        const now = slotStart + minuteOffset * minute + 59_000;
+        vi.setSystemTime(now);
+        const store = memoryStore();
+        store.initialize("hash", now);
+        const event = (name: string, type: "counter" | "gauge", value: number, ts: number) => ({
+          name,
+          type,
+          value,
+          ts,
+          ok: null,
+          reason: null,
+          distinctId: null,
+          props: null,
+        });
+        const firstNeeded = Math.floor((now - 60 * minute) / slot) * slot;
+        const events = [];
+        for (let at = firstNeeded; at < now; at += slot) {
+          const seconds = Math.min(slot, now - at) / 1000;
+          events.push(event("done", "counter", seconds * 2, at + 1_000), event("arrived", "counter", seconds, at + 1_000));
+        }
+        events.push(event("pending", "gauge", 600, now));
+        store.insert(events, now, false);
+        const call: McpCall = async (_method, path, query) => {
+          if (path !== "buckets/q/series") return { status: 404, body: { error: { message: "not found" } } };
+          const interval = parseInterval(query?.interval ?? "");
+          if (!query?.name || !query.from || !query.to || !interval) throw new Error("unexpected series query");
+          return {
+            status: 200,
+            body: store.series({ name: query.name, from: Date.parse(query.from), to: Date.parse(query.to), interval, offsetMinutes: 0 }),
+          };
+        };
+        const scope: McpScope = { kind: "bucket", name: "q", access: "read" };
+        for (const [lookback, lookbackMs] of [
+          ["5m", 5 * minute],
+          ["15m", 15 * minute],
+          ["1h", 60 * minute],
+        ] as const) {
+          const response = (await handleMcp(
+            {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "estimate_queue_completion", arguments: { backlog: "pending", completion: "done", arrival: "arrived", lookback } },
+            },
+            scope,
+            call,
+          )) as any;
+          const result = response.result;
+          const measuredFrom = Math.floor((now - lookbackMs) / slot) * slot;
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent.status).toBe("ok");
+          expect(result.structuredContent.completionRate).toBeCloseTo(2, 5);
+          expect(result.structuredContent.arrivalRate).toBeCloseTo(1, 5);
+          expect(result.structuredContent.netDrainRate).toBeCloseTo(1, 5);
+          expect(result.structuredContent.estimatedRemainingSeconds).toBeCloseTo(600, 3);
+          expect(result.structuredContent.coverage).toMatchObject({
+            from: new Date(measuredFrom).toISOString(),
+            to: new Date(now).toISOString(),
+            seconds: (now - measuredFrom) / 1000,
+            requestedSeconds: lookbackMs / 1000,
+            complete: true,
+            partial: false,
+          });
+        }
+      }
     } finally {
       vi.useRealTimers();
     }
