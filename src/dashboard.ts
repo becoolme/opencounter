@@ -263,7 +263,7 @@ button.ev:hover{background:var(--sel)}
 .ev .type.t{color:var(--uv)}
 .ev .r{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:13px}
 .ev .seen{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted)}
-.ev .seen.stale{color:var(--muted)}
+.ev .seen.stale{color:var(--fail-ink);font-weight:500}
 .num.stale{color:var(--muted)}
 .meter{display:flex;align-items:center;gap:10px}
 .meter .bar{flex:1 1 auto;height:4px;background:var(--track);position:relative}

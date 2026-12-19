@@ -154,7 +154,6 @@ describe("sdk", () => {
     expect(() => off.timing("request_duration", -1)).not.toThrow();
   });
 
-
   it("serializes explicit counter increments, defaulting to one and preserving zero", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });

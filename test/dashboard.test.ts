@@ -44,7 +44,7 @@ describe("dashboard", () => {
     expect(scripts[0]).toContain("Last seen");
     expect(scripts[0]).toContain("Overdue (stale) since ");
     expect(scripts[0]).toContain('class: "seen"');
-    expect(html).toContain(".ev .seen.stale");
+    expect(html).toContain(".ev .seen.stale{color:var(--fail-ink);font-weight:500}");
   });
 
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {

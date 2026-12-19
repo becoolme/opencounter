@@ -116,7 +116,7 @@ service or worker role, never one per process ID); and `result(name, ok, options
 failure reason. **Counts**, **sample values** and **success rates** are separate: `total` counts events or explicit
 increment amounts; an ordinary event's `value` is a sample that is summed and averaged without changing `total`; a
 gauge's value is its latest reading; and `successRate` is `ok / (ok + fail)` over only the events that carried `ok`.
-A timed higher-level example is in [`examples/metrics`](examples/metrics).
+A runnable example is in [`examples/metrics`](examples/metrics).
 
 Or over HTTP: `POST /v1/events` with `Authorization: Bearer <ingestKey>` (or `?key=` for `navigator.sendBeacon`),
 and a body of one event, an array, or `{ "events": [...] }`:
