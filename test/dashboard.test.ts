@@ -648,6 +648,8 @@ describe("dashboard", () => {
     expect(script).toContain('text: "mixed"');
     expect(html).toContain(".ev .name .mixed{");
     expect(script).toContain('class: "nm"');
+  });
+
   it("keeps all-events counts unweighted as live updates merge and windows slide", () => {
     const aggregates = makeSeriesAggregates();
     const at = Date.UTC(2026, 11, 9, 12, 0, 0);
@@ -696,6 +698,8 @@ describe("dashboard", () => {
     expect(script).toContain('include: "submissionCount"');
     expect(script).toContain('k(allEvents ? "Events" : "Total"');
     expect(script).toContain('const countKey = allEvents ? "submissionCount" : "total"');
+    expect(script).toContain('countNode("bk:" + b.bucket, b.summary)');
+    expect(script).toContain('pulse[PULSE_BINS - 1] += typeof it.submissionCount === "number" ? it.submissionCount : 0');
     expect(script).toContain('["total", "Total"]');
     expect(script).not.toContain('["total", "Events"]');
     expect(script).not.toContain('text: "Event count"');

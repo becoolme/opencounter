@@ -2406,8 +2406,9 @@ function mix(p, it, sign) {
     refreshTiming(dst);
   }
 }
-function emptyPoint(t, timing) {
-  const p = { start: new Date(t).toISOString(), total: 0, submissionCount: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
+function emptyPoint(t, timing, trackSubmissions) {
+  const p = { start: new Date(t).toISOString(), total: 0, ok: 0, fail: 0, successRate: null, valueSum: 0, valueCount: 0, valueAvg: null };
+  if (trackSubmissions) p.submissionCount = 0;
   if (timing) p.timing = emptyTiming(timing);
   return p;
 }
@@ -2422,7 +2423,7 @@ function slideTo(series, t, step) {
   let added = 0;
   while (t >= last + step) {
     last += step;
-    pts.push(emptyPoint(last, series.type === "timing" ? series.summary.timing : null));
+    pts.push(emptyPoint(last, series.type === "timing" ? series.summary.timing : null, !!series.summary && "submissionCount" in series.summary));
     mix(series.summary, pts.shift(), -1);
     added++;
   }
@@ -4140,7 +4141,7 @@ const CHART_PROP_RE = /^[A-Za-z0-9_-]{1,50}$/;
 const CHART_REFRESH_MS = 5000;
 
 function chartUnit(metric) {
-  if (metric === "ok" || metric === "fail") return "events";
+  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
   if (metric === "successRate") return "rate";
   return metric;
 }

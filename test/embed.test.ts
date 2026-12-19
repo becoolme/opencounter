@@ -27,6 +27,8 @@ function series(points: SeriesPoint[], summaryExtra: Partial<SeriesResult["summa
   const submissions = points.reduce((n, p) => n + (p.submissionCount ?? 0), 0);
   return {
     type: "counter",
+    mixed: false,
+    kinds: [],
     interval: "5m",
     resolution: "5m",
     countsFrom: null,
