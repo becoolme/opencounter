@@ -47,6 +47,7 @@ type BucketLike = {
   testAlertDestination(id: string, origin?: string): Promise<Record<string, unknown> | null>;
   listAlerts(): Promise<AlertRule[] | null>;
   setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;
+  deleteEvent(name: string): Promise<unknown>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
   overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null } | null>;
@@ -130,6 +131,78 @@ describe("bucket alarm with alerts", () => {
       await bucket.setAlertPaused("al_idle", true);
       expect(await bucket.listAlerts().then((list) => list![0]!.paused)).toBe(true);
       expect((await bucket.listAlerts())![0]!.nextEvaluationAt).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits a full window after deleting an event's data before firing noData", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.createAlert("al_deleted", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
+      const deletedAt = T0 + 20 * MIN;
+      await bucket.ingest("hash", [ev("heartbeat", deletedAt)], [], "test-bucket");
+      vi.setSystemTime(deletedAt);
+      await bucket.deleteEvent("heartbeat");
+      expect((await bucket.listAlerts())![0]).toMatchObject({
+        state: "healthy",
+        silenceFrom: new Date(deletedAt).toISOString(),
+        nextEvaluationAt: new Date(deletedAt + 1000).toISOString(),
+      });
+
+      vi.setSystemTime(deletedAt + 1000);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({
+        state: "healthy",
+        nextEvaluationAt: new Date(deletedAt + 15 * MIN).toISOString(),
+      });
+      expect(await bucket.listAlertTransitions({ ruleId: "al_deleted", limit: 10 })).toEqual([]);
+
+      vi.setSystemTime(deletedAt + 15 * MIN - 1);
+      await bucket.alarm();
+      expect(await bucket.listAlertTransitions({ ruleId: "al_deleted", limit: 10 })).toEqual([]);
+      vi.setSystemTime(deletedAt + 15 * MIN);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({ state: "firing" });
+      expect((await bucket.listAlertTransitions({ ruleId: "al_deleted", limit: 10 }))!.map((t) => t.kind)).toEqual(["firing"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers an open noData incident on the check after its event data is deleted", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.createAlert("al_del_inc", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
+      vi.setSystemTime(T0 + 1000);
+      await bucket.alarm();
+      vi.setSystemTime(T0 + 15 * MIN);
+      await bucket.alarm();
+      const firing = (await bucket.listAlerts())![0]!;
+      expect(firing).toMatchObject({ state: "firing" });
+      const incident = firing.incidentId!;
+
+      const deletedAt = T0 + 20 * MIN;
+      vi.setSystemTime(deletedAt);
+      await bucket.deleteEvent("heartbeat");
+      vi.setSystemTime(deletedAt + 1000);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({
+        state: "recovered",
+        incidentId: null,
+        nextEvaluationAt: new Date(deletedAt + 15 * MIN).toISOString(),
+      });
+      expect((await bucket.listAlertTransitions({ ruleId: "al_del_inc", limit: 10 }))!.map((t) => t.kind)).toEqual(["recovered", "firing"]);
+      expect((await bucket.listAlertIncidents({ ruleId: "al_del_inc", limit: 10 }))![0]).toMatchObject({ id: incident, status: "recovered" });
+
+      vi.setSystemTime(deletedAt + 15 * MIN);
+      await bucket.alarm();
+      expect((await bucket.listAlerts())![0]).toMatchObject({ state: "firing" });
+      expect((await bucket.listAlertTransitions({ ruleId: "al_del_inc", limit: 10 }))!.map((t) => t.kind)).toEqual(["firing", "recovered", "firing"]);
     } finally {
       vi.useRealTimers();
     }
