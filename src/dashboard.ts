@@ -2397,15 +2397,16 @@ function slideTo(series, t, step) {
   }
   return added;
 }
-/** Puts a pushed 5-minute count into its point, sliding the window forward when time has moved on. */
+/** Puts a pushed 5-minute count into its point, sliding the window forward when time has moved on. Returns how many points were added. */
 function addToSeries(series, it, step) {
   const pts = series.points;
-  if (!pts.length || it.slot < Date.parse(pts[0].start)) return;
-  slideTo(series, it.slot, step);
+  if (!pts.length || it.slot < Date.parse(pts[0].start)) return 0;
+  const added = slideTo(series, it.slot, step);
   const i = Math.floor((it.slot - Date.parse(pts[0].start)) / step);
-  if (i < 0 || i >= pts.length) return;
+  if (i < 0 || i >= pts.length) return added;
   mix(pts[i], it, 1);
   mix(series.summary, it, 1);
+  return added;
 }
 
 /** The last minute of pushed events in 2-second bins, for the live panel. */
@@ -3249,6 +3250,7 @@ async function load(main, quiet, keepLive) {
   const onItems = (bucket, items, push) => {
     if (seq !== loadSeq) return;
     if (inspectorUi) inspectorUi.saw(bucket, push || {});
+    let slid = false;
     for (const it of items) {
       pulse[PULSE_BINS - 1] += it.total;
       if (statsUi) statsUi.saw(it, bucket);
@@ -3260,13 +3262,13 @@ async function load(main, quiet, keepLive) {
         continue;
       }
       if (!v.event || v.event === it.name) {
-        addToSeries(d.series, it, step);
+        if (addToSeries(d.series, it, step)) slid = true;
         const bb = d.series.byBucket && d.series.byBucket.find((x) => x.bucket === bucket);
-        if (bb) addToSeries(bb, it, step);
+        if (bb && addToSeries(bb, it, step)) slid = true;
       }
       if (openDrill && openDrill.name === it.name && openDrill.root === root) openDrill.el.refresh();
       const pe = d.perEvent.find((e) => e.name === it.name);
-      if (pe) addToSeries(pe.series, it, step);
+      if (pe && addToSeries(pe.series, it, step)) slid = true;
       let row = d.names.find((n) => n.name === it.name);
       if (!row) {
         row = Object.assign({ name: it.name, type: it.type === "timing" ? "timing" : "counter", lastSeen: new Date(it.last).toISOString(), lastSeenAt: new Date(it.last).toISOString(), staleAt: null, state: "unmonitored", expectedIntervalMs: null, graceMs: null }, emptyPoint(0));
@@ -3277,6 +3279,7 @@ async function load(main, quiet, keepLive) {
       mix(row, it, 1);
       bumpSeen(row, it.last);
     }
+    if (slid && statsUi) statsUi.refresh();
     if (chartsUi) chartsUi.saw(items);
     d.names.sort((a, b) => b.total - a.total);
     d.updated = Date.now();
@@ -3303,6 +3306,8 @@ async function load(main, quiet, keepLive) {
       for (const b of d.series.byBucket || []) slideTo(b, t, step);
       for (const e of d.perEvent) if (e.series) slideTo(e.series, t, step);
       if (added) {
+        // The stats window moves with the chart: fetch their values, trends and baselines again.
+        if (statsUi) statsUi.refresh();
         if (!frame) frame = requestAnimationFrame(() => whenReleased(() => { frame = 0; if (seq === loadSeq) render(); }));
         return;
       }
@@ -4686,16 +4691,41 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     drawActiveDetails();
     if (panel.isConnected) flushNums();
   };
-  let busy = false, again = false;
-  const refresh = async () => {
+  let busy = false, again = false, timer = 0, lastAt = 0;
+  /** Pushes received while one stats request is in flight; re-applied unless its snapshot includes them. */
+  let inflight = null;
+  const refresh = async (force) => {
+    if (!force) {
+      if (!current()) return;
+      if (holdWhileHidden()) return;
+      if (busy) { again = true; return; }
+      const wait = lastAt ? STATS_MS - (Date.now() - lastAt) : 0;
+      if (wait > 0) {
+        if (!timer) timer = setTimeout(() => { timer = 0; refresh(); }, wait);
+        return;
+      }
+    }
     if (busy) { again = true; return; }
+    if (timer) { clearTimeout(timer); timer = 0; }
     busy = true;
+    lastAt = Date.now();
     // A mode switch while a fetch is in flight redraws with the new one, not the stale answer.
     const mode = cmpMode;
+    const during = [];
+    inflight = during;
     try {
       const r = await api(root + "/stats?" + new URLSearchParams({ range: prefs.range, ...cmpParams() }));
-      if (current() && mode === cmpMode) { list = r.stats; syncMove(); draw(); }
+      if (current() && mode === cmpMode) {
+        list = r.stats;
+        // An event pushed during the fetch may be newer than the server's snapshot. Re-apply those
+        // from at or after its cutoff; earlier ones are already in the answer.
+        const to = Date.parse(r.to);
+        for (const p of during) if (!Number.isFinite(to) || p.it.last >= to) applyPush(p.it, p.bucket);
+        syncMove();
+        draw();
+      }
     } catch (x) { soft(x); }
+    if (inflight === during) inflight = null;
     busy = false;
     if (again) { again = false; refresh(); }
   };
@@ -4903,7 +4933,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const send = async (call) => {
     save.disabled = true;
     msg.className = "msg"; msg.textContent = "Saving…";
-    try { await call(); close(); await refresh(); }
+    try { await call(); close(); await refresh(true); }
     catch (x) { if (fail(x)) return; msg.className = "msg bad"; msg.textContent = x.message; }
     save.disabled = false;
   };
@@ -4943,13 +4973,13 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const done = () => { ordering = false; syncMove(); };
     api(home(editing.bucket) + "/stats/order", "PUT", { ids: g.map((x) => x.id) }).then(() => {
       done();
-      refresh();
+      refresh(true);
     }, (x) => {
       done();
       if (!fail(x)) {
         msg.className = "msg bad";
         msg.textContent = x.message;
-        refresh();
+        refresh(true);
       }
     });
   };
@@ -5015,7 +5045,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       cmpPick = next;
       const btn = cmpPick.querySelector("button");
       if (btn) btn.focus();
-      refresh();
+      refresh(true);
     } });
   cmpPick = PUB ? null : makeCmpPick();
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, or a formula of other stats, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
@@ -5028,8 +5058,8 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   // right away. A formula whose transitive inputs are all such stats is re-evaluated from them;
   // filtered stats, ratios, averages and latest readings need the server to combine them, so they
   // are fetched again, at most every STATS_MS.
-  let timer = 0, frame = 0;
-  const saw = (it, bucket) => {
+  let frame = 0;
+  const applyPush = (it, bucket) => {
     let moved = false, refreshNeeded = false;
     for (const st of list) {
       if (st.name !== it.name || (project && st.bucket !== bucket)) continue;
@@ -5049,14 +5079,19 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const formulas = updateLiveFormulaStats(list, it.name, bucket, project, rangeSeconds(), (st) => (st.trendStep || 0) / 1000 || rangeSeconds() / st.trend.length);
     moved = moved || formulas.moved;
     refreshNeeded = refreshNeeded || formulas.refreshNeeded;
-    if (moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
-    if (refreshNeeded && !timer) timer = setTimeout(() => { timer = 0; if (current() && !holdWhileHidden()) refresh(); }, STATS_MS);
+    return { moved, refreshNeeded };
+  };
+  const saw = (it, bucket) => {
+    if (inflight) inflight.push({ it, bucket });
+    const out = applyPush(it, bucket);
+    if (out.moved && !frame) frame = requestAnimationFrame(() => { frame = 0; if (current()) draw(); });
+    if (out.refreshNeeded && !timer) timer = setTimeout(() => { timer = 0; refresh(); }, STATS_MS);
   };
   const pin = ({ name, where }) => {
     open({ name, where, status: "all" });
     panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
-  return { panel, saw, pin, draw };
+  return { panel, saw, pin, draw, refresh };
 }
 
 function marksSection(v, root, marks, buckets, reload) {
