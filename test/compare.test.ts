@@ -222,8 +222,9 @@ describe("aggregateMetricComparison", () => {
     expect(merged.comparison).toMatchObject({ baseline: null, incomplete: true });
   });
 
-  it("propagates incomplete coverage from any bucket", () => {
+  it("propagates incomplete coverage from any bucket and shows no partial window value", () => {
     const merged = aggregateMetricComparison(query, "previous", "higher", [read({ total: 5 }, { total: 4 }, false), read({ total: 1 }, { total: 1 })]);
+    expect(merged.windows[0]).toMatchObject({ value: null, complete: false });
     expect(merged.comparison).toMatchObject({ baseline: null, incomplete: true });
   });
 

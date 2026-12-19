@@ -3328,6 +3328,89 @@ describe("worker", () => {
     expect(tool.stats.find((st: { label: string }) => st.label === "Signups").comparison).toMatchObject({ mode: "yesterday" });
   });
 
+  it("counts stat comparisons over exact equal windows at any offset in a slot", async () => {
+    expect((await admin("/v1/buckets/cmpexact", { method: "PUT" })).status).toBe(201);
+    const add = async (body: Record<string, unknown>) => {
+      const res = await admin("/v1/buckets/cmpexact/stats", { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string };
+    };
+    const plain = await add({ label: "Minutes", name: "hit", direction: "higher" });
+    await add({ label: "Minutes x1", formula: `${plain.id} * 1`, direction: "higher" });
+    const MIN = 60_000;
+    const H = 3_600_000;
+    const D = 86_400_000;
+    const slotStart = Math.floor((Date.now() - 8 * D) / (5 * MIN)) * (5 * MIN);
+    const events: { name: string; ts: string }[] = [];
+    const fill = (lo: number, hi: number) => {
+      for (let t = lo; t <= hi; t += MIN) events.push({ name: "hit", ts: new Date(t).toISOString() });
+    };
+    // Steady traffic around the current/previous hours and each matching daily baseline hour.
+    fill(slotStart - 2 * H - 5 * MIN + 15_000, slotStart + 5 * MIN);
+    for (let n = 1; n <= 7; n++) fill(slotStart - n * D - H - 5 * MIN + 15_000, slotStart - n * D + 5 * MIN);
+    const importAll = async (bucket: string, list: { name: string; ts: string }[]) => {
+      for (let i = 0; i < list.length; i += 500) {
+        const res = await admin(`/v1/buckets/${bucket}/import`, { method: "POST", body: JSON.stringify(list.slice(i, i + 500)) });
+        expect(res.status).toBe(200);
+        expect((await res.json()) as { accepted: number }).toMatchObject({ accepted: list.slice(i, i + 500).length });
+      }
+    };
+    await importAll("cmpexact", events);
+
+    type Listed = { stats: { label: string; value: number | null; comparison?: { baseline: number | null; difference: number | null; relative: number | null; favorable: boolean | null; incomplete: boolean; windows: { value: number | null; complete: boolean }[] } }[] };
+    for (const offset of [0, 75_000, 150_000, 225_000, 290_000]) {
+      const to = slotStart + offset;
+      const from = to - H;
+      for (const mode of ["previous", "yesterday", "lastWeek", "weekAverage"]) {
+        const res = await admin(
+          `/v1/buckets/cmpexact/stats?from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(new Date(to).toISOString())}&compare=${mode}&timeZone=UTC`,
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Listed;
+        expect(body.stats.map((st) => st.label)).toEqual(["Minutes", "Minutes x1"]);
+        for (const st of body.stats) {
+          expect(st.value, `${mode} offset ${offset} ${st.label}`).toBe(60);
+          expect(st.comparison, `${mode} offset ${offset} ${st.label}`).toMatchObject({
+            baseline: 60,
+            difference: 0,
+            relative: 0,
+            favorable: null,
+            incomplete: false,
+          });
+          expect(st.comparison!.windows).toHaveLength(mode === "weekAverage" ? 7 : 1);
+          for (const w of st.comparison!.windows) expect(w).toMatchObject({ value: 60, complete: true });
+        }
+      }
+    }
+
+    // A baseline past the finer tiers cannot be split at its offset; plain and formula stats mark
+    // it incomplete instead of comparing whole coarser slots.
+    expect((await admin("/v1/buckets/cmpcoarse", { method: "PUT" })).status).toBe(201);
+    const addCoarse = async (body: Record<string, unknown>) => {
+      const res = await admin("/v1/buckets/cmpcoarse/stats", { method: "POST", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string };
+    };
+    const coarsePlain = await addCoarse({ label: "Old hits", name: "hit", direction: "higher" });
+    await addCoarse({ label: "Old hits x1", formula: `${coarsePlain.id} * 1`, direction: "higher" });
+    expect((await admin("/v1/buckets/cmpcoarse/retention", { method: "PUT", body: JSON.stringify({ raw: 2, "5m": 2 }) })).status).toBe(200);
+    const anchor = Math.floor((Date.now() - 3 * H) / (5 * MIN)) * (5 * MIN) + 2 * MIN + 30_000;
+    const coarseEvents: { name: string; ts: string }[] = [];
+    for (let t = anchor - 2 * H + 15_000; t < anchor; t += MIN) coarseEvents.push({ name: "hit", ts: new Date(t).toISOString() });
+    for (let t = anchor - 7 * D - H + 15_000; t < anchor - 7 * D; t += MIN) coarseEvents.push({ name: "hit", ts: new Date(t).toISOString() });
+    await importAll("cmpcoarse", coarseEvents);
+    const coarseRead = await admin(
+      `/v1/buckets/cmpcoarse/stats?from=${encodeURIComponent(new Date(anchor - H).toISOString())}&to=${encodeURIComponent(new Date(anchor).toISOString())}&compare=lastWeek&timeZone=UTC`,
+    );
+    expect(coarseRead.status).toBe(200);
+    const coarse = (await coarseRead.json()) as Listed;
+    for (const st of coarse.stats) {
+      expect(st.value).toBe(60);
+      expect(st.comparison).toMatchObject({ baseline: null, difference: null, relative: null, favorable: null, incomplete: true });
+      expect(st.comparison!.windows[0]).toMatchObject({ value: null, complete: false });
+    }
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });

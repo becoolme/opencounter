@@ -888,8 +888,10 @@ The panel's compare menu measures each stat against a baseline: the previous equ
 week, or the average of the seven matching daily windows, in the browser's own time zone so partial days line up at the same wall-clock
 time. The card then shows the signed difference, with the relative change behind it for counts and sums; rates move in percentage
 points and never show a relative percentage, because one ratio divided by another reads as something it is not. The arrow and color say
-whether the movement is the one the stat calls better (its `direction`); a stat whose history does not reach back over both windows
-shows partial history rather than a comparison partial data would fake, and one with nothing counted in the baseline shows no baseline.
+whether the movement is the one the stat calls better (its `direction`); the current value and each baseline are counted over exactly
+the same length and boundaries, with raw events covering partial rollup slots, so steady traffic shows no false change. A stat whose
+history cannot represent either window exactly shows partial history rather than a comparison partial data would fake, and one with
+nothing counted in the baseline shows no baseline.
 
 The dashboard updates its stat cards live: unfiltered counts, outcomes, value sums and formulas built from them add a pushed
 count at once, while filtered stats, ratios, averages, latest gauge readings and formulas that need them fetch the stats again
@@ -931,16 +933,22 @@ it existed are backfilled the same way when the `direction` column is added, a o
 source and units are nullable columns added in the same idempotent fashion; existing metric stats are unchanged and older clients
 simply do not create formulas. `GET /v1/buckets/:b/stats` (`range` or
 `from`/`to`, default 24 hours) returns each stat with its `metric`, `value` and `trend` (the same metric in about 24 equal
-steps of `trendStep` ms from `from` on), with the admin token or an API key.
+steps of `trendStep` ms from `from` on), with the admin token or an API key. The `value` counts the exact `[from, to)` range: partial
+rollup slots at the ends are read from raw events where they exist, with whole stored slots in between, and it falls back to aligned
+rollup slots when those raw events are not kept. The trend uses the aligned steps from `from`.
 `compare` (`previous`, `yesterday`, `lastWeek` or `weekAverage`, default `off`) adds a `comparison` to each stat: the same metric,
 filters and status counted over the baseline window or windows, or the same formula evaluated from them, batched across all stats. `yesterday` and `lastWeek` are the same
 elapsed window one or seven calendar days before in `timeZone` (an IANA zone such as `Europe/Berlin`, default `UTC`), so a partial
 today compares with the same part of the earlier day and daylight-saving shifts move with the wall clock; `previous` is the equal
-period just before `from`; `weekAverage` averages the seven matching daily windows. The comparison carries the `baseline`, the signed
+period just before `from`; `weekAverage` averages the seven matching daily windows. The current value and every baseline window are
+counted over the same length with raw events for partial rollup slots where they exist and whole slots in between, so a steady stream
+compares as unchanged and `previous` never counts an event in both windows. The comparison carries the `baseline`, the signed
 `difference`, the `relative` change as a ratio for counts and sums (`unit` `percent`) or the percentage-point difference for
 successRate (`unit` `percentage-points`, relative always `null` there), `favorable` (`null` for neutral or unmoved stats),
-`incomplete` when retention does not cover the current or every baseline window, and the `windows` it read. A window partial history
-truncates, or one with nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
+`incomplete` when retention or rollup resolution cannot cover the current or every baseline window exactly — including when only a
+coarser tier whose slots do not line up with the window's ends covers a baseline, or when a formula's input cannot be counted — and
+the `windows` it read. An incomplete window has value `null` and `complete` false, a window partial history truncates, or one with
+nothing counted for a ratio, makes the baseline `null` rather than misleading; a zero baseline is a real zero
 and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. A share link's stats never carry a
 comparison, because the baseline would read before the shared range. Ratios combine numerators and denominators,
 so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample

@@ -2877,8 +2877,9 @@ export class Store {
   /**
    * Reads one stat over exactly [from, to) when its partial edge slots can be counted from raw
    * events, with whole slots between them read from rollups. `complete` is false when a partial
-   * edge slot needs raw events that are not kept (or were purged), leaving the caller to fall
-   * back to aligned rollup windows; filtered queries already read raw events and are complete.
+   * edge slot needs raw events that are not kept (or were purged), or when the rollup history
+   * itself was purged; callers can then fall back to aligned rollup windows. Filtered queries
+   * already read raw events, and are complete only when raw events cover the whole window.
    */
   countStatsExact(queries: StatQuery[], from: number, to: number, rawCompleteFrom = this.rawCompleteFrom(to)): StatWindowCount[] {
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
@@ -2967,12 +2968,23 @@ export class Store {
       }
       return best ? best.value : null;
     };
+    // A range exactly as long as raw retention can start moments before the cutoff because the
+    // request took time before this clock was read; that is full coverage, not a gap.
+    const rawCovered = (start: number, end: number): boolean =>
+      start >= rawCompleteFrom || (rawCompleteFrom < end && rawCompleteFrom - start <= RAW_EDGE_MS);
+    const incomplete = (): StatWindowCount => ({
+      value: null,
+      samples: 0,
+      parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
+      complete: false,
+    });
     return queries.map((rawQuery) => {
       if (rawQuery.where.length) {
         const counted = this.countStats([rawQuery], from, to)[0]!;
-        return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: true };
+        return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: from < to ? rawCovered(from, to) : true };
       }
       const q = { ...rawQuery, metric: rawQuery.metric ?? "total" } as Query;
+      if (from < to && from < this.rollupCoverageFrom()) return incomplete();
       const segments: Segment[] = [];
       if (from < to) {
         const startSlot = floorTo(from, SLOT);
@@ -2992,18 +3004,12 @@ export class Store {
           if (trailing) segments.push({ kind: "raw", lo: endSlot, hi: to });
         }
       }
-      const incomplete = (): StatWindowCount => ({
-        value: null,
-        samples: 0,
-        parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
-        complete: false,
-      });
       if (segments.some((s) => {
         if (s.kind !== "rollup") return false;
         const size = this.statSlotSize(s.lo);
         return s.lo % size !== 0 || s.hi % size !== 0;
       })) return incomplete();
-      if (segments.some((s) => s.kind === "raw" && s.lo < rawCompleteFrom)) return incomplete();
+      if (segments.some((s) => s.kind === "raw" && !rawCovered(s.lo, s.hi))) return incomplete();
       const totals = emptyTotals();
       for (const segment of segments) {
         const part = segment.kind === "raw" ? addRaw(q.name, segment.lo, segment.hi) : addRollup(q.name, segment.lo, segment.hi);
