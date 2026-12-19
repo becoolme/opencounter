@@ -206,6 +206,26 @@ function cleanText(raw: string): string {
   return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
+/** Drops unpaired surrogates and keeps a cut from splitting a surrogate pair. */
+function truncateText(raw: string, max: number): string {
+  let clean = "";
+  for (let i = 0; i < raw.length && clean.length < max; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = raw.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (clean.length + 2 > max) break;
+        clean += raw[i]! + raw[i + 1]!;
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    clean += raw[i]!;
+  }
+  return clean;
+}
+
 function normalizeEndpoint(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
@@ -260,7 +280,7 @@ function sanitizeProps(raw: unknown, base?: PageviewProps): PageviewProps {
     for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
       if (Object.keys(out).length >= MAX_PROPS) break;
       if (!PROP_KEY_RE.test(key)) continue;
-      if (typeof value === "string") out[key] = value.slice(0, MAX_PROP_STRING);
+      if (typeof value === "string") out[key] = truncateText(value, MAX_PROP_STRING);
       else if (typeof value === "number") {
         if (Number.isFinite(value)) out[key] = value;
       } else if (typeof value === "boolean" || value === null) out[key] = value;
@@ -365,7 +385,7 @@ function allowedUtmPairs(search: string, hashQuery: string): [string, string][] 
     for (const key of UTM_PARAMS) {
       const values = params.getAll(key);
       for (const value of values) {
-        const cleaned = cleanText(value).slice(0, 100);
+        const cleaned = truncateText(cleanText(value), 100);
         if (cleaned) found.set(key, cleaned);
       }
     }
@@ -829,11 +849,14 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
         return false;
       }
     }
-    // A path template must also replace identifiers in the transmitted URL.
+    // A path template must also replace identifiers in the transmitted URL. If that makes
+    // the encoded path (or URL) too long, keep the route and omit the URL instead of falling
+    // back to the original path, which the template may have been hiding identifiers in.
     if (page.url && page.route !== path) {
       const safe = new URL(page.url);
       safe.pathname = page.route;
-      page.url = safe.href;
+      const rewritten = safe.href;
+      page.url = safe.pathname.length <= MAX_PATH && rewritten.length <= MAX_URL ? rewritten : null;
     }
     if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
       // A path too long for the web contract stays a page-view identity but is not sent as route.

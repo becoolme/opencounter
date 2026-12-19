@@ -392,7 +392,7 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 <tr><td><code>referrerHost</code></td><td><code>web.referrer</code></td><td>yes</td><td>External referrer host, kept with campaigns too; null when there is no external referrer</td></tr>
 <tr><td><code>source</code></td><td>UTMs, referrer, URL</td><td>no</td><td>Campaign source, external referrer host, <code>direct</code> or <code>Unknown</code></td></tr>
 <tr><td><code>channel</code></td><td>UTMs, referrer, URL</td><td>no</td><td>Campaign medium, <code>referral</code>, <code>direct</code> or <code>Unknown</code></td></tr>
-<tr><td><code>utmSource</code>, <code>utmMedium</code>, <code>utmCampaign</code>, <code>utmContent</code>, <code>utmTerm</code></td><td>page URL query</td><td>yes</td><td>Only the five allowed UTMs, each up to 100 characters</td></tr>
+<tr><td><code>utmSource</code>, <code>utmMedium</code>, <code>utmCampaign</code>, <code>utmContent</code>, <code>utmTerm</code></td><td>page URL query</td><td>yes</td><td>Only the five allowed UTMs, each up to 100 characters, shortened without splitting an emoji</td></tr>
 <tr><td><code>language</code></td><td><code>web.language</code></td><td>yes</td><td>First normalized language tag</td></tr>
 <tr><td><code>viewport</code></td><td><code>web.viewportWidth</code></td><td>yes</td><td><code>sm</code>, <code>md</code>, <code>lg</code> or <code>xl</code></td></tr>
 <tr><td><code>browser</code></td><td>request UA or <code>web.userAgent</code></td><td>yes</td><td>Bounded browser family</td></tr>
@@ -435,6 +435,7 @@ window.opencounter("init", {
 &lt;/script&gt;
 &lt;script defer src="${o}/tracker.js?v=${TRACKER_VERSION}"&gt;&lt;/script&gt;
 &lt;script&gt;/* after consent */ window.opencounter.enable(); /* later: disable(), pageview({ props, path, route, force }) */&lt;/script&gt;</code></pre>
+<p>A route template replaces the path in both <code>web.url</code> and <code>web.route</code>. If the encoded template path would exceed the URL path limit, <code>web.url</code> is omitted and the view is sent under its route alone, never under the original path. A thrown hook or invalid template drops the view.</p>
 <p><strong>Npm helper and server use.</strong> <code>npm install opencounter</code> provides the same tracker without the script tag, and a page-view method on the client for server-rendered views:</p>
 <pre><code>import { createPageviewTracker } from "opencounter/tracker";
 createPageviewTracker({ key: INGEST_KEY, endpoint: "${o}", beforeSend: (page) =&gt; page.path });
