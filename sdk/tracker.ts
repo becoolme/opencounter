@@ -605,7 +605,11 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   let attached = false;
   let beforeSend = config.beforeSend;
   let props = { ...config.props };
+  // `lastPath` deduplicates sends across automatic and manual page views, including virtual
+  // paths. `lastLocationPath` tracks the address-bar path observed by automatic triggers, so a
+  // manual virtual view does not make the unchanged location look like a new page.
   let lastPath: string | null = null;
+  let lastLocationPath: string | null = null;
   let sentAny = false;
   const sentAt: number[] = [];
 
@@ -764,13 +768,17 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       log("origin is not configured for this tracker");
       return false;
     }
+    const pathFromLocation = ctx?.path === path;
     const pathname = locationSnapshot(loc)?.pathname;
     if (config.exclude.some((pattern) => globMatch(pattern, path) || (pathname && globMatch(pattern, pathname)))) {
       lastPath = path;
+      if (pathFromLocation) lastLocationPath = path;
       log("excluded path", path);
       return false;
     }
-    if (!options.force && path === lastPath) {
+    const dedupePath = fromLocation ? lastLocationPath : lastPath;
+    if (pathFromLocation) lastLocationPath = path;
+    if (!options.force && path === dedupePath) {
       log("unchanged route", path);
       return false;
     }

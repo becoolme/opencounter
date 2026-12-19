@@ -137,6 +137,44 @@ describe("browser tracker", () => {
     expect(f.outgoing).toHaveLength(2);
   });
 
+  it("fixture: automatic triggers ignore a manual virtual page view", () => {
+    const f = browserFixture({ url: "https://shop.example/pricing" });
+    const t = tracker(f);
+    expect(f.outgoing.map((r) => r.body.web.route)).toEqual(["/pricing"]);
+
+    t.pageview({ path: "/virtual/step-2" });
+    expect(f.outgoing.map((r) => r.body.web.route)).toEqual(["/pricing", "/virtual/step-2"]);
+
+    // Tab switches after the virtual view are not page loads.
+    f.document.visibilityState = "hidden";
+    f.dispatch("document", "visibilitychange");
+    f.document.visibilityState = "visible";
+    f.dispatch("document", "visibilitychange");
+    expect(f.outgoing).toHaveLength(2);
+
+    // Unchanged-route bfcache restores are still deduplicated.
+    f.dispatch("window", "pageshow", { persisted: true });
+    expect(f.outgoing).toHaveLength(2);
+
+    // Query-only replaceState keeps the same canonical path and sends nothing.
+    f.history.replaceState({}, "", "/pricing?utm_source=newsletter");
+    expect(f.outgoing).toHaveLength(2);
+
+    // A real navigation after the virtual view still counts once.
+    f.history.pushState({}, "", "/about");
+    expect(f.outgoing.map((r) => r.body.web.route)).toEqual(["/pricing", "/virtual/step-2", "/about"]);
+
+    // Returning to the page the visitor was on before the virtual view counts again.
+    f.setUrl("/pricing");
+    f.dispatch("window", "popstate");
+    expect(f.outgoing.map((r) => r.body.web.route)).toEqual([
+      "/pricing",
+      "/virtual/step-2",
+      "/about",
+      "/pricing",
+    ]);
+  });
+
   it("waits for a hidden initial load and prerender activation", () => {
     const hidden = browserFixture({ url: "https://shop.example/hidden", visibilityState: "hidden" });
     tracker(hidden);
@@ -156,6 +194,15 @@ describe("browser tracker", () => {
     // bfcache restore of the unchanged route (pageshow persisted) is deduplicated.
     prerendered.dispatch("window", "pageshow", { persisted: true });
     expect(prerendered.outgoing).toHaveLength(1);
+
+    // A manual view of the same address still counts as having seen that location.
+    const manual = browserFixture({ url: "https://shop.example/hidden", visibilityState: "hidden" });
+    const manualTracker = tracker(manual);
+    manualTracker.pageview({ path: "/hidden" });
+    expect(manual.outgoing).toHaveLength(1);
+    manual.document.visibilityState = "visible";
+    manual.dispatch("document", "visibilitychange");
+    expect(manual.outgoing).toHaveLength(1);
   });
 
   it("fixture: hash routing is opt-in and fragments never leave the page", () => {

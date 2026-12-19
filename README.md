@@ -643,9 +643,12 @@ token or a read key (`ocr_…`, `ocp_…`, `ocg_…`) in a page.
 The tracker sends the first visible load and SPA navigations (`pushState`, `replaceState`, `popstate`; `hashchange`
 only when hash routing is opted into with `data-hash`). It deduplicates unchanged canonical routes (query-only changes
 do not count), counts back/forward to a different route, waits for hidden/prerendered pages and deduplicated bfcache
-restores (`pageshow.persisted`), and never counts tab switches. `data-exclude` takes route globs; `data-manual` turns
-automatic page views off; `data-disabled` or `data-require-consent` starts with collection off until
-`window.opencounter.enable()`; `data-props` supplies explicit JSON props; `data-debug` logs locally;
+restores (`pageshow.persisted`), and never counts tab switches. Manual page views with a custom `path` or `url`
+(for example virtual steps) do not change the address-bar route used for automatic deduplication: tab switches,
+query-only `replaceState` calls and unchanged bfcache restores after one still send nothing, and a later real
+navigation counts normally. `data-exclude` takes route globs; `data-manual` turns automatic page views off;
+`data-disabled` or `data-require-consent` starts with collection off until `window.opencounter.enable()`;
+`data-props` supplies explicit JSON props; `data-debug` logs locally;
 `data-max-events-per-minute` caps traffic. A duplicated script tag is ignored after its first initialization.
 `disable()` and `destroy()` restore the original `history` methods when they are still the outermost wrapper; if
 another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
