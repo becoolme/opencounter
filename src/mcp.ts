@@ -104,6 +104,14 @@ function int(args: Record<string, unknown>, key: string): string | undefined {
   return String(v);
 }
 
+/** A list of strings as the endpoints take it: comma-separated, or nothing when empty. */
+function list(args: Record<string, unknown>, key: string, max: number): string | undefined {
+  const v = args[key];
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string") || v.length > max) throw new ToolError(`${key} must be a list of at most ${max} strings`);
+  return v.length ? (v as string[]).join(",") : undefined;
+}
+
 /** Drops parameters that were left out. */
 function params(p: Record<string, string | undefined>): Record<string, string> {
   return Object.fromEntries(Object.entries(p).filter((e): e is [string, string] => e[1] !== undefined));
@@ -259,7 +267,7 @@ const TOOLS: Tool[] = [
       properties: {
         name: NAME,
         range: { ...RANGE, default: "24h" },
-        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], description: "Point size. Defaults to 1h." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
         tz: { type: "string", description: "UTC offset for day boundaries, such as +08:00 or -05:00. Defaults to UTC." },
       },
       additionalProperties: false,
@@ -271,6 +279,8 @@ const TOOLS: Tool[] = [
         params({
           name: str(args, "name"),
           range: str(args, "range", "24h"),
+          from: str(args, "from"),
+          to: str(args, "to"),
           interval: str(args, "interval"),
           tz: str(args, "tz"),
         }),
@@ -324,6 +334,61 @@ const TOOLS: Tool[] = [
         ctx,
         "breakdown",
         params({ name, by: str(args, "by", "reason"), where: where(args), range: str(args, "range", "7d"), limit: int(args, "limit"), source: source === "archive" ? source : undefined }),
+      );
+    },
+  },
+  {
+    name: "web_report",
+    chart: true,
+    description:
+      "Page-view analytics over $pv events: pageviews and visitors in a summary, an aligned time series and breakdown rows. Dimensions: hostname, pathname, route, source, channel, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, country, region, browser, os, device, language, viewport, or prop:<key>; pass up to two in by for a bounded secondary breakdown. filters exact-match the same dimensions and missing values are the Unknown group. Visitor semantics are explicit in visitorModel: anonymous visitors are daily-salted per UTC day, while a distinctId counts once in the report scope. coverage tells how far back raw events reach and whether archive objects filled older data; truncation and cost/cardinality errors mean the scope must be narrowed rather than partial aggregates trusted. In a project, per-bucket visitor counts add because visitor salts are bucket-scoped.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: { ...RANGE, default: "24h" },
+        from: { type: "string", description: "Absolute start as an ISO 8601 time or epoch milliseconds. Overrides the range start." },
+        to: { type: "string", description: "Absolute end as an ISO 8601 time or epoch milliseconds. Defaults to now." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d"], description: "Point size. Defaults to 1h." },
+        tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
+        timezone: { type: "string", description: "Alias of tz; pass one, not both." },
+        metrics: { type: "array", items: { type: "string", enum: ["pageviews", "visitors"] }, minItems: 1, maxItems: 2, default: ["pageviews", "visitors"] },
+        by: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 2,
+          description: "Breakdown dimensions, or leave out for only the summary and series. Use prop:<key> for a custom event property.",
+        },
+        filters: {
+          type: "object",
+          description: 'Exact dimension values, such as {"source":"google","utm_campaign":"launch"}; null matches missing values through Unknown. Up to 5 entries.',
+          additionalProperties: { type: ["string", "number", "boolean", "null"] },
+          maxProperties: 5,
+        },
+        limit: { ...LIMIT(100), default: 20 },
+        cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
+        source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured for data older than raw retention; raw: retained events only; archive: archived events only", default: "auto" },
+      },
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const filters = args.filters;
+      if (filters !== undefined && filters !== null && (typeof filters !== "object" || Array.isArray(filters))) throw new ToolError("filters must be an object of dimension values");
+      if (Array.isArray(args.metrics) && args.metrics.length === 0) throw new ToolError("metrics must not be empty");
+      return ok(
+        ctx,
+        "web/report",
+        params({
+          range: str(args, "range", "24h"),
+          interval: str(args, "interval"),
+          tz: str(args, "tz"),
+          timezone: str(args, "timezone"),
+          metrics: list(args, "metrics", 2),
+          by: list(args, "by", 2),
+          filters: filters && typeof filters === "object" && !Array.isArray(filters) && Object.keys(filters).length ? JSON.stringify(filters) : undefined,
+          limit: int(args, "limit"),
+          cursor: str(args, "cursor"),
+          source: str(args, "source"),
+        }),
       );
     },
   },
@@ -929,7 +994,7 @@ async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<
       });
     case "resources/list":
       return reply(id, {
-        resources: [{ uri: CHART_URI, name: "chart", title: "OpenCounter chart", description: "Draws series, breakdowns and comparisons from a tool result.", mimeType: MCP_APP_MIME }],
+        resources: [{ uri: CHART_URI, name: "chart", title: "OpenCounter chart", description: "Draws series, breakdowns, comparisons and web reports from a tool result.", mimeType: MCP_APP_MIME }],
       });
     case "resources/templates/list":
       return reply(id, { resourceTemplates: [] });

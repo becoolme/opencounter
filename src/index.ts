@@ -39,7 +39,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
-import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, listArchive, newArchiveGeneration } from "./archive";
+import { ArchiveTooLarge, archiveBreakdown, archivedNdjson, archivedReportEvents, listArchive, newArchiveGeneration } from "./archive";
 import { ACTIVE_EVENT, ACTIVE_WINDOW_MS, mergeActiveSummaries, parseActiveWindow } from "./active";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
@@ -86,8 +86,24 @@ import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
+import { BUCKET_RE, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
+import {
+  REPORT_DIMENSIONS,
+  REPORT_LIMITS,
+  ReportError,
+  aggregateWebReportEvents,
+  decodeReportCursor,
+  encodeReportCursor,
+  namedTimeZoneOffsetMinutes,
+  mergeWebReportParts,
+  parseWebReportQuery,
+  reportMetrics,
+  reportPointStarts,
+  sortWebReportRows,
+  type WebReportEventRow,
+  type WebReportQuery,
+} from "./report";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -109,7 +125,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
+const API_KEY_ACTIONS = new Set(["GET /charts", "POST /charts/data", "GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /compare", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents", "GET /web/report", "GET /web/dimensions"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -159,6 +175,7 @@ export async function handleRequest(request: Request, env: Env, as?: PrincipalIn
     return await route(request, env, as ? normalizePrincipal(as) : undefined, options);
   } catch (err) {
     if (err instanceof HttpError) return error(err.status, err.code, err.message);
+    if (err instanceof ReportError) return error(400, err.code, err.message);
     console.error(err);
     return error(500, "internal_error", "Something went wrong");
   }
@@ -413,7 +430,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks, stats, alerts and comparisons only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, web reports, marks, stats, alerts and comparisons only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
@@ -873,6 +890,207 @@ async function deleteBucket(stub: BucketStub, registry: RegistryStub, bucket: st
   return true;
 }
 
+interface WebReportBucketScan {
+  bucket: string;
+  events: WebReportEventRow[];
+  rawFrom: number;
+  archiveUsed: boolean;
+  archiveObjects: number;
+  archiveStart: number | null;
+  coverageStart: number;
+  complete: boolean;
+}
+
+function reportCostError(): ReportError {
+  return new ReportError(
+    "report_cost_exceeded",
+    `The report scans more than ${REPORT_LIMITS.maxScanEvents} page views (at most ${REPORT_LIMITS.maxScanEventsPerBucket} in one bucket); narrow the range or read fewer buckets`,
+  );
+}
+
+/** Reads one bucket's raw and, when asked and available, archived `$pv` rows within the report cost budget. */
+async function scanWebReportBucket(
+  r2: R2Bucket | undefined,
+  registry: RegistryStub,
+  target: { bucket: string; stub: BucketStub },
+  query: WebReportQuery,
+  budget: { remaining: number },
+): Promise<WebReportBucketScan | null> {
+  const scanRaw = query.source !== "archive";
+  const rawLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket, budget.remaining);
+  const raw = await target.stub.webReportEvents({ from: query.from, to: query.to, limit: Math.max(1, rawLimit), scan: scanRaw });
+  if (!raw) return null;
+  if (raw.truncated || raw.events.length > budget.remaining) throw reportCostError();
+  budget.remaining -= raw.events.length;
+
+  let archiveUsed = false;
+  let archiveCount = 0;
+  let archiveStart: number | null = null;
+  let archived: WebReportEventRow[] = [];
+  if (query.source === "archive" && !r2) needArchive(undefined);
+  const archiveTo = query.source === "archive" ? query.to : Math.min(query.to, raw.rawFrom);
+  const useArchive = archiveTo > query.from && (query.source === "archive" || (query.source === "auto" && r2 !== undefined));
+  if (useArchive && r2) {
+    const objects = await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo);
+    if (objects !== null) archiveUsed = true;
+    if (objects !== null && objects.length) {
+      const firstTimes = objects.map((object) => (object.first ? Date.parse(object.first) : NaN)).filter(Number.isFinite);
+      archiveStart = firstTimes.length ? Math.min(...firstTimes) : Date.parse(`${objects[0]!.day}T00:00:00.000Z`);
+      const archiveLimit = Math.min(REPORT_LIMITS.maxScanEventsPerBucket - raw.events.length, budget.remaining);
+      const rows = await archivedReportEvents(
+        r2,
+        objects,
+        { name: PAGE_VIEW, where: [], from: query.from, to: archiveTo, deletedThrough: (await target.stub.eventDeletions()) ?? {} },
+        Math.max(1, archiveLimit),
+      );
+      if (rows.truncated || rows.events.length > archiveLimit || rows.events.length > budget.remaining) throw reportCostError();
+      archived = rows.events;
+      archiveCount = objects.length;
+      budget.remaining -= rows.events.length;
+    }
+  }
+
+  // Archive and raw can overlap briefly after an archive write and before its purge. Raw-event ids
+  // are generation-scoped and strictly increasing, so the duplicate is exact and safe to drop.
+  const seen = new Set<number>();
+  const events: WebReportEventRow[] = [];
+  for (const event of [...raw.events, ...archived]) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    events.push(event);
+  }
+
+  const archiveEvidence = useArchive ? archiveStart : null;
+  const evidence =
+    query.source === "raw"
+      ? raw.rawFrom
+      : query.source === "archive"
+        ? (archiveEvidence ?? Infinity)
+        : Math.min(raw.rawFrom, archiveEvidence ?? Infinity);
+  const complete = evidence <= query.from;
+  const coverageStart = complete ? query.from : Math.min(evidence, query.to);
+  return {
+    bucket: target.bucket,
+    events,
+    rawFrom: raw.rawFrom,
+    archiveUsed,
+    archiveObjects: archiveCount,
+    archiveStart,
+    coverageStart,
+    complete,
+  };
+}
+
+function webReportVisitorModel() {
+  return {
+    anonymous: "daily-salted",
+    detail:
+      "Anonymous visitors use a bucket-scoped salted hash that changes every UTC day, so one anonymous person counts once per UTC day in the report scope; a distinctId counts once over the whole scope.",
+    crossBucket: "additive: visitor counts are summed over buckets because visitor salts are bucket-scoped",
+  };
+}
+
+/** The reusable `$pv` report read behind bucket, project and MCP surfaces. */
+async function webReportRead(
+  archive: R2Bucket | undefined,
+  registry: RegistryStub,
+  targets: { bucket: string; stub: BucketStub }[],
+  inputQuery: WebReportQuery,
+  includeBuckets: boolean,
+): Promise<Response> {
+  const scope = JSON.stringify(targets.map((target) => target.bucket));
+  const cursor = decodeReportCursor(inputQuery.cursor, inputQuery, scope);
+  if (typeof cursor === "string") throw bad(cursor);
+  const query = { ...inputQuery, from: cursor.from, to: cursor.to };
+  if (query.timeZoneName) query.offsetMinutes = namedTimeZoneOffsetMinutes(query.timeZoneName, query.from);
+  if (reportPointStarts(query).length > REPORT_LIMITS.maxPoints) throw bad(`At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`);
+
+  const scans: WebReportBucketScan[] = [];
+  const budget = { remaining: REPORT_LIMITS.maxScanEvents };
+  for (const target of targets) {
+    const scan = await scanWebReportBucket(archive, registry, target, query, budget);
+    if (scan) scans.push(scan);
+  }
+  const merged = scans.length ? mergeWebReportParts(scans.map((scan) => aggregateWebReportEvents(scan.events, query))) : aggregateWebReportEvents([], query);
+  const sorted = sortWebReportRows(merged.rows, query);
+  const offset = cursor.offset;
+  const pageRows = sorted.slice(offset, offset + query.limit);
+  const nextOffset = offset + query.limit;
+  const nextCursor = nextOffset < sorted.length ? encodeReportCursor(nextOffset, query, scope) : null;
+  const starts = reportPointStarts(query);
+
+  const rawFrom = scans.length ? Math.max(...scans.map((scan) => scan.rawFrom)) : query.from;
+  const coverageStart = scans.length ? Math.max(...scans.map((scan) => scan.coverageStart)) : query.from;
+  const complete = scans.every((scan) => scan.complete);
+  const archiveStarts = scans.map((scan) => scan.archiveStart).filter((t): t is number => t !== null);
+  const archiveObjects = scans.reduce((n, scan) => n + scan.archiveObjects, 0);
+  const archiveUsed = scans.some((scan) => scan.archiveUsed);
+  const rawGap = rawFrom > query.from ? { from: iso(query.from), to: iso(Math.min(rawFrom, query.to)), reason: "raw_retention" } : null;
+  const perBucket = scans.map((scan) => ({
+    bucket: scan.bucket,
+    start: iso(scan.coverageStart),
+    rawFrom: iso(scan.rawFrom),
+    complete: scan.complete,
+    archiveObjects: scan.archiveObjects,
+  }));
+
+  return json(200, {
+    from: iso(query.from),
+    to: iso(query.to),
+    timezone: query.timezone,
+    offsetMinutes: query.offsetMinutes,
+    interval: query.interval,
+    resolution: "raw",
+    metrics: query.metrics,
+    dimensions: query.dimensions.map((dimension) => dimension.name),
+    filters: query.filterInput,
+    source: query.source,
+    summary: reportMetrics(query, merged.summary),
+    series: merged.points.map((point, i) => ({ start: iso(starts[i]!), ...reportMetrics(query, point) })),
+    rows: pageRows.map((row) => ({ dimensions: row.dimensions, ...reportMetrics(query, row) })),
+    paging: {
+      limit: query.limit,
+      returned: pageRows.length,
+      totalRows: sorted.length,
+      nextCursor,
+    },
+    coverage: {
+      start: iso(coverageStart),
+      complete,
+      rawFrom: iso(rawFrom),
+      rawGap,
+      sources: [...(query.source === "archive" ? [] : ["raw"]), ...(archiveUsed ? ["archive"] : [])],
+      archive: {
+        used: archiveUsed,
+        objects: archiveObjects,
+        start: archiveStarts.length ? iso(Math.min(...archiveStarts)) : null,
+      },
+      ...(includeBuckets ? { perBucket } : {}),
+    },
+    truncated: { rows: nextCursor !== null },
+    visitorModel: webReportVisitorModel(),
+    ...(includeBuckets ? { buckets: targets.map((target) => target.bucket) } : {}),
+  });
+}
+
+function webReportDimensionsResponse() {
+  return json(200, {
+    metrics: ["pageviews", "visitors"],
+    dimensions: REPORT_DIMENSIONS.map((dimension) => ({
+      name: dimension.name,
+      aliases: dimension.aliases,
+      description: dimension.description,
+      missing: "Unknown",
+    })),
+    props: {
+      name: "prop:<key>",
+      description: "A validated exact user-property dimension, such as prop:variant; missing values group as Unknown",
+    },
+    maxBreakdownDimensions: 2,
+    visitorModel: webReportVisitorModel(),
+  });
+}
+
 function monitorBad(message: string): HttpError {
   return new HttpError(400, "invalid_monitoring", message);
 }
@@ -1129,6 +1347,15 @@ async function bucketAction(
       const active = await stub.active({ name, windowMs, identifiedOnly, asOf: now });
       return active ? json(200, active) : missing();
     }
+    case "GET /web/report": {
+      const parsed = parseWebReportQuery(q, now);
+      if (typeof parsed === "string") throw bad(parsed);
+      if (!(await stub.info())) return missing();
+      return webReportRead(archive, registry, [{ bucket, stub }], parsed, false);
+    }
+    case "GET /web/dimensions": {
+      return (await stub.info()) ? webReportDimensionsResponse() : missing();
+    }
     case "GET /breakdown": {
       const name = nameParam(q, true)!;
       const by = q.get("by") ?? "reason";
@@ -1161,7 +1388,12 @@ async function bucketAction(
       const { from, to } = range(q, now, 30 * DAY);
       const objects = await archiveObjects(r2, stub, registry, bucket, from, to);
       if (objects === null) return missing();
-      return json(200, { bucket, from: iso(from), to: iso(to), objects });
+      return json(200, {
+        bucket,
+        from: iso(from),
+        to: iso(to),
+        objects: objects.map(({ first: _first, last: _last, ...object }) => object),
+      });
     }
     case "GET /archive/events": {
       const r2 = needArchive(archive);
@@ -1645,6 +1877,8 @@ async function projectAction(
     case "GET /names":
     case "GET /series":
     case "GET /breakdown":
+    case "GET /web/report":
+    case "GET /web/dimensions":
     case "GET /props":
     case "GET /marks":
     case "GET /stats":
@@ -1764,6 +1998,21 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
         return r ? [{ bucket, type: r.type, points: r.points, summary: r.summary }] : [];
       });
       return json(200, { ...series, buckets, byBucket: perBucket });
+    }
+    case "GET /web/report": {
+      const parsed = parseWebReportQuery(q, now);
+      if (typeof parsed === "string") throw bad(parsed);
+      const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+      return webReportRead(
+        env.ARCHIVE,
+        registry,
+        buckets.map((bucket, i) => ({ bucket, stub: stubs[i]! })),
+        parsed,
+        true,
+      );
+    }
+    case "GET /web/dimensions": {
+      return webReportDimensionsResponse();
     }
     case "GET /breakdown": {
       const name = nameParam(q, true)!;

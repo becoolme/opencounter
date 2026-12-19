@@ -14,7 +14,7 @@ import { monitorState, type Freshness, type MonitorState, type MonitorStatus } f
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { ALERTS_SCHEMA } from "./alerts";
 import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
-import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import { PAGE_VIEW, totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
   HISTOGRAM_UNIT,
   HISTOGRAM_VERSION,
@@ -25,6 +25,7 @@ import {
 } from "./histogram";
 import type { WebContext } from "./web";
 import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
+import type { WebReportEventRow } from "./report";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -732,6 +733,13 @@ export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const valueCount = Number(row.value_count ?? 0);
   return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
 }
+
+/**
+ * The bounded raw scan behind web reports. It uses the `(name, ts)` index and never returns more
+ * than the caller's row budget plus one row, which is how the caller learns there was more.
+ */
+export const WEB_REPORT_SCAN_SQL = `SELECT id, ts, distinct_id, visitor, props, web FROM events INDEXED BY events_name_ts
+  WHERE name = ? AND ts >= ? AND ts < ? ORDER BY ts LIMIT ?`;
 
 /** What an insert did with a batch, including duplicate and conflict reporting for idempotency keys. */
 export type InsertResult =
@@ -2761,6 +2769,35 @@ export class Store {
   rawUniquesFrom(from: number, to: number): number | null {
     const since = this.getMeta("raw_visitors_since");
     return since === null ? null : Math.min(to, Math.max(from, Number(since)));
+  }
+
+  /**
+   * Up to `limit` raw `$pv` rows in [from, to) for a web report. `truncated` means there was at
+   * least one further row, so the caller must refuse or widen the budget rather than answer partial
+   * aggregates as if they were complete.
+   */
+  webReportEvents(q: { from: number; to: number; limit: number }): { events: WebReportEventRow[]; truncated: boolean } {
+    const rows = this.sql
+      .exec<{
+        id: number;
+        ts: number;
+        distinct_id: string | null;
+        visitor: string | null;
+        props: string | null;
+        web: string | null;
+      }>(WEB_REPORT_SCAN_SQL, PAGE_VIEW, q.from, q.to, q.limit + 1)
+      .toArray();
+    return {
+      truncated: rows.length > q.limit,
+      events: rows.slice(0, q.limit).map((r) => ({
+        id: Number(r.id),
+        ts: Number(r.ts),
+        distinctId: r.distinct_id,
+        visitor: r.visitor,
+        props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+        web: r.web ? (JSON.parse(r.web) as WebContext) : null,
+      })),
+    };
   }
 
   /** Raw events older than `before` that were not archived yet (id above `afterId`), oldest id first. */

@@ -1339,6 +1339,7 @@ describe("worker", () => {
       "query_series",
       "success_rate",
       "breakdown",
+      "web_report",
       "list_properties",
       "list_marks",
       "list_stats",
@@ -3216,6 +3217,179 @@ describe("worker", () => {
     expect(sharedPush).not.toHaveProperty("rejections");
     owner.ws.close();
     shared.ws.close();
+  });
+
+  it("serves reusable web reports at bucket and project scope with keys, paging and MCP parity", async () => {
+    expect((await admin("/v1/buckets/webreport", { method: "PUT" })).status).toBe(201);
+    const manageKey = ((await (await admin("/v1/buckets/webreport/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const readKey = ((await (await admin("/v1/buckets/webreport/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const now = Date.now();
+    const chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const view = (ts: number, user: string, url: string, referrer?: string) => ({
+      name: "$pv",
+      ts,
+      ip: user === "user-a" ? "203.0.113.10" : "203.0.113.11",
+      distinctId: user,
+      web: {
+        url,
+        ...(referrer ? { referrer } : {}),
+        language: "en-US",
+        viewportWidth: 1200,
+        userAgent: chrome,
+        country: "US",
+        region: "CA",
+      },
+      props: { variant: "control" },
+    });
+    const imported = await fetch(`${base}/v1/buckets/webreport/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${manageKey}` },
+      body: JSON.stringify({
+        events: [
+          view(now - 50 * 60_000, "user-a", "https://shop.example/pricing?utm_source=google&utm_medium=cpc&utm_campaign=launch", "https://google.com/search"),
+          view(now - 49 * 60_000, "user-a", "https://shop.example/docs/getting-started?utm_source=google&utm_medium=cpc&utm_campaign=launch", "https://google.com/search"),
+          view(now - 48 * 60_000, "user-b", "https://shop.example/pricing"),
+        ],
+      }),
+    });
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toMatchObject({ accepted: 3, raw: 3 });
+
+    const reportBase = (extra = "") => `/v1/buckets/webreport/web/report?range=1h&interval=1h${extra}`;
+    const reportUrl = (extra = "") => reportBase(`&metrics=pageviews,visitors${extra}`);
+    const first = (await (await admin(reportUrl("&by=source&limit=20"))).json()) as any;
+    expect(first.summary).toEqual({ pageviews: 3, visitors: 2 });
+    expect(first.rows.map((r: any) => [r.dimensions.source, r.pageviews, r.visitors])).toEqual([
+      ["google", 2, 1],
+      ["direct", 1, 1],
+    ]);
+    expect(first.series.reduce((n: number, p: any) => n + p.pageviews, 0)).toBe(3);
+    expect(first).toMatchObject({ resolution: "raw", timezone: "UTC", interval: "1h" });
+    expect(first.coverage).toMatchObject({ complete: true, rawGap: null });
+    expect(first.visitorModel.anonymous).toBe("daily-salted");
+    expect(first.visitorModel.crossBucket).toContain("additive");
+
+    const zoned = (await (await admin("/v1/buckets/webreport/web/report?from=2026-03-07T12:00:00Z&to=2026-03-10T12:00:00Z&interval=1d&timezone=America/New_York")).json()) as any;
+    expect(zoned.timezone).toBe("America/New_York");
+    expect(zoned.series.map((point: any) => point.start)).toEqual([
+      "2026-03-07T05:00:00.000Z",
+      "2026-03-08T05:00:00.000Z",
+      "2026-03-09T04:00:00.000Z",
+      "2026-03-10T04:00:00.000Z",
+    ]);
+
+    const google = (await (await admin(reportUrl(`&by=utm_campaign&filters=${encodeURIComponent(JSON.stringify({ source: "google", utm_campaign: "launch" }))}`))).json()) as any;
+    expect(google.summary).toEqual({ pageviews: 2, visitors: 1 });
+    expect(google.rows).toEqual([{ dimensions: { utm_campaign: "launch" }, pageviews: 2, visitors: 1 }]);
+    const missing = (await (await admin(reportUrl(`&by=utm_campaign&filters=${encodeURIComponent(JSON.stringify({ utm_campaign: null }))}`))).json()) as any;
+    expect(missing.summary).toEqual({ pageviews: 1, visitors: 1 });
+    expect(missing.rows[0].dimensions.utm_campaign).toBe("Unknown");
+
+    const secondary = (await (await admin(reportUrl("&by=source,pathname"))).json()) as any;
+    expect(secondary.rows.map((r: any) => [r.dimensions.source, r.dimensions.pathname, r.pageviews])).toEqual([
+      ["direct", "/pricing", 1],
+      ["google", "/docs/getting-started", 1],
+      ["google", "/pricing", 1],
+    ]);
+
+    const page1 = (await (await admin(reportUrl("&by=source&limit=1"))).json()) as any;
+    expect(page1.rows).toHaveLength(1);
+    expect(page1.paging).toMatchObject({ returned: 1, totalRows: 2 });
+    expect(page1.paging.nextCursor).toMatch(/^wr_/);
+    const page2 = (await (await admin(reportUrl(`&by=source&limit=1&cursor=${encodeURIComponent(page1.paging.nextCursor)}`))).json()) as any;
+    expect(page2.rows).toHaveLength(1);
+    expect(page2.rows[0].dimensions.source).toBe("direct");
+    expect(page2.from).toBe(page1.from);
+    expect(page2.to).toBe(page1.to);
+    expect(page2.paging.nextCursor).toBeNull();
+    expect((await admin(reportUrl(`&by=source&limit=1&cursor=${encodeURIComponent(page1.paging.nextCursor)}x`))).status).toBe(400);
+
+    const onlyVisitors = (await (await admin(reportBase("&metrics=visitors&by=source"))).json()) as any;
+    expect(onlyVisitors.summary).toEqual({ visitors: 2 });
+    expect(onlyVisitors.summary.pageviews).toBeUndefined();
+
+    const dimensions = (await (await admin("/v1/buckets/webreport/web/dimensions")).json()) as any;
+    expect(dimensions.dimensions.map((d: any) => d.name)).toEqual(expect.arrayContaining(["hostname", "pathname", "source", "channel", "referrer", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "country", "region", "browser", "os", "device", "language", "viewport"]));
+    expect(dimensions.props.name).toBe("prop:<key>");
+    expect((await admin(reportUrl("&by=not-a-dimension"))).status).toBe(400);
+    expect((await admin("/v1/buckets/nope/web/report?range=1h")).status).toBe(404);
+
+    const asKey = (key: string, path: string) => fetch(`${base}${path}`, { headers: { authorization: `Bearer ${key}` } });
+    expect((await asKey(readKey, reportUrl("&by=source"))).status).toBe(200);
+    expect((await fetch(`${base}${reportUrl("&by=source")}`)).status).toBe(401);
+    expect((await admin("/v1/buckets/webreport-other", { method: "PUT" })).status).toBe(201);
+    const otherKey = ((await (await admin("/v1/buckets/webreport-other/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await asKey(otherKey, reportUrl("&by=source"))).status).toBe(401);
+
+    const rpc = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_report", arguments: { range: "1h", interval: "1h", by: ["source"], metrics: ["pageviews", "visitors"] } } }),
+    });
+    expect(rpc.status).toBe(200);
+    const tool = ((await rpc.json()) as any).result;
+    expect(tool.isError).not.toBe(true);
+    expect(tool.structuredContent.summary).toEqual({ pageviews: 3, visitors: 2 });
+    expect(tool.structuredContent.rows.map((r: any) => [r.dimensions.source, r.pageviews])).toEqual([
+      ["google", 2],
+      ["direct", 1],
+    ]);
+
+    expect((await admin("/v1/buckets/webreport-b", { method: "PUT" })).status).toBe(201);
+    const manageB = ((await (await admin("/v1/buckets/webreport-b/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const importedB = await fetch(`${base}/v1/buckets/webreport-b/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${manageB}` },
+      body: JSON.stringify({ events: [view(now - 47 * 60_000, "user-a", "https://shop.example/pricing?utm_source=newsletter&utm_medium=email&utm_campaign=launch")] }),
+    });
+    expect(importedB.status).toBe(200);
+    expect((await admin("/v1/projects/webreport-p", { method: "PUT", body: JSON.stringify({ buckets: ["webreport", "webreport-b"] }) })).status).toBe(201);
+    const projectKey = ((await (await admin("/v1/projects/webreport-p/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    expect((await asKey(projectKey, "/v1/projects/webreport-p/web/report?range=1h")).status).toBe(200);
+    expect((await asKey(projectKey, "/v1/projects/webreport-p/web/report?range=1h&buckets=outside")).status).toBe(400);
+    const project = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&interval=1h&by=source")).json()) as any;
+    expect(project.summary).toEqual({ pageviews: 4, visitors: 3 });
+    expect(project.buckets).toEqual(["webreport", "webreport-b"]);
+    expect(project.coverage.perBucket.map((b: any) => b.bucket)).toEqual(["webreport", "webreport-b"]);
+    expect(project.visitorModel.crossBucket).toContain("additive");
+    const narrowed = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&buckets=webreport-b")).json()) as any;
+    expect(narrowed.summary).toEqual({ pageviews: 1, visitors: 1 });
+    expect(narrowed.buckets).toEqual(["webreport-b"]);
+    const projectPage = (await (await admin("/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1")).json()) as any;
+    expect(projectPage.paging.nextCursor).toMatch(/^wr_/);
+    expect((await admin(`/v1/projects/webreport-p/web/report?range=1h&by=source&limit=1&buckets=webreport-b&cursor=${encodeURIComponent(projectPage.paging.nextCursor)}`)).status).toBe(400);
+  });
+
+  it("fills web reports from the archive and makes raw-only retention gaps explicit", async () => {
+    const created = (await (await admin("/v1/buckets/webarch", { method: "PUT" })).json()) as { ingestKey: string };
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${created.ingestKey}` },
+      body: JSON.stringify([{ name: "$pv", ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive" } }]),
+    });
+    expect(sent.status).toBe(202);
+    expect((await admin("/v1/buckets/webarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+
+    const objects = async () => ((await (await admin("/v1/buckets/webarch/archive?range=2d")).json()) as { objects: unknown[] }).objects;
+    for (let i = 0; i < 30; i++) {
+      if ((await objects()).length) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    expect((await objects()).length).toBeGreaterThan(0);
+
+    const auto = (await (await admin("/v1/buckets/webarch/web/report?range=1h&by=utm_campaign")).json()) as any;
+    expect(auto.summary).toEqual({ pageviews: 1, visitors: 1 });
+    expect(auto.rows).toEqual([{ dimensions: { utm_campaign: "archive" }, pageviews: 1, visitors: 1 }]);
+    expect(auto.coverage.sources).toContain("archive");
+    expect(auto.coverage.archive.used).toBe(true);
+    expect(auto.coverage.rawGap).toMatchObject({ reason: "raw_retention" });
+
+    const archived = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=archive")).json()) as any;
+    expect(archived.summary).toEqual({ pageviews: 1, visitors: 1 });
+    const raw = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=raw")).json()) as any;
+    expect(raw.summary).toEqual({ pageviews: 0, visitors: 0 });
+    expect(raw.coverage.complete).toBe(false);
+    expect(raw.coverage.rawGap).toMatchObject({ reason: "raw_retention" });
   });
 
   it("archives each generation of a reused bucket name in its own namespace", async () => {

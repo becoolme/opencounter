@@ -1,5 +1,6 @@
 import { randomHex } from "./keys";
 import type { ArchivedEvent, BreakdownRow, PropFilter } from "./store";
+import type { WebReportEventRow } from "./report";
 import type { PropValue } from "./validate";
 
 /**
@@ -55,6 +56,9 @@ export interface ArchiveObject {
   day: string;
   size: number;
   events: number | null;
+  /** First and last event times recorded when the object was written; null in older objects. */
+  first: string | null;
+  last: string | null;
   uploaded: string;
 }
 
@@ -75,7 +79,17 @@ export async function listArchive(r2: ArchiveBucket, bucket: string, generation:
       if (day > last) return out;
       if (out.length >= MAX_ARCHIVE_OBJECTS) throw new ArchiveTooLarge();
       const n = Number(o.customMetadata?.events);
-      out.push({ key: o.key, day, size: o.size, events: Number.isFinite(n) ? n : null, uploaded: o.uploaded.toISOString() });
+      const firstAt = o.customMetadata?.first;
+      const lastAt = o.customMetadata?.last;
+      out.push({
+        key: o.key,
+        day,
+        size: o.size,
+        events: Number.isFinite(n) ? n : null,
+        first: typeof firstAt === "string" && Number.isFinite(Date.parse(firstAt)) ? firstAt : null,
+        last: typeof lastAt === "string" && Number.isFinite(Date.parse(lastAt)) ? lastAt : null,
+        uploaded: o.uploaded.toISOString(),
+      });
     }
     cursor = page.truncated ? page.cursor : undefined;
     startAfter = undefined;
@@ -208,8 +222,13 @@ function matches(e: ArchivedEvent, f: ArchiveFilter): boolean {
   return f.where.every((w) => (e.props?.[w.key] ?? null) === w.value);
 }
 
-/** Calls `each` for every archived event in `objects` that passes `filter`, one object at a time. */
-export async function eachArchived(r2: ArchiveBucket, objects: ArchiveObject[], filter: ArchiveFilter, each: (e: ArchivedEvent) => void): Promise<void> {
+/** Calls `each` for every archived event in `objects` that passes `filter`, one object at a time. Return false to stop early. */
+export async function eachArchived(
+  r2: ArchiveBucket,
+  objects: ArchiveObject[],
+  filter: ArchiveFilter,
+  each: (e: ArchivedEvent) => void | boolean,
+): Promise<void> {
   for (const o of objects) {
     const obj = await r2.get(o.key);
     if (!obj) continue;
@@ -217,9 +236,40 @@ export async function eachArchived(r2: ArchiveBucket, objects: ArchiveObject[], 
     for (const line of text.split("\n")) {
       if (!line) continue;
       const e = JSON.parse(line) as ArchivedEvent;
-      if (matches(e, filter)) each(e);
+      if (matches(e, filter) && each(e) === false) return;
     }
   }
+}
+
+/**
+ * Archived rows for a web report, bounded in the same way as the raw scan. `truncated` means at
+ * least one matching row was left unread, so an aggregate over `events` must not be presented as
+ * covering the requested scope.
+ */
+export async function archivedReportEvents(
+  r2: ArchiveBucket,
+  objects: ArchiveObject[],
+  filter: ArchiveFilter,
+  limit: number,
+): Promise<{ events: WebReportEventRow[]; truncated: boolean }> {
+  const events: WebReportEventRow[] = [];
+  let truncated = false;
+  await eachArchived(r2, objects, filter, (e) => {
+    if (events.length >= limit) {
+      truncated = true;
+      return false;
+    }
+    events.push({
+      id: e.id,
+      ts: Date.parse(e.ts),
+      distinctId: e.distinctId ?? null,
+      visitor: e.visitor ?? null,
+      props: e.props ?? null,
+      web: e.web ?? null,
+    });
+    return true;
+  });
+  return { events, truncated };
 }
 
 /** The archived events that pass `filter`, as NDJSON, streamed object by object. */
@@ -230,7 +280,9 @@ export function archivedNdjson(r2: ArchiveBucket, objects: ArchiveObject[], filt
     async pull(controller) {
       if (i >= objects.length) return controller.close();
       const lines: string[] = [];
-      await eachArchived(r2, [objects[i++]!], filter, (e) => lines.push(JSON.stringify(e)));
+      await eachArchived(r2, [objects[i++]!], filter, (e) => {
+        lines.push(JSON.stringify(e));
+      });
       if (lines.length) controller.enqueue(enc.encode(lines.join("\n") + "\n"));
     },
   });

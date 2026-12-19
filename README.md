@@ -351,7 +351,7 @@ curl -X POST https://<worker>/v1/buckets/myapp/import -H "authorization: Bearer 
 ## Query
 
 Read endpoints take `Authorization: Bearer $ADMIN_TOKEN`, or an [API key](#api-keys-and-embedded-charts) for
-`names`, `series` and `breakdown`. `from` / `to` take ISO times or epoch ms; `range=24h` (or `30m`, `7d`, up to `400d`)
+`names`, `series`, `breakdown` and web reports. `from` / `to` take ISO times or epoch ms; `range=24h` (or `30m`, `7d`, up to `400d`)
 counts back from `to`.
 
 | Endpoint | What it returns |
@@ -374,6 +374,8 @@ counts back from `to`.
 | `GET /v1/buckets/:b/active?window=5m&name&identified` | Rolling active visitors: `asOf`, `windowSeconds`, `activeVisitors`, `pageviews`, `coverage` and latest pages by normalized `web.route` (falling back to `props.page`) (default `$pv`, last five minutes; `name` selects another event, `identified=1` counts only `distinctId` visitors) |
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
+| `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views and visitors as a summary, aligned series and breakdown rows |
+| `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
@@ -426,6 +428,72 @@ curl "https://<worker>/v1/buckets/myapp/series?name=whois_inserted&interval=1h&i
 #   "submissionCount":2,"valueMin":616,"valueMax":738}}
 ```
 
+### Web reports
+
+`GET /v1/buckets/:b/web/report` is the reusable page-view read behind dashboards, server clients and the MCP
+`web_report` tool. It reads only `$pv` events and returns aggregates — never raw page URLs or full referrer
+URLs, user agents, visitor hashes or event rows:
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics=pageviews,visitors&by=source&limit=20" \
+  -H "authorization: Bearer $KEY"
+```
+
+- `metrics` is `pageviews`, `visitors` or both (default both). Page views count every `$pv`; both metrics come from the
+  same filtered `$pv` scope, and summary visitors are recomputed independently of the grouped rows.
+- `by` is empty or up to two comma-separated dimensions for a bounded secondary breakdown, such as `source,pathname`.
+  Dimensions are `hostname` (alias `host`), `pathname` (alias `path`), `route`, `source`, `channel`, `referrer`,
+  `utm_source`, `utm_medium`, `utm_campaign` (alias `campaign`), `utm_content`, `utm_term`, `country`, `region`,
+  `browser`, `os`, `device`, `language`, `viewport` and validated custom properties as `prop:<key>`.
+  `GET /v1/buckets/:b/web/dimensions` returns the same catalog.
+- `filters` is a URL-encoded JSON object of up to five exact dimension values, for example
+  `filters=%7B%22source%22%3A%22google%22%2C%22utm_campaign%22%3A%22launch%22%7D`. `null` matches a missing value;
+  missing dimensions are grouped and filtered as `Unknown`.
+- `interval` is `5m`, `15m`, `30m`, `1h` (default) or `1d`; `tz`/`timezone` is a fixed UTC offset such as `+08:00`
+  or an IANA zone such as `America/New_York`. Named-zone daily points follow local midnight across DST transitions;
+  `offsetMinutes` is the zone's effective offset at `from`.
+- `limit` is 1–100 rows per page (default 20). Rows sort by the requested metrics descending, then dimension values
+  ascending, so ties are stable. Pass the response's `paging.nextCursor` as `cursor` for the next page of the same
+  report query; the cursor pins the first page's absolute time window so a relative range does not drift.
+- `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
+  indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 50,000 candidate `$pv`
+  rows overall or 25,000 in one bucket, or group more than 5,000 dimension combinations, fails with a 400 cost or
+  cardinality error instead of returning partial aggregates.
+
+The response carries `summary`, `series` (aligned points with empty intervals as zeros), `rows`, `paging`,
+`resolution` (`raw` because reports aggregate event rows rather than materialized cross-products), `timezone`,
+`offsetMinutes`, `coverage` and `truncated`. `coverage.start`, `coverage.complete`, `coverage.rawFrom` and
+`coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. `truncated.rows` says whether
+more breakdown rows remain behind `nextCursor`.
+
+Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
+bucket-scoped salt that changes every UTC day, so that person counts once per UTC day represented in the report scope,
+not once over an arbitrary multi-day range. An event with a `distinctId` counts once over the whole report scope. In a
+project report, bucket visitor counts are added because the salts are bucket-scoped; one person seen in two buckets
+counts once in each bucket. `visitorModel` states this in the response.
+
+The project form is `GET /v1/projects/:p/web/report` with the same parameters. It adds `buckets` and per-bucket
+coverage, and `buckets=a,b` narrows the read as on the other project reads. Web reports need the admin token or a read
+key; public projects and share links do not expose them.
+
+Compatibility: the report is additive and read-only; no event, rollup or archive stored format changes. `$pv` rows
+written before the normalized `web` field existed (or without it) group its dimensions as `Unknown`.
+
+Yesterday's paths by campaign use absolute UTC boundaries and the bounded secondary breakdown:
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=pageviews,visitors&by=utm_campaign,pathname&limit=100" \
+  -H "authorization: Bearer $KEY"
+```
+
+There is no session model yet, so that query ranks all page paths by campaign rather than strictly landing paths. If the
+first view of a session is marked with a custom property such as `landing: true` — the forward-compatible shape to
+populate when session metrics exist — the exact landing report is:
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&to=2026-01-15T00:00:00Z&interval=1d&metrics=pageviews,visitors&by=utm_campaign,pathname&filters=%7B%22prop%3Alanding%22%3Atrue%7D&limit=100" \
+  -H "authorization: Bearer $KEY"
+```
 ## Inspect ingestion
 
 `GET /v1/buckets/:b/inspect` is the manager-only feed behind the dashboard's **Live Inspector**. It returns recent
@@ -453,7 +521,6 @@ Rejected entries of authenticated ingest or import requests appear only as a bat
 including deduplicated retries, which are valid input but contribute nothing. They live in memory only (at most 100
 entries for at most 15 minutes) and vanish when the bucket restarts; failed authentication is never attributed
 to a bucket. The response's `history` object says exactly how far raw events and diagnostics can reach.
-
 ## Unique visitors
 
 Each person counts once per UTC day, for each event name and for the bucket as a whole. A person is the event's
@@ -541,7 +608,8 @@ Migration is additive: opening a bucket adds the `web` column and leaves existin
 addresses and user agents are still only hashed or reduced and never stored, and no persistent visitor ID is added.
 
 When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
-`uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day.
+`uniques`) side by side, on public pages too. The `overview` endpoint returns them as `pv`, per UTC day. Use
+[web reports](#web-reports) to query these normalized dimensions directly.
 
 ### Browser tracker
 
@@ -676,8 +744,8 @@ curl "https://<worker>/v1/buckets/myapp/active?window=5m" -H "authorization: Bea
 
 ## API keys and embedded charts
 
-API keys belong to one bucket and are read-only by default. A read key can call `names`, `series` and `breakdown` (from a
-browser too: CORS is open), and renders charts for an `<iframe>`. It cannot list raw events, read bucket info or manage
+API keys belong to one bucket and are read-only by default. A read key can call `names`, `series`, `breakdown` and
+`web/report` (from a browser too: CORS is open), and renders charts for an `<iframe>`. It cannot list raw events, read bucket info or manage
 keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention, keys and
 deleting one event's data (see [Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
 
@@ -728,7 +796,7 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
   -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
-`/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown` and `/props` take the same parameters as the bucket endpoints;
+`/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown`, `/web/report` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
 buckets. Optional series metrics merge across buckets: submission counts add up, `valueMin`/`valueMax` take the
 smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
@@ -988,7 +1056,7 @@ project, or an all-scope key (`ocg_…`) for everything.
 ```
 
 Tools: `list_events`, `query_series`, `success_rate`, `breakdown` (with `where` to drill into property values, visitors per value, and `source: "archive"`),
-`list_properties`, `list_stats`, `list_marks`, `compare_ranges` and `estimate_queue_completion`, plus `find_stale_metrics` (monitored events that
+`web_report`, `list_properties`, `list_stats`, `list_marks`, `compare_ranges` and `estimate_queue_completion`, plus `find_stale_metrics` (monitored events that
 stopped reporting or never reported, paged) and `compare_periods` (one event's metric against a baseline window, with
 both windows, deltas, units, coverage and caveats), plus `list_buckets` and `list_projects` for an
 all-scope key. A manage key also gets `create_stat`, `update_stat`, `delete_stat`, `reorder_stats`, `add_mark`,

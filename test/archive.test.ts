@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ARCHIVE_QUARANTINE_PREFIX, archiveBreakdown, archiveKey, archivedNdjson, gzipLines, listArchive, migrateLegacyArchive } from "../src/archive";
+import { ARCHIVE_QUARANTINE_PREFIX, archiveBreakdown, archiveKey, archivedNdjson, archivedReportEvents, gzipLines, listArchive, migrateLegacyArchive } from "../src/archive";
 import type { ArchiveBucket } from "../src/archive";
 import type { ArchivedEvent } from "../src/store";
 
@@ -166,6 +166,43 @@ describe("archive", () => {
     const line = JSON.parse(text.trim());
     expect(line.web).toEqual(web);
     expect(text).not.toMatch(/secret|token|rawUrl|userAgent/);
+  });
+
+  it("reads bounded archived $pv rows for reports and never calls a truncated scan complete", async () => {
+    const { r2 } = fakeR2();
+    const page = (id: number, ts: string, visitor: string) => ({ ...ev(id, ts, null, { visitor }), name: "$pv" });
+    await put(r2, "site", GEN_A, "2026-11-01", [
+      page(1, "2026-11-01T10:00:00.000Z", "a"),
+      { ...ev(2, "2026-11-01T10:30:00.000Z", null), name: "signup" },
+      page(3, "2026-11-01T11:00:00.000Z", "a"),
+      page(4, "2026-11-01T12:00:00.000Z", "b"),
+    ]);
+
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const all = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to }, 10);
+    expect(all.truncated).toBe(false);
+    expect(all.events.map((e) => [e.id, e.visitor])).toEqual([
+      [1, "a"],
+      [3, "a"],
+      [4, "b"],
+    ]);
+
+    const bounded = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to }, 2);
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.events.map((e) => e.id)).toEqual([1, 3]);
+
+    const filtered = await archivedReportEvents(r2, objects, { name: "$pv", where: [], from, to, deletedThrough: { $pv: 3 } }, 10);
+    expect(filtered.events.map((e) => e.id)).toEqual([4]);
+
+    const legacy = page(5, "2026-11-01T12:30:00.000Z", "legacy") as Partial<ArchivedEvent>;
+    delete legacy.distinctId;
+    delete legacy.visitor;
+    await put(r2, "site", GEN_A, "2026-11-01", [legacy as ArchivedEvent]);
+    const oldObjects = await listArchive(r2, "site", GEN_A, from, to);
+    const legacyRows = await archivedReportEvents(r2, oldObjects, { name: "$pv", where: [], from: Date.parse("2026-11-01T12:15:00Z"), to }, 10);
+    expect(legacyRows.events[0]).toMatchObject({ id: 5, distinctId: null, visitor: null });
   });
 
   it("copies proven legacy objects into the generation and leaves rollback originals", async () => {

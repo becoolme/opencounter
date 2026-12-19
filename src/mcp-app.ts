@@ -110,6 +110,14 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     if (!s || typeof s !== "object") { app.appendChild(el("div", { class: "empty", text: "No chart for this result." })); return; }
     if (Array.isArray(s.points) && s.summary) series(s);
     else if (s.current && s.previous && s.change) compare(s);
+    else if (Array.isArray(s.series) && Array.isArray(s.rows) && s.summary) rows(
+      "Web report" + (s.dimensions && s.dimensions.length ? " by " + s.dimensions.join(", ") : ""),
+      span(s.from, s.to),
+      (s.rows.length ? s.rows.map(function (r) {
+        return { label: Object.keys(r.dimensions || {}).map(function (k) { return r.dimensions[k]; }).join(" · "), total: typeof r.pageviews === "number" ? r.pageviews : (r.visitors || 0), ok: 0, fail: 0, rate: null, uniques: r.visitors };
+      }) : [{ label: "All page views", total: typeof s.summary.pageviews === "number" ? s.summary.pageviews : (s.summary.visitors || 0), ok: 0, fail: 0, rate: null, uniques: s.summary.visitors }]),
+      "count"
+    );
     else if (Array.isArray(s.rows)) rows("Breakdown of " + s.name + " by " + s.by, span(s.from, s.to), s.rows.map(function (r) {
       return { label: r.key === null ? "(none)" : String(r.key), total: r.total, ok: r.ok, fail: r.fail, rate: r.successRate, uniques: r.uniques };
     }), s.by === "reason" ? "count" : "split");

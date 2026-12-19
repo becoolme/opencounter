@@ -626,6 +626,13 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? { keys: this.store.propKeys(q), rawFrom: this.rawFrom(q.from, q.to) } : null;
   }
 
+  /** Bounded raw `$pv` rows for a web report, with the raw-retention boundary. Null when there is no bucket. */
+  async webReportEvents(q: { from: number; to: number; limit: number; scan: boolean }) {
+    if (!this.store.isReady()) return null;
+    const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], truncated: false };
+    return { ...scanned, rawFrom: this.rawFrom(q.from, q.to) };
+  }
+
   /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
   /**
    * Visitors over exactly [from, to), or null when raw events do not cover the whole range. None
