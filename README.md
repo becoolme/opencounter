@@ -79,7 +79,7 @@ counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" } }
 counter.success("export_run", { value: 1240 });          // value: e.g. duration in ms
 counter.failure("export_run", "timeout");
 counter.result("import_csv", ok, { reason: ok ? undefined : err.code });
-counter.gauge("users_total", 12873);                      // a reading: the latest one is shown
+counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" }); // a reading, monitored for freshness
 counter.timing("request_duration", 350);                  // ms sample: count, mean, P50, P95, P99
 counter.track("$pv", { ip: req.ip, props: { page: "/pricing" } }); // a page view; see Page views
 // From a server, pass the original visitor's context; the server's own UA and location are never used.
@@ -202,6 +202,38 @@ the latest reading up to the end of its interval (carried forward until the next
 and in `names` is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the
 latest reading per slot, so gauge history lasts as long as the counts.
 
+### Freshness monitors
+
+A reading of `0` is different from a reading that stopped arriving. Any event can have an optional per-bucket
+`expectedIntervalMs` and `graceMs`; the SDK shorthand declares them as compact durations:
+
+```ts
+counter.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" });
+```
+
+A sample at 12:00 with those settings becomes `stale` at 12:06 and becomes `fresh` again on the next live sample.
+`GET /v1/buckets/:b/names` (and therefore the dashboard's overview) returns `lastSeenAt`, `staleAt` and `state`
+(`never_seen`, `fresh`, `stale` or `unmonitored`) for each event. `lastSeenAt` uses event time, only moves forward,
+and is kept independently of raw-event retention, so importing older data neither moves it backwards nor makes old
+data look fresh. Monitored events are listed even when they have no sample in the queried range.
+
+Managers can edit or clear monitors directly; a manual setting wins over later producer declarations, and clearing
+turns monitoring off until a manager sets it again:
+
+```bash
+curl -X PUT "https://<worker>/v1/buckets/myapp/monitoring" \
+  -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"name":"pool_size","type":"gauge","expectedInterval":"5m","grace":"1m"}'
+curl -X DELETE "https://<worker>/v1/buckets/myapp/monitoring?name=pool_size" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+Durations accept milliseconds or compact strings such as `"30s"`, `"5m"`, `"1h"` and `"7d"`, up to 3650 days; invalid settings are
+rejected. Read keys can list monitors with `GET /v1/buckets/:b/monitoring`; manage keys can change them. The dashboard
+shows a dash before the first sample, a real zero for a fresh zero, and a muted last value with its age when stale.
+It recomputes freshness on a timer even when no live traffic arrives. In a project, a stale or missing bucket makes the merged event stale, or `never_seen` when none of its
+monitored buckets has reported yet; the tightest interval and grace are shown.
+
 | Limit | Value |
 | --- | --- |
 | Events per request | 500 |
@@ -297,7 +329,10 @@ counts back from `to`.
 | --- | --- |
 | `GET /v1/buckets` | All buckets |
 | `GET /v1/buckets/:b` | Bucket info |
-| `GET /v1/buckets/:b/names?from&to` | Event names with counts and unique visitors, most frequent first (default last 7 days) |
+| `GET /v1/buckets/:b/names?from&to` | Event names with counts, unique visitors and freshness state, most frequent first (default last 7 days) |
+| `GET /v1/buckets/:b/monitoring` | Freshness monitors; read keys may list them |
+| `PUT /v1/buckets/:b/monitoring` | Create or replace a freshness monitor (manage key) |
+| `DELETE /v1/buckets/:b/monitoring?name` | Clear a freshness monitor (manage key) |
 | `GET /v1/buckets/:b/series?name&interval&from&to&tz` | Counts per interval with empty points filled in |
 | `GET /v1/buckets/:b/overview?range&interval&tz&name` | Everything a dashboard view needs in one request: series, previous span, names, the 12 busiest events' series, failure reasons, marks, daily unique visitors, the `$pv` page views per day (and, for a range of a day or less, the range's own from raw events), stats and (admin only) the newest raw events |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
@@ -320,6 +355,7 @@ counts back from `to`.
   reading. For a timing, each point and the summary also carry `timing` with `count`, `sum`, `mean`, approximate
   `p50`/`p95`/`p99` in ms, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`; empty intervals
   return null percentiles and mean, and non-timing series return `timing: null`.
+  A series for one event also carries its freshness fields.
 - Points and the `summary` also carry `uniques`, the [unique visitors](#unique-visitors).
 - `resolution` says which counts answered: `5m`, `1h` or `1d`. A range that starts before the finer counts were
   removed is read from a coarser tier, and `interval` is raised to match (a `15m` request over last year's data comes

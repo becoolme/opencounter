@@ -1,5 +1,6 @@
 import { mergeTiming, type TimingStats } from "./histogram";
 import { ROLLUP_TIERS } from "./retention";
+import type { Freshness } from "./monitor";
 import { counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesResult, type SeriesPoint } from "./store";
 
 /**
@@ -37,14 +38,38 @@ export function sumNullable(list: (number | null | undefined)[]): number | null 
   return sum;
 }
 
+const UNMONITORED: Freshness = { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" };
+
+function mergeFreshness(rows: Freshness[]): Freshness {
+  const monitored = rows.filter((r) => r.expectedIntervalMs !== null);
+  if (!monitored.length) {
+    const seen = rows.map((r) => r.lastSeenAt).filter((v): v is string => v !== null).sort();
+    return { ...UNMONITORED, lastSeenAt: seen.at(-1) ?? null };
+  }
+  const seen = monitored.map((r) => r.lastSeenAt).filter((v): v is string => v !== null).sort();
+  const stale = monitored.map((r) => r.staleAt).filter((v): v is string => v !== null).sort();
+  const state = monitored.every((r) => r.state === "never_seen")
+    ? ("never_seen" as const)
+    : monitored.some((r) => r.state === "stale" || r.state === "never_seen")
+      ? ("stale" as const)
+      : ("fresh" as const);
+  return {
+    lastSeenAt: seen[0] ?? null,
+    staleAt: stale[0] ?? null,
+    state,
+    expectedIntervalMs: Math.min(...monitored.map((r) => r.expectedIntervalMs!)),
+    graceMs: Math.min(...monitored.map((r) => r.graceMs ?? 0)),
+  };
+}
+
 /** Series from the same from, to, interval and offset, so their points line up one for one. */
 export function mergeSeries(
   list: SeriesResult[],
-  fallback: Omit<SeriesResult, "type" | "points" | "summary" | "resolution">,
+  fallback: Pick<SeriesResult, "interval" | "from" | "to">,
 ): SeriesResult {
   const first = list[0];
   if (!first) {
-    return { ...fallback, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null, timing: null } };
+    return { ...fallback, ...UNMONITORED, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null, timing: null } };
   }
   const type = list.some((s) => s.type === "timing") ? "timing" : list.some((s) => s.type === "gauge") ? "gauge" : "counter";
   const timingOf = (get: (s: SeriesResult) => SeriesPoint | SeriesResult["summary"], total: (s: SeriesResult) => number): TimingStats | null => {
@@ -61,6 +86,7 @@ export function mergeSeries(
     resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
     from: first.from,
     to: first.to,
+    ...mergeFreshness(list),
     points: first.points.map((p, i) => ({
       start: p.start,
       ...sumCounts(list.map((s) => s.points[i] ?? p)),
@@ -88,7 +114,8 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
         name,
         type,
         ...sumCounts(rows),
-        lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
+      lastSeen: rows.map((r) => r.lastSeen).filter((v): v is string => v !== null).sort().at(-1) ?? null,
+      ...mergeFreshness(rows),
         uniques: sumNullable(rows.map((r) => r.uniques)),
         timing: timing && rows.some((r) => r.type !== "timing" && r.total > 0) ? degradeTiming(timing) : timing,
       };

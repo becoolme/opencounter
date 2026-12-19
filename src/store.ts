@@ -1,4 +1,5 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
+import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
@@ -148,7 +149,12 @@ export function rawCutoff(raw: number, now: number): number {
 export interface NameSummary extends Counts {
   name: string;
   type: EventType;
-  lastSeen: string;
+  lastSeen: string | null;
+  lastSeenAt: string | null;
+  staleAt: string | null;
+  state: MonitorState;
+  expectedIntervalMs: number | null;
+  graceMs: number | null;
   /**
    * Unique visitors summed over the UTC days the range touches: a person counts once per day.
    * Null for gauges and when no visitor was counted on those days yet.
@@ -166,7 +172,7 @@ export interface SeriesPoint extends Counts {
   timing: TimingStats | null;
 }
 
-export interface SeriesResult {
+export interface SeriesResult extends Freshness {
   /** The event's type; `counter` when the series covers every event name. */
   type: EventType;
   interval: Interval;
@@ -468,6 +474,27 @@ const MIGRATIONS = [
     deleted_at INTEGER NOT NULL,
     through_id INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS event_monitoring (
+    name TEXT PRIMARY KEY,
+    type TEXT,
+    expected_interval_ms INTEGER,
+    grace_ms INTEGER,
+    settings_source TEXT,
+    last_seen_at INTEGER
+  ) WITHOUT ROWID`,
+  `INSERT INTO event_monitoring (name, type, last_seen_at)
+    SELECT r.name, MIN(et.type) AS type, MAX(COALESCE(r.value_last_ts, r.slot)) AS last_seen_at
+    FROM (
+      SELECT name, slot, value_last_ts FROM rollups
+      UNION ALL SELECT name, slot, value_last_ts FROM rollups_1h
+      UNION ALL SELECT name, slot, value_last_ts FROM rollups_1d
+      UNION ALL SELECT name, ts AS slot, NULL AS value_last_ts FROM events
+    ) AS r LEFT JOIN event_types AS et ON et.name = r.name
+    GROUP BY r.name
+    ON CONFLICT (name) DO UPDATE SET
+      type = COALESCE(event_monitoring.type, excluded.type),
+      last_seen_at = MAX(COALESCE(event_monitoring.last_seen_at, excluded.last_seen_at), excluded.last_seen_at)`,
+  `CREATE INDEX IF NOT EXISTS event_monitoring_active ON event_monitoring (expected_interval_ms) WHERE expected_interval_ms IS NOT NULL`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -564,6 +591,31 @@ export function apiKey(row: ApiKeyRow): ApiKey {
 
 export function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
+}
+
+interface EventMonitorRow {
+  name: string;
+  type: string | null;
+  expected_interval_ms: number | null;
+  grace_ms: number | null;
+  settings_source: string | null;
+  last_seen_at: number | null;
+}
+
+function statusOfMonitor(row: EventMonitorRow, now: number): MonitorStatus {
+  const expected = row.expected_interval_ms === null ? null : Number(row.expected_interval_ms);
+  const grace = row.grace_ms === null ? null : Number(row.grace_ms);
+  const last = row.last_seen_at === null ? null : Number(row.last_seen_at);
+  const freshness = monitorState(expected, grace, last, now);
+  return {
+    name: row.name,
+    type: row.type === "timing" ? "timing" : row.type === "gauge" ? "gauge" : "counter",
+    expectedIntervalMs: expected,
+    graceMs: expected === null ? null : (grace ?? 0),
+    lastSeenAt: last === null ? null : iso(last),
+    staleAt: freshness.staleAt === null ? null : iso(freshness.staleAt),
+    state: freshness.state,
+  };
 }
 
 /** Thrown by `Store.insert` when events conflict with stored event types, before any write. */
@@ -923,6 +975,7 @@ export class Store {
       }
       this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM event_monitoring WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM timing_meta WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
       for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].bins} WHERE name = ?`, name);
@@ -962,6 +1015,53 @@ export class Store {
 
       return { deletedAt: now, throughId, raw, rollups, reasons, uniqueDays, typeMetadata };
     });
+  }
+
+  private monitorStatus(row: EventMonitorRow, now: number): MonitorStatus {
+    const status = statusOfMonitor(row, now);
+    if (row.last_seen_at !== null) status.type = this.typeOf(row.name);
+    return status;
+  }
+
+  monitoring(name: string, now: number = Date.now()): MonitorStatus | null {
+    const row = this.sql
+      .exec<EventMonitorRow>(`SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring WHERE name = ?`, name)
+      .toArray()[0];
+    return row ? this.monitorStatus(row, now) : null;
+  }
+
+  listMonitoring(now: number = Date.now()): MonitorStatus[] {
+    return this.sql
+      .exec<EventMonitorRow>(
+        `SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring
+         WHERE expected_interval_ms IS NOT NULL ORDER BY name`,
+      )
+      .toArray()
+      .map((row) => this.monitorStatus(row, now));
+  }
+
+  setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }, now: number = Date.now()): MonitorStatus {
+    this.sql.exec(
+      `INSERT INTO event_monitoring (name, type, expected_interval_ms, grace_ms, settings_source) VALUES (?, ?, ?, ?, 'manual')
+       ON CONFLICT (name) DO UPDATE SET
+         type = CASE WHEN EXISTS (SELECT 1 FROM event_types WHERE name = excluded.name AND type = 'gauge') THEN 'gauge' ELSE COALESCE(excluded.type, event_monitoring.type) END,
+         expected_interval_ms = excluded.expected_interval_ms,
+         grace_ms = excluded.grace_ms,
+         settings_source = excluded.settings_source`,
+      name,
+      settings.type ?? null,
+      settings.expectedIntervalMs,
+      settings.graceMs,
+    );
+    return this.monitoring(name, now)!;
+  }
+
+  clearMonitoring(name: string): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM event_monitoring WHERE name = ? AND expected_interval_ms IS NOT NULL`, name).toArray().length > 0;
+    if (found) {
+      this.sql.exec(`UPDATE event_monitoring SET expected_interval_ms = NULL, grace_ms = NULL, settings_source = 'cleared' WHERE name = ?`, name);
+    }
+    return found;
   }
 
   /**
@@ -1252,7 +1352,11 @@ export class Store {
       }));
       const gauges = new Set<string>();
       const timings = new Map<string, {unit:string; histogram:string}>();
+      const latest = new Map<string, {ts: number; type: EventType}>();
+      const declared = new Map<string, {expected:number; grace:number}>();
       for (const e of storedEvents) {
+        if (e.ts > (latest.get(e.name)?.ts ?? -Infinity)) latest.set(e.name, {ts:e.ts, type:e.type ?? "counter"});
+        if (e.expectedIntervalMs !== undefined) declared.set(e.name, {expected:e.expectedIntervalMs, grace:e.graceMs ?? 0});
         if (e.type === "timing") timings.set(e.name, {unit: e.unit ?? HISTOGRAM_UNIT, histogram: e.histogram ?? HISTOGRAM_VERSION});
         if (e.type === "gauge") gauges.add(e.name);
         for (const t of tiers) {
@@ -1363,6 +1467,31 @@ export class Store {
           name,
           meta.unit,
           meta.histogram,
+        );
+      }
+      for (const [name, seen] of latest) {
+        this.sql.exec(
+          `INSERT INTO event_monitoring (name, type, last_seen_at) VALUES (?, ?, ?)
+           ON CONFLICT (name) DO UPDATE SET
+             type = CASE WHEN EXISTS (SELECT 1 FROM event_types WHERE name = excluded.name AND type = 'gauge') THEN 'gauge' ELSE excluded.type END,
+             last_seen_at = MAX(COALESCE(event_monitoring.last_seen_at, excluded.last_seen_at), excluded.last_seen_at)`,
+          name,
+          seen.type,
+          seen.ts,
+        );
+      }
+      for (const [name, d] of declared) {
+        this.sql.exec(
+          `INSERT INTO event_monitoring (name, expected_interval_ms, grace_ms, settings_source) VALUES (?, ?, ?, 'sdk')
+           ON CONFLICT (name) DO UPDATE SET
+             expected_interval_ms = excluded.expected_interval_ms,
+             grace_ms = excluded.grace_ms,
+             settings_source = excluded.settings_source
+           WHERE (event_monitoring.settings_source IS NULL OR event_monitoring.settings_source = 'sdk')
+             AND (event_monitoring.settings_source IS NULL OR event_monitoring.expected_interval_ms IS NOT excluded.expected_interval_ms OR event_monitoring.grace_ms IS NOT excluded.grace_ms)`,
+          name,
+          d.expected,
+          d.grace,
         );
       }
       for (const t of tiers) {
@@ -1489,9 +1618,11 @@ export class Store {
     const spans = this.spans(q.from, q.to, HOUR, 0);
     const src = this.rollupRows(spans, null);
     const rows = this.sql
-      .exec<CountRow & { name: string; last_seen: number }>(
-        `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${src.sql}
-         GROUP BY name ORDER BY total DESC, name LIMIT ?`,
+      .exec<CountRow & { name: string; last_seen: number; monitor_name: string | null; monitor_type: string | null; expected_interval_ms: number | null; grace_ms: number | null; settings_source: string | null; last_seen_at: number | null }>(
+        `SELECT r.name, ${COUNT_COLUMNS}, MAX(r.slot) AS last_seen,
+           m.name AS monitor_name, m.type AS monitor_type, m.expected_interval_ms, m.grace_ms, m.settings_source, m.last_seen_at
+         FROM ${src.sql} AS r LEFT JOIN event_monitoring AS m ON m.name = r.name
+         GROUP BY r.name ORDER BY total DESC, r.name LIMIT ?`,
         ...src.bindings,
         q.limit,
       )
@@ -1529,7 +1660,17 @@ export class Store {
         uniques.set(r.name, Number(r.n));
       }
     }
-    return rows.map((row) => {
+    const now = Date.now();
+    const monitors = new Map<string, EventMonitorRow>(
+      this.sql
+        .exec<EventMonitorRow>(
+          `SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring
+           WHERE expected_interval_ms IS NOT NULL`,
+        )
+        .toArray()
+        .map((row) => [row.name, row]),
+    );
+    const out: NameSummary[] = rows.map((row) => {
       const meta = types.get(row.name);
       const type: EventType = meta?.type ?? "counter";
       const gauge = type === "gauge";
@@ -1542,15 +1683,51 @@ export class Store {
               { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null },
             )
           : null;
+      const joined = row.monitor_name === null ? null : {
+        name: row.monitor_name,
+        type: row.monitor_type,
+        expected_interval_ms: row.expected_interval_ms,
+        grace_ms: row.grace_ms,
+        settings_source: row.settings_source,
+        last_seen_at: row.last_seen_at,
+      };
+      const monitor = joined ?? monitors.get(row.name);
+      const full = monitor
+        ? statusOfMonitor(monitor, now)
+        : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" as const };
       return {
         name: row.name,
         type,
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
+        lastSeenAt: full.lastSeenAt,
+        staleAt: full.staleAt,
+        state: full.state,
+        expectedIntervalMs: full.expectedIntervalMs,
+        graceMs: full.graceMs,
         uniques: gauge || uStart >= q.to ? null : (uniques.get(row.name) ?? 0),
         timing,
       };
     });
+    const present = new Set(out.map((row) => row.name));
+    for (const row of monitors.values()) {
+      if (row.expected_interval_ms === null || present.has(row.name)) continue;
+      const status = this.monitorStatus(row, now);
+      const zero = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+      out.push({
+        name: row.name,
+        type: status.type, timing: null,
+        ...counts(zero, status.type === "gauge" ? this.latestBefore(row.name, q.to) : null),
+        lastSeen: status.lastSeenAt,
+        lastSeenAt: status.lastSeenAt,
+        staleAt: status.staleAt,
+        state: status.state,
+        expectedIntervalMs: status.expectedIntervalMs,
+        graceMs: status.graceMs,
+        uniques: null,
+      });
+    }
+    return out.sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, q.limit);
   }
 
   /**
@@ -1564,8 +1741,9 @@ export class Store {
     const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
     const size = INTERVALS[interval];
     const offset = q.offsetMinutes * 60_000;
+    const monitor = q.name === null ? null : this.monitoring(q.name);
     const meta = q.name !== null ? this.eventTypes().get(q.name) : undefined;
-    const type: EventType = meta?.type ?? "counter";
+    const type: EventType = meta?.type ?? monitor?.type ?? "counter";
     const gauge = type === "gauge";
     const timingName = type === "timing" ? q.name : null;
     const spans = this.spans(q.from, q.to, size, offset);
@@ -1631,6 +1809,15 @@ export class Store {
     const utcDays = interval === "1d" && q.offsetMinutes % 1440 === 0;
     const uniqueOn = (at: number) => (!u || !utcDays || u.known === null || at < u.known ? null : (u.days.get(at) ?? 0));
 
+    const freshness: Freshness = monitor
+      ? {
+          expectedIntervalMs: monitor.expectedIntervalMs,
+          graceMs: monitor.graceMs,
+          lastSeenAt: monitor.lastSeenAt,
+          staleAt: monitor.staleAt,
+          state: monitor.state,
+        }
+      : { expectedIntervalMs: null, graceMs: null, lastSeenAt: null, staleAt: null, state: "unmonitored" };
     const timingMeta = { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null };
     const timing = timingName !== null;
     return {
@@ -1639,6 +1826,7 @@ export class Store {
       resolution,
       from: iso(q.from),
       to: iso(q.to),
+      ...freshness,
       points: [...raw.entries()].map(([at, c]) => ({
         start: iso(at),
         ...counts(c, c.last),

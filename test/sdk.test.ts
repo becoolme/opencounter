@@ -76,6 +76,19 @@ describe("sdk", () => {
     expect(calls[0]!.events).toEqual([{ name: "users_total", type: "gauge", value: 12873, ts: 1_800_000_000_000 }]);
   });
 
+  it("normalizes a gauge freshness monitor to milliseconds", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    c.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" });
+    await c.flush();
+    expect(calls[0]!.events).toMatchObject([{ name: "pool_size", type: "gauge", value: 0, expectedIntervalMs: 300_000, graceMs: 60_000 }]);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "soon" })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: 0 })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "3651d" })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { expectedInterval: "5m", expectedIntervalMs: 60_000 })).toThrow(TypeError);
+    expect(() => c.gauge("pool_size", 1, { grace: "1m" })).toThrow(TypeError);
+  });
+
   it("sends page view web context with original visitor context", async () => {
     const { fn, calls } = fakeFetch([]);
     const c = createClient({ ...base, fetch: fn });

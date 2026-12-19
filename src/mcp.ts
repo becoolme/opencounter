@@ -212,7 +212,7 @@ const TOOLS: Tool[] = [
     name: "list_events",
     chart: true,
     description:
-      "Every event name seen in the range with its type (counter, gauge or timing), totals, ok and fail counts, success rate, value sum and average, when it was last seen, uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
+      "Every event name seen in the range with its type (counter, gauge or timing), totals, ok and fail counts, success rate, value sum and average, freshness (lastSeenAt, staleAt and state), uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
     inputSchema: {
       type: "object",
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 100 } },

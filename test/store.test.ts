@@ -65,7 +65,7 @@ describe("Store", () => {
     db.prepare(`INSERT INTO meta (k, v) VALUES ('key_hash', 'legacy')`).run();
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 18));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 21));
     db.exec(`DROP TABLE ingest_keys`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
@@ -92,7 +92,7 @@ describe("Store", () => {
     const schema = Number(first.getMeta("schema"));
     db.exec(`DROP TABLE event_deletions`);
     db.exec(`DELETE FROM meta WHERE k = 'events_next_id'`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 1));
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 4));
     db.prepare(`INSERT INTO events (id, ts, received_at, name) VALUES (3, ?, ?, 'old')`).run(T0, T0);
 
     const upgraded = new Store(sql, transaction);
@@ -1040,7 +1040,7 @@ describe("Store", () => {
     db.exec(`DROP TABLE timing_rollups_1d`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 11}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 14}' WHERE k = 'schema'`);
     db.exec(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('old', ${T0}, 2, 1, 1, 30, 2)`);
     db.exec(`INSERT INTO event_types (name, type) VALUES ('users', 'gauge')`);
     const upgraded = new Store(memorySql(db), transaction);
@@ -1173,14 +1173,14 @@ describe("Store usage", () => {
     const store = new Store(memorySql(db), (fn) => fn());
     expect(store.initialize("hash", T0)).toBe(true);
     // Make it look like a bucket from before daily usage: no table, no start time, and behind by
-    // that migration, the three ingest-key ones and the web-column one after it.
+    // that migration and the ones after it.
     const schema = Number(store.getMeta("schema"));
     db.exec(`DROP TABLE usage_daily`);
     db.exec(`DELETE FROM meta WHERE k = 'usage_daily_since'`);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`INSERT INTO usage (month, events) VALUES ('2001-01', 7)`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 19}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 22}' WHERE k = 'schema'`);
     db.exec(`ALTER TABLE stats DROP COLUMN metric`);
     db.exec(`ALTER TABLE events DROP COLUMN increment`);
 
@@ -1206,6 +1206,155 @@ describe("Store usage", () => {
   });
 });
 
+describe("Store freshness monitoring", () => {
+  it("turns stale at expectedInterval plus grace and recovers on the next sample", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon, { type: "gauge", value: 7, expectedIntervalMs: 300_000, graceMs: 60_000 })], noon, true);
+      const range = { from: noon - HOUR, to: noon + 2 * HOUR, limit: 10 };
+
+      let row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({
+        type: "gauge",
+        lastValue: 7,
+        lastSeenAt: new Date(noon).toISOString(),
+        staleAt: new Date(noon + 360_000).toISOString(),
+        state: "fresh",
+        expectedIntervalMs: 300_000,
+        graceMs: 60_000,
+      });
+      store.series({ name: "pool_size", from: range.from, to: range.to, interval: "1h", offsetMinutes: 0 });
+      expect(store.monitoring("pool_size")!.lastSeenAt).toBe(new Date(noon).toISOString());
+
+      vi.setSystemTime(noon + 359_000);
+      expect(store.names(range).find((n) => n.name === "pool_size")!.state).toBe("fresh");
+      vi.setSystemTime(noon + 360_000);
+      row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row.state).toBe("stale");
+      expect(row.lastValue).toBe(7);
+      expect(store.series({ name: "pool_size", from: range.from, to: range.to, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+        state: "stale",
+        lastSeenAt: new Date(noon).toISOString(),
+        staleAt: new Date(noon + 360_000).toISOString(),
+      });
+
+      store.insert([ev("pool_size", noon - 10 * 60_000, { type: "gauge", value: 99 })], noon + 360_000, true);
+      row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row.lastSeenAt).toBe(new Date(noon).toISOString());
+      expect(row.state).toBe("stale");
+
+      store.insert([ev("pool_size", noon + 360_000, { type: "gauge", value: 0 })], noon + 360_000, true);
+      row = store.names(range).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({ lastValue: 0, state: "fresh", lastSeenAt: new Date(noon + 360_000).toISOString() });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not change the observed time when a read fails", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), (fn) => fn());
+    store.initialize("hash", T0);
+    const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+    store.insert([ev("pool_size", noon, { type: "gauge", value: 0, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+    db.exec(`DROP TABLE rollups`);
+    expect(() => store.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })).toThrow();
+    expect((db.prepare(`SELECT last_seen_at AS ts FROM event_monitoring WHERE name = 'pool_size'`).get() as { ts: number }).ts).toBe(noon);
+  });
+
+  it("keeps last observed time after raw events and rollups expire", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon, { type: "gauge", value: 7, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+      vi.setSystemTime(noon + 3 * 86_400_000);
+      store.purge({ raw: 0, "5m": 1, "1h": 1, "1d": 1 }, noon + 3 * 86_400_000, 100);
+      const row = store.names({ from: noon + 3 * 86_400_000 - HOUR, to: noon + 3 * 86_400_000 + HOUR, limit: 10 }).find((n) => n.name === "pool_size")!;
+      expect(row).toMatchObject({ total: 0, lastValue: null, lastSeenAt: new Date(noon).toISOString(), state: "stale" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps exact observed times across reloads independently in each bucket", () => {
+    vi.useFakeTimers();
+    try {
+      const db = new DatabaseSync(":memory:");
+      const tx = <T,>(fn: () => T): T => fn();
+      const store = new Store(memorySql(db), tx);
+      store.initialize("hash", T0);
+      store.useIngestKey("hash", T0);
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.insert([ev("pool_size", noon + 37_123, { type: "gauge", value: 3 })], noon + 37_123, true);
+      store.setMonitoring("pool_size", { expectedIntervalMs: 300_000, graceMs: 0 });
+      vi.setSystemTime(noon + 400_000);
+
+      const reopened = new Store(memorySql(db), tx);
+      expect(reopened.isReady()).toBe(true);
+      const row = reopened.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })[0]!;
+      expect(row).toMatchObject({ lastSeenAt: new Date(noon + 37_123).toISOString(), state: "stale" });
+
+      const other = readyStore();
+      other.insert([ev("pool_size", noon + 37_123, { type: "gauge", value: 3 })], noon + 37_123, true);
+      expect(other.names({ from: noon - HOUR, to: noon + HOUR, limit: 10 })[0]!.state).toBe("unmonitored");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports never_seen and stays disabled after a monitor is cleared", () => {
+    vi.useFakeTimers();
+    try {
+      const store = readyStore();
+      const noon = Date.UTC(2026, 11, 9, 12, 0, 0);
+      vi.setSystemTime(noon);
+      store.setMonitoring("missing_pool", { expectedIntervalMs: 300_000, graceMs: 60_000, type: "gauge" });
+      const range = { from: noon - HOUR, to: noon + HOUR, limit: 10 };
+      const missing = store.names(range).find((n) => n.name === "missing_pool")!;
+      expect(missing).toMatchObject({ type: "gauge", total: 0, lastValue: null, lastSeenAt: null, staleAt: null, state: "never_seen" });
+      store.setMonitoring("missing_pool", { expectedIntervalMs: 300_000, graceMs: 60_000, type: "counter" });
+      expect(store.monitoring("missing_pool")!.type).toBe("counter");
+      store.setMonitoring("missing_pool", { expectedIntervalMs: 300_000, graceMs: 60_000, type: "gauge" });
+      expect(store.series({ name: "missing_pool", from: noon - HOUR, to: noon + HOUR, interval: "1h", offsetMinutes: 0 }).type).toBe("gauge");
+
+      expect(store.clearMonitoring("missing_pool")).toBe(true);
+      expect(store.names(range).some((n) => n.name === "missing_pool")).toBe(false);
+      store.insert([ev("missing_pool", noon, { type: "gauge", value: 1, expectedIntervalMs: 300_000, graceMs: 0 })], noon, true);
+      expect(store.names(range).find((n) => n.name === "missing_pool")!.state).toBe("unmonitored");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("seeds last observed times for buckets created before monitoring", () => {
+    const db = new DatabaseSync(":memory:");
+    const tx = <T,>(fn: () => T): T => fn();
+    const store = new Store(memorySql(db), tx);
+    store.initialize("hash", T0);
+    store.useIngestKey("hash", T0);
+    store.insert(
+      [ev("jobs", T0 + 61_000), ev("old_jobs", T0 + 6 * 60_000), ev("pool_size", T0 + 62_000, { type: "gauge", value: 2 })],
+      T0 + 62_000,
+      true,
+    );
+
+    const schema = Number(store.getMeta("schema"));
+    db.exec(`DELETE FROM events WHERE name = 'old_jobs'`);
+    db.exec(`DROP TABLE event_monitoring`);
+    db.exec(`UPDATE meta SET v = '${schema - 3}' WHERE k = 'schema'`);
+    const upgraded = new Store(memorySql(db), tx);
+    expect(upgraded.isReady()).toBe(true);
+    expect(upgraded.monitoring("jobs")!.lastSeenAt).toBe(new Date(T0 + 61_000).toISOString());
+    expect(upgraded.monitoring("old_jobs")!.lastSeenAt).toBe(new Date(T0 + 5 * 60_000).toISOString());
+    expect(upgraded.monitoring("pool_size")!.lastSeenAt).toBe(new Date(T0 + 62_000).toISOString());
+  });
+});
 describe("Store web dimensions", () => {
   it("stores normalized web context separately from user props, in raw events and archives", () => {
     const store = readyStore();
@@ -1279,7 +1428,7 @@ describe("Store web dimensions", () => {
     const schema = Number(store.getMeta("schema"));
     db.exec(`ALTER TABLE events DROP COLUMN web`);
     db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
-    db.exec(`UPDATE meta SET v = '${schema - 4}' WHERE k = 'schema'`);
+    db.exec(`UPDATE meta SET v = '${schema - 7}' WHERE k = 'schema'`);
 
     const upgraded = new Store(memorySql(db), transaction);
     expect(upgraded.isReady()).toBe(true);
@@ -1489,4 +1638,15 @@ it("deletion releases keyed timing samples and removes earlier bins", () => {
   expect(store.insertIdempotent([sample], T0 + 2, true)).toMatchObject({ accepted: 1 });
   const series = store.series({ name: "latency", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 });
   expect(series.summary.timing?.count).toBe(1);
+});
+
+it("keeps manual freshness settings and last seen time on a retry", () => {
+  const store = readyStore();
+  const reading = timingEv("lat", T0, 10, { idempotencyKey: "r", serverTs: true });
+  store.insert([reading], T0, true);
+  expect(store.setMonitoring("lat", { expectedIntervalMs: 1000, graceMs: 0 }, T0).type).toBe("timing");
+  store.insert([{ ...reading, ts: T0 + 5000 }], T0 + 5000, true);
+  expect(store.monitoring("lat", T0 + 5000)).toMatchObject({state:"stale", lastSeenAt:new Date(T0).toISOString()});
+  store.deleteEvent("lat", T0 + 6000);
+  expect(store.monitoring("lat")).toBeNull();
 });

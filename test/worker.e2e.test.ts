@@ -127,6 +127,50 @@ describe("worker", () => {
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
   });
 
+  it("manages freshness monitors and reports their state with event names", async () => {
+    const created = (await (await admin("/v1/buckets/monitored", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const asKey = (key: string, path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+
+    expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", expectedInterval: "5m" }) })).status).toBe(403);
+    expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", expectedInterval: "soon" }) })).status).toBe(400);
+    const put = await asKey(manageKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", type: "gauge", expectedInterval: "5m", grace: "1m" }) });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toMatchObject({ name: "pool_size", type: "gauge", expectedIntervalMs: 300_000, graceMs: 60_000, lastSeenAt: null, staleAt: null, state: "never_seen" });
+
+    const before = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: unknown[] };
+    expect(before.names).toMatchObject([{ name: "pool_size", type: "gauge", total: 0, lastValue: null, state: "never_seen" }]);
+
+    const bad = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify({ name: "pool_size", type: "gauge", value: 1, expectedInterval: "soon" }) });
+    expect(bad.status).toBe(400);
+    const sent = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify({ name: "pool_size", type: "gauge", value: 0, expectedInterval: "10m" }) });
+    expect(sent.status).toBe(202);
+    const names = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(names.names[0]).toMatchObject({ name: "pool_size", type: "gauge", lastValue: 0, state: "fresh", expectedIntervalMs: 300_000, graceMs: 60_000 });
+    expect(Date.parse(String(names.names[0]!.lastSeenAt))).not.toBeNaN();
+    expect(Date.parse(String(names.names[0]!.staleAt))).toBe(Date.parse(String(names.names[0]!.lastSeenAt)) + 360_000);
+    const series = (await (await asKey(readKey, "/v1/buckets/monitored/series?name=pool_size")).json()) as Record<string, unknown>;
+    expect(series).toMatchObject({ state: "fresh", expectedIntervalMs: 300_000, graceMs: 60_000 });
+
+    const beforeImport = String(names.names[0]!.lastSeenAt);
+    const imported = await asKey(manageKey, "/v1/buckets/monitored/import", {
+      method: "POST",
+      body: JSON.stringify({ events: [{ name: "pool_size", type: "gauge", value: 99, ts: Date.now() - 60_000 }] }),
+    });
+    expect(imported.status).toBe(200);
+    const afterImport = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(afterImport.names[0]).toMatchObject({ lastSeenAt: beforeImport, lastValue: 0, state: "fresh" });
+
+    const list = (await (await asKey(readKey, "/v1/buckets/monitored/monitoring")).json()) as { monitors: unknown[] };
+    expect(list.monitors).toMatchObject([{ name: "pool_size", type: "gauge", state: "fresh" }]);
+    expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "DELETE", body: JSON.stringify({ name: "pool_size" }) })).status).toBe(403);
+    expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring?name=pool_size", { method: "DELETE" })).status).toBe(200);
+    const cleared = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null, lastSeenAt: beforeImport });
+  });
+
   it("deduplicates retried event submissions by idempotencyKey", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
     const send = (body: unknown, key = ingestKey) =>

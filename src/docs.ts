@@ -76,7 +76,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. Up to 20 per bucket, each named and revocable: see <a href="#ingest-keys">ingest keys</a></td></tr>
-<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>props</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>monitoring</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>props</code>, <code>marks</code> and <code>stats</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a>, and the same reads on each of those buckets</td></tr>
 <tr><td>All-scope key</td><td><code>ocg_&lt;64 hex&gt;</code></td><td>The same reads on every bucket and project, including ones created later; lists buckets and projects. See <a href="#all-keys">all-scope keys</a></td></tr>
 </table>
@@ -84,8 +84,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <h3 id="access">Read and manage</h3>
 <p>API, project and all-scope keys are created with an <code>access</code> of <code>read</code> (the default) or <code>manage</code>. A read key does what the table says. A manage key can also change what its scope covers:</p>
 <ul>
-<li>a bucket key: the bucket's stats, marks, retention, keys and ingest key, deleting one event's data, and deleting the bucket;</li>
-<li>a project key: the project's marks, retention, keys, share links and public switch, the stats, marks, retention, keys and single-event deletion of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
+<li>a bucket key: the bucket's stats, marks, freshness monitors, retention, keys and ingest key, deleting one event's data, and deleting the bucket;</li>
+<li>a project key: the project's marks, retention, keys, share links and public switch, the stats, marks, freshness monitors, retention, keys and single-event deletion of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
 <li>an all-scope key: everything the admin token can do on buckets and projects, including creating them, and the global retention setting; but not all-scope keys themselves.</li>
 </ul>
 <p>Read keys answer cross-origin requests and can be embedded; manage keys cannot, and do not take <code>origins</code>.</p>
@@ -130,6 +130,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Field</th><th>Type</th><th></th></tr>
 <tr><td><code>name</code></td><td>string, required</td><td>1–100 characters: letters, digits and <code>_ . : / -</code>, starting with a letter or digit; or <code>$pv</code>, the built-in <a href="#pageviews">page view</a></td></tr>
 <tr><td><code>type</code></td><td><code>"gauge"</code>, <code>"timing"</code> or <code>"counter"</code></td><td><code>counter</code>: <code>value</code> is the increment to count; see <a href="#counters">counters and measurements</a>. <code>gauge</code>: a reading such as total users, which needs a <code>value</code>; see <a href="#gauges">gauges</a>. <code>$pv</code> cannot be a gauge. Leave <code>type</code> out for an event counted once whose <code>value</code> is a measurement</td></tr>
+<tr><td><code>expectedInterval</code></td><td>duration</td><td>Optional producer-declared <a href="#freshness">freshness monitor</a>: milliseconds, or a compact duration such as <code>"30s"</code>, <code>"5m"</code>, <code>"1h"</code> or <code>"7d"</code> (at most 3650 days). <code>expectedIntervalMs</code> is the numeric form</td></tr>
+<tr><td><code>grace</code></td><td>duration</td><td>Extra time before the event is stale; defaults to 0 and needs <code>expectedInterval</code>. <code>graceMs</code> is the numeric form</td></tr>
 <tr><td><code>ok</code></td><td>boolean</td><td>Optional outcome; counted as <code>ok</code> / <code>fail</code> and gives <code>successRate</code>. Leave out (or send <code>null</code>) for events that are only counted; see <a href="#outcomes">With or without an outcome</a></td></tr>
 <tr><td><code>reason</code></td><td>string</td><td>Why it failed, 1 to ${LIMITS.maxReasonLength} characters; counted per reason</td></tr>
 <tr><td><code>value</code></td><td>number</td><td>A measurement such as a duration in ms, summed and averaged; on an explicit counter, also the increment added to <code>total</code></td></tr>
@@ -150,7 +152,7 @@ const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" 
 counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" }, idempotencyKey: "signup-123" });
 counter.success("export_run", { value: 1240 });
 counter.failure("export_run", "timeout");
-counter.gauge("users_total", 12873);
+counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" });
 counter.timing("request_duration", 350); // ms histogram sample
 await counter.shutdown();</code></pre>
 <table>
@@ -188,6 +190,19 @@ await counter.shutdown();</code></pre>
 <h3 id="gauges">Gauges</h3>
 <p>Some numbers are a reading, not a count: total users, queue depth, disk used. Send them as <code>{"name": "users_total", "type": "gauge", "value": 12873}</code>, as often as you like. Once a name has been sent as a gauge, it stays one. Readings are never added up: each series point holds the latest reading up to the end of its interval, carried forward until the next, and <code>lastValue</code> in the summary and in <code>names</code> is the latest reading. A project adds up its buckets' latest readings. Every tier of counts keeps the latest reading per slot, so gauge history lasts as long as they do.</p>
 
+<h3 id="freshness">Freshness monitors</h3>
+<p>An event can have an expected reporting interval and grace per bucket. With <code>expectedIntervalMs</code> 300000 and <code>graceMs</code> 60000, a sample at 12:00 is fresh until 12:06 and stale at 12:06. The newest event time is kept independently of raw events and rollup retention, and only moves forward: importing an older event neither moves it back nor makes that old sample look new. Each <code>names</code> row carries <code>lastSeenAt</code>, <code>staleAt</code>, <code>expectedIntervalMs</code>, <code>graceMs</code> and <code>state</code>: <code>never_seen</code>, <code>fresh</code>, <code>stale</code> or <code>unmonitored</code>. Monitoring itself is optional; failed sends and failed reads simply produce no newer sample and are never confused with a successful zero reading. In a project the state is conservative: a stale or missing bucket makes the merged event stale, or never_seen when none of its monitored buckets has reported yet; the tightest interval and grace are shown.</p>
+<p>Producers can declare their interval on each event, as in <code>counter.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" })</code>. A manager's setting wins over later producer declarations; clearing a monitor turns it off until a manager sets it again. The dashboard shows a dash before the first sample, a real zero for a fresh zero reading, and a muted last reading with its age when stale.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/monitoring<span class="who">admin or API key</span></div>
+<p>Lists the bucket's monitors. With <code>?name=</code>, returns one, or <code>404 monitoring_not_found</code>.</p>
+<div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/monitoring<span class="who">admin · manage key</span></div>
+<p>Creates or replaces one monitor. Body: <code>name</code> (or <code>?name=</code>), <code>expectedInterval</code>/<code>expectedIntervalMs</code>, optional <code>grace</code>/<code>graceMs</code> and optional <code>type</code> for an event not seen yet. Durations normalize to milliseconds; invalid settings answer <code>400 invalid_monitoring</code>.</p>
+<pre><code>curl -X PUT ${o}/v1/buckets/myapp/monitoring -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"name":"pool_size","type":"gauge","expectedInterval":"5m","grace":"1m"}'
+{"bucket":"myapp","name":"pool_size","type":"gauge","expectedIntervalMs":300000,"graceMs":60000,
+ "lastSeenAt":null,"staleAt":null,"state":"never_seen"}</code></pre>
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/monitoring<span class="who">admin · manage key</span></div>
+<p>Clears one monitor, named in the body or <code>?name=</code>. The last observed time is kept; the event becomes <code>unmonitored</code>.</p>
 <h3 id="timings">Timings and percentiles</h3>
 <p>Numeric <code>track(name, {"value": 350})</code> events stay counters: their value is summed and averaged. For a distribution such as latency, send a timing with <code>"type": "timing"</code> and a finite nonnegative millisecond <code>value</code> (the SDK's <code>counter.timing("request_duration", 350)</code> sends this wire format):</p>
 <pre><code>{"name": "request_duration", "type": "timing", "value": 350, "unit": "ms", "histogram": "v1"}</code></pre>
@@ -591,10 +606,10 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code></td></tr>
+<tr><td>400</td><td><code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
-<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code></td></tr>
+<tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>stat_not_found</code>, <code>share_not_found</code>, <code>monitoring_not_found</code></td></tr>
 <tr><td>405</td><td><code>method_not_allowed</code></td></tr>
 <tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_shares</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
