@@ -813,7 +813,9 @@ curl "https://<worker>/v1/projects/shop/series?name=checkout&range=7d&interval=1
 `/v1/projects/:project/names`, `/series`, `/overview`, `/breakdown`, `/web/report` and `/props` take the same parameters as the bucket endpoints;
 `series?by=bucket` adds each bucket's own points, and `buckets=shop-web,shop-ios` reads only some of the project's
 buckets. Optional series metrics merge across buckets: submission counts add up, `valueMin`/`valueMax` take the
-smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
+smallest minimum and largest maximum, and `valueAvg` is recomputed from the summed `valueSum` and `valueCount`. A merged gauge
+series also carries `lastValueContributors`: each bucket whose latest reading is part of `summary.lastValue`, with that reading
+and its freshness; a bucket that never recorded the gauge is absent. Every bucket is in exactly one project: `PUT /v1/buckets/shop-api?project=shop` creates a bucket in a project
 (made if missing; without `project` the bucket gets a project of its own name). Every bucket must exist when the project
 is saved, a bucket listed in a project moves out of its old one, and a project that still has buckets cannot be
 deleted. The dashboard picks a project, shows all its buckets or the ones you pick, and creates projects and buckets. `POST /v1/projects/shop/keys` issues a read-only project key (`ocp_shop_…`) that
@@ -1182,7 +1184,9 @@ most `30d`, alias `range`). It reads only those event series over one aligned wi
 raw events and no writes) and returns `backlog`, `completionRate`, `arrivalRate`, `netDrainRate` (units per second),
 `estimatedRemainingSeconds`, a UTC `completionAt`, `assumptions`, `units` and `coverage`. It uses the latest fresh
 backlog reading: a fresh zero is complete rather than missing, while a stale backlog or insufficient history answers
-`status: "unavailable"`. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`);
+`status: "unavailable"`. In a project, every bucket whose reading is part of the backlog sum is judged with the same
+freshness rules as a single bucket; any stale contributor makes the forecast unavailable, while a bucket that never
+recorded the gauge contributes nothing. Without an arrival counter the forecast assumes no new work arrives (`arrivalRate: null`);
 when arrivals meet or exceed completions it answers `status: "non_draining"` with no completion time. `coverage`
 names the aligned window, covered `seconds` versus `requestedSeconds`, whether the inputs covered it completely, and
 each series's resolution and freshness.

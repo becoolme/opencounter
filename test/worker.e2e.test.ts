@@ -1712,6 +1712,61 @@ describe("worker", () => {
       lookback: "10m",
     });
     expect(projectForecast.structuredContent).toMatchObject({ status: "ok", backlog: 900, completionRate: 2, arrivalRate: 0.5, estimatedRemainingSeconds: 600 });
+
+    const stalePart = await makeBucket("queue-part-stale");
+    expect(
+      (await stalePart.send([{ name: "whois_pending", type: "gauge", value: 6000, ts: now - 5 * 24 * 60 * 60_000 }])).status,
+    ).toBe(202);
+    expect((await admin("/v1/projects/queue-proj", { method: "PUT", body: JSON.stringify({ buckets: ["queue-main", "queue-part-stale"] }) })).status).toBeLessThan(300);
+    const projectSeries = await fetch(`${base}/v1/projects/queue-proj/series?name=whois_pending&range=1h`, {
+      headers: { authorization: `Bearer ${projectKey}` },
+    });
+    expect(projectSeries.status).toBe(200);
+    const mergedBacklog = (await projectSeries.json()) as {
+      state: string;
+      lastValueContributors?: { bucket: string; lastValue: number; state: string; lastSeenAt: string | null }[];
+    };
+    expect(mergedBacklog.state).toBe("fresh");
+    expect(mergedBacklog.lastValueContributors?.map((c) => [c.bucket, c.lastValue, c.state])).toEqual([
+      ["queue-main", 900, "fresh"],
+      ["queue-part-stale", 6000, "unmonitored"],
+    ]);
+    const staleProjectForecast = await rpc(projectKey, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "whois_completed",
+      arrival: "whois_arrived",
+      lookback: "1h",
+    });
+    expect(staleProjectForecast.structuredContent).toMatchObject({ status: "unavailable", available: false, backlog: null, reasonCode: "stale_backlog" });
+    expect(staleProjectForecast.structuredContent.reason).toContain('bucket "queue-part-stale"');
+
+    const solo = await makeBucket("queue-solo-fresh");
+    expect(
+      (await solo.send([
+        { name: "whois_pending", type: "gauge", value: 50, expectedInterval: "5m", ts: now },
+        { name: "whois_completed", type: "counter", value: 600, ts },
+      ])).status,
+    ).toBe(202);
+    await makeBucket("queue-never-reporting");
+    expect(
+      (await admin("/v1/buckets/queue-never-reporting/monitoring", {
+        method: "PUT",
+        body: JSON.stringify({ name: "whois_pending", type: "gauge", expectedInterval: "5m" }),
+      })).status,
+    ).toBe(200);
+    expect((await admin("/v1/projects/queue-missing-proj", { method: "PUT", body: JSON.stringify({ buckets: ["queue-solo-fresh", "queue-never-reporting"] }) })).status).toBeLessThan(300);
+    const missingProjectKey = ((await (await admin("/v1/projects/queue-missing-proj/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const missingProjectSeries = (await (await fetch(`${base}/v1/projects/queue-missing-proj/series?name=whois_pending&range=1h`, {
+      headers: { authorization: `Bearer ${missingProjectKey}` },
+    })).json()) as { state: string; lastValueContributors?: { bucket: string }[] };
+    expect(missingProjectSeries.state).toBe("stale");
+    expect(missingProjectSeries.lastValueContributors?.map((c) => c.bucket)).toEqual(["queue-solo-fresh"]);
+    const missingBucketForecast = await rpc(missingProjectKey, "estimate_queue_completion", {
+      backlog: "whois_pending",
+      completion: "whois_completed",
+      lookback: "10m",
+    });
+    expect(missingBucketForecast.structuredContent).toMatchObject({ status: "ok", available: true, backlog: 50, completionRate: 1, estimatedRemainingSeconds: 50 });
   });
 
   it("finds stale metrics and compares periods over MCP without writing", async () => {
@@ -3292,7 +3347,12 @@ describe("worker", () => {
     await ingestTo("gauge-a", [{ name: "users", type: "gauge", value: 150, ts: now - 10 * MIN }, { name: "signup" }]);
     await ingestTo("gauge-b", [{ name: "users", type: "gauge", value: 25 }]);
 
-    type Series = { type: string; summary: { total: number; lastValue: number | null }; points: { lastValue: number | null }[] };
+    type Series = {
+      type: string;
+      summary: { total: number; lastValue: number | null };
+      points: { lastValue: number | null }[];
+      lastValueContributors?: { bucket: string; lastValue: number; state: string; lastSeenAt: string | null }[];
+    };
     const one = (await (await admin("/v1/buckets/gauge-a/series?name=users&range=6h&interval=1h")).json()) as Series;
     expect(one.type).toBe("gauge");
     expect(one.summary).toMatchObject({ total: 3, lastValue: 175 });
@@ -3313,6 +3373,11 @@ describe("worker", () => {
       ["gauge-a", "gauge", 175],
       ["gauge-b", "gauge", 25],
     ]);
+    expect(project.lastValueContributors?.map((c) => [c.bucket, c.lastValue, c.state])).toEqual([
+      ["gauge-a", 175, "unmonitored"],
+      ["gauge-b", 25, "unmonitored"],
+    ]);
+    expect(project.lastValueContributors?.every((c) => typeof c.lastSeenAt === "string")).toBe(true);
     const pnames = (await (await admin("/v1/projects/gauges/names")).json()) as { names: { name: string; type: string; lastValue: number | null }[] };
     expect(pnames.names.find((n) => n.name === "users")).toMatchObject({ type: "gauge", lastValue: 200 });
 

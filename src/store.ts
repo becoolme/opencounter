@@ -221,6 +221,11 @@ export interface SeriesPoint extends SeriesCounts {
   timing: TimingStats | null;
 }
 
+export interface SeriesLastValueContributor extends Freshness {
+  bucket: string;
+  lastValue: number;
+}
+
 export interface SeriesResult extends Freshness {
   /** The event's type; `counter` when the series covers every event name. */
   type: EventType;
@@ -237,6 +242,7 @@ export interface SeriesResult extends Freshness {
   points: SeriesPoint[];
   /** `uniques` is summed over the UTC days the range touches, so a person counts once per day. */
   summary: SeriesCounts & { uniques: number | null; timing: TimingStats | null };
+  lastValueContributors?: SeriesLastValueContributor[];
 }
 
 /** Keeps only raw events whose property `key` equals `value`; `null` matches a missing property too. */
