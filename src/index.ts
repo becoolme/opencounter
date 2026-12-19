@@ -189,12 +189,6 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   });
 }
 
-/** Resource generations identify OAuth consent internally; they are not part of the REST API. */
-const withoutGeneration = <T extends { generation: number }>(resource: T) => {
-  const { generation: _generation, ...out } = resource;
-  return out;
-};
-
 const FAVICON_ICO = Uint8Array.from(atob(FAVICON_ICO_BASE64), (c) => c.charCodeAt(0));
 const OG_PNG = Uint8Array.from(atob(OG_PNG_BASE64), (c) => c.charCodeAt(0));
 

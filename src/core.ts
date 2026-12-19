@@ -453,8 +453,8 @@ async function deleteBucketStorage(
  * the Bucket and Registry implementations; callers only see the typed facade returned here.
  */
 export function createCore(bindings: CoreBindings): OpenCounterCore {
-  const bucketNamespace = bindings.BUCKET as unknown as DurableObjectNamespace<Bucket>;
-  const registryNamespace = bindings.REGISTRY as unknown as DurableObjectNamespace<Registry>;
+  const bucketNamespace = bindings.BUCKET as DurableObjectNamespace<Bucket>;
+  const registryNamespace = bindings.REGISTRY as DurableObjectNamespace<Registry>;
   const registry = () => registryNamespace.get(registryNamespace.idFromName("registry"));
   const bucketStub = (name: string) => bucketNamespace.get(bucketNamespace.idFromName(name));
   const pushRetention = async (push: Record<string, Retention>): Promise<void> => {
@@ -789,9 +789,8 @@ export function createCore(bindings: CoreBindings): OpenCounterCore {
       if (!validEventName(q.name)) return fail("invalid_query", "name is not a valid event name");
       if (!validTimeRange(q.from, q.to)) return fail("invalid_query", "from must be before to");
       if (!Object.hasOwn(INTERVALS, q.interval)) return fail("invalid_query", `interval must be one of ${Object.keys(INTERVALS).join(", ")}`);
-      if (q.include?.some((part) => !(SERIES_INCLUDES as readonly string[]).includes(part))) {
-        return fail("invalid_query", `include must be a comma-separated list of ${SERIES_INCLUDES.join(", ")}`);
-      }
+      const badInclude = q.include?.find((part) => !(SERIES_INCLUDES as readonly string[]).includes(part));
+      if (badInclude !== undefined) return fail("invalid_query", `Unknown include "${badInclude}"; use ${SERIES_INCLUDES.join(", ")}`);
       if ((q.to - q.from) / INTERVALS[q.interval] > MAX_POINTS) {
         return fail("invalid_query", `At most ${MAX_POINTS} points; narrow the range or use a larger interval`);
       }

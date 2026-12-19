@@ -1259,7 +1259,7 @@ of this deployment). It is separate from the browser/server ingest SDK: it does 
 calls OpenCounter over HTTP.
 
 ```ts
-import { createCore, ownerAdmin, systemAdmin, type CoreBindings } from "opencounter/core";
+import { createCore, systemAdmin, type CoreBindings } from "opencounter/core";
 export { Bucket, Registry } from "opencounter/core/objects";
 
 export default {
@@ -1321,7 +1321,14 @@ A differently named consumer can bind to existing objects with `script_name` poi
 classes:
 
 ```jsonc
-{ "name": "BUCKET", "class_name": "Bucket", "script_name": "opencounter" }
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUCKET", "class_name": "Bucket", "script_name": "opencounter" },
+      { "name": "REGISTRY", "class_name": "Registry", "script_name": "opencounter" }
+    ]
+  }
+}
 ```
 
 That is a Durable Object storage binding, not an HTTP service call. In this topology the consumer does not export or

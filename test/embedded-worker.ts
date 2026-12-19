@@ -77,6 +77,7 @@ export default {
         bucket: summaries[1]!,
         from: Number(url.searchParams.get("from")),
         to: Number(url.searchParams.get("to")),
+        limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
       }));
     }
 
@@ -99,6 +100,16 @@ export default {
         from: Number(url.searchParams.get("from")),
         to: Number(url.searchParams.get("to")),
         ...(property ? { by: { property } } : { by: "reason" as const }),
+      }));
+    }
+
+    const properties = /^\/core\/properties\/([a-z0-9][a-z0-9-]{0,62})$/.exec(path);
+    if (properties && request.method === "GET") {
+      return json(await core.query.properties(who, {
+        bucket: properties[1]!,
+        name: url.searchParams.get("name") ?? "",
+        from: Number(url.searchParams.get("from")),
+        to: Number(url.searchParams.get("to")),
       }));
     }
 

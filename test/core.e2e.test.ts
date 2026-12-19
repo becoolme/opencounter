@@ -84,7 +84,7 @@ describe("embedded Core", () => {
     const { key: readKey } = (await readKeyResponse.json()) as { key: string };
     const scopedSeries = await fetch(`${standalone.base}/v1/buckets/core-shared/series?${seriesQuery}`, { headers: { authorization: `Bearer ${readKey}` } });
     expect([scopedSeries.status, await scopedSeries.json()]).toEqual([200, standaloneSeries]);
-    await admin(standalone.base, "/v1/buckets/core-other", { method: "PUT" });
+    expect((await admin(standalone.base, "/v1/buckets/core-other", { method: "PUT" })).status).toBe(201);
     const outsideScope = await fetch(`${standalone.base}/v1/buckets/core-other/series?${seriesQuery}`, { headers: { authorization: `Bearer ${readKey}` } });
     expect(outsideScope.status).toBe(401);
     const ingestCannotQuery = await fetch(`${standalone.base}/v1/buckets/core-shared/series?${seriesQuery}`, { headers: { authorization: `Bearer ${ingestKey}` } });
@@ -100,6 +100,12 @@ describe("embedded Core", () => {
     const plansResponse = await admin(standalone.base, `/v1/buckets/core-shared/breakdown?${breakdownQuery}&by=prop:plan`);
     expect(plansResponse.status).toBe(200);
     const standalonePlans = await plansResponse.json();
+    const namesResponse = await admin(standalone.base, `/v1/buckets/core-shared/names?from=${from}&to=${to}&limit=10`);
+    expect(namesResponse.status).toBe(200);
+    const standaloneNames = await namesResponse.json();
+    const propsResponse = await admin(standalone.base, `/v1/buckets/core-shared/props?${breakdownQuery}`);
+    expect(propsResponse.status).toBe(200);
+    const standaloneProps = await propsResponse.json();
     await stop(standalone.worker);
 
     const host = await start(join(import.meta.dirname, "embedded-worker.ts"));
@@ -119,6 +125,15 @@ describe("embedded Core", () => {
     };
     expect(embeddedPlans.ok ? { ok: true, value: withoutCutoffs(embeddedPlans.value) } : embeddedPlans)
       .toEqual({ ok: true, value: withoutCutoffs(standalonePlans) });
+    const embeddedNames = (await (await embedded(host.base, `/core/summaries/core-shared?from=${from}&to=${to}&limit=10`)).json()) as { ok: boolean; value?: unknown };
+    expect(embeddedNames).toEqual({ ok: true, value: standaloneNames });
+    const embeddedProps = (await (await embedded(host.base, `/core/properties/core-shared?${breakdownQuery}`)).json()) as { ok: boolean; value?: unknown };
+    const withoutRawFrom = (value: unknown) => {
+      const { rawFrom: _rawFrom, ...rest } = value as Record<string, unknown>;
+      return rest;
+    };
+    expect(embeddedProps.ok ? { ok: true, value: withoutRawFrom(embeddedProps.value) } : embeddedProps)
+      .toEqual({ ok: true, value: withoutRawFrom(standaloneProps) });
 
     // Reopening the same persisted objects does not provision or move data: idempotency keys still collapse retries.
     const embeddedRetry = (await (await embedded(host.base, "/core/ingest", {
