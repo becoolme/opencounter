@@ -802,10 +802,14 @@ export interface InsertOptions extends ActiveInsertOptions {
 
 /** Compare a stored acceptance, using the current column once a row has been upgraded. */
 function fingerprintMatch(
-  row: { fingerprint: string; fingerprint_v2: string | null },
+  row: { fingerprint: string; fingerprint_v2: string | null; fingerprint_v2_legacy: string | null },
   candidate: EventFingerprintSet,
 ): "current" | "legacy" | null {
-  if (row.fingerprint_v2 !== null) return row.fingerprint_v2 === candidate.current ? "current" : null;
+  // Old releases overwrite `fingerprint` without knowing the v2 columns. Only trust v2 while it
+  // is still beside the legacy digest it was written for; otherwise compare as a pre-change row.
+  if (row.fingerprint_v2 !== null && row.fingerprint_v2_legacy === row.fingerprint) {
+    return row.fingerprint_v2 === candidate.current ? "current" : null;
+  }
   return row.fingerprint === candidate.current || row.fingerprint === candidate.legacy ? "legacy" : null;
 }
 
@@ -1052,12 +1056,15 @@ export class Store {
     }
   }
 
-  /** The current idempotency fingerprint, added beside the original one so rollback can still read old rows. */
+  /** The current idempotency fingerprint and the legacy digest it belongs to, beside the original one for rollback. */
   private ensureIdempotencyFingerprintV2(): void {
     const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(idempotency_keys)`).toArray();
     if (!columns.length) return;
     if (!columns.some((c) => c.name === "fingerprint_v2")) {
       this.sql.exec(`ALTER TABLE idempotency_keys ADD COLUMN fingerprint_v2 TEXT`);
+    }
+    if (!columns.some((c) => c.name === "fingerprint_v2_legacy")) {
+      this.sql.exec(`ALTER TABLE idempotency_keys ADD COLUMN fingerprint_v2_legacy TEXT`);
     }
   }
 
@@ -1597,7 +1604,7 @@ export class Store {
       const conflict = "idempotencyKey was already used with different content";
       const batchKeys = new Map<string, EventFingerprintSet>();
       const newKeys = new Map<string, { fingerprint: string; fingerprintV2: string; name: string }>();
-      const migrateKeys = new Map<string, string>();
+      const migrateKeys = new Map<string, { current: string; legacy: string }>();
       const stored: number[] = [];
       const errors: ValidationError[] = [];
       let duplicates = 0;
@@ -1617,8 +1624,8 @@ export class Store {
           continue;
         }
         const row = this.sql
-          .exec<{ fingerprint: string; fingerprint_v2: string | null; expires_at: number }>(
-            `SELECT fingerprint, fingerprint_v2, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`,
+          .exec<{ fingerprint: string; fingerprint_v2: string | null; fingerprint_v2_legacy: string | null; expires_at: number }>(
+            `SELECT fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`,
             generation,
             key,
           )
@@ -1628,7 +1635,7 @@ export class Store {
           if (match === null) errors.push({ index: i, message: conflict });
           else {
             duplicates++;
-            if (match === "legacy") migrateKeys.set(key, fingerprint.current);
+            if (match === "legacy") migrateKeys.set(key, { current: fingerprint.current, legacy: row.fingerprint });
           }
           batchKeys.set(key, fingerprint);
           continue;
@@ -1639,7 +1646,13 @@ export class Store {
       }
       if (errors.length) return { ok: false, errors: errors.slice(0, 20) };
       for (const [key, fingerprint] of migrateKeys) {
-        this.sql.exec(`UPDATE idempotency_keys SET fingerprint_v2 = ? WHERE generation = ? AND key = ?`, fingerprint, generation, key);
+        this.sql.exec(
+          `UPDATE idempotency_keys SET fingerprint_v2 = ?, fingerprint_v2_legacy = ? WHERE generation = ? AND key = ?`,
+          fingerprint.current,
+          fingerprint.legacy,
+          generation,
+          key,
+        );
       }
       if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored, rawIds: events.map(() => null) };
 
@@ -1893,12 +1906,13 @@ export class Store {
       const expiresAt = receivedAt + IDEMPOTENCY_WINDOW_MS;
       for (const [key, { fingerprint, fingerprintV2, name }] of newKeys) {
         this.sql.exec(
-          `INSERT INTO idempotency_keys (generation, key, fingerprint, fingerprint_v2, expires_at, name) VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (generation, key) DO UPDATE SET fingerprint = excluded.fingerprint, fingerprint_v2 = excluded.fingerprint_v2, expires_at = excluded.expires_at, name = excluded.name`,
+          `INSERT INTO idempotency_keys (generation, key, fingerprint, fingerprint_v2, fingerprint_v2_legacy, expires_at, name) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (generation, key) DO UPDATE SET fingerprint = excluded.fingerprint, fingerprint_v2 = excluded.fingerprint_v2, fingerprint_v2_legacy = excluded.fingerprint_v2_legacy, expires_at = excluded.expires_at, name = excluded.name`,
           generation,
           key,
           fingerprint,
           fingerprintV2,
+          fingerprint,
           expiresAt,
           name,
         );
