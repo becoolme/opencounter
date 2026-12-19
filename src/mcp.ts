@@ -9,6 +9,7 @@
 
 import type { KeyPrincipal } from "./authz";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
+import { STAT_METRICS } from "./stats";
 
 export const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -211,7 +212,7 @@ const TOOLS: Tool[] = [
     name: "list_events",
     chart: true,
     description:
-      "Every event name seen in the range with its type (counter or gauge), totals, ok and fail counts, success rate, value sum and average, when it was last seen, and uniques: unique visitors summed over the UTC days in the range (null when none were counted). Most used first.",
+      "Every event name seen in the range with its type (counter, gauge or timing), totals, ok and fail counts, success rate, value sum and average, when it was last seen, uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
     inputSchema: {
       type: "object",
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 100 } },
@@ -223,7 +224,7 @@ const TOOLS: Tool[] = [
     name: "query_series",
     chart: true,
     description:
-      "Counts over time for one event, or for all events when name is left out: total, ok, fail, success rate, value sum and average per point, plus a summary of the whole range. For a gauge, lastValue is the reading at the end of each point. uniques is unique visitors (a person once per UTC day): per point with interval 1d in UTC, and summed over the days in the summary.",
+      "Counts over time for one event, or for all events when name is left out: total, ok, fail, success rate, value sum and average per point, plus a summary of the whole range. For a gauge, lastValue is the reading at the end of each point. For a timing event, each point and the summary carry timing: count, sum, mean, p50, p95, p99 (approximate histogram bin lower edges in ms, null when empty or incompatible), unit, histogram and bins. uniques is unique visitors (a person once per UTC day): per point with interval 1d in UTC, and summed over the days in the summary.",
     inputSchema: {
       type: "object",
       properties: {
@@ -332,7 +333,7 @@ const TOOLS: Tool[] = [
   {
     name: "list_stats",
     description:
-      "The stats pinned on the dashboard, in their order: each a label someone chose and the count it saves (an event name, optional property values in where, and status all, ok or fail), with its value over the range. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where counts raw events only; since is when that count starts when raw events do not reach back over the whole range.",
+      "The stats pinned on the dashboard, in their order: each a label someone chose and the number it saves (an event name, optional property values in where, status all, ok or fail, and metric: total, valueSum, valueAvg, lastValue for gauges, successRate, ok or fail), with its value over the range and a trend. successRate is ok / (ok + fail) from 0 to 1; valueAvg averages events carrying a value; lastValue is a gauge's latest reading. A missing value (empty denominator, no values, or no reading) is null, not zero. Start here to read the numbers the owner watches. In a project, each stat names its bucket. A stat with where counts raw events only; since is when that count starts when raw events do not reach back over the whole range.",
     inputSchema: {
       type: "object",
       properties: { range: { ...RANGE, default: "24h" } },
@@ -401,7 +402,7 @@ const TOOLS: Tool[] = [
     target: "bucket",
     manage: true,
     description:
-      "Pins a stat on the dashboard: a label and the count it saves, an event name with optional property values (where) and status all, ok or fail. Shown last; reorder_stats moves it.",
+      "Pins a stat on the dashboard: a label and the number it saves: an event name with optional property values (where), status all, ok or fail, and metric to aggregate. Metrics: total (default event count), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Shown last; reorder_stats moves it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -409,6 +410,7 @@ const TOOLS: Tool[] = [
         name: NAME,
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"], default: "all" },
+        metric: { type: "string", enum: [...STAT_METRICS], default: "total", description: "What to compute: total event count (default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
       },
       required: ["label", "name"],
       additionalProperties: false,
@@ -419,13 +421,14 @@ const TOOLS: Tool[] = [
         name: str(args, "name"),
         where: args.where ?? undefined,
         status: str(args, "status"),
+        metric: str(args, "metric"),
       }),
   },
   {
     name: "update_stat",
     target: "bucket",
     manage: true,
-    description: "Changes a pinned stat's label, event, where or status. Fields left out stay as they are; list_stats gives the ids.",
+    description: "Changes a pinned stat's label, event, where, status or metric. Fields left out stay as they are; list_stats gives the ids. Metrics other than total need status all; lastValue is only for gauges.",
     inputSchema: {
       type: "object",
       properties: {
@@ -434,6 +437,7 @@ const TOOLS: Tool[] = [
         name: NAME,
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"] },
+        metric: { type: "string", enum: [...STAT_METRICS], description: "total, valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail." },
       },
       required: ["id"],
       additionalProperties: false,
@@ -469,7 +473,7 @@ const TOOLS: Tool[] = [
     name: "add_mark",
     manage: true,
     description:
-      "Pins a mark to a point in time, such as a release or a config change, so the charts show when it happened. A project's mark is about every bucket in it.",
+      "Pins a mark to a point in time, such as a release or a config change, so the charts show when it happened. A project's mark is about every bucket in it. An idempotencyKey makes retries return the same mark instead of adding another.",
     inputSchema: {
       type: "object",
       properties: {
@@ -478,6 +482,10 @@ const TOOLS: Tool[] = [
         note: { type: "string", maxLength: 2000 },
         name: { ...NAME, description: "The event it is about. Leave out for everything." },
         url: { type: "string", description: "An http(s) link, such as the release notes." },
+        idempotencyKey: {
+          type: "string",
+          description: "Optional key for retries: the same key with the same fields returns the mark already added, once per bucket or project.",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -489,6 +497,7 @@ const TOOLS: Tool[] = [
         note: str(args, "note"),
         name: str(args, "name"),
         url: str(args, "url"),
+        idempotencyKey: str(args, "idempotencyKey"),
       }),
   },
   {

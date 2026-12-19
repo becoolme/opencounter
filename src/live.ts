@@ -6,9 +6,10 @@
  * page first trades the token for a ticket: a signed, short-lived pass for a list of buckets.
  * Tickets are signed with the admin token, so changing the token voids every ticket not yet used.
  */
+import { HISTOGRAM_UNIT, HISTOGRAM_VERSION, binOf, timingStats, type TimingStats } from "./histogram";
 import { safeEqual } from "./keys";
 import { SLOT } from "./store";
-import type { NormalizedEvent } from "./validate";
+import { totalIncrement, type NormalizedEvent } from "./validate";
 
 export const TICKET_TTL_MS = 60_000;
 /** Open live sockets one bucket accepts. */
@@ -61,6 +62,7 @@ export interface LiveItem {
   name: string;
   /** Start of the 5-minute slot, ms since the epoch. */
   slot: number;
+  /** Explicit counter increments added up; otherwise one per event or gauge report. */
   total: number;
   ok: number;
   fail: number;
@@ -68,11 +70,13 @@ export interface LiveItem {
   valueCount: number;
   /** Latest event time in this slot, ms since the epoch. */
   last: number;
-  /** Present when an event in this push was reported as a gauge. */
-  type?: "gauge";
+  /** Present when an event in this push was reported as a gauge or timing. */
+  type?: "gauge" | "timing";
   /** The latest `value` in this slot and when it was reported; null when no event carried one. */
   lastValue: number | null;
   lastValueTs: number | null;
+  /** Present when this push included timing samples: their distribution for this slot. */
+  timing?: TimingStats;
 }
 
 /** Adds events up per name and slot until they are taken. */
@@ -88,7 +92,7 @@ export class LiveBuffer {
         it = { name: e.name, slot, total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, last: e.ts, lastValue: null, lastValueTs: null };
         this.items.set(k, it);
       }
-      it.total++;
+      it.total += totalIncrement(e);
       if (e.ok === true) it.ok++;
       else if (e.ok === false) it.fail++;
       if (e.value !== null) {
@@ -99,6 +103,18 @@ export class LiveBuffer {
           it.lastValueTs = e.ts;
         }
       }
+      if (e.type === "timing") {
+        it.type = "timing";
+        const bins = { ...(it.timing?.bins ?? {}) };
+        if (e.value !== null) {
+          const bin = String(binOf(e.value));
+          bins[bin] = (bins[bin] ?? 0) + 1;
+        }
+        it.timing = timingStats(it.valueCount, it.valueSum, bins, {
+          unit: e.unit ?? HISTOGRAM_UNIT,
+          histogram: e.histogram ?? HISTOGRAM_VERSION,
+        });
+      }
       if (e.type === "gauge") it.type = "gauge";
       if (e.ts > it.last) it.last = e.ts;
     }
@@ -106,6 +122,10 @@ export class LiveBuffer {
 
   get size(): number {
     return this.items.size;
+  }
+
+  discard(name: string): void {
+    for (const [key, item] of this.items) if (item.name === name) this.items.delete(key);
   }
 
   take(): LiveItem[] {

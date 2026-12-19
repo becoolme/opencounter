@@ -1,0 +1,23 @@
+{
+  "event": "deployment.succeeded",
+  "deliveryId": "8f1a1f14-7d67-4a8f-9a14-2f6a4e2a0c61",
+  "timestamp": "2026-12-18T10:05:00.000Z",
+  "project": {
+    "id": "proj_example",
+    "name": "Storefront",
+    "slug": "storefront"
+  },
+  "application": {
+    "id": "app_web_example",
+    "name": "shop-web"
+  },
+  "data": {
+    "deploymentId": "dep_20261218_example",
+    "status": "RUNNING",
+    "environment": "production",
+    "completedAt": "2026-12-18T10:04:12.000Z",
+    "commitSha": "3f9a2c7d1b6e5f4a8c9d0e1f2a3b4c5d6e7f8a9b",
+    "deploymentUrl": "https://deploy.vibeploy.example/applications/app_web_example/deployments/dep_20261218_example",
+    "commitUrl": "https://git.example.com/acme/storefront/commit/3f9a2c7d1b6e5f4a8c9d0e1f2a3b4c5d6e7f8a9b"
+  }
+}

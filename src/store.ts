@@ -1,10 +1,21 @@
 import { ROLLUP_TIERS, type Retention, type RollupTier, type Tier } from "./retention";
-import { MARKS_SCHEMA } from "./marks";
-import { STATS_SCHEMA, type StatQuery } from "./stats";
-import type { EventType, NormalizedEvent, PropValue } from "./validate";
+import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
+import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
+import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import {
+  HISTOGRAM_UNIT,
+  HISTOGRAM_VERSION,
+  binOf,
+  timingStats,
+  type BinCounts,
+  type TimingStats,
+} from "./histogram";
+import type { WebContext } from "./web";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
+/** How long an accepted idempotency key collapses retries (the default deduplication window). */
+export const IDEMPOTENCY_WINDOW_MS = 24 * HOUR;
 /** Counts are stored per 5-minute slot, the smallest interval a series can use. */
 export const SLOT = 300_000;
 
@@ -24,6 +35,7 @@ export interface SqlLike {
 export type Transaction = <T>(fn: () => T) => T;
 
 export interface Counts {
+  /** Explicit counter increments added up; otherwise one per event or gauge report. */
   total: number;
   ok: number;
   fail: number;
@@ -142,12 +154,16 @@ export interface NameSummary extends Counts {
    * Null for gauges and when no visitor was counted on those days yet.
    */
   uniques: number | null;
+  /** Timing summaries for timing events; null for counters and gauges. */
+  timing: TimingStats | null;
 }
 
 export interface SeriesPoint extends Counts {
   start: string;
   /** Unique visitors on this UTC day. Only for 1d points in UTC (`tz` 0); null otherwise. */
   uniques: number | null;
+  /** Timing summaries for timing events; null for counters and gauges. */
+  timing: TimingStats | null;
 }
 
 export interface SeriesResult {
@@ -163,7 +179,7 @@ export interface SeriesResult {
   to: string;
   points: SeriesPoint[];
   /** `uniques` is summed over the UTC days the range touches, so a person counts once per day. */
-  summary: Counts & { uniques: number | null };
+  summary: Counts & { uniques: number | null; timing: TimingStats | null };
 }
 
 /** Keeps only raw events whose property `key` equals `value`; `null` matches a missing property too. */
@@ -217,6 +233,7 @@ export interface DeleteEventResult {
 
 /** A raw event as it is written to the archive. */
 export interface ArchivedEvent {
+  increment?: number;
   id: number;
   ts: string;
   receivedAt: string;
@@ -227,6 +244,8 @@ export interface ArchivedEvent {
   distinctId: string | null;
   visitor: string | null;
   props: Record<string, PropValue> | null;
+  /** Normalized `$pv` dimensions; null for other events and for events stored before this field. */
+  web: WebContext | null;
 }
 
 export interface StoredEvent {
@@ -239,6 +258,7 @@ export interface StoredEvent {
   value: number | null;
   distinctId: string | null;
   props: Record<string, PropValue> | null;
+  web: WebContext | null;
 }
 
 /** What a key may do: read counts, or also change settings within its scope. */
@@ -303,11 +323,21 @@ export interface CountRow {
 /** About how many steps a stat's trend has over its range. */
 export const STAT_TREND_POINTS = 24;
 
-const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string }> = {
-  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups" },
-  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h" },
-  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d" },
+const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string; bins: string }> = {
+  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups", bins: "timing_rollups" },
+  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h", bins: "timing_rollups_1h" },
+  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d", bins: "timing_rollups_1d" },
 };
+
+function binTable(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+    name TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    bin INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (name, slot, bin)
+  ) WITHOUT ROWID`;
+}
 
 function rollupTable(name: string): string {
   return `CREATE TABLE IF NOT EXISTS ${name} (
@@ -405,6 +435,33 @@ const MIGRATIONS = [
     SELECT '${FIRST_INGEST_KEY}', v, 'oc_', NULL, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'created_at'), 0)
     FROM meta WHERE k = 'key_hash'`,
   `DELETE FROM meta WHERE k = 'key_hash'`,
+  ...STATS_MIGRATIONS,
+  `ALTER TABLE events ADD COLUMN increment REAL NOT NULL DEFAULT 1`,
+  // Accepted idempotency keys, scoped to a bucket generation and kept for IDEMPOTENCY_WINDOW_MS.
+  `CREATE TABLE IF NOT EXISTS idempotency_keys (
+    generation TEXT NOT NULL,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (generation, key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS idempotency_keys_expires ON idempotency_keys (expires_at)`,
+  // Timing histograms: version/unit per timing name and sparse bin counts per tier.
+  `CREATE TABLE IF NOT EXISTS timing_meta (
+    name TEXT PRIMARY KEY,
+    unit TEXT NOT NULL,
+    histogram TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  binTable("timing_rollups"),
+  `CREATE INDEX IF NOT EXISTS timing_rollups_slot ON timing_rollups (slot)`,
+  binTable("timing_rollups_1h"),
+  `CREATE INDEX IF NOT EXISTS timing_rollups_1h_slot ON timing_rollups_1h (slot)`,
+  binTable("timing_rollups_1d"),
+  `CREATE INDEX IF NOT EXISTS timing_rollups_1d_slot ON timing_rollups_1d (slot)`,
+  // Normalized web dimensions of a $pv, kept apart from user props.
+  `ALTER TABLE events ADD COLUMN web TEXT`,
+  `ALTER TABLE idempotency_keys ADD COLUMN name TEXT`,
+  `CREATE INDEX IF NOT EXISTS idempotency_keys_name ON idempotency_keys(name)`,
   // Event names whose archived rows are hidden up to a raw-event id, so a name can start fresh.
   `CREATE TABLE IF NOT EXISTS event_deletions (
     name TEXT PRIMARY KEY,
@@ -509,6 +566,14 @@ export function rate(ok: number, fail: number): number | null {
   return ok + fail === 0 ? null : ok / (ok + fail);
 }
 
+/** Thrown by `Store.insert` when events conflict with stored event types, before any write. */
+export class TypeConflictError extends Error {
+  constructor(readonly errors: ValidationError[]) {
+    super(errors[0]?.message ?? "event type conflict");
+    this.name = "TypeConflictError";
+  }
+}
+
 export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const total = Number(row.total ?? 0);
   const ok = Number(row.ok ?? 0);
@@ -516,6 +581,36 @@ export function counts(row: CountRow, lastValue: number | null = null): Counts {
   const valueSum = Number(row.value_sum ?? 0);
   const valueCount = Number(row.value_count ?? 0);
   return { total, ok, fail, successRate: rate(ok, fail), valueSum, valueCount, valueAvg: valueCount ? valueSum / valueCount : null, lastValue };
+}
+
+/** What an insert did with a batch, including duplicate and conflict reporting for idempotency keys. */
+export type InsertResult =
+  | {
+      ok: true;
+      /** Whether any visitor was recorded. */
+      counted: boolean;
+      /** Events newly stored (duplicates excluded). */
+      accepted: number;
+      /** Retried events collapsed into earlier acceptances. */
+      duplicates: number;
+      /** Indexes into the input events that were newly stored. */
+      stored: number[];
+    }
+  | { ok: false; typeConflict?: boolean; errors: ValidationError[] };
+
+export interface InsertOptions {
+  /** Bucket generation that scopes idempotency keys; defaults to the bucket's stored generation. */
+  generation?: string;
+  /** Precomputed event fingerprints (see eventFingerprints), for events crossing a Durable Object RPC. */
+  fingerprints?: (string | null)[];
+}
+
+/** Thrown by `insert` when a batch reuses an idempotency key with different content. */
+export class IdempotencyConflictError extends Error {
+  constructor(readonly errors: ValidationError[]) {
+    super("idempotencyKey was already used with different content");
+    this.name = "IdempotencyConflictError";
+  }
 }
 
 /**
@@ -652,11 +747,14 @@ export class Store {
    */
   private migrate(now: number): void {
     const done = Number(this.getMeta("schema") ?? 0);
-    if (done >= MIGRATIONS.length) return;
-    for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
-    // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
-    if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
-    this.setMeta("schema", String(MIGRATIONS.length));
+    if (done < MIGRATIONS.length) {
+      for (const statement of MIGRATIONS.slice(done)) this.sql.exec(statement);
+      // Daily receipt detail starts now; a bucket's earlier monthly total has no day breakdown.
+      if (this.getMeta("usage_daily_since") === null) this.setMeta("usage_daily_since", String(now));
+      this.setMeta("schema", String(MIGRATIONS.length));
+    }
+    // Optional idempotency key for marks, added after marks first shipped.
+    ensureMarkIdempotency(this.sql);
     this.ensureEventIdCounter();
   }
 
@@ -683,10 +781,98 @@ export class Store {
     );
   }
 
+  /** Typed event names (gauges and timings), with timing histogram metadata. */
+  private eventTypes(): Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }> {
+    const out = new Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }>();
+    for (const row of this.sql
+      .exec<{ name: string; type: string; unit: string | null; histogram: string | null }>(
+        `SELECT e.name, e.type, m.unit, m.histogram FROM event_types e
+         LEFT JOIN timing_meta m ON m.name = e.name
+         WHERE e.type IN ('gauge', 'timing')`,
+      )
+      .toArray()) {
+      out.set(row.name, { type: row.type as "gauge" | "timing", unit: row.unit ?? null, histogram: row.histogram ?? null });
+    }
+    return out;
+  }
+
   typeOf(name: string): EventType {
-    return this.sql.exec(`SELECT 1 AS x FROM event_types WHERE name = ? AND type = 'gauge'`, name).toArray().length
-      ? "gauge"
-      : "counter";
+    const row = this.sql.exec<{ type: string }>(`SELECT type FROM event_types WHERE name = ?`, name).toArray()[0];
+    if (row?.type === "gauge") return "gauge";
+    if (row?.type === "timing") return "timing";
+    return "counter";
+  }
+
+  /** The stored type and timing metadata of a name, or null when this bucket has never seen it. */
+  private storedType(name: string): { type: EventType; unit: string | null; histogram: string | null } | null {
+    const row = this.sql
+      .exec<{ type: string; unit: string | null; histogram: string | null }>(
+        `SELECT e.type, m.unit, m.histogram FROM event_types e
+         LEFT JOIN timing_meta m ON m.name = e.name
+         WHERE e.name = ?`,
+        name,
+      )
+      .toArray()[0];
+    if (row && (row.type === "gauge" || row.type === "timing" || row.type === "counter")) {
+      return { type: row.type as EventType, unit: row.unit ?? null, histogram: row.histogram ?? null };
+    }
+    for (const tier of ROLLUP_TIERS) {
+      if (this.sql.exec(`SELECT 1 AS x FROM ${TIER_TABLES[tier].rollups} WHERE name = ? LIMIT 1`, name).toArray().length) {
+        return { type: "counter", unit: null, histogram: null };
+      }
+    }
+    if (this.sql.exec(`SELECT 1 AS x FROM events WHERE name = ? LIMIT 1`, name).toArray().length) {
+      return { type: "counter", unit: null, histogram: null };
+    }
+    return null;
+  }
+
+  /**
+   * Events whose type conflicts with what the bucket already stores, or that use an unsupported
+   * histogram version/unit. Empty when every event can be stored.
+   */
+  typeConflicts(events: NormalizedEvent[]): ValidationError[] {
+    const errors: ValidationError[] = [];
+    const kinds = new Map<string, { type: EventType; unit: string | null; histogram: string | null }>();
+    for (let index = 0; index < events.length; index++) {
+      const e = events[index]!;
+      const type: EventType = e.type === "gauge" ? "gauge" : e.type === "timing" ? "timing" : "counter";
+      const unit = type === "timing" ? (e.unit ?? HISTOGRAM_UNIT) : null;
+      const histogram = type === "timing" ? (e.histogram ?? HISTOGRAM_VERSION) : null;
+      if (type === "timing" && (unit !== HISTOGRAM_UNIT || histogram !== HISTOGRAM_VERSION)) {
+        errors.push({
+          index,
+          message: `timing histograms support only ${HISTOGRAM_VERSION} in ${HISTOGRAM_UNIT}; got ${histogram ?? "unknown"} in ${unit ?? "unknown"}`,
+        });
+        continue;
+      }
+      let prev = kinds.get(e.name);
+      if (prev === undefined) {
+        const stored = this.storedType(e.name);
+        if (stored) {
+          prev = stored;
+          kinds.set(e.name, stored);
+        } else {
+          kinds.set(e.name, { type, unit, histogram });
+          continue;
+        }
+      }
+      if (prev.type !== type) {
+        errors.push({
+          index,
+          message: `event "${e.name}" is already a ${prev.type}; cannot store a ${type} event with the same name`,
+        });
+        continue;
+      }
+      if (type === "timing" && (prev.unit !== unit || prev.histogram !== histogram)) {
+        errors.push({
+          index,
+          message: `event "${e.name}" uses histogram ${histogram ?? "unknown"} in ${unit ?? "unknown"}, but this bucket stores ${prev.histogram ?? "unknown"} in ${prev.unit ?? "unknown"}`,
+        });
+        continue;
+      }
+    }
+    return errors;
   }
 
   /** Archived rows hidden by event deletions: each name through the raw-event id it was deleted at. */
@@ -737,6 +923,9 @@ export class Store {
       }
       this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM timing_meta WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM idempotency_keys WHERE name = ?`, name);
+      for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].bins} WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM event_types WHERE name = ?`, name);
 
       // The bucket-wide visitor count overlaps other events, so rebuild it while who was seen is
@@ -840,6 +1029,17 @@ export class Store {
       bindings.push(p.lo, p.hi);
       if (name !== null) bindings.push(name);
       return `SELECT ${ROLLUP_COLUMNS} FROM ${p.t.rollups} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
+    });
+    return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
+  }
+
+  /** A subquery over the timing bin rows of `spans`, optionally of one name, and its bindings. */
+  private binRollupRows(spans: Span[], name: string | null): { sql: string; bindings: unknown[] } {
+    const bindings: unknown[] = [];
+    const parts = spans.map((p) => {
+      bindings.push(p.lo, p.hi);
+      if (name !== null) bindings.push(name);
+      return `SELECT name, slot, bin, count FROM ${p.t.bins} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
     });
     return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
   }
@@ -965,7 +1165,7 @@ export class Store {
    * set, and to the month's usage accounting. `visitors[i]` is the salted hash of who sent event
    * `i`, or null to leave it out of the unique counts. An event goes into a tier only from
    * `from[tier]` on, so an import leaves out what a tier no longer keeps. Returns whether any
-   * visitor was recorded.
+   * visitor was recorded; throws when an idempotency key was reused with different content.
    */
   insert(
     events: NormalizedEvent[],
@@ -973,60 +1173,133 @@ export class Store {
     keepRaw: boolean,
     visitors: (string | null)[] = [],
     from: Partial<Record<Tier, number>> = {},
+    options: InsertOptions = {},
   ): boolean {
-    type Rollup = { name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
-    // Aggregate the batch first so each (name, slot) is written once per tier.
-    const tiers = ROLLUP_TIERS.map((tier) => ({
-      ...TIER_TABLES[tier],
-      from: from[tier] ?? -Infinity,
-      rows: new Map<string, Rollup>(),
-      reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
-    }));
-    const gauges = new Set<string>();
-    for (const e of events) {
-      if (e.type === "gauge") gauges.add(e.name);
-      for (const t of tiers) {
-        if (e.ts < t.from) continue;
-        const slot = floorTo(e.ts, t.size);
-        const key = `${slot}\u0000${e.name}`;
-        let r = t.rows.get(key);
-        if (!r) {
-          r = { name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
-          t.rows.set(key, r);
+    const result = this.insertIdempotent(events, receivedAt, keepRaw, visitors, from, options);
+    if (!result.ok && result.typeConflict) throw new TypeConflictError(result.errors);
+    if (!result.ok) throw new IdempotencyConflictError(result.errors);
+    return result.counted;
+  }
+
+  /**
+   * Inserts a batch atomically, together with the acceptance records of any idempotency keys in
+   * it. Events whose key was already accepted for this bucket generation within
+   * IDEMPOTENCY_WINDOW_MS are collapsed when their normalized content matches, or reported as
+   * indexed conflicts (and nothing is written) when it differs. Unkeyed events behave as before.
+   */
+  insertIdempotent(
+    events: NormalizedEvent[],
+    receivedAt: number,
+    keepRaw: boolean,
+    visitors: (string | null)[] = [],
+    from: Partial<Record<Tier, number>> = {},
+    options: InsertOptions = {},
+  ): InsertResult {
+    return this.transaction((): InsertResult => {
+      const invalid = this.typeConflicts(events);
+      if (invalid.length) return { ok: false, typeConflict: true, errors: invalid };
+      const generation = options.generation ?? this.getMeta("generation") ?? "";
+      const conflict = "idempotencyKey was already used with different content";
+      const batchKeys = new Map<string, string>();
+      const newKeys = new Map<string, { fingerprint: string; name: string }>();
+      const stored: number[] = [];
+      const errors: ValidationError[] = [];
+      let duplicates = 0;
+      for (let i = 0; i < events.length; i++) {
+        const e = events[i]!;
+        if (e.idempotencyKey === undefined) {
+          stored.push(i);
+          continue;
         }
-        r.total += 1;
-        if (e.ok === true) r.ok += 1;
-        if (e.ok === false) r.fail += 1;
-        if (e.value !== null) {
-          r.value_sum += e.value;
-          r.value_count += 1;
-          // Later in the batch wins a tie, as it would across batches.
-          if (r.lastTs === null || e.ts >= r.lastTs) {
-            r.last = e.value;
-            r.lastTs = e.ts;
+        if (!options.fingerprints?.[i] && e.idempotencyIp) throw new Error("Expected a precomputed digest");
+        const fingerprint = options.fingerprints?.[i] ?? eventFingerprint(e);
+        const key = e.idempotencyKey;
+        const earlier = batchKeys.get(key);
+        if (earlier !== undefined) {
+          if (earlier !== fingerprint) errors.push({ index: i, message: conflict });
+          else duplicates++;
+          continue;
+        }
+        const row = this.sql
+          .exec<{ fingerprint: string; expires_at: number }>(
+            `SELECT fingerprint, expires_at FROM idempotency_keys WHERE generation = ? AND key = ?`,
+            generation,
+            key,
+          )
+          .toArray()[0];
+        if (row && Number(row.expires_at) > receivedAt) {
+          if (row.fingerprint !== fingerprint) errors.push({ index: i, message: conflict });
+          else duplicates++;
+          batchKeys.set(key, row.fingerprint);
+          continue;
+        }
+        batchKeys.set(key, fingerprint);
+        newKeys.set(key, { fingerprint, name: e.name });
+        stored.push(i);
+      }
+      if (errors.length) return { ok: false, errors: errors.slice(0, 20) };
+      if (stored.length === 0) return { ok: true, counted: false, accepted: 0, duplicates, stored };
+
+      const storedEvents = stored.map((i) => events[i]!);
+      const storedVisitors = stored.map((i) => visitors[i] ?? null);
+      type Rollup = { bins: BinCounts; name: string; slot: number; last: number | null; lastTs: number | null } & Record<keyof CountRow, number>;
+      // Aggregate the batch first so each (name, slot) is written once per tier.
+      const tiers = ROLLUP_TIERS.map((tier) => ({
+        ...TIER_TABLES[tier],
+        from: from[tier] ?? -Infinity,
+        rows: new Map<string, Rollup>(),
+        reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
+      }));
+      const gauges = new Set<string>();
+      const timings = new Map<string, {unit:string; histogram:string}>();
+      for (const e of storedEvents) {
+        if (e.type === "timing") timings.set(e.name, {unit: e.unit ?? HISTOGRAM_UNIT, histogram: e.histogram ?? HISTOGRAM_VERSION});
+        if (e.type === "gauge") gauges.add(e.name);
+        for (const t of tiers) {
+          if (e.ts < t.from) continue;
+          const slot = floorTo(e.ts, t.size);
+          const key = `${slot}\u0000${e.name}`;
+          let r = t.rows.get(key);
+          if (!r) {
+            r = { bins: {}, name: e.name, slot, total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null };
+            t.rows.set(key, r);
+          }
+          r.total += totalIncrement(e);
+          if (e.ok === true) r.ok += 1;
+          if (e.ok === false) r.fail += 1;
+          if (e.value !== null) {
+            r.value_sum += e.value;
+            r.value_count += 1;
+            // Later in the batch wins a tie, as it would across batches.
+            if (r.lastTs === null || e.ts >= r.lastTs) {
+              r.last = e.value;
+              r.lastTs = e.ts;
+            }
+          }
+          if (e.reason !== null) {
+            const rk = `${key}\u0000${e.reason}`;
+            const rr = t.reasonRows.get(rk);
+            if (rr) rr.total += 1;
+            else t.reasonRows.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
+          }
+          if (e.type === "timing") {
+            const bin = String(binOf(e.value!));
+            r.bins[bin] = (r.bins[bin] ?? 0) + 1;
           }
         }
-        if (e.reason !== null) {
-          const rk = `${key}\u0000${e.reason}`;
-          const rr = t.reasonRows.get(rk);
-          if (rr) rr.total += 1;
-          else t.reasonRows.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
-        }
       }
-    }
 
-    // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
-    const seen = new Map<string, { day: number; name: string; h: string }>();
-    let firstDay: number | null = null;
-    events.forEach((e, i) => {
-      const h = visitors[i];
-      if (!h || e.type === "gauge") return;
-      const day = floorTo(e.ts, DAY);
-      for (const name of [e.name, ALL]) seen.set(`${day}\u0000${name}\u0000${h}`, { day, name, h });
-      if (firstDay === null || day < firstDay) firstDay = day;
-    });
+      // Each (day, name, visitor) once per batch, for the event's name and for the bucket as a whole.
+      const seen = new Map<string, { day: number; name: string; h: string }>();
+      let firstDay: number | null = null;
+      storedEvents.forEach((e, i) => {
+        const h = storedVisitors[i];
+        if (!h || e.type === "gauge") return;
+        const day = floorTo(e.ts, DAY);
+        for (const name of [e.name, ALL]) seen.set(`${day}\u0000${name}\u0000${h}`, { day, name, h });
+        if (firstDay === null || day < firstDay) firstDay = day;
+      });
 
-    this.transaction(() => {
       if (seen.size) {
         const added = new Map<string, { name: string; day: number; n: number }>();
         for (const v of seen.values()) {
@@ -1054,14 +1327,14 @@ export class Store {
       if (keepRaw) {
         let firstTs: number | null = null;
         const rawFrom = from.raw ?? -Infinity;
-        const kept = events.reduce((n, e) => n + (e.ts >= rawFrom ? 1 : 0), 0);
+        const kept = storedEvents.reduce((n, e) => n + (e.ts >= rawFrom ? 1 : 0), 0);
         let nextId = kept ? this.takeEventIds(kept) : 0;
-        events.forEach((e, i) => {
+        storedEvents.forEach((e, i) => {
           if (e.ts < rawFrom) return;
-          const h = visitors[i] ?? null;
+          const h = storedVisitors[i] ?? null;
           if (h !== null && (firstTs === null || e.ts < firstTs)) firstTs = e.ts;
           this.sql.exec(
-            `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO events (id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             nextId++,
             e.ts,
             receivedAt,
@@ -1072,6 +1345,8 @@ export class Store {
             e.distinctId,
             h,
             e.props ? JSON.stringify(e.props) : null,
+            totalIncrement(e),
+            e.web ? JSON.stringify(e.web) : null,
           );
         });
         // Raw events before this have no visitor, so breakdowns count visitors from here on.
@@ -1080,6 +1355,15 @@ export class Store {
       }
       for (const name of gauges) {
         this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'gauge') ON CONFLICT (name) DO NOTHING`, name);
+      }
+      for (const [name, meta] of timings) {
+        this.sql.exec(`INSERT INTO event_types (name, type) VALUES (?, 'timing') ON CONFLICT (name) DO NOTHING`, name);
+        this.sql.exec(
+          `INSERT INTO timing_meta (name, unit, histogram) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+          name,
+          meta.unit,
+          meta.histogram,
+        );
       }
       for (const t of tiers) {
         for (const r of t.rows.values()) {
@@ -1105,6 +1389,16 @@ export class Store {
             r.last,
             r.lastTs,
           );
+          for (const [bin, count] of Object.entries(r.bins)) {
+            this.sql.exec(
+              `INSERT INTO ${t.bins} (name, slot, bin, count) VALUES (?, ?, ?, ?)
+               ON CONFLICT (name, slot, bin) DO UPDATE SET count = count + excluded.count`,
+              r.name,
+              r.slot,
+              Number(bin),
+              count,
+            );
+          }
         }
         for (const r of t.reasonRows.values()) {
           this.sql.exec(
@@ -1117,9 +1411,21 @@ export class Store {
           );
         }
       }
-      this.addUsage(usageMonth(receivedAt), events.length, receivedAt);
+      const expiresAt = receivedAt + IDEMPOTENCY_WINDOW_MS;
+      for (const [key, { fingerprint, name }] of newKeys) {
+        this.sql.exec(
+          `INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (generation, key) DO UPDATE SET fingerprint = excluded.fingerprint, expires_at = excluded.expires_at, name = excluded.name`,
+          generation,
+          key,
+          fingerprint,
+          expiresAt,
+          name,
+        );
+      }
+      this.addUsage(usageMonth(receivedAt), storedEvents.length, receivedAt);
+      return { ok: true, counted: seen.size > 0, accepted: stored.length, duplicates, stored };
     });
-    return seen.size > 0;
   }
 
   /**
@@ -1180,7 +1486,8 @@ export class Store {
   /** Event names seen in [from, to), most frequent first. */
   names(q: { from: number; to: number; limit: number }): NameSummary[] {
     // Hourly rows at most, so "last seen" stays within the hour.
-    const src = this.rollupRows(this.spans(q.from, q.to, HOUR, 0), null);
+    const spans = this.spans(q.from, q.to, HOUR, 0);
+    const src = this.rollupRows(spans, null);
     const rows = this.sql
       .exec<CountRow & { name: string; last_seen: number }>(
         `SELECT name, ${COUNT_COLUMNS}, MAX(slot) AS last_seen FROM ${src.sql}
@@ -1189,7 +1496,23 @@ export class Store {
         q.limit,
       )
       .toArray();
-    const gauges = this.gauges();
+    const types = this.eventTypes();
+    const timingNames = new Set(rows.filter((r) => types.get(r.name)?.type === "timing").map((r) => r.name));
+    const binsByName = new Map<string, BinCounts>();
+    if (timingNames.size) {
+      const binSrc = this.binRollupRows(spans, null);
+      for (const r of this.sql
+        .exec<{ name: string; bin: number; count: number }>(
+          `SELECT name, bin, SUM(count) AS count FROM ${binSrc.sql} GROUP BY name, bin`,
+          ...binSrc.bindings,
+        )
+        .toArray()) {
+        if (!timingNames.has(r.name)) continue;
+        const bins = binsByName.get(r.name) ?? {};
+        bins[String(r.bin)] = Number(r.count);
+        binsByName.set(r.name, bins);
+      }
+    }
     // Unique visitors per name over the UTC days the range touches, in one query.
     const known = this.uniquesFrom();
     const uStart = known === null ? q.to : Math.max(floorTo(q.from, DAY), known);
@@ -1207,13 +1530,25 @@ export class Store {
       }
     }
     return rows.map((row) => {
-      const gauge = gauges.has(row.name);
+      const meta = types.get(row.name);
+      const type: EventType = meta?.type ?? "counter";
+      const gauge = type === "gauge";
+      const timing =
+        type === "timing"
+          ? timingStats(
+              Number(row.value_count ?? 0),
+              row.value_sum === null || row.value_sum === undefined ? null : Number(row.value_sum),
+              binsByName.get(row.name) ?? {},
+              { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null },
+            )
+          : null;
       return {
         name: row.name,
-        type: gauge ? "gauge" : "counter",
+        type,
         ...counts(row, gauge ? this.latestBefore(row.name, q.to) : null),
         lastSeen: iso(Number(row.last_seen)),
         uniques: gauge || uStart >= q.to ? null : (uniques.get(row.name) ?? 0),
+        timing,
       };
     });
   }
@@ -1229,8 +1564,12 @@ export class Store {
     const interval: Interval = INTERVALS[q.interval] < t.size ? resolution : q.interval;
     const size = INTERVALS[interval];
     const offset = q.offsetMinutes * 60_000;
-    const gauge = q.name !== null && this.typeOf(q.name) === "gauge";
-    const src = this.rollupRows(this.spans(q.from, q.to, size, offset), q.name);
+    const meta = q.name !== null ? this.eventTypes().get(q.name) : undefined;
+    const type: EventType = meta?.type ?? "counter";
+    const gauge = type === "gauge";
+    const timingName = type === "timing" ? q.name : null;
+    const spans = this.spans(q.from, q.to, size, offset);
+    const src = this.rollupRows(spans, q.name);
     const rows = this.sql
       .exec<CountRow & { slot: number; value_last: number | null; value_last_ts: number | null }>(
         `SELECT slot, ${COUNT_COLUMNS}, ${gauge ? "MAX(value_last) AS value_last, MAX(value_last_ts) AS value_last_ts" : "NULL AS value_last, NULL AS value_last_ts"}
@@ -1247,7 +1586,8 @@ export class Store {
     }
     const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
     for (const row of rows) {
-      const point = raw.get(bucketOf(Number(row.slot)));
+      const at = bucketOf(Number(row.slot));
+      const point = raw.get(at);
       if (!point) continue;
       for (const k of Object.keys(sum) as (keyof typeof sum)[]) {
         const v = Number(row[k] ?? 0);
@@ -1256,6 +1596,27 @@ export class Store {
       }
       // Rows come in slot order, so the last slot with a reading wins.
       if (row.value_last_ts !== null && row.value_last !== null) point.last = Number(row.value_last);
+    }
+
+    const pointBins = new Map<number, BinCounts>();
+    const summaryBins: BinCounts = {};
+    if (timingName !== null) {
+      const binSrc = this.binRollupRows(spans, timingName);
+      for (const row of this.sql
+        .exec<{ slot: number; bin: number; count: number }>(
+          `SELECT slot, bin, SUM(count) AS count FROM ${binSrc.sql} GROUP BY slot, bin`,
+          ...binSrc.bindings,
+        )
+        .toArray()) {
+        const at = bucketOf(Number(row.slot));
+        if (!raw.has(at)) continue;
+        const bin = String(row.bin);
+        const count = Number(row.count);
+        summaryBins[bin] = (summaryBins[bin] ?? 0) + count;
+        const bins = pointBins.get(at) ?? {};
+        bins[bin] = (bins[bin] ?? 0) + count;
+        pointBins.set(at, bins);
+      }
     }
 
     // A gauge keeps its reading until the next one, starting from the one before the range.
@@ -1270,14 +1631,25 @@ export class Store {
     const utcDays = interval === "1d" && q.offsetMinutes % 1440 === 0;
     const uniqueOn = (at: number) => (!u || !utcDays || u.known === null || at < u.known ? null : (u.days.get(at) ?? 0));
 
+    const timingMeta = { unit: meta?.unit ?? null, histogram: meta?.histogram ?? null };
+    const timing = timingName !== null;
     return {
-      type: gauge ? "gauge" : "counter",
+      type,
       interval,
       resolution,
       from: iso(q.from),
       to: iso(q.to),
-      points: [...raw.entries()].map(([at, c]) => ({ start: iso(at), ...counts(c, c.last), uniques: uniqueOn(at) })),
-      summary: { ...counts(sum, carried), uniques: u ? u.total : null },
+      points: [...raw.entries()].map(([at, c]) => ({
+        start: iso(at),
+        ...counts(c, c.last),
+        uniques: uniqueOn(at),
+        timing: timing ? timingStats(c.value_count, c.value_sum, pointBins.get(at) ?? {}, timingMeta) : null,
+      })),
+      summary: {
+        ...counts(sum, carried),
+        uniques: u ? u.total : null,
+        timing: timing ? timingStats(sum.value_count, sum.value_sum, summaryBins, timingMeta) : null,
+      },
     };
   }
 
@@ -1306,7 +1678,7 @@ export class Store {
     const counted = this.rawUniquesFrom(q.from, q.to) !== null;
     return this.sql
       .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null; uniques: number }>(
-        `SELECT json_extract(props, ?) AS v, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+        `SELECT json_extract(props, ?) AS v, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
            COUNT(DISTINCT ${VISITOR_KEY}) AS uniques
          FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v ORDER BY total DESC LIMIT ?`,
         `$."${q.key}"`,
@@ -1325,65 +1697,166 @@ export class Store {
   }
 
   /**
-   * How many events of each query fell in [from, to). A query without property filters reads the
-   * stored counts, like the chart; one with filters reads raw events, so only within the retention
-   * period. Queries that differ only in status are counted once.
+   * Each stat's value over [from, to), and the same metric in equal steps of `step` ms from
+   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property filters
+   * reads raw events; one without reads the finest rollups that cover the range. Queries that
+   * differ only in status or metric are read once.
    */
-  /**
-   * Each stat's count over [from, to), and the same count in equal steps of `step` ms from
-   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property
-   * filters counts raw events; one without counts the finest rollups that cover the range.
-   */
-  countStats(queries: StatQuery[], from: number, to: number): { value: number; trend: number[]; step: number }[] {
+  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number }[] {
     const t = TIER_TABLES[this.tierFor(from)];
     const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
     const n = Math.max(1, Math.ceil((to - from) / step));
-    type Counts = { total: number[]; ok: number[]; fail: number[] };
-    const done = new Map<string, Counts>();
-    return queries.map((q) => {
-      const key = JSON.stringify([q.name, q.where]);
-      let c = done.get(key);
-      if (!c) {
-        const rows = q.where.length
-          ? (() => {
-              const f = propWhere(q.where);
-              return this.sql
-                .exec<{ i: number; total: number; ok: number | null; fail: number | null }>(
-                  `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail FROM events
-                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
-                  from,
-                  step,
-                  q.name,
-                  from,
-                  to,
-                  ...f.bindings,
-                )
-                .toArray();
-            })()
-          : (() => {
-              // Hourly or daily rows in the middle of a long range; a step that is not whole
-              // hours reads the finest rows. A coarse slot counts in the step it starts in.
-              const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name);
-              return this.sql
-                .exec<{ slot: number; total: number | null; ok: number | null; fail: number | null }>(
-                  `SELECT slot, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${src.sql} GROUP BY slot`,
-                  ...src.bindings,
-                )
-                .toArray();
-            })()
-              .map((r) => ({ ...r, i: Math.floor((r.slot - from) / step) }));
-        c = { total: Array(n).fill(0), ok: Array(n).fill(0), fail: Array(n).fill(0) };
+    type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
+    type Bin = { total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
+    type Base = { bins: Bin[]; before: number | null };
+    const list: Query[] = queries.map((q) => ({ ...q, metric: q.metric ?? "total" }));
+    const keyOf = (q: Query) => JSON.stringify([q.name, q.where]);
+    const gaugeLast = (q: Query) => q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
+    const needLast = new Set(list.filter(gaugeLast).map(keyOf));
+    const done = new Map<string, Base>();
+    const emptyBin = (): Bin => ({ total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null, lastTs: null });
+    const base = (q: Query): Base => {
+      const key = keyOf(q);
+      const cached = done.get(key);
+      if (cached) return cached;
+      const bins = Array.from({ length: n }, emptyBin);
+      const wantLast = needLast.has(key);
+      let before: number | null = null;
+      if (q.where.length) {
+        const f = propWhere(q.where);
+        const rows = this.sql
+          .exec<{ i: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
+            `SELECT (events.ts - ?) / ? AS i, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+               SUM(value) AS value_sum, COUNT(value) AS value_count
+             FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
+            from,
+            step,
+            q.name,
+            from,
+            to,
+            ...f.bindings,
+          )
+          .toArray();
         for (const r of rows) {
-          // A rollup slot that starts before `from` counts in the first step.
           const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
-          c.total[i]! += Number(r.total ?? 0);
-          c.ok[i]! += Number(r.ok ?? 0);
-          c.fail[i]! += Number(r.fail ?? 0);
+          const b = bins[i]!;
+          b.total += Number(r.total ?? 0);
+          b.ok += Number(r.ok ?? 0);
+          b.fail += Number(r.fail ?? 0);
+          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueCount += Number(r.value_count ?? 0);
         }
-        done.set(key, c);
+        if (wantLast) {
+          const last = this.sql
+            .exec<{ i: number; value: number }>(
+              `SELECT i, value FROM (
+                 SELECT i, value, ROW_NUMBER() OVER (PARTITION BY i ORDER BY ts DESC, id DESC) AS rn
+                 FROM (
+                   SELECT (events.ts - ?) / ? AS i, events.value AS value, events.ts AS ts, events.id AS id
+                   FROM events
+                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
+                 )
+               ) WHERE rn = 1`,
+              from,
+              step,
+              q.name,
+              from,
+              to,
+              ...f.bindings,
+            )
+            .toArray();
+          for (const r of last) {
+            const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
+            bins[i]!.lastValue = Number(r.value);
+          }
+          const prev = this.sql
+            .exec<{ value: number }>(
+              `SELECT value FROM events WHERE events.name = ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
+               ORDER BY events.ts DESC, events.id DESC LIMIT 1`,
+              q.name,
+              from,
+              ...f.bindings,
+            )
+            .toArray()[0];
+          if (prev) before = Number(prev.value);
+        }
+      } else {
+        // Hourly or daily rows in the middle of a long range; a step that is not whole hours
+        // reads the finest rows. A coarse slot counts in the step it starts in.
+        const src = this.rollupRows(this.spans(from, to, step % HOUR === 0 ? HOUR : step, 0), q.name);
+        const rows = this.sql
+          .exec<{
+            slot: number;
+            total: number | null;
+            ok: number | null;
+            fail: number | null;
+            value_sum: number | null;
+            value_count: number | null;
+            value_last: number | null;
+            value_last_ts: number | null;
+          }>(`SELECT slot, total, ok, fail, value_sum, value_count, value_last, value_last_ts FROM ${src.sql}`, ...src.bindings)
+          .toArray();
+        for (const r of rows) {
+          const i = Math.min(n - 1, Math.max(0, Math.floor((Number(r.slot) - from) / step)));
+          const b = bins[i]!;
+          b.total += Number(r.total ?? 0);
+          b.ok += Number(r.ok ?? 0);
+          b.fail += Number(r.fail ?? 0);
+          b.valueSum += Number(r.value_sum ?? 0);
+          b.valueCount += Number(r.value_count ?? 0);
+          if (r.value_last !== null && r.value_last_ts !== null) {
+            const ts = Number(r.value_last_ts);
+            if (b.lastTs === null || ts >= b.lastTs) {
+              b.lastValue = Number(r.value_last);
+              b.lastTs = ts;
+            }
+          }
+        }
+        if (wantLast) before = this.latestBefore(q.name, floorTo(from, t.size));
       }
-      const trend = q.status === "ok" ? c.ok : q.status === "fail" ? c.fail : c.total;
-      return { value: trend.reduce((a, b) => a + b, 0), trend, step };
+      const value = { bins, before };
+      done.set(key, value);
+      return value;
+    };
+    return list.map((q) => {
+      const { bins, before } = base(q);
+      if (q.metric === "lastValue") {
+        if (this.typeOf(q.name) !== "gauge") return { value: null, trend: bins.map(() => null), step };
+        let carried = before;
+        const trend = bins.map((b) => {
+          if (b.lastValue !== null) carried = b.lastValue;
+          return carried;
+        });
+        return { value: carried, trend, step };
+      }
+      let total = 0;
+      let ok = 0;
+      let fail = 0;
+      let valueSum = 0;
+      let valueCount = 0;
+      for (const b of bins) {
+        total += b.total;
+        ok += b.ok;
+        fail += b.fail;
+        valueSum += b.valueSum;
+        valueCount += b.valueCount;
+      }
+      if (q.metric === "successRate") {
+        return { value: rate(ok, fail), trend: bins.map((b) => rate(b.ok, b.fail)), step };
+      }
+      if (q.metric === "valueAvg") {
+        return {
+          value: valueCount ? valueSum / valueCount : null,
+          trend: bins.map((b) => (b.valueCount ? b.valueSum / b.valueCount : null)),
+          step,
+        };
+      }
+      if (q.metric === "valueSum") return { value: valueSum, trend: bins.map((b) => b.valueSum), step };
+      if (q.metric === "ok") return { value: ok, trend: bins.map((b) => b.ok), step };
+      if (q.metric === "fail") return { value: fail, trend: bins.map((b) => b.fail), step };
+      // total, with the existing status filter choosing which outcome is counted.
+      const trend = bins.map((b) => (q.status === "ok" ? b.ok : q.status === "fail" ? b.fail : b.total));
+      return { value: q.status === "ok" ? ok : q.status === "fail" ? fail : total, trend, step };
     });
   }
 
@@ -1422,9 +1895,11 @@ export class Store {
         value: number | null;
         distinct_id: string | null;
         visitor: string | null;
+        increment: number;
         props: string | null;
+        web: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web FROM events
          WHERE ts < ? AND id > ? ORDER BY id LIMIT ?`,
         before,
         afterId,
@@ -1441,7 +1916,9 @@ export class Store {
         value: r.value,
         distinctId: r.distinct_id,
         visitor: r.visitor,
+        ...(r.increment !== 1 ? { increment: r.increment } : {}),
         props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+        web: r.web ? (JSON.parse(r.web) as WebContext) : null,
       }));
   }
 
@@ -1486,8 +1963,9 @@ export class Store {
         value: number | null;
         distinct_id: string | null;
         props: string | null;
+        web: string | null;
       }>(
-        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, props FROM events
+        `SELECT id, ts, received_at, name, ok, reason, value, distinct_id, props, web FROM events
          ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ts DESC, id DESC LIMIT ?`,
         ...bindings,
         q.limit,
@@ -1503,6 +1981,7 @@ export class Store {
       value: r.value,
       distinctId: r.distinct_id,
       props: r.props ? (JSON.parse(r.props) as Record<string, PropValue>) : null,
+      web: r.web ? (JSON.parse(r.web) as WebContext) : null,
     }));
   }
 
@@ -1554,6 +2033,7 @@ export class Store {
         if (cutoff > this.purgedBefore(tier)) this.setMeta(`purged_${tier}`, String(cutoff));
         deleteSome(t.rollups, "name, slot", "slot", cutoff);
         deleteSome(t.reasons, "name, slot, reason", "slot", cutoff);
+        deleteSome(t.bins, "name, slot, bin", "slot", cutoff);
         if (tier === "1d") deleteSome("uniques_1d", "name, slot", "slot", cutoff);
         const first = oldest(t.rollups, "slot");
         if (first !== null) soonest(first + t.size + days * DAY);
@@ -1564,6 +2044,24 @@ export class Store {
       this.sql.exec(`DELETE FROM meta WHERE k LIKE 'uv_salt:%' AND CAST(substr(k, 9) AS INTEGER) < ?`, dayCutoff);
       const firstSeen = oldest("uniques_seen", "day");
       if (firstSeen !== null) soonest(firstSeen + UNIQUE_DAYS * DAY);
+      // Expired idempotency keys are forgotten, in bounded batches, once their window ends.
+      const expiredKeys = Number(
+        this.sql
+          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM idempotency_keys WHERE expires_at <= ? LIMIT ?)`, now, limit)
+          .toArray()[0]?.n ?? 0,
+      );
+      if (expiredKeys > 0) {
+        this.sql.exec(
+          `DELETE FROM idempotency_keys WHERE (generation, key) IN (
+             SELECT generation, key FROM idempotency_keys WHERE expires_at <= ? LIMIT ?
+           )`,
+          now,
+          limit,
+        );
+      }
+      if (expiredKeys === limit) more = true;
+      const firstKeyExpiry = oldest("idempotency_keys", "expires_at");
+      if (firstKeyExpiry !== null) soonest(firstKeyExpiry);
     });
     return { more, nextExpiry };
   }

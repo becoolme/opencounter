@@ -67,7 +67,7 @@ import { parseRetention, type Retention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
 import { DAY, INTERVALS, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
-import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, parseBatch } from "./validate";
+import { BUCKET_RE, LIMITS, NAME_RE, PROP_KEY_RE, eventFingerprints, parseBatch } from "./validate";
 
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
@@ -871,6 +871,7 @@ async function bucketAction(
       return (await stub.deleteStat(id)) ? json(200, { deleted: id }) : error(404, "stat_not_found", "No such stat");
     }
     const updated = await stub.updateStat(id, (await statBody(req, true)) as Partial<StatInput>);
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
 
@@ -1025,11 +1026,23 @@ async function bucketAction(
       const body = await readImportBody(req);
       const batch = parseBatch(body, now, "import");
       if (!batch.ok) return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors });
-      const result = await stub.importEvents(batch.events, batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)));
+      const result = await stub.importEvents(
+        batch.events,
+        batch.ips.map((ip) => (ip === null ? null : `ip:${ip}`)),
+        await eventFingerprints(batch.events),
+      );
       if (!result) return missing();
       if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
+      if ("errors" in result) {
+        return error(400, "invalid_events", "Some events conflict with this bucket's event types; nothing was stored", { details: result.errors });
+      }
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
+      }
+      if ("conflicts" in result) {
+        return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", {
+          details: result.conflicts,
+        });
       }
       return json(200, { bucket, ...result });
     }
@@ -1037,7 +1050,8 @@ async function bucketAction(
       const added = await stub.addMark(`mk_${randomHex(8)}`, await markBody(req, now));
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_marks", `A bucket can have at most ${MAX_MARKS} marks`);
-      return json(201, { bucket, ...added });
+      if (added === "conflict") return error(409, "mark_conflict", "A mark with this idempotencyKey already exists with different fields");
+      return json(added.duplicate ? 200 : 201, { bucket, ...added.mark });
     }
     case "GET /marks": {
       // The bucket's own marks, then those pinned to a project that holds it: a project mark is
@@ -1069,6 +1083,7 @@ async function bucketAction(
       const added = await stub.addStat(`st_${randomHex(8)}`, (await statBody(req, false)) as StatInput);
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_stats", `A bucket can have at most ${MAX_STATS} stats`);
+      if ("error" in added) throw new HttpError(400, "invalid_stat", added.error);
       return json(201, { bucket, ...added });
     }
     case "PUT /stats/order": {
@@ -1083,6 +1098,7 @@ async function bucketAction(
       return json(200, { stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, ...st }) => st) });
     }
     case "DELETE /events": {
+      if (q.getAll("name").length > 1) throw bad("Provide exactly one event name");
       const name = nameParam(q, true)!;
       const deleted = await stub.deleteEvent(name);
       if (!deleted) return missing();
@@ -1376,7 +1392,8 @@ async function projectAction(
       const added = await registry.addProjectMark(project, `mk_${randomHex(8)}`, await markBody(req, Date.now()));
       if (added === null) return missing();
       if (added === "full") return error(409, "too_many_marks", `A project can have at most ${MAX_MARKS} marks`);
-      return json(201, { project, bucket: null, ...added });
+      if (added === "conflict") return error(409, "mark_conflict", "A mark with this idempotencyKey already exists with different fields");
+      return json(added.duplicate ? 200 : 201, { project, bucket: null, ...added.mark });
     }
     case "GET /names":
     case "GET /series":
@@ -1764,22 +1781,52 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   // address and user agent, hashed in the bucket with a salt that changes daily. Server requests
   // do not: their IP address is the server's, so they name the visitor's in each event's ip.
   const ip = req.headers.get("cf-connecting-ip");
-  const anon = req.headers.get("origin") && ip ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
-  const batch = parseBatch(body, Date.now(), "live", { browser: anon !== null });
+  const isBrowser = Boolean(req.headers.get("origin") && ip);
+  const anon = isBrowser ? `${ip}\n${req.headers.get("user-agent") ?? ""}` : null;
+  // Browser user agent and edge geography belong to that visitor; a server's own never do.
+  const batch = parseBatch(body, Date.now(), "live", {
+    browser: isBrowser,
+    userAgent: isBrowser ? req.headers.get("user-agent") : null,
+    country: isBrowser ? edgeCountry(req) : null,
+    region: isBrowser ? edgeRegion(req) : null,
+  });
   if (!batch.ok) {
     return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: batch.errors }, INGEST_CORS);
   }
 
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
-  const anons = batch.ips.map((named) => (named !== null ? `ip:${named}` : anon));
-  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket);
+  const anons = batch.ips.map((named) => (isBrowser ? anon : named !== null ? `ip:${named}` : anon));
+  const result = await stub.ingest(await sha256Hex(key), batch.events, anons, parsed.bucket, await eventFingerprints(batch.events));
   if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
-  if (result !== "ok") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  return json(202, { accepted: batch.events.length }, INGEST_CORS);
+  if (result === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
+  if ("errors" in result) return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
+  if ("conflicts" in result) {
+    return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.conflicts }, INGEST_CORS);
+  }
+  return json(202, { accepted: result.accepted, duplicates: result.duplicates }, INGEST_CORS);
 }
 
 function tooLarge(): Response {
   return error(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`, {}, INGEST_CORS);
+}
+
+/** The visitor country Cloudflare supplies on the request, if any. */
+function edgeCountry(req: Request): string | null {
+  const header = req.headers.get("cf-ipcountry");
+  if (header) return header;
+  const cf = (req as Request & { cf?: Record<string, unknown> }).cf;
+  return typeof cf?.country === "string" ? cf.country : null;
+}
+
+/** The visitor region Cloudflare supplies on the request, preferring its code over its name. */
+function edgeRegion(req: Request): string | null {
+  const code = req.headers.get("cf-region-code");
+  if (code) return code;
+  const cf = (req as Request & { cf?: Record<string, unknown> }).cf;
+  if (typeof cf?.regionCode === "string") return cf.regionCode;
+  const region = req.headers.get("cf-region");
+  if (region) return region;
+  return typeof cf?.region === "string" ? cf.region : null;
 }
 
 /** The dashboard: the admin view, or with `pub` a public project's read-only view (404 when it is not public). */

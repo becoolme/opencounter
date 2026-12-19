@@ -1,11 +1,17 @@
+import { mergeTiming, type TimingStats } from "./histogram";
 import { ROLLUP_TIERS } from "./retention";
-import { counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesResult } from "./store";
+import { counts, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesResult, type SeriesPoint } from "./store";
 
 /**
  * Adds up the answers of several buckets queried with the same parameters. Rates and averages
  * are worked out again from the sums, never averaged. A gauge's latest value is the sum of each
  * bucket's latest value, so a project shows, say, the users of all its apps together.
  */
+
+/** Marks a merged timing summary unusable for percentiles when another type shares the name. */
+function degradeTiming(t: TimingStats): TimingStats {
+  return { ...t, p50: null, p95: null, p99: null, approximate: false, incompatible: true, bins: {} };
+}
 
 export function sumCounts(list: Counts[]): Counts {
   const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
@@ -37,9 +43,19 @@ export function mergeSeries(
   fallback: Omit<SeriesResult, "type" | "points" | "summary" | "resolution">,
 ): SeriesResult {
   const first = list[0];
-  if (!first) return { ...fallback, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null } };
+  if (!first) {
+    return { ...fallback, type: "counter", resolution: "5m", points: [], summary: { ...sumCounts([]), uniques: null, timing: null } };
+  }
+  const type = list.some((s) => s.type === "timing") ? "timing" : list.some((s) => s.type === "gauge") ? "gauge" : "counter";
+  const timingOf = (get: (s: SeriesResult) => SeriesPoint | SeriesResult["summary"], total: (s: SeriesResult) => number): TimingStats | null => {
+    if (type !== "timing") return null;
+    const merged = mergeTiming(list.map((s) => (s.type === "timing" ? get(s).timing : null)));
+    if (!merged) return null;
+    // Another bucket stored the same name with a different type: do not pass off its data as timing.
+    return list.some((s) => s.type !== "timing" && total(s) > 0) ? degradeTiming(merged) : merged;
+  };
   return {
-    type: list.some((s) => s.type === "gauge") ? "gauge" : "counter",
+    type,
     interval: first.interval,
     // The coarsest any bucket had to use.
     resolution: ROLLUP_TIERS[Math.max(...list.map((s) => ROLLUP_TIERS.indexOf(s.resolution)))]!,
@@ -49,8 +65,13 @@ export function mergeSeries(
       start: p.start,
       ...sumCounts(list.map((s) => s.points[i] ?? p)),
       uniques: sumNullable(list.map((s) => s.points[i]?.uniques)),
+      timing: timingOf((s) => s.points[i] ?? p, (s) => s.points[i]?.total ?? 0),
     })),
-    summary: { ...sumCounts(list.map((s) => s.summary)), uniques: sumNullable(list.map((s) => s.summary.uniques)) },
+    summary: {
+      ...sumCounts(list.map((s) => s.summary)),
+      uniques: sumNullable(list.map((s) => s.summary.uniques)),
+      timing: timingOf((s) => s.summary, (s) => s.summary.total),
+    },
   };
 }
 
@@ -60,13 +81,18 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
     for (const row of rows) groups.set(row.name, [...(groups.get(row.name) ?? []), row]);
   }
   return [...groups.entries()]
-    .map(([name, rows]) => ({
-      name,
-      type: rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const),
-      ...sumCounts(rows),
-      lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
-      uniques: sumNullable(rows.map((r) => r.uniques)),
-    }))
+    .map(([name, rows]) => {
+      const type = rows.some((r) => r.type === "timing") ? ("timing" as const) : rows.some((r) => r.type === "gauge") ? ("gauge" as const) : ("counter" as const);
+      const timing = type === "timing" ? mergeTiming(rows.map((r) => (r.type === "timing" ? r.timing : null))) : null;
+      return {
+        name,
+        type,
+        ...sumCounts(rows),
+        lastSeen: rows.map((r) => r.lastSeen).sort().at(-1)!,
+        uniques: sumNullable(rows.map((r) => r.uniques)),
+        timing: timing && rows.some((r) => r.type !== "timing" && r.total > 0) ? degradeTiming(timing) : timing,
+      };
+    })
     .sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .slice(0, limit);
 }
