@@ -333,20 +333,21 @@ describe("AlertStore evaluation", () => {
       store.insert(dailyPlanEvents(T0, "signup"), T0, true);
       const kept = setRetention(store, 7);
       store.purge(kept, T0, 1000);
-      expect(
-        alerts.preview(
-          {
-            label: "Few pro signups",
-            name: "signup",
-            condition: "below",
-            metric: "total",
-            threshold: 50,
-            window: "7d",
-            where: { plan: "pro" },
-          },
-          T0,
-        ),
-      ).toMatchObject({ evaluation: { outcome: "ok", observedValue: 70 } });
+      const base = {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 50,
+        where: { plan: "pro" },
+      };
+      expect(alerts.preview({ ...base, window: "7d" }, T0)).toMatchObject({
+        evaluation: { outcome: "ok", observedValue: 70 },
+      });
+      // Only the small clock-skew edge (up to 10 seconds) counts as covered, not a longer window.
+      expect(alerts.preview({ ...base, windowMs: 7 * DAY + 11_000 }, T0)).toMatchObject({
+        evaluation: { outcome: "unavailable", reason: "incomplete_data" },
+      });
     } finally {
       vi.useRealTimers();
     }
