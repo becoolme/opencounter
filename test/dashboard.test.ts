@@ -518,7 +518,7 @@ describe("dashboard", () => {
       dimensions: { pages: "route" },
       report,
       previous: { summary: { pageviews: 2, visitors: 1 }, coverage: { start: "2026-12-17T02:00:00.000Z", complete: false, rawFrom: "2026-12-17T02:00:00.000Z", sources: ["raw"], archive: { used: false } } },
-      active: { activeVisitors: 4, pageviews: 5 },
+      active: { asOf: "2026-12-19T00:00:00.000Z", windowSeconds: 300, activeVisitors: 4, pageviews: 5, coverage: { from: "2026-12-18T23:56:00.000Z", to: "2026-12-19T00:00:00.000Z", complete: false } },
       groups: [
         {
           title: "Pages",
@@ -540,7 +540,10 @@ describe("dashboard", () => {
     expect(csv).toContain('"previous_coverage_complete","false"');
     expect(csv).toContain('"previous_coverage_start","2026-12-17T02:00:00.000Z"');
     expect(csv).toContain('"pageviews","3","2","50.00",""');
-    expect(csv).toContain('"active_visitors_rolling_5m","4","","","separate rolling five-minute scope; report filters not applied"');
+    expect(csv).toContain('"active_as_of","2026-12-19T00:00:00.000Z"');
+    expect(csv).toContain('"active_window_seconds","300"');
+    expect(csv).toContain('"active_coverage_complete","false"');
+    expect(csv).toContain('"active_visitors_rolling_5m","4","","","separate rolling five-minute scope; report filters not applied; partial coverage"');
     expect(csv).toContain('"Pages","route","1","\'=pricing","3","2","1","false"');
     expect(csv).toContain('"export_errors","Sources: cost exceeded"');
     expect(csv).toContain("\r\n");
@@ -565,6 +568,7 @@ describe("dashboard", () => {
   it("queries only aggregate web endpoints and turns ranked rows and chips into hash filters", async () => {
     const ui = makeWebAnalyticsPage();
     await flushPromises();
+    expect(ui.paths[0]).toBe("/v1/buckets/shop-web/active?window=5m");
     const reports = ui.paths.filter((path) => path.includes("/web/report?"));
     expect(reports).toHaveLength(7);
     expect(ui.paths.some((path) => path.includes("/events"))).toBe(false);
@@ -620,7 +624,9 @@ describe("dashboard", () => {
     const restricted = makeWebAnalyticsPage({ report: () => forbidden });
     await flushPromises();
     expect(restricted.panel.text()).toContain("Restricted:");
+    expect(restricted.panel.text()).toContain("Unavailable");
     expect(restricted.panel.text()).not.toContain("No page views in this range");
+    expect(restricted.intervals).toHaveLength(0);
 
     const waiting = makeWebAnalyticsPage({ report: () => new Promise(() => undefined) });
     expect(waiting.signals.length).toBeGreaterThan(0);

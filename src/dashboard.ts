@@ -2763,6 +2763,13 @@ function webReportCsv(input) {
   row("previous_coverage_raw_gap", previousCoverage.rawGap ? JSON.stringify(previousCoverage.rawGap) : "");
   row("previous_coverage_sources", (previousCoverage.sources || []).join("+"));
   row("previous_coverage_archive_used", previousArchive.used === undefined ? "" : bool(previousArchive.used));
+  const active = input.active || null;
+  const activeCoverage = active && active.coverage ? active.coverage : {};
+  row("active_as_of", active ? active.asOf || "" : "");
+  row("active_window_seconds", active ? (active.windowSeconds === undefined ? "" : active.windowSeconds) : "");
+  row("active_coverage_from", activeCoverage.from || "");
+  row("active_coverage_to", activeCoverage.to || "");
+  row("active_coverage_complete", activeCoverage.complete === undefined ? "" : bool(activeCoverage.complete));
   row("visitor_anonymous_model", report && report.visitorModel ? report.visitorModel.anonymous : "");
   row("visitor_cross_bucket_model", report && report.visitorModel ? report.visitorModel.crossBucket : "");
   const errors = (input.groups || []).filter((group) => group.error).map((group) => group.title + ": " + group.error.message);
@@ -2775,8 +2782,9 @@ function webReportCsv(input) {
   const previous = input.previous && input.previous.summary ? input.previous.summary : {};
   metricRow("pageviews", summary.pageviews || 0, previous.pageviews, input.previous ? "" : "previous comparison unavailable");
   metricRow("visitors", summary.visitors || 0, previous.visitors, input.previous ? "" : "previous comparison unavailable");
-  metricRow("active_visitors_rolling_5m", input.active ? input.active.activeVisitors : null, null, input.active ? "separate rolling five-minute scope; report filters not applied" : "unavailable");
-  metricRow("active_pageviews_rolling_5m", input.active ? input.active.pageviews : null, null, input.active ? "separate rolling five-minute scope; report filters not applied" : "unavailable");
+  const activeNote = active ? "separate rolling five-minute scope; report filters not applied" + (activeCoverage.complete === false ? "; partial coverage" : "") : "unavailable";
+  metricRow("active_visitors_rolling_5m", active ? active.activeVisitors : null, null, activeNote);
+  metricRow("active_pageviews_rolling_5m", active ? active.pageviews : null, null, activeNote);
   lines.push("");
 
   row("series");
@@ -2913,12 +2921,13 @@ function webAnalyticsPage(v) {
     if (!alive()) return;
     const entries = Object.entries(filters);
     const exportReady = state.done >= state.total && !!state.report;
+    const exportFailed = !!state.reportError;
     const exportButton = el("button", { type: "button", class: "btn small", disabled: !exportReady,
-      title: exportReady ? "Download the filtered aggregate report as CSV" : "Wait for every report to finish",
+      title: exportReady ? "Download the filtered aggregate report as CSV" : exportFailed ? "The report did not finish, so there is no CSV to export" : "Wait for every report to finish",
       onclick: () => {
         const csv = webReportCsv({ project: v.name, buckets, range, timezone: zone, filters, dimensions: dims, report: state.report, previous: state.previous, active: state.active, groups });
         downloadWebCsv("opencounter-web-" + v.name + "-" + range + ".csv", csv);
-      }, text: exportReady ? "Export CSV" : "Preparing…" });
+      }, text: exportReady ? "Export CSV" : exportFailed ? "Unavailable" : "Preparing…" });
     const clearButton = entries.length ? el("button", { type: "button", class: "chip danger", title: "Remove every web analytics filter", onclick: () => go({ wf: {} }) },
       el("span", { text: "clear all" }), el("span", { class: "x", "aria-hidden": "true", text: "×" })) : null;
     const filterNodes = entries.length ? entries.map(([dimension, value]) => el("button", { type: "button", class: "chip", "aria-pressed": "true",
@@ -3064,7 +3073,7 @@ function webAnalyticsPage(v) {
   };
 
   const startActiveTimer = () => {
-    if (!alive() || webActiveTimer) return;
+    if (!alive() || webActiveTimer || state.reportError) return;
     const activeTimer = setInterval(() => {
       if (!alive()) {
         clearInterval(activeTimer);
@@ -3119,10 +3128,10 @@ function webAnalyticsPage(v) {
     }
   };
   const jobs = [
+    () => readActive(true),
     reportJob(null, from, to, (report, error) => { state.report = report; state.reportError = error; }),
     reportJob(null, from - span, from, (report, error) => { state.previous = report; state.previousError = error; }),
     ...groups.map((group) => reportJob(group.dimension, from, to, (report, error) => { group.report = report; group.error = error; })),
-    () => readActive(true),
   ];
   state.total = jobs.length;
   draw();
