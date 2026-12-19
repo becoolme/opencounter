@@ -189,8 +189,16 @@ describe("Store", () => {
     expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({ mixed: false });
     expect(store.typeConflicts([ev("rows", T0 + 2, { value: 250 })])).toEqual([]);
     expect(() => store.insert([ev("rows", T0 + 2, { value: 250 })], T0, false)).not.toThrow();
-    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
-    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({ mixed: true });
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
 
     // The order does not matter, either across batches or inside one accepted batch.
     const reverse = readyStore();
@@ -226,7 +234,7 @@ describe("Store", () => {
     store.deleteEvent("rows", T0 + 10);
     expect(store.names(q).find((n) => n.name === "rows")).toBeUndefined();
     store.insert([ev("rows", T0 + 20, { type: "counter", value: 2 })], T0, false);
-    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 2, mixed: false });
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 2, mixed: false, kinds: ["explicit_counter"] });
   });
 
   it("keeps pre-upgrade event names unknown until new events show both kinds", () => {
@@ -242,12 +250,15 @@ describe("Store", () => {
     const upgraded = new Store(sql, transaction);
     expect(upgraded.isReady()).toBe(true);
     const q = { from: T0, to: T0 + DAY, limit: 10 };
-    expect(upgraded.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({ mixed: false, kinds: [] });
     // Only one new kind: the old unknown history does not warn.
     upgraded.insert([ev("rows", T0 + 3, { type: "counter", value: 2 })], T0, false);
     expect(upgraded.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
     upgraded.insert([ev("rows", T0 + 4, { value: 3 })], T0, false);
-    expect(upgraded.names(q).find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
   });
 
   it("exposes optional submission counts and mergeable extrema across batches, slots and tiers", () => {

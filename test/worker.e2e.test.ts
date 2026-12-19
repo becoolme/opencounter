@@ -601,7 +601,7 @@ describe("worker", () => {
       ).status,
     ).toBe(202);
 
-    type NameRow = { name: string; type: string; total: number; valueSum: number; mixed: boolean };
+    type NameRow = { name: string; type: string; total: number; valueSum: number; mixed: boolean; kinds: string[] };
     const names = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
     expect(names.names.find((n) => n.name === "rows")).toMatchObject({
       name: "rows",
@@ -609,16 +609,27 @@ describe("worker", () => {
       total: 619,
       valueSum: 868,
       mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
     });
-    expect(names.names.find((n) => n.name === "plain_rows")).toMatchObject({ total: 6, mixed: false });
+    expect(names.names.find((n) => n.name === "plain_rows")).toMatchObject({
+      total: 6,
+      mixed: false,
+      kinds: ["explicit_counter", "untyped"],
+    });
     expect(names.names.find((n) => n.name === "measurements")).toMatchObject({ total: 1, mixed: false });
 
     const series = (await (await admin("/v1/buckets/mixed-events/series?name=rows&range=24h&interval=1h")).json()) as {
       type: string;
       mixed: boolean;
+      kinds: string[];
       summary: { total: number; valueSum: number };
     };
-    expect(series).toMatchObject({ type: "counter", mixed: true, summary: { total: 619, valueSum: 868 } });
+    expect(series).toMatchObject({
+      type: "counter",
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+      summary: { total: 619, valueSum: 868 },
+    });
     const plainSeries = (await (await admin("/v1/buckets/mixed-events/series?name=plain_rows&range=24h&interval=1h")).json()) as {
       mixed: boolean;
     };

@@ -569,8 +569,9 @@ button.ev:hover{background:var(--sel)}
 .ev .name .fx{margin-left:8px;font-size:11px;color:var(--green-ink,var(--green))}
 .uvt .ev{grid-template-columns:minmax(0,1.5fr) 72px 96px 80px 160px minmax(0,1fr) 76px}
 .drill .dchart{display:inline-flex;margin-left:12px}
-.ev .name{font-family:"IBM Plex Mono",monospace;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ev .name .mixed{margin-left:8px;padding:1px 5px;border:1px solid var(--warn-line);border-radius:3px;background:var(--warn-bg);color:var(--fail-ink);font-size:11px;font-weight:500;cursor:help}
+.ev .name{display:flex;align-items:center;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.ev .name .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev .name .mixed{flex:none;margin-left:8px;padding:1px 5px;border:1px solid var(--warn-line);border-radius:3px;background:var(--warn-bg);color:var(--fail-ink);font-size:11px;font-weight:500;cursor:help}
 .ev .type{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint)}
 .ev .type.g{color:var(--gauge)}
 .ev .type.t{color:var(--uv)}
@@ -3162,7 +3163,7 @@ async function load(main, quiet, keepLive) {
       const row = el("button", { type: "button", class: "ev", "aria-pressed": drillable ? null : String(charted), "aria-expanded": drillable ? String(open) : null,
         title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
-        el("span", { class: "name" }, el("span", { text: n.name }),
+        el("span", { class: "name" }, el("span", { class: "nm", text: n.name }),
           n.mixed ? el("span", { class: "mixed", title: "Mixed kinds: this name receives both explicit counter increments and untyped measurements. Use the counter type for amounts or omit type for measurements, consistently.", text: "mixed" }) : null,
           drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
         el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),

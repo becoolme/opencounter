@@ -439,6 +439,7 @@ describe("dashboard", () => {
     expect(script).toContain("Mixed kinds:");
     expect(script).toContain('text: "mixed"');
     expect(html).toContain(".ev .name .mixed{");
+    expect(script).toContain('class: "nm"');
   });
 
   it("renders the rolling active card with a bounded page breakdown and visible-tab refresh", () => {
