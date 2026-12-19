@@ -606,8 +606,8 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   let beforeSend = config.beforeSend;
   let props = { ...config.props };
   // `lastPath` deduplicates sends across automatic and manual page views, including virtual
-  // paths. `lastLocationPath` records only paths derived from the address bar, so automatic
-  // triggers (visibility, bfcache, history) do not mistake a manual virtual view for a new page.
+  // paths. `lastLocationPath` tracks the address-bar path observed by automatic triggers, so a
+  // manual virtual view does not make the unchanged location look like a new page.
   let lastPath: string | null = null;
   let lastLocationPath: string | null = null;
   let sentAny = false;
@@ -730,7 +730,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     let path: string;
     let url: string | null;
     let host: string | null;
-    let pathFromLocation = false;
     if (!fromLocation && typeof options.url === "string" && options.url.trim()) {
       const parsed = hashInputUrl(options.url);
       if (!parsed) {
@@ -745,12 +744,10 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       path = ctx.path;
       url = ctx.url;
       host = ctx.host;
-      pathFromLocation = true;
       if (!fromLocation && typeof options.path === "string") {
         const custom = validPath(options.path);
         if (custom) {
           path = custom;
-          pathFromLocation = false;
           if (ctx.url && host) {
             const snap = locationSnapshot(loc);
             const origin = snap?.origin;
@@ -771,6 +768,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       log("origin is not configured for this tracker");
       return false;
     }
+    const pathFromLocation = ctx?.path === path;
     const pathname = locationSnapshot(loc)?.pathname;
     if (config.exclude.some((pattern) => globMatch(pattern, path) || (pathname && globMatch(pattern, pathname)))) {
       lastPath = path;

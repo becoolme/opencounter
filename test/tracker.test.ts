@@ -194,6 +194,15 @@ describe("browser tracker", () => {
     // bfcache restore of the unchanged route (pageshow persisted) is deduplicated.
     prerendered.dispatch("window", "pageshow", { persisted: true });
     expect(prerendered.outgoing).toHaveLength(1);
+
+    // A manual view of the same address still counts as having seen that location.
+    const manual = browserFixture({ url: "https://shop.example/hidden", visibilityState: "hidden" });
+    const manualTracker = tracker(manual);
+    manualTracker.pageview({ path: "/hidden" });
+    expect(manual.outgoing).toHaveLength(1);
+    manual.document.visibilityState = "visible";
+    manual.dispatch("document", "visibilitychange");
+    expect(manual.outgoing).toHaveLength(1);
   });
 
   it("fixture: hash routing is opt-in and fragments never leave the page", () => {
