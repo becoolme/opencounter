@@ -93,6 +93,29 @@ describe("archive", () => {
     expect(text.trim().split("\n").map((l) => JSON.parse(l).id)).toEqual([3, 4]);
   });
 
+  it("hides archived rows a deletion covers while keeping unrelated and later rows", async () => {
+    const { r2 } = fakeR2();
+    const other = { ...ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }), name: "other" };
+    await put(r2, "site", GEN_A, "2026-11-01", [
+      ev(1, "2026-11-01T10:00:00.000Z", { variant: "A" }),
+      other,
+      ev(3, "2026-11-01T12:00:00.000Z", { variant: "B" }),
+    ]);
+
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const filter = { name: null, where: [], from, to, deletedThrough: { checkout: 2 } };
+    const text = await new Response(archivedNdjson(r2, objects, filter)).text();
+    expect(text.trim().split("\n").map((l) => [JSON.parse(l).id, JSON.parse(l).name])).toEqual([
+      [2, "other"],
+      [3, "checkout"],
+    ]);
+
+    const rows = await archiveBreakdown(r2, objects, { ...filter, name: "checkout", key: "variant", limit: 10 });
+    expect(rows.map((r) => [r.key, r.total])).toEqual([["B", 1]]);
+  });
+
   it("keeps generations of one bucket name apart", async () => {
     const { r2 } = fakeR2();
     await put(r2, "site", GEN_A, "2026-11-01", [ev(1, "2026-11-01T10:00:00.000Z", { variant: "old" })]);

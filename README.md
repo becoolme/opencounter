@@ -304,6 +304,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
+| `DELETE /v1/buckets/:b/events?name` | Deletes one exact event name's raw data, rollups, cached gauge reading and type in this bucket; needs manage access. Archive objects are not rewritten, but archive reads hide the deleted rows; usage accounting is unchanged |
 | `GET /v1/buckets/:b/archive?from&to` | [Archive](#archive-to-r2) objects per UTC day (default last 30 days) |
 | `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
@@ -437,8 +438,8 @@ daily counts.
 
 API keys belong to one bucket and are read-only by default. A read key can call `names`, `series` and `breakdown` (from a
 browser too: CORS is open), and renders charts for an `<iframe>`. It cannot list raw events, read bucket info or manage
-keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention and keys (see
-[Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
+keys. Create a key with `"access": "manage"` and it can also change the bucket: stats, marks, retention, keys and
+deleting one event's data (see [Key access](#key-access)). The dashboard's Keys tab makes and revokes keys as well.
 
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/keys -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -569,9 +570,10 @@ the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per
 API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
 `manage`:
 
-- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, and deleting it;
+- a **bucket** manage key changes its bucket: stats, marks, retention, keys, the ingest key, deleting one event's
+  data, and deleting the bucket;
 - a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
-  retention and keys of its buckets, but does not create, delete or regroup them;
+  retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
 - an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
   what the admin token can, including creating buckets and projects and setting the global retention;
 - an all-scope key made with `projects` and/or `buckets` reaches only those. A listed project's buckets are resolved on
@@ -690,7 +692,8 @@ belonged to buckets that have since been deleted, whenever the deletion happened
 `events`. It needs the admin token.
 
 Usage accounting is separate from raw events and the count tiers: a monthly total is written when events are received,
-so it survives even when raw retention is `0` or detailed data has since been removed. Deleting a bucket moves every
+so it survives even when raw retention is `0` or detailed data has since been removed. Deleting one event's data does
+not decrement it either: it is a count of receipts, not of currently stored events. Deleting a bucket moves every
 monthly total it still has into owner-level accounting before the bucket's storage is removed. Those totals are only
 accounting: they do not keep event names, times, properties or per-visitor data. Detailed history already discarded,
 and the contents of a deleted bucket, cannot be reconstructed from them later; use the R2 archive when raw history must
@@ -783,6 +786,12 @@ To read them back: `GET /v1/buckets/:b/archive/events` streams them as NDJSON (o
 `visitor`, `props` and `web`), and `breakdown?by=prop:<key>&source=archive` counts them like raw events, visitors included.
 Both read at most 1000 objects per request. Without the binding they answer `501 archive_not_configured`.
 
+Archive objects are immutable. [Deleting one event](#query) does not rewrite or erase objects that mix it with
+other events; instead the bucket remembers how far the deletion reached and every archive read hides that event's rows
+up to there. The object list still describes the immutable objects as written, including their original event counts.
+Rows ingested under the same name after the deletion have later raw-event ids, so they start a fresh history and remain
+visible.
+
 **Archive migration.** Versions before generations wrote at `<bucket>/<YYYY-MM-DD>/…`. On the first archive read or
 write after upgrading, a bucket copies legacy objects into its generation namespace when they can be attributed to that
 bucket: the key and metadata are well-formed, the object was uploaded after the bucket was created, and its id range is
@@ -807,7 +816,9 @@ buckets added up, or pick some of its buckets; the summary tiles at the top each
 Click an event in the table to break it down by property right under its row, and from there show only that event.
 Focusing a timing event shows its sample count, mean and approximate P50/P95/P99 (ms) as tiles; the events table marks
 it as `timing` and its total tooltip carries the percentiles. Live pushes update timing bins and percentiles too.
-Use it only on a device you trust: anyone with the browser profile can read the token.
+A focused event offers **delete data**, and right-clicking an event offers **Delete event data…**. The confirmation
+shows the project, bucket and exact event name (with a bucket choice when several are on screen) before removing that
+event's data. Use the dashboard only on a device you trust: anyone with the browser profile can read the token.
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed.

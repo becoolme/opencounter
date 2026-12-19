@@ -385,6 +385,17 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.recent(q) : null;
   }
 
+  async deleteEvent(name: string) {
+    if (!this.store.isReady()) return null;
+    const deleted = this.store.deleteEvent(name, Date.now());
+    this.live.discard(name);
+    return deleted;
+  }
+
+  async eventDeletions() {
+    return this.store.isReady() ? this.store.eventDeletions() : null;
+  }
+
   /** Whether `keyHash` is one of this bucket's ingest keys. */
   async isIngestKey(keyHash: string): Promise<boolean> {
     return this.store.isReady() && this.store.useIngestKey(keyHash, Date.now());

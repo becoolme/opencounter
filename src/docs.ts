@@ -84,8 +84,8 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <h3 id="access">Read and manage</h3>
 <p>API, project and all-scope keys are created with an <code>access</code> of <code>read</code> (the default) or <code>manage</code>. A read key does what the table says. A manage key can also change what its scope covers:</p>
 <ul>
-<li>a bucket key: the bucket's stats, marks, retention, keys and ingest key, and deleting the bucket;</li>
-<li>a project key: the project's marks, retention, keys, share links and public switch, and the stats, marks, retention and keys of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
+<li>a bucket key: the bucket's stats, marks, retention, keys and ingest key, deleting one event's data, and deleting the bucket;</li>
+<li>a project key: the project's marks, retention, keys, share links and public switch, the stats, marks, retention, keys and single-event deletion of its buckets, and deleting the project once it has no buckets; but not creating, deleting or regrouping buckets;</li>
 <li>an all-scope key: everything the admin token can do on buckets and projects, including creating them, and the global retention setting; but not all-scope keys themselves.</li>
 </ul>
 <p>Read keys answer cross-origin requests and can be embedded; manage keys cannot, and do not take <code>origins</code>.</p>
@@ -254,6 +254,12 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/events<span class="who">admin</span></div>
 <p>Raw events, newest first. Filter with <code>name</code>; <code>limit</code> up to 500 (default 50). Pass the last event's <code>ts</code> as <code>before</code> for the next page.</p>
+
+<div class="ep"><span class="m DELETE">DELETE</span>/v1/buckets/:bucket/events?name=&lt;name&gt;<span class="who">admin · manage key</span></div>
+<p>Deletes the data of exactly one event name in this bucket: raw events, every rollup tier, failure-reason counts, the event's daily visitor rows, any cached gauge reading and its type metadata. The name goes in the query string because event names may contain slashes. Usage accounting is receipt-based and does not change. The same name can be ingested again afterwards; it starts with a fresh type and history. The call is idempotent: an existing bucket answers <code>200</code> even when the name currently has no local rows, because archived rows may still need hiding.</p>
+<p>Archive objects are immutable and are <strong>not</strong> rewritten: copies already inside them physically remain in R2, mixed with other events. Archive reads hide this name's rows up to the deletion watermark, so they cannot resurface through the API, while rows ingested under the same name after the deletion remain visible. The response's <code>archive.filteredThroughId</code> is that watermark and <code>removed</code> says how many local rows went. Bucket-wide visitor counts are recalculated for the days whose visitor identities are still kept; older daily bucket-wide counts cannot be split retroactively.</p>
+<pre><code>curl -X DELETE "${o}/v1/buckets/myapp/events?name=test%2Fcheckout" -H "authorization: Bearer $KEY"
+{"bucket":"myapp","name":"test/checkout","deletedAt":"…","removed":{"rawEvents":12,…},"archive":{"rewritten":false,"filteredThroughId":4102}}</code></pre>
 
 <h2 id="series">Series</h2>
 <table>
@@ -567,6 +573,7 @@ curl -X POST ${o}/v1/buckets/myapp/stats -H "authorization: Bearer $ADMIN_TOKEN"
 <pre><code>curl "${o}/v1/buckets/myapp/archive/events?name=checkout&amp;from=2026-09-01&amp;to=2026-10-01" \\
   -H "authorization: Bearer $ADMIN_TOKEN" &gt; checkout-sept.ndjson</code></pre>
 <p>A property breakdown with <code>source=archive</code> counts archived events the same way as raw ones, <code>uniques</code> included.</p>
+<p>Objects are immutable, so <a href="#query">deleting one event</a> does not rewrite or erase copies inside them. The bucket records how far each deletion reached, and both archive reads hide that name's rows up to there; rows ingested under the same name afterwards have later raw ids and remain visible. The object list still shows each object as written, including its original event count.</p>
 <p>Archives written before generations are migrated on first use: attributable legacy objects are copied into the generation and left at their old keys for rollback, while ambiguous ones are quarantined under <code>_quarantine/</code> and never read. Migration is one-way: copy aside anything the rolled-back version writes before upgrading again and reconcile it manually. After rollback is no longer needed, the old legacy copies and unwanted quarantined objects can be deleted from R2 manually.</p>
 
 <h2 id="live">Live updates</h2>

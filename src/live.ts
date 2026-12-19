@@ -124,6 +124,10 @@ export class LiveBuffer {
     return this.items.size;
   }
 
+  discard(name: string): void {
+    for (const [key, item] of this.items) if (item.name === name) this.items.delete(key);
+  }
+
   take(): LiveItem[] {
     const out = [...this.items.values()];
     this.items.clear();

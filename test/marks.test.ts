@@ -104,6 +104,7 @@ describe("marks idempotency", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
     sql.exec(`CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
+    sql.exec(`CREATE TABLE events (id INTEGER PRIMARY KEY)`);
     sql.exec(`INSERT INTO meta (k, v) VALUES ('schema', '9999')`);
     sql.exec(
       `CREATE TABLE marks (

@@ -153,7 +153,7 @@ dialog.dlg label.check input{accent-color:var(--ink);margin:0}
 dialog.dlg .msg.bad{color:var(--fail-ink)}
 dialog.dlg.wide{width:min(560px,calc(100vw - 32px))}
 dialog.dlg .lbl{font-size:12px;color:var(--ink2);margin-bottom:-6px}
-dialog.dlg input[type=text]{width:100%;height:34px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
+dialog.dlg input[type=text],dialog.dlg select{width:100%;height:34px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel)}
 dialog.dlg .links{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:4px;max-height:50vh;overflow:auto}
 dialog.dlg .link{display:flex;align-items:center;gap:10px;padding:10px 12px;border-top:1px solid var(--line)}
 dialog.dlg .link:first-child{border-top:0}
@@ -198,6 +198,8 @@ a.dd-o{text-decoration:none}
 .chip:hover{border-color:var(--faint2)}
 button.chip{cursor:pointer}
 .chip[aria-pressed=true]{border-color:var(--ink2);background:var(--track)}
+.chip.danger{color:var(--fail-ink);border-color:var(--warn-line)}
+.chip.danger:hover{background:var(--warn-bg);border-color:var(--fail-ink)}
 .chip.add{color:var(--muted);border-style:dashed}
 .cform{max-width:560px}
 .cform .lede{margin:0 0 4px}.cform .mform{border-top:0;background:var(--panel)}.cform .fresh{border-top:0}
@@ -1568,7 +1570,7 @@ function keysPage(main) {
   reload();
   main.replaceChildren(el("div", { class: "stack kp" },
     el("div", { style: "max-width:720px" }, el("div", { class: "crumb", text: "Settings / Keys" }), el("h1", { text: "API keys" }),
-      el("p", { class: "lede", text: "Pick what each key reaches: all projects, or some projects and buckets. All projects and a project's all buckets also cover the ones made later. Read keys chart and count, and can embed charts on the origins you list; manage keys can also change stats, marks and retention." })),
+      el("p", { class: "lede", text: "Pick what each key reaches: all projects, or some projects and buckets. All projects and a project's all buckets also cover the ones made later. Read keys chart and count, and can embed charts on the origins you list; manage keys can also change stats, marks and retention and delete event data." })),
     el("section", { class: "panel", "aria-label": "API keys" },
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Keys" }), count), toggle),
       fresh, list, form,
@@ -2155,12 +2157,45 @@ async function load(main, quiet, keepLive) {
     placeDrill();
   };
 
+  // Deletes one exact event name in one of the buckets on screen. Several buckets can hold the
+  // same name, so the confirmation makes the person pick (or shows) the exact bucket it acts on.
+  const removeEventData = async (name) => {
+    if (!buckets.length) return;
+    const select = buckets.length > 1
+      ? el("select", { "aria-label": "Bucket" }, buckets.map((b) => el("option", { value: b, text: b })))
+      : null;
+    const go = await dialog({
+      title: "Delete event data?",
+      message: "This removes one exact event name's readings, aggregates, cached gauge value and type in one bucket, and hides its archived readings up to the deletion. Other events and buckets, and usage already counted, are not changed.",
+      body: [
+        el("div", { class: "lbl", text: "Project" }),
+        el("p", { class: "mono", text: v.name }),
+        el("div", { class: "lbl", text: "Bucket" }),
+        select || el("p", { class: "mono", text: buckets[0] }),
+        el("div", { class: "lbl", text: "Event" }),
+        el("p", { class: "mono", text: name }),
+        el("p", { class: "note", text: "Copies already inside immutable archive objects are not rewritten or erased. Archive reads hide this event up to the deletion; data ingested under the same name afterwards starts fresh." }),
+      ],
+      ok: "Delete event data",
+      danger: true,
+    });
+    if (!go) return;
+    const bucket = select ? select.value : buckets[0];
+    try {
+      await api("/v1/buckets/" + encodeURIComponent(bucket) + "/events?name=" + encodeURIComponent(name), "DELETE");
+      if (openDrill && openDrill.name === name) { openDrill.el.remove(); openDrill = null; }
+      if (v.event === name) v.event = "";
+      load(main, true, true);
+    } catch (x) { if (!fail(x)) notice(x.message); }
+  };
+
   const updated = el("span", { class: "metatext" });
   const setUpdated = () => { updated.textContent = RANGE_NAMES[prefs.range] + " · " + series.interval + " points · updated " + hms(d.updated); };
   setUpdated();
   const top = el("div", { class: "meta" },
     bucketChips(v),
     v.event ? el("button", { type: "button", class: "chip", "aria-pressed": "true", title: "Show all events", onclick: () => focus(v.event) }, el("span", { text: "event: " + v.event }), el("span", { class: "x", "aria-hidden": "true", text: "×" })) : null,
+    v.event && !PUB ? el("button", { type: "button", class: "chip danger", title: "Delete the readings of " + v.event + " in one bucket", onclick: () => removeEventData(v.event), text: "delete data" }) : null,
     el("div", { class: "share" }, meta && !PUB ? shareControl(meta) : null, updated));
   const head = [top];
   if (series.interval !== interval) {
@@ -2295,7 +2330,12 @@ async function load(main, quiet, keepLive) {
               el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
         s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
         el("span", { class: "seen", "data-t": String(Date.parse(n.lastSeen)), text: ago(Date.parse(n.lastSeen)) }));
-      onCtx(row, n.name, () => pinStat && !g ? [{ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) }] : null);
+      onCtx(row, n.name, () => {
+        const items = [];
+        if (pinStat && !g) items.push({ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) });
+        if (!PUB) items.push({ text: "Delete event data…", onClick: () => removeEventData(n.name) });
+        return items.length ? items : null;
+      });
       rowEls.set(n.name, row);
       return row;
     });

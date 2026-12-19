@@ -75,7 +75,8 @@ describe("StatStore", () => {
     db.prepare(`INSERT INTO stats VALUES (?, ?, ?, ?, ?, ?, ?)`).run("st_next", 1, "Old second", "fetch", "[]", "all", T0 + 1);
     const schema = Number((db.prepare(`SELECT v FROM meta WHERE k = 'schema'`).get() as { v: string }).v);
     db.exec(`ALTER TABLE events DROP COLUMN web`);
-    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 12));
+    db.exec(`DROP INDEX idempotency_keys_name; ALTER TABLE idempotency_keys DROP COLUMN name`);
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'schema'`).run(String(schema - 15));
 
     const upgraded = new Store(sql, transaction);
     expect(upgraded.isReady()).toBe(true);
