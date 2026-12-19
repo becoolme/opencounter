@@ -107,7 +107,7 @@ describe("worker", () => {
     const res = await post(manageKey, { events });
     expect(res.status).toBe(200);
     // The 120-day-old events are past raw retention (90 days), so only the recent one is a raw event.
-    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1 });
+    expect(await res.json()).toEqual({ bucket: "history", accepted: 3, raw: 1, duplicates: 0 });
 
     const from = new Date(old - 3_600_000).toISOString();
     const to = new Date(old + 2 * 3_600_000).toISOString();
@@ -125,6 +125,176 @@ describe("worker", () => {
     expect(((await tooOld.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([0]);
     const names = (await (await admin(`/v1/buckets/history/names?from=${new Date(now - 800 * day).toISOString()}`)).json()) as { names: { name: string }[] };
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
+  });
+
+  it("manages freshness monitors and reports their state with event names", async () => {
+    const created = (await (await admin("/v1/buckets/monitored", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const asKey = (key: string, path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+
+    expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", expectedInterval: "5m" }) })).status).toBe(403);
+    expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", expectedInterval: "soon" }) })).status).toBe(400);
+    const put = await asKey(manageKey, "/v1/buckets/monitored/monitoring", { method: "PUT", body: JSON.stringify({ name: "pool_size", type: "gauge", expectedInterval: "5m", grace: "1m" }) });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toMatchObject({ name: "pool_size", type: "gauge", expectedIntervalMs: 300_000, graceMs: 60_000, lastSeenAt: null, staleAt: null, state: "never_seen" });
+
+    const before = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: unknown[] };
+    expect(before.names).toMatchObject([{ name: "pool_size", type: "gauge", total: 0, lastValue: null, state: "never_seen" }]);
+
+    const bad = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify({ name: "pool_size", type: "gauge", value: 1, expectedInterval: "soon" }) });
+    expect(bad.status).toBe(400);
+    const sent = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify({ name: "pool_size", type: "gauge", value: 0, expectedInterval: "10m" }) });
+    expect(sent.status).toBe(202);
+    const names = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(names.names[0]).toMatchObject({ name: "pool_size", type: "gauge", lastValue: 0, state: "fresh", expectedIntervalMs: 300_000, graceMs: 60_000 });
+    expect(Date.parse(String(names.names[0]!.lastSeenAt))).not.toBeNaN();
+    expect(Date.parse(String(names.names[0]!.staleAt))).toBe(Date.parse(String(names.names[0]!.lastSeenAt)) + 360_000);
+    const series = (await (await asKey(readKey, "/v1/buckets/monitored/series?name=pool_size")).json()) as Record<string, unknown>;
+    expect(series).toMatchObject({ state: "fresh", expectedIntervalMs: 300_000, graceMs: 60_000 });
+
+    const beforeImport = String(names.names[0]!.lastSeenAt);
+    const imported = await asKey(manageKey, "/v1/buckets/monitored/import", {
+      method: "POST",
+      body: JSON.stringify({ events: [{ name: "pool_size", type: "gauge", value: 99, ts: Date.now() - 60_000 }] }),
+    });
+    expect(imported.status).toBe(200);
+    const afterImport = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(afterImport.names[0]).toMatchObject({ lastSeenAt: beforeImport, lastValue: 0, state: "fresh" });
+
+    const list = (await (await asKey(readKey, "/v1/buckets/monitored/monitoring")).json()) as { monitors: unknown[] };
+    expect(list.monitors).toMatchObject([{ name: "pool_size", type: "gauge", state: "fresh" }]);
+    expect((await asKey(readKey, "/v1/buckets/monitored/monitoring", { method: "DELETE", body: JSON.stringify({ name: "pool_size" }) })).status).toBe(403);
+    expect((await asKey(manageKey, "/v1/buckets/monitored/monitoring?name=pool_size", { method: "DELETE" })).status).toBe(200);
+    const cleared = (await (await asKey(readKey, "/v1/buckets/monitored/names")).json()) as { names: Record<string, unknown>[] };
+    expect(cleared.names[0]).toMatchObject({ state: "unmonitored", expectedIntervalMs: null, staleAt: null, lastSeenAt: beforeImport });
+  });
+
+  it("deduplicates retried event submissions by idempotencyKey", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, key = ingestKey) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    type Summary = { total: number; valueSum: number };
+    const summary = async (name: string, bucket = "idem") =>
+      ((await (await admin(`/v1/buckets/${bucket}/series?name=${name}&interval=1h&range=24h`)).json()) as { summary: Summary }).summary;
+
+    // Concurrent identical requests collapse to one increment of 618.
+    const job = { name: "increment", value: 618, idempotencyKey: "job-1" };
+    const concurrent = await Promise.all([send(job), send(job), send(job)]);
+    expect(concurrent.map((r) => r.status)).toEqual([202, 202, 202]);
+    const bodies = (await Promise.all(concurrent.map((r) => r.json()))) as { accepted: number; duplicates: number }[];
+    expect(bodies.reduce((n, b) => n + b.accepted, 0)).toBe(1);
+    expect(bodies.reduce((n, b) => n + b.duplicates, 0)).toBe(2);
+    expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    expect((await send({ ...job, type: "counter" })).status).toBe(400);
+    // Mixed new, duplicate and unkeyed events are reported separately.
+    const mixed = await send({
+      events: [
+        job,
+        { name: "increment", value: 618, idempotencyKey: "job-2" },
+        { name: "increment", value: 618, idempotencyKey: "job-2" },
+        { name: "unkeyed", value: 1 },
+      ],
+    });
+    expect(mixed.status).toBe(202);
+    expect(await mixed.json()).toEqual({ accepted: 2, duplicates: 2 });
+    expect(await summary("increment")).toMatchObject({ total: 2, valueSum: 1236 });
+    expect(await summary("unkeyed")).toMatchObject({ total: 1 });
+
+    // A conflicting payload rejects the whole batch with an indexed validation error and stores nothing.
+    const conflict = await send({
+      events: [
+        { name: "fresh", idempotencyKey: "fresh-1" },
+        { name: "increment", value: 999, idempotencyKey: "job-1" },
+      ],
+    });
+    expect(conflict.status).toBe(400);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 1, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect((await summary("fresh")).total).toBe(0);
+    expect(await summary("increment")).toMatchObject({ total: 2, valueSum: 1236 });
+
+    // Explicit time formats normalize, while server-assigned timestamps do not break retries.
+    const at = Date.now() - 60_000;
+    expect(await (await send({ name: "normalized", ts: new Date(at).toISOString(), idempotencyKey: "ts-1" })).json()).toMatchObject({
+      accepted: 1,
+      duplicates: 0,
+    });
+    expect(await (await send({ name: "normalized", ts: at, idempotencyKey: "ts-1" })).json()).toMatchObject({
+      accepted: 0,
+      duplicates: 1,
+    });
+    expect((await (await send({ name: "server-ts", idempotencyKey: "server-1" })).json())).toMatchObject({ accepted: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await (await send({ name: "server-ts", idempotencyKey: "server-1" })).json())).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect(await summary("server-ts")).toMatchObject({ total: 1 });
+
+    // No duplicate raw events were kept.
+    const raw = (await (await admin("/v1/buckets/idem/events?name=increment&limit=50")).json()) as { events: { value: number }[] };
+    expect(raw.events.map((e) => e.value)).toEqual([618, 618]);
+
+    // Another bucket, and a recreated version of this one, start their own key scope.
+    const other = (await (await admin("/v1/buckets/idem-other", { method: "PUT" })).json()) as { ingestKey: string };
+    expect(await (await send(job, other.ingestKey)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await summary("increment", "idem-other")).toMatchObject({ total: 1, valueSum: 618 });
+    expect((await admin("/v1/buckets/idem", { method: "DELETE" })).status).toBe(200);
+    const recreated = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
+    expect(await (await send(job, recreated.ingestKey)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await summary("increment")).toMatchObject({ total: 1, valueSum: 618 });
+
+    // Imports share the same key semantics: retries collapse, conflicts reject the batch.
+    await admin("/v1/buckets/idem-import", { method: "PUT" });
+    const importEvents = (body: unknown) =>
+      admin("/v1/buckets/idem-import/import", { method: "POST", body: JSON.stringify(body) });
+    const importedTs = new Date(Date.now() - 3_600_000).toISOString();
+    const imported = await importEvents([{ name: "history", ts: importedTs, idempotencyKey: "import-1" }]);
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toEqual({ bucket: "idem-import", accepted: 1, raw: 1, duplicates: 0 });
+    const importRetry = await importEvents([
+      { name: "history", ts: importedTs, idempotencyKey: "import-1" },
+      { name: "history", ts: importedTs, idempotencyKey: "import-1" },
+    ]);
+    expect(await importRetry.json()).toEqual({ bucket: "idem-import", accepted: 0, raw: 0, duplicates: 2 });
+    const importConflict = await importEvents([
+      { name: "history", ts: importedTs, value: 5, idempotencyKey: "import-1" },
+    ]);
+    expect(importConflict.status).toBe(400);
+    expect(await importConflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect(await summary("history", "idem-import")).toMatchObject({ total: 1 });
+  });
+
+  it("uses value as the increment for explicitly typed counters", async () => {
+    const created = (await (await admin("/v1/buckets/explicit-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    expect((await send([{ name: "jobs", type: "counter", value: 738, ts }, { name: "jobs", type: "counter", value: 0, ts: ts + 1 }, { name: "jobs", type: "counter", ts: ts + 2 }, { name: "jobs_exact", type: "counter", value: 738, ts }, { name: "latency", value: 100, ts }])).status).toBe(202);
+    expect((await send([{ name: "jobs", type: "counter", value: 616, ts: ts + 1000 }, { name: "jobs_exact", type: "counter", value: 616, ts: ts + 1000 }, { name: "latency", value: 200, ts: ts + 1000 }])).status).toBe(202);
+
+    for (const interval of ["1h", "1d"]) {
+      const series = (await (await admin(`/v1/buckets/explicit-counter/series?name=jobs&range=24h&interval=${interval}`)).json()) as {
+        summary: { total: number; valueSum: number; valueCount: number };
+      };
+      expect(series.summary).toMatchObject({ total: 1355, valueSum: 1354, valueCount: 3 });
+    }
+    // The reported regression, isolated from the zero and omitted-value cases: 738 + 616.
+    const exact = (await (await admin("/v1/buckets/explicit-counter/series?name=jobs_exact&range=24h&interval=1h")).json()) as { summary: { total: number } };
+    expect(exact.summary.total).toBe(1354);
+    const names = (await (await admin("/v1/buckets/explicit-counter/names?range=24h")).json()) as { names: { name: string; total: number }[] };
+    expect(names.names.find((n) => n.name === "jobs")).toMatchObject({ total: 1355 });
+    expect(names.names.find((n) => n.name === "jobs_exact")).toMatchObject({ total: 1354 });
+
+    // An untyped value is still a measurement: two latency events count as two, however large their values are.
+    const latency = (await (await admin("/v1/buckets/explicit-counter/series?name=latency&range=24h&interval=1h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
   });
 
   it("serves the favicon as ICO and SVG", async () => {
@@ -229,6 +399,111 @@ describe("worker", () => {
     expect(list.buckets.find((b) => b.name === "myapp")).not.toHaveProperty("generation");
   });
 
+  it("records timing distributions, merges project bins and rejects type conflicts", async () => {
+    const make = async (bucket: string) => {
+      const res = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { ingestKey: string }).ingestKey;
+    };
+    const post = (key: string, body: unknown) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    const keyA = await make("timing-a");
+    const keyB = await make("timing-b");
+    expect((await admin("/v1/projects/timingp", { method: "PUT", body: JSON.stringify({ buckets: ["timing-a", "timing-b"] }) })).status).toBe(201);
+
+    // A uses the documented wire format explicitly; B leaves unit/histogram to their defaults.
+    expect((await post(keyA, [
+      { name: "request_duration", type: "timing", value: 0, unit: "ms", histogram: "v1" },
+      { name: "request_duration", type: "timing", value: 1 },
+      { name: "request_duration", type: "timing", value: 350 },
+      { name: "request_duration", type: "timing", value: 350 },
+      { name: "request_duration", type: "timing", value: 1000 },
+    ])).status).toBe(202);
+    expect((await post(keyB, [
+      { name: "request_duration", type: "timing", value: 1200 },
+      { name: "request_duration", type: "timing", value: 1200 },
+    ])).status).toBe(202);
+
+    const one = (await (await admin("/v1/buckets/timing-a/series?name=request_duration&range=1h&interval=1h")).json()) as {
+      type: string;
+      points: { timing: { count: number; p50: number | null; approximate: boolean; bins: Record<string, number> } }[];
+      summary: { total: number; timing: { count: number; sum: number; mean: number; p50: number; p95: number; p99: number; unit: string; histogram: string; approximate: boolean; incompatible: boolean; bins: Record<string, number> } };
+    };
+    expect(one.type).toBe("timing");
+    expect(one.summary.total).toBe(5);
+    expect(one.summary.timing).toMatchObject({
+      count: 5,
+      sum: 1701,
+      mean: 340.2,
+      p50: 300,
+      p95: 1000,
+      p99: 1000,
+      unit: "ms",
+      histogram: "v1",
+      approximate: true,
+      incompatible: false,
+    });
+    expect(one.points.find((p) => p.timing.count === 5)!.timing).toMatchObject({ count: 5, p50: 300, approximate: true });
+
+    const names = (await (await admin("/v1/buckets/timing-a/names")).json()) as {
+      names: { name: string; type: string; total: number; timing: { count: number; p50: number | null } | null }[];
+    };
+    expect(names.names).toEqual([
+      expect.objectContaining({ name: "request_duration", type: "timing", total: 5, timing: expect.objectContaining({ count: 5, p50: 300 }) }),
+    ]);
+
+    // Empty intervals return null percentiles and mean with count zero.
+    const from = new Date(Date.now() - 3_600_000).toISOString();
+    const to = new Date(Date.now() - 3_000_000).toISOString();
+    const empty = (await (await admin(`/v1/buckets/timing-a/series?name=request_duration&from=${from}&to=${to}&interval=1h`)).json()) as {
+      summary: { timing: { count: number; mean: number | null; p50: number | null; p95: number | null; p99: number | null; approximate: boolean } };
+    };
+    expect(empty.summary.timing).toMatchObject({ count: 0, mean: null, p50: null, p95: null, p99: null, approximate: false });
+
+    // A project merges bins before computing percentiles; the average of the buckets' P50s would differ.
+    const project = (await (await admin("/v1/projects/timingp/series?name=request_duration&range=1h&interval=1h")).json()) as typeof one;
+    expect(project.summary.total).toBe(7);
+    expect(project.summary.timing).toMatchObject({
+      count: 7,
+      sum: 4101,
+      p50: 300,
+      p95: 1000,
+      p99: 1000,
+      approximate: true,
+      incompatible: false,
+    });
+
+    // Type conflicts reject the entire batch and store nothing.
+    const conflict = await post(keyA, { name: "request_duration" });
+    expect(conflict.status).toBe(400);
+    const conflictBody = (await conflict.json()) as { error: { code: string; details: { index: number; message: string }[] } };
+    expect(conflictBody.error.code).toBe("invalid_events");
+    expect(conflictBody.error.details[0]).toMatchObject({ index: 0, message: expect.stringContaining("already a timing") });
+    const inBatch = await post(keyA, [{ name: "mixed", type: "timing", value: 1 }, { name: "mixed" }]);
+    expect(inBatch.status).toBe(400);
+    expect(((await inBatch.json()) as { error: { details: { index: number }[] } }).error.details.map((d) => d.index)).toEqual([1]);
+    const still = (await (await admin("/v1/buckets/timing-a/names")).json()) as { names: { name: string; total: number }[] };
+    expect(still.names.map((n) => [n.name, n.total])).toEqual([["request_duration", 5]]);
+
+    const keyC = await make("timing-c");
+    expect((await post(keyC, { name: "x" })).status).toBe(202);
+    expect((await post(keyC, { name: "x", type: "timing", value: 1 })).status).toBe(400);
+    expect((await post(keyC, { name: "x", type: "timing", value: -1 })).status).toBe(400);
+
+    // Imports carry timing samples into the tiers that cover them.
+    const old = Date.now() - 10 * 86_400_000;
+    const imported = await admin("/v1/buckets/timing-c/import", {
+      method: "POST",
+      body: JSON.stringify({ name: "lat", type: "timing", value: 350, ts: new Date(old).toISOString() }),
+    });
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toEqual({ bucket: "timing-c", accepted: 1, duplicates: 0, raw: 1 });
+    const importedSeries = (await (await admin(
+      `/v1/buckets/timing-c/series?name=lat&from=${new Date(old - 3_600_000).toISOString()}&to=${new Date(old + 3_600_000).toISOString()}&interval=1h`,
+    )).json()) as { summary: { timing: { count: number; p50: number | null; approximate: boolean } } };
+    expect(importedSeries.summary.timing).toMatchObject({ count: 1, p50: 300, approximate: true });
+  });
+
   it("refuses bad keys and invalid events", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/second", { method: "PUT" })).json()) as { ingestKey: string };
     const post = (key: string, body: unknown) =>
@@ -298,6 +573,138 @@ describe("worker", () => {
     const names = (await (await admin("/v1/buckets/visits/names")).json()) as { names: { name: string; uniques: number }[] };
     expect(names.names[0]).toMatchObject({ name: "view", total: 7, uniques: 3 });
     expect((await admin("/v1/buckets/visits", { method: "DELETE" })).status).toBe(200);
+  });
+
+  it("stores sanitized $pv web dimensions from browsers and server visitor context", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/pages", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}`, ...headers }, body: JSON.stringify(body) });
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    expect(
+      (
+        await send(
+          {
+            name: "$pv",
+            ip: "198.51.100.1",
+            web: {
+              url: "https://Shop.Example/Pricing/Plan?utm_source=newsletter&utm_medium=email&gclid=click123#token=secret",
+              referrer: "https://News.Example/article?secret=1",
+              language: "en-ca",
+              viewportWidth: 1366,
+              route: "/pricing/:plan",
+              userAgent: "Googlebot/2.1",
+              country: "US",
+              region: "TX",
+            },
+          },
+          { origin: "https://shop.example", "user-agent": iphone, "cf-ipcountry": "CA", "cf-region-code": "CA-ON" },
+        )
+      ).status,
+    ).toBe(202);
+    // A server's own UA and geography are not visitor dimensions; original visitor context is.
+    expect(
+      (
+        await send(
+          {
+            name: "$pv",
+            ip: "203.0.113.7",
+            web: {
+              url: "https://shop.example/pricing",
+              referrer: "https://shop.example/home",
+              userAgent: chrome,
+              country: "de",
+              region: "BE",
+            },
+          },
+          { "user-agent": "Googlebot/2.1", "cf-ipcountry": "US" },
+        )
+      ).status,
+    ).toBe(202);
+    // Legacy server $pv with props.page still works and attributes no server context.
+    expect(
+      (
+        await send(
+          { name: "$pv", ip: "203.0.113.8", props: { page: "home" } },
+          { "user-agent": "Googlebot/2.1", "cf-ipcountry": "US" },
+        )
+      ).status,
+    ).toBe(202);
+    expect((await send({ name: "signup", web: { url: "https://shop.example/" } })).status).toBe(400);
+
+    const res = await admin("/v1/buckets/pages/events?name=$pv&limit=10");
+    const body = (await res.json()) as { events: { name: string; props: unknown; web: Record<string, unknown> }[] };
+    expect(body.events).toHaveLength(3);
+    expect(body.events[0]).toMatchObject({ props: { page: "home" } });
+    expect(body.events[0]!.web).toMatchObject({
+      host: null,
+      path: null,
+      source: "Unknown",
+      channel: "Unknown",
+      browser: null,
+      os: null,
+      device: null,
+      bot: null,
+      country: null,
+      region: null,
+    });
+    expect(body.events[1]!.web).toMatchObject({
+      host: "shop.example",
+      path: "/pricing",
+      referrerHost: null,
+      source: "direct",
+      channel: "direct",
+      browser: "Chrome",
+      os: "Windows",
+      device: "desktop",
+      bot: false,
+      country: "DE",
+      region: "BE",
+    });
+    expect(body.events[2]!.web).toMatchObject({
+      host: "shop.example",
+      path: "/Pricing/Plan",
+      route: "/pricing/:plan",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      language: "en-CA",
+      viewport: "lg",
+      browser: "Safari",
+      os: "iOS",
+      device: "mobile",
+      bot: false,
+      country: "CA",
+      region: "CA-ON",
+    });
+    const text = JSON.stringify(body);
+    for (const forbidden of ["secret", "click123", "gclid", "token", iphone, chrome, "Googlebot", "198.51.100.1", "203.0.113.7"]) {
+      expect(text).not.toContain(forbidden);
+    }
+    expect((await admin("/v1/buckets/pages", { method: "DELETE" })).status).toBe(200);
+  });
+
+  it("ignores spoofed IP overrides from browser $pv events", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/pvspoof", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (ip: string) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ingestKey}`, origin: "https://shop.example", "user-agent": "test-browser" },
+        body: JSON.stringify({ name: "$pv", ip }),
+      });
+    expect((await send("198.51.100.1")).status).toBe(202);
+    expect((await send("198.51.100.2")).status).toBe(202);
+    const series = (await (await admin("/v1/buckets/pvspoof/series?name=$pv&range=1d")).json()) as {
+      points: { total: number; uniques: number | null }[];
+      summary: { total: number; uniques: number | null };
+    };
+    expect(series.summary).toMatchObject({ total: 2, uniques: 1 });
+    expect((await admin("/v1/buckets/pvspoof", { method: "DELETE" })).status).toBe(200);
   });
 
   it("issues API keys that read aggregates and render embeds", async () => {
@@ -1120,6 +1527,80 @@ describe("worker", () => {
     expect(left.marks.map((m) => m.title)).toEqual(["New cache"]);
   });
 
+  it("deduplicates keyed marks per bucket or project and keeps unkeyed manual marks", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/keyed-marks?project=keyed-project", { method: "PUT" })).json()) as { ingestKey: string };
+    const post = (path: string, body: unknown, token = ADMIN) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+    const body = {
+      title: "Deploy keyed",
+      at: "2026-01-02T03:04:05Z",
+      note: "First try",
+      url: "https://example.com/deployments/dep-1",
+      idempotencyKey: "vibeploy:project:keyed-project:dep-1",
+    };
+
+    const first = await post("/v1/projects/keyed-project/marks", body);
+    expect(first.status).toBe(201);
+    const created = (await first.json()) as { id: string; at: string; idempotencyKey: string; createdAt: string };
+    expect(created).toMatchObject({ at: "2026-01-02T03:04:05.000Z", idempotencyKey: body.idempotencyKey });
+
+    const replay = await post("/v1/projects/keyed-project/marks", body);
+    expect(replay.status).toBe(200);
+    const repeated = (await replay.json()) as { id: string; idempotencyKey: string; createdAt: string };
+    expect(repeated).toMatchObject({ id: created.id, idempotencyKey: body.idempotencyKey, createdAt: created.createdAt });
+
+    const conflict = await post("/v1/projects/keyed-project/marks", { ...body, title: "Deploy keyed changed" });
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()) as unknown).toMatchObject({ error: { code: "mark_conflict" } });
+
+    // The same key in another scope (here a bucket in the project) is independent.
+    const bucketBody = { ...body, title: "Bucket deploy", idempotencyKey: "vibeploy:bucket:keyed-marks:dep-1" };
+    const bucketFirst = await post("/v1/buckets/keyed-marks/marks", bucketBody, ingestKey);
+    expect(bucketFirst.status).toBe(201);
+    const bucketMark = (await bucketFirst.json()) as { id: string };
+    expect(bucketMark.id).not.toBe(created.id);
+    const bucketReplay = await post("/v1/buckets/keyed-marks/marks", bucketBody, ingestKey);
+    expect(bucketReplay.status).toBe(200);
+    expect((await bucketReplay.json()) as unknown).toMatchObject({ id: bucketMark.id });
+
+    for (const bad of ["", "has space", "line\nbreak", "x".repeat(201)]) {
+      const res = await post("/v1/projects/keyed-project/marks", { title: "Bad key", idempotencyKey: bad });
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect((await res.json()) as unknown).toMatchObject({ error: { code: "invalid_mark" } });
+    }
+    const badType = await post("/v1/projects/keyed-project/marks", { title: "Bad key", idempotencyKey: 7 });
+    expect(badType.status).toBe(400);
+
+    // Manual marks without a key still each add one, even with the same fields.
+    const manual = await post("/v1/projects/keyed-project/marks", { title: "Manual" });
+    const manualAgain = await post("/v1/projects/keyed-project/marks", { title: "Manual" });
+    expect(manual.status).toBe(201);
+    expect(manualAgain.status).toBe(201);
+    const manualBody = (await manual.json()) as { id: string; idempotencyKey: string | null };
+    const manualAgainBody = (await manualAgain.json()) as { id: string; idempotencyKey: string | null };
+    expect(manualBody.idempotencyKey).toBeNull();
+    expect(manualAgainBody.id).not.toBe(manualBody.id);
+
+    // A retry that omits at (defaulted to now) still replays instead of conflicting on a new time.
+    const noAtBody = { title: "Keyed default time", idempotencyKey: "vibeploy:project:keyed-project:dep-no-at" };
+    const noAtFirst = await post("/v1/projects/keyed-project/marks", noAtBody);
+    expect(noAtFirst.status).toBe(201);
+    const noAtMark = (await noAtFirst.json()) as { id: string };
+    const noAtReplay = await post("/v1/projects/keyed-project/marks", noAtBody);
+    expect(noAtReplay.status).toBe(200);
+    expect((await noAtReplay.json()) as unknown).toMatchObject({ id: noAtMark.id });
+
+    // Deleting a mark frees its key.
+    expect((await admin(`/v1/projects/keyed-project/marks/${created.id}`, { method: "DELETE" })).status).toBe(200);
+    const afterDelete = await post("/v1/projects/keyed-project/marks", body);
+    expect(afterDelete.status).toBe(201);
+    expect(((await afterDelete.json()) as { id: string }).id).not.toBe(created.id);
+  });
+
   it("pins stats that count one event, filtered by properties and outcome", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/stats", { method: "PUT" })).json()) as { ingestKey: string };
     const counter = createClient({ endpoint: base, key: ingestKey, flushIntervalMs: 0 });
@@ -1223,6 +1704,118 @@ describe("worker", () => {
     expect(viaProjectKey.status).toBe(200);
   });
 
+  it("applies each stat's metric to its value and trend across bucket, project and MCP views", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/statmetrics", { method: "PUT" })).json()) as { ingestKey: string };
+    const at = Math.floor(Date.now() / 60_000) * 60_000 - 120_000;
+    const events = [
+      { name: "job", ts: at, value: 738 },
+      { name: "job", ts: at, value: 616 },
+      { name: "outcome", ts: at, ok: true, value: 2 },
+      { name: "outcome", ts: at, ok: true, value: 4 },
+      { name: "outcome", ts: at, ok: true, value: 6 },
+      { name: "outcome", ts: at, ok: true },
+      { name: "outcome", ts: at, ok: false, value: 10 },
+      { name: "queue", ts: at, type: "gauge", value: 12 },
+      { name: "queue", ts: at, type: "gauge", value: 0 },
+    ];
+    const ingest = await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    expect(ingest.status).toBe(202);
+
+    const send = (method: string, path: string, body: unknown) => admin(`/v1/buckets/statmetrics${path}`, { method, body: JSON.stringify(body) });
+    const add = async (body: Record<string, unknown>) => {
+      const res = await send("POST", "/stats", body);
+      expect(res.status, JSON.stringify(body)).toBe(201);
+      return (await res.json()) as { id: string; metric: string };
+    };
+    const count = await add({ label: "Job count", name: "job" });
+    expect(count.metric).toBe("total");
+    await add({ label: "Job sum", name: "job", metric: "valueSum" });
+    await add({ label: "Job average", name: "job", metric: "valueAvg" });
+    await add({ label: "Outcome rate", name: "outcome", metric: "successRate" });
+    await add({ label: "Outcome ok", name: "outcome", metric: "ok" });
+    await add({ label: "Outcome fail", name: "outcome", metric: "fail" });
+    await add({ label: "Queue latest", name: "queue", metric: "lastValue" });
+    const editable = await add({ label: "Editable", name: "job", metric: "valueAvg" });
+
+    for (const bad of [
+      { label: "x", name: "job", metric: "median" },
+      { label: "x", name: "job", metric: "successRate", status: "fail" },
+      { label: "x", name: "job", metric: "ok", status: "ok" },
+      { label: "x", name: "job", metric: "lastValue" },
+    ]) {
+      const res = await send("POST", "/stats", bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      const body = (await res.json()) as { error: { code: string; message: string } };
+      expect(body.error.code).toBe("invalid_stat");
+      expect(body.error.message.length).toBeGreaterThan(0);
+    }
+    expect(((await (await send("POST", "/stats", { label: "x", name: "job", metric: "lastValue" })).json()) as { error: { message: string } }).error.message).toContain("gauge");
+
+    type Listed = {
+      stats: { id: string; label: string; name: string; status: string; metric: string; where: Record<string, unknown>; value: number | null; trend: (number | null)[]; trendStep: number }[];
+    };
+    const read = async () => {
+      const res = await admin("/v1/buckets/statmetrics/stats?range=24h");
+      expect(res.status).toBe(200);
+      return (await res.json()) as Listed;
+    };
+    const listed = await read();
+    const byLabel = new Map(listed.stats.map((st) => [st.label, st]));
+    expect(byLabel.get("Job count")).toMatchObject({ metric: "total", value: 2 });
+    expect(byLabel.get("Job sum")).toMatchObject({ metric: "valueSum", value: 1354 });
+    expect(byLabel.get("Job average")).toMatchObject({ metric: "valueAvg", value: 677 });
+    expect(byLabel.get("Outcome ok")).toMatchObject({ metric: "ok", value: 4 });
+    expect(byLabel.get("Outcome fail")).toMatchObject({ metric: "fail", value: 1 });
+    expect(byLabel.get("Outcome rate")!.metric).toBe("successRate");
+    expect(byLabel.get("Outcome rate")!.value).toBeCloseTo(0.8);
+    expect(byLabel.get("Queue latest")).toMatchObject({ metric: "lastValue", value: 0 });
+    for (const st of listed.stats) {
+      expect(st.trend).toHaveLength(24);
+      expect(st.trendStep).toBe(60 * 60 * 1000);
+    }
+    // Additive metrics sum over the steps; ratios and averages use their combined numerator and denominator.
+    expect(byLabel.get("Job count")!.trend.reduce<number>((a, v) => a + (v ?? 0), 0)).toBe(2);
+    expect(byLabel.get("Job sum")!.trend.reduce<number>((a, v) => a + (v ?? 0), 0)).toBe(1354);
+    expect(byLabel.get("Outcome rate")!.trend.filter((v) => v !== null)).toEqual([0.8]);
+    expect(byLabel.get("Job average")!.trend.filter((v) => v !== null)).toEqual([677]);
+    expect(byLabel.get("Queue latest")!.trend.filter((v) => v !== null).at(-1)).toBe(0);
+
+    // Editing an existing card changes only the metric named and keeps its identity and other fields.
+    const patched = await send("PATCH", `/stats/${editable.id}`, { metric: "valueSum" });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ id: editable.id, bucket: "statmetrics", label: "Editable", name: "job", status: "all", metric: "valueSum" });
+    expect(byLabel.get("Editable")!.value).toBe(677);
+    expect((await read()).stats.find((st) => st.id === editable.id)).toMatchObject({ metric: "valueSum", value: 1354 });
+    expect((await send("PATCH", `/stats/${editable.id}`, { status: "fail" })).status).toBe(400);
+
+    // A project lists each bucket's stats with the same metrics and values.
+    expect((await admin("/v1/projects/statmetricsproj", { method: "PUT", body: JSON.stringify({ buckets: ["statmetrics"] }) })).status).toBeLessThan(300);
+    const projected = (await (await admin("/v1/projects/statmetricsproj/stats?range=24h")).json()) as Listed & { stats: { bucket: string }[] };
+    const projectedQueue = projected.stats.find((st) => st.label === "Queue latest")!;
+    expect(projectedQueue).toMatchObject({ bucket: "statmetrics", metric: "lastValue", value: 0 });
+
+    // MCP list_stats carries the same metric and value, and manage calls accept the selector.
+    const { key } = (await (await admin("/v1/buckets/statmetrics/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
+    const mcpCall = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as any).result.structuredContent;
+    };
+    const tool = await mcpCall("list_stats", { range: "24h" });
+    expect(tool.stats.find((st: { label: string }) => st.label === "Queue latest")).toMatchObject({ metric: "lastValue", value: 0 });
+    expect(tool.stats.find((st: { label: string }) => st.label === "Job sum")).toMatchObject({ metric: "valueSum", value: 1354 });
+    const made = await mcpCall("create_stat", { label: "MCP average", name: "job", metric: "valueAvg" });
+    expect(made).toMatchObject({ label: "MCP average", metric: "valueAvg" });
+    const changed = await mcpCall("update_stat", { id: made.id, metric: "valueSum" });
+    expect(changed).toMatchObject({ id: made.id, metric: "valueSum" });
+    const afterMcp = await mcpCall("list_stats", { range: "24h" });
+    expect(afterMcp.stats.find((st: { label: string }) => st.label === "MCP average")).toMatchObject({ metric: "valueSum", value: 1354 });
+  });
+
   it("keeps a gauge's latest reading and adds buckets' readings up in a project", async () => {
     const ingestTo = async (bucket: string, events: unknown[], status = 202) => {
       const made = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });
@@ -1278,6 +1871,76 @@ describe("worker", () => {
     expect(await embed("signup")).toContain("1 events");
   });
 
+  it("deletes one event by exact name with a manage key and lets it start fresh", async () => {
+    const target = "test/event";
+    const created = (await (await admin("/v1/buckets/del-web", { method: "PUT", body: JSON.stringify({ project: "del-shop" }) })).json()) as { ingestKey: string };
+    const other = (await (await admin("/v1/buckets/del-other", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (key: string, events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(events) });
+    expect((await send(created.ingestKey, [
+      { name: target, type: "gauge", value: 42, ok: false, reason: "sample", props: { kind: "old" }, distinctId: "u1" },
+      { name: target, type: "gauge", value: 50, props: { kind: "new" } },
+      { name: "test/eventual", ok: true },
+      { name: "other", ok: true },
+    ])).status).toBe(202);
+    expect((await send(other.ingestKey, [{ name: target, type: "gauge", value: 99 }])).status).toBe(202);
+
+    const usageOf = async (bucket: string) => {
+      const usage = (await (await admin("/v1/usage")).json()) as { buckets: { bucket: string; events: number }[] };
+      return usage.buckets.find((b) => b.bucket === bucket)?.events ?? 0;
+    };
+    const beforeUsage = await usageOf("del-web");
+    expect(beforeUsage).toBe(4);
+    const series = async (bucket: string, name = target) =>
+      (await (await admin(`/v1/buckets/${bucket}/series?name=${encodeURIComponent(name)}&range=24h`)).json()) as {
+        type: string;
+        summary: { total: number; lastValue: number | null };
+      };
+    expect(await series("del-web")).toMatchObject({ type: "gauge", summary: { total: 2, lastValue: 50 } });
+
+    const path = `/v1/buckets/del-web/events?name=${encodeURIComponent(target)}`;
+    const readKey = ((await (await admin("/v1/buckets/del-web/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const asKey = (key: string, p: string, init: RequestInit = {}) => fetch(`${base}${p}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    expect((await asKey(readKey, path, { method: "DELETE" })).status).toBe(403);
+    expect((await admin("/v1/buckets/del-web/events", { method: "DELETE" })).status).toBe(400);
+
+    const projectKey = ((await (await admin("/v1/projects/del-shop/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    expect((await asKey(projectKey, `/v1/buckets/del-other/events?name=${encodeURIComponent(target)}`, { method: "DELETE" })).status).toBe(403);
+    const res = await asKey(projectKey, path, { method: "DELETE" });
+    expect(res.status).toBe(200);
+    const deleted = (await res.json()) as {
+      bucket: string;
+      name: string;
+      removed: { rawEvents: number; rollupRows: number; reasonRows: number; typeMetadata: boolean };
+      archive: { rewritten: boolean; filteredThroughId: number };
+    };
+    expect(deleted).toMatchObject({
+      bucket: "del-web",
+      name: target,
+      removed: { rawEvents: 2, typeMetadata: true },
+      archive: { rewritten: false },
+    });
+    expect(deleted.removed.rollupRows).toBeGreaterThan(0);
+    expect(deleted.removed.reasonRows).toBeGreaterThan(0);
+
+    // Raw events, rollups, failure reasons, properties, the cached gauge reading and type go.
+    expect(await series("del-web")).toMatchObject({ type: "counter", summary: { total: 0, lastValue: null } });
+    expect(((await (await admin(`/v1/buckets/del-web/events?name=${encodeURIComponent(target)}`)).json()) as { events: unknown[] }).events).toEqual([]);
+    expect(((await (await admin(`/v1/buckets/del-web/breakdown?name=${encodeURIComponent(target)}&by=prop:kind`)).json()) as { rows: unknown[] }).rows).toEqual([]);
+    expect(((await (await admin(`/v1/buckets/del-web/breakdown?name=${encodeURIComponent(target)}`)).json()) as { rows: unknown[] }).rows).toEqual([]);
+
+    // Exact matching, unrelated events, the other bucket and receipt-based usage stay intact.
+    expect(await series("del-web", "test/eventual")).toMatchObject({ summary: { total: 1 } });
+    expect(await series("del-web", "other")).toMatchObject({ summary: { total: 1 } });
+    expect(await series("del-other")).toMatchObject({ type: "gauge", summary: { total: 1, lastValue: 99 } });
+    expect(await usageOf("del-web")).toBe(beforeUsage);
+
+    expect((await send(created.ingestKey, [{ name: target, ok: true }])).status).toBe(202);
+    expect(await series("del-web")).toMatchObject({ type: "counter", summary: { total: 1, lastValue: null } });
+    expect(((await (await admin(`/v1/buckets/del-web/events?name=${encodeURIComponent(target)}`)).json()) as { events: unknown[] }).events).toHaveLength(1);
+    expect(await usageOf("del-web")).toBe(beforeUsage + 1);
+  });
+
   it("pushes new counts to live WebSockets opened with a ticket", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/livebucket", { method: "PUT" })).json()) as { ingestKey: string };
     const wsBase = base.replace(/^http/, "ws");
@@ -1326,14 +1989,42 @@ describe("worker", () => {
       method: "POST",
       headers: { authorization: `Bearer ${ingestKey}` },
       body: JSON.stringify([
-        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString() },
-        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString() },
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString(), idempotencyKey: "live-1" },
+        { name: "signup", ok: false, ts: new Date(ts + 1000).toISOString(), idempotencyKey: "live-2" },
       ]),
     });
     expect(res.status).toBe(202);
     const pushed = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed.items).toEqual([
       { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+    ]);
+
+    // A duplicate keyed event is not pushed again; a new one beside it is.
+    messages.length = 0;
+    const retried = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "signup", ok: true, value: 10, ts: new Date(ts).toISOString(), idempotencyKey: "live-1" },
+        { name: "signup", ok: true, value: 5, ts: new Date(ts + 2000).toISOString(), idempotencyKey: "live-3" },
+      ]),
+    });
+    expect(await retried.json()).toEqual({ accepted: 1, duplicates: 1 });
+    const pushed2 = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
+    expect(pushed2.items).toEqual([
+      { name: "signup", slot: hour, total: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
+    ]);
+
+    // An explicit counter reaches a live push as a weighted increment, not as one event.
+    const counterRes = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([{ name: "jobs", type: "counter", value: 738, ts: new Date(ts + 2000).toISOString() }]),
+    });
+    expect(counterRes.status).toBe(202);
+    const counterPush = JSON.parse(await next((m) => m.includes('"jobs"'))) as { items: unknown[] };
+    expect(counterPush.items).toEqual([
+      { name: "jobs", slot: hour, total: 738, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.
@@ -1382,6 +2073,58 @@ describe("worker", () => {
     expect(events).not.toContain("first");
     const breakdown = (await (await admin("/v1/buckets/reused/breakdown?name=release&by=prop:label&source=archive&range=400d")).json()) as { rows: { key: string; total: number }[] };
     expect(breakdown.rows.map((r) => [r.key, r.total])).toEqual([["second", 1]]);
+  });
+
+  it("filters a deleted event out of archive reads without hiding data ingested later", async () => {
+    const target = "arch/event";
+    const created = (await (await admin("/v1/buckets/delarch", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+    expect((await send([
+      { name: target, props: { phase: "old" } },
+      { name: "arch/keep", props: { phase: "keep" } },
+    ])).status).toBe(202);
+    expect((await admin("/v1/buckets/delarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+
+    const objects = async () => ((await (await admin("/v1/buckets/delarch/archive?range=400d")).json()) as { objects: unknown[] }).objects;
+    const waitForObjects = async (count: number) => {
+      for (let i = 0; i < 30; i++) {
+        const listed = await objects();
+        if (listed.length >= count) return listed;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      throw new Error("archive write did not finish");
+    };
+    const archivedText = async () => (await admin("/v1/buckets/delarch/archive/events?range=400d")).text();
+
+    await waitForObjects(1);
+    const before = await archivedText();
+    expect(before).toContain('"name":"arch/event"');
+    expect(before).toContain('"phase":"old"');
+    expect(before).toContain('"phase":"keep"');
+
+    const path = `/v1/buckets/delarch/events?name=${encodeURIComponent(target)}`;
+    expect((await admin(path, { method: "DELETE" })).status).toBe(200);
+    const filtered = await archivedText();
+    expect(filtered).not.toContain('"name":"arch/event"');
+    expect(filtered).toContain('"name":"arch/keep"');
+
+    // The immutable object is not rewritten, but the deletion watermark only covers what was
+    // received before it. Raw ids keep increasing even when the raw table was emptied, so the
+    // same name can be archived again afterwards.
+    expect((await admin("/v1/buckets/delarch/retention", { method: "PUT", body: JSON.stringify({ raw: 90 }) })).status).toBe(200);
+    expect((await send([{ name: target, props: { phase: "new" } }])).status).toBe(202);
+    expect((await admin("/v1/buckets/delarch/retention", { method: "PUT", body: JSON.stringify({ raw: 0 }) })).status).toBe(200);
+    await waitForObjects(2);
+
+    const after = await archivedText();
+    expect(after).toContain('"phase":"new"');
+    expect(after).not.toContain('"phase":"old"');
+    expect(after).toContain('"phase":"keep"');
+    const breakdown = (await (await admin(`/v1/buckets/delarch/breakdown?name=${encodeURIComponent(target)}&by=prop:phase&source=archive&range=400d`)).json()) as {
+      rows: { key: string; total: number }[];
+    };
+    expect(breakdown.rows.map((r) => [r.key, r.total])).toEqual([["new", 1]]);
   });
 
   it("resolves retention from global, project and bucket settings and pushes it to buckets", async () => {

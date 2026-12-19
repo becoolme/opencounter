@@ -39,7 +39,7 @@ function fakeR2() {
 }
 
 function ev(id: number, ts: string, props: ArchivedEvent["props"], who: { visitor?: string; distinctId?: string } = {}, ok: boolean | null = null): ArchivedEvent {
-  return { id, ts, receivedAt: ts, name: "checkout", ok, reason: null, value: null, distinctId: who.distinctId ?? null, visitor: who.visitor ?? null, props };
+  return { id, ts, receivedAt: ts, name: "checkout", ok, reason: null, value: null, distinctId: who.distinctId ?? null, visitor: who.visitor ?? null, props, web: null };
 }
 
 async function put(r2: R2Bucket, bucket: string, generation: string, day: string, events: ArchivedEvent[]) {
@@ -93,6 +93,29 @@ describe("archive", () => {
     expect(text.trim().split("\n").map((l) => JSON.parse(l).id)).toEqual([3, 4]);
   });
 
+  it("hides archived rows a deletion covers while keeping unrelated and later rows", async () => {
+    const { r2 } = fakeR2();
+    const other = { ...ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }), name: "other" };
+    await put(r2, "site", GEN_A, "2026-11-01", [
+      ev(1, "2026-11-01T10:00:00.000Z", { variant: "A" }),
+      other,
+      ev(3, "2026-11-01T12:00:00.000Z", { variant: "B" }),
+    ]);
+
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const filter = { name: null, where: [], from, to, deletedThrough: { checkout: 2 } };
+    const text = await new Response(archivedNdjson(r2, objects, filter)).text();
+    expect(text.trim().split("\n").map((l) => [JSON.parse(l).id, JSON.parse(l).name])).toEqual([
+      [2, "other"],
+      [3, "checkout"],
+    ]);
+
+    const rows = await archiveBreakdown(r2, objects, { ...filter, name: "checkout", key: "variant", limit: 10 });
+    expect(rows.map((r) => [r.key, r.total])).toEqual([["B", 1]]);
+  });
+
   it("keeps generations of one bucket name apart", async () => {
     const { r2 } = fakeR2();
     await put(r2, "site", GEN_A, "2026-11-01", [ev(1, "2026-11-01T10:00:00.000Z", { variant: "old" })]);
@@ -110,6 +133,39 @@ describe("archive", () => {
     const text = await new Response(archivedNdjson(r2, b, { name: null, where: [], from, to })).text();
     expect(text).toContain("2026-11-01T11:00:00.000Z");
     expect(text).not.toContain("2026-11-01T10:00:00.000Z");
+  });
+
+  it("keeps sanitized web dimensions in archived events", async () => {
+    const { r2 } = fakeR2();
+    const web = {
+      host: "shop.example",
+      path: "/pricing",
+      route: "/pricing",
+      referrerHost: "news.example",
+      source: "newsletter",
+      channel: "email",
+      utmSource: "newsletter",
+      utmMedium: "email",
+      utmCampaign: null,
+      utmContent: null,
+      utmTerm: null,
+      language: "en-CA",
+      viewport: "md" as const,
+      browser: "Safari",
+      os: "iOS",
+      device: "mobile" as const,
+      bot: false,
+      country: "CA",
+      region: "ON",
+    };
+    await put(r2, "site", GEN_A, "2026-11-01", [{ ...ev(1, "2026-11-01T10:00:00.000Z", { page: "pricing" }), name: "$pv", web }]);
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const text = await new Response(archivedNdjson(r2, objects, { name: "$pv", where: [], from, to })).text();
+    const line = JSON.parse(text.trim());
+    expect(line.web).toEqual(web);
+    expect(text).not.toMatch(/secret|token|rawUrl|userAgent/);
   });
 
   it("copies proven legacy objects into the generation and leaves rollback originals", async () => {

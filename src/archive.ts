@@ -194,10 +194,14 @@ export interface ArchiveFilter {
   where: PropFilter[];
   from: number;
   to: number;
+  /** Raw-event ids per event name hidden by a deletion. Objects are immutable, so reads filter them. */
+  deletedThrough?: Record<string, number>;
 }
 
 function matches(e: ArchivedEvent, f: ArchiveFilter): boolean {
   if (f.name !== null && e.name !== f.name) return false;
+  const deletedThrough = f.deletedThrough?.[e.name];
+  if (deletedThrough !== undefined && e.id <= deletedThrough) return false;
   const t = Date.parse(e.ts);
   if (t < f.from || t >= f.to) return false;
   // As in raw breakdowns: null matches a missing property too.
@@ -240,7 +244,7 @@ export async function archiveBreakdown(r2: ArchiveBucket, objects: ArchiveObject
     const k = JSON.stringify(v);
     let g = groups.get(k);
     if (!g) groups.set(k, (g = { key: v, total: 0, ok: 0, fail: 0, who: new Set(), known: false }));
-    g.total += 1;
+    g.total += e.increment ?? 1;
     if (e.ok === true) g.ok += 1;
     if (e.ok === false) g.fail += 1;
     const who = e.distinctId !== null ? `d:${e.distinctId}` : e.visitor;

@@ -1,13 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { StatStore, statQuery, type StatInput } from "./stats";
+import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type Interval, type PropFilter, type DeletionSnapshot, type SqlLike } from "./store";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
-import { LIMITS, type NormalizedEvent } from "./validate";
+import type { NormalizedEvent, ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 
 const PURGE_BATCH = 10_000;
@@ -210,7 +210,13 @@ export class Bucket extends DurableObject<Env> {
    * browser request the request's IP address and user agent. It is only hashed with the day's
    * salt, never stored.
    */
-  async ingest(keyHash: string, events: NormalizedEvent[], anons: (string | null)[] = [], name: string | null = null): Promise<"ok" | "unauthorized" | "deleting"> {
+  async ingest(
+    keyHash: string,
+    events: NormalizedEvent[],
+    anons: (string | null)[] = [],
+    name: string | null = null,
+    fingerprints?: (string | null)[],
+  ): Promise<{ accepted: number; duplicates: number } | { errors: ValidationError[] } | { conflicts: ValidationError[] } | "unauthorized" | "deleting"> {
     if (!this.store.isReady() || !this.store.useIngestKey(keyHash, Date.now())) return "unauthorized";
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
@@ -220,16 +226,22 @@ export class Bucket extends DurableObject<Env> {
     // Check again after the async hashing: an ingest that started before deletion was prepared
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
-    const counted = this.store.insert(events, now, retention.raw !== 0, visitors, {}, { aliases });
-    if (this.ctx.getWebSockets(LIVE_TAG).length) {
-      this.live.add(events);
+    const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints, aliases });
+    if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
+    if (!outcome.ok) return { conflicts: outcome.errors };
+    const stored = outcome.stored.map((i) => events[i]!);
+    if (this.ctx.getWebSockets(LIVE_TAG).length && stored.length) {
+      this.live.add(stored);
       this.liveTimer ??= setTimeout(() => this.flushLive(), LIVE_FLUSH_MS);
     }
-    if ((hasLimit(retention) || counted || events.some((e) => e.type !== "gauge")) && !this.alarmSet) {
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+    const keyed = stored.some((e) => e.idempotencyKey !== undefined);
+    if ((hasLimit(retention) || outcome.counted || keyed || stored.some((e) => e.type !== "gauge")) && !this.alarmSet) {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
-    return "ok";
+    return { accepted: outcome.accepted, duplicates: outcome.duplicates };
   }
 
   /**
@@ -267,7 +279,17 @@ export class Bucket extends DurableObject<Env> {
    * its time; an event older than the daily counts reach is refused, and so is the whole batch.
    * Null when the bucket does not exist.
    */
-  async importEvents(events: NormalizedEvent[], anons: (string | null)[] = []): Promise<{ accepted: number; raw: number } | { tooOld: { index: number; message: string }[] } | "deleting" | null> {
+  async importEvents(
+    events: NormalizedEvent[],
+    anons: (string | null)[] = [],
+    fingerprints?: (string | null)[],
+  ): Promise<
+    | { accepted: number; raw: number; duplicates: number }
+    | { tooOld: ValidationError[] }
+    | { errors: ValidationError[] } | { conflicts: ValidationError[] }
+    | "deleting"
+    | null
+  > {
     if (!this.store.isReady()) return null;
     const retention = this.retention();
     const now = Date.now();
@@ -279,12 +301,18 @@ export class Bucket extends DurableObject<Env> {
     const visitors = await this.visitors(events, anons, now);
     // As in live ingest, keep the deletion check and the writes in one synchronous stretch.
     if (this.store.isDeleting()) return "deleting";
-    const counted = this.store.insert(events, now, retention.raw !== 0, visitors, from, false);
-    if ((hasLimit(retention) || counted) && !this.alarmSet) {
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + HOUR);
+    const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
+    const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints, active: false });
+    if (!outcome.ok && outcome.typeConflict) return { errors: outcome.errors };
+    if (!outcome.ok) return { conflicts: outcome.errors };
+    const stored = outcome.stored.map((i) => events[i]!);
+    const keyed = stored.some((e) => e.idempotencyKey !== undefined);
+    if ((hasLimit(retention) || outcome.counted || keyed) && !this.alarmSet) {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > Date.now() + HOUR) await this.ctx.storage.setAlarm(Date.now() + HOUR);
       this.alarmSet = true;
     }
-    return { accepted: events.length, raw: events.filter((e) => e.ts >= from.raw).length };
+    return { accepted: outcome.accepted, raw: stored.filter((e) => e.ts >= from.raw).length, duplicates: outcome.duplicates };
   }
 
   /**
@@ -349,6 +377,18 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.names(q) : null;
   }
 
+  async listMonitoring() {
+    return this.store.isReady() ? this.store.listMonitoring() : null;
+  }
+
+  async setMonitoring(name: string, settings: { expectedIntervalMs: number; graceMs: number; type?: "counter" | "gauge" }) {
+    return this.store.isReady() ? this.store.setMonitoring(name, settings) : null;
+  }
+
+  async clearMonitoring(name: string) {
+    return this.store.isReady() ? this.store.clearMonitoring(name) : null;
+  }
+
   async series(q: { name: string | null; from: number; to: number; interval: Interval; offsetMinutes: number }) {
     return this.store.isReady() ? this.store.series(q) : null;
   }
@@ -396,15 +436,26 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.recent(q) : null;
   }
 
+  async deleteEvent(name: string) {
+    if (!this.store.isReady()) return null;
+    const deleted = this.store.deleteEvent(name, Date.now());
+    this.live.discard(name);
+    return deleted;
+  }
+
+  async eventDeletions() {
+    return this.store.isReady() ? this.store.eventDeletions() : null;
+  }
+
   /** Whether `keyHash` is one of this bucket's ingest keys. */
   async isIngestKey(keyHash: string): Promise<boolean> {
     return this.store.isReady() && this.store.useIngestKey(keyHash, Date.now());
   }
 
-  /** Null when the bucket does not exist; "full" when it has as many marks as it may. */
+  /** Null when the bucket does not exist; otherwise what adding the mark did. */
   async addMark(id: string, m: MarkInput) {
     if (!this.store.isReady()) return null;
-    return this.marks.add("", id, m, Date.now()) ?? "full";
+    return this.marks.add("", id, m, Date.now());
   }
 
   async listMarks(q: { from: number; to: number; name: string | null; limit: number }) {
@@ -469,15 +520,27 @@ export class Bucket extends DurableObject<Env> {
     };
   }
 
-  /** Null when the bucket does not exist; "full" when it has as many stats as it may. */
+  /** Null when the bucket does not exist; "full" when it has as many stats as it may; an error for an unsupported combination. */
   async addStat(id: string, s: StatInput) {
     if (!this.store.isReady()) return null;
-    return this.stats.add(id, s, Date.now()) ?? "full";
+    const metric = s.metric ?? "total";
+    const problem = statProblem(metric, s.status, this.store.typeOf(s.name) === "gauge");
+    if (problem) return { error: problem };
+    return this.stats.add(id, { ...s, metric }, Date.now()) ?? "full";
   }
 
-  /** Null when the bucket or the stat does not exist. */
+  /** Null when the bucket or the stat does not exist; an error for an unsupported combination. */
   async updateStat(id: string, s: Partial<StatInput>) {
-    return this.store.isReady() ? this.stats.update(id, s) : null;
+    if (!this.store.isReady()) return null;
+    const current = this.stats.list().find((x) => x.id === id);
+    if (!current) return null;
+    const problem = statProblem(
+      s.metric ?? current.metric,
+      s.status ?? current.status,
+      this.store.typeOf(s.name ?? current.name) === "gauge",
+    );
+    if (problem) return { error: problem };
+    return this.stats.update(id, s);
   }
 
   /** Null when the bucket does not exist; false when an id is unknown. */
@@ -588,10 +651,12 @@ export class Bucket extends DurableObject<Env> {
     const purged = this.store.purge(retention, now, PURGE_BATCH, archived.throughId);
     const more = purged.more || archived.more;
     const nextExpiry = purged.nextExpiry;
-    const next = more ? now + 1000 : nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    const regular = nextExpiry === null ? null : Math.max(now + PURGE_EVERY, nextExpiry);
+    // Keep cleaning short-lived visitor state even when the next retention deadline is days away.
+    const next = more ? now + 1000 : this.store.hasActiveState() ? now + HOUR : regular;
     if (next !== null) {
       await this.ctx.storage.setAlarm(next);
-      this.alarmSet = true;
+      this.alarmSet = next <= now + HOUR;
     }
   }
 }

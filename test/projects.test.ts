@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mergeBreakdown, mergeNames, mergeSeries, sumCounts } from "../src/merge";
 import { RegistryStore } from "../src/projects";
 import { DAY, HOUR } from "../src/store";
@@ -215,6 +215,27 @@ describe("merge", () => {
     expect(merged.summary.lastValue).toBe(17);
     const names = mergeNames([a, b].map((s) => s.names({ from: T0, to: T0 + DAY, limit: 10 })), 10);
     expect(names).toMatchObject([{ name: "users", type: "gauge", lastValue: 17 }]);
+  });
+
+  it("merges freshness conservatively across buckets", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * HOUR);
+      const a = bucket([ev("pool_size", T0 + HOUR, { type: "gauge", value: 4 })]);
+      const b = bucket([ev("pool_size", T0, { type: "gauge", value: 2 })]);
+      a.setMonitoring("pool_size", { expectedIntervalMs: 3 * HOUR, graceMs: 0 });
+      b.setMonitoring("pool_size", { expectedIntervalMs: HOUR, graceMs: 0 });
+      const merged = mergeNames([a, b].map((s) => s.names({ from: T0, to: T0 + 2 * HOUR, limit: 10 })), 10)[0]!;
+      expect(merged).toMatchObject({
+        state: "stale",
+        lastValue: 6,
+        lastSeenAt: new Date(T0).toISOString(),
+        staleAt: new Date(T0 + HOUR).toISOString(),
+        expectedIntervalMs: HOUR,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("merges names and breakdowns by key", () => {

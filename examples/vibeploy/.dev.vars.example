@@ -1,0 +1,6 @@
+# Copy to .dev.vars for `pnpm wrangler dev -c examples/vibeploy/wrangler.jsonc`.
+# In production, set these with `wrangler secret put` against the same config.
+VIBEPLOY_WEBHOOK_SECRET=change-me
+OPENCOUNTER_ENDPOINT=https://opencounter.app
+OPENCOUNTER_KEY=ocp_shop_…
+OPENCOUNTER_TARGETS={"app_web_example":{"project":"shop"}}

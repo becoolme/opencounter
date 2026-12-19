@@ -1,4 +1,4 @@
-import { MARKS_SCHEMA } from "./marks";
+import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { applyRetention, longestRetention, type Retention, type RetentionOverride } from "./retention";
 import { apiKey, monthStart, nextMonth, parseUsageTotals, type Access, type ApiKey, type ApiKeyRow, type KeyScope, type SqlLike, type Transaction, type UsageDays, type UsageTotals } from "./store";
 
@@ -340,6 +340,7 @@ export class RegistryStore {
       const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
       if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
+    ensureMarkIdempotency(sql);
     this.ensureGenerations();
     this.settleBuckets(Date.now());
   }

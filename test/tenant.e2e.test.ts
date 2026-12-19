@@ -400,3 +400,25 @@ describe("usage reporting", () => {
     expect((await a(`/v1/usage?by=week`)).status).toBe(400);
   });
 });
+
+describe("idempotency isolation", () => {
+  it("scopes keys to each owner's bucket", async () => {
+    const a = as("idem-owner-a");
+    const b = as("idem-owner-b");
+    const { ingestKey: keyA } = (await (await a("/v1/buckets/idem-a", { method: "PUT" })).json()) as { ingestKey: string };
+    const { ingestKey: keyB } = (await (await b("/v1/buckets/idem-b", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (key: string, body: unknown) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    const job = { name: "job", value: 10, idempotencyKey: "shared-key" };
+    expect(await (await send(keyA, job)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await (await send(keyB, job)).json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect(await (await send(keyA, job)).json()).toMatchObject({ accepted: 0, duplicates: 1 });
+
+    const total = async (user: ReturnType<typeof as>, bucket: string) =>
+      ((await (await user(`/v1/buckets/${bucket}/series?name=job&interval=1h&range=24h`)).json()) as { summary: { total: number } }).summary
+        .total;
+    expect(await total(a, "idem-a")).toBe(1);
+    expect(await total(b, "idem-b")).toBe(1);
+    expect((await b("/v1/buckets/idem-a/series?name=job")).status).toBe(404);
+  });
+});

@@ -165,7 +165,7 @@ describe("active visitors", () => {
     store.initialize("hash", T0 - 60 * MIN);
     store.insert([ev("$pv", T0 + 1_000, { props: { page: "/live" } })], T0 + 1_000, true, ["live"]);
     // An import is historical even when the imported event is recent.
-    store.insert([ev("$pv", T0 + 2_000, { props: { page: "/import" } })], T0 + 2_000, true, ["imported"], {}, false);
+    store.insert([ev("$pv", T0 + 2_000, { props: { page: "/import" } })], T0 + 2_000, true, ["imported"], {}, { active: false });
     store.insert([ev("mem", T0 + 3_000, { type: "gauge", value: 5 })], T0 + 3_000, true, ["gauge"]);
     store.insert([ev("job", T0 + 4_000), ev("heartbeat", T0 + 5_000)], T0 + 5_000, true, ["job", "hb"]);
     const ask = { windowMs: 5 * MIN, identifiedOnly: false, asOf: T0 + 10_000 };

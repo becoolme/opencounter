@@ -6,12 +6,37 @@
  *   counter.track("user_signed_up", { props: { plan: "free" } });
  *   counter.failure("export_run", "timeout");
  *   counter.gauge("users_total", 12873);
+ *   counter.timing("request_duration", 350); // ms histogram: count, mean, p50, p95, p99
  *   await counter.flush();
  *
  * In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` per request.
  */
 
 export type PropValue = string | number | boolean | null;
+
+/**
+ * Normalized page-view context for `$pv`. Send the browser's own location/referrer and viewport
+ * from a browser; from a server, pass the original visitor's user agent and geography in
+ * `userAgent`, `country` and `region` so the server's own never gets attributed to visitors.
+ */
+export interface WebContext {
+  /** Page URL; credentials, query, fragment and click IDs are discarded, keeping UTMs and page. */
+  url?: string;
+  /** Referring URL; only an external referrer's host is kept. */
+  referrer?: string | null;
+  /** Browser language or Accept-Language value, normalized to one tag such as en-CA. */
+  language?: string;
+  /** Viewport width in CSS pixels; stored bucketed as sm, md, lg or xl. */
+  viewportWidth?: number;
+  /** Configured canonical route for dynamic paths, such as "/products/:id". */
+  route?: string;
+  /** Original visitor's user agent from a server; derived to browser/OS/device/bot and discarded. */
+  userAgent?: string | null;
+  /** Original visitor's ISO 3166-1 alpha-2 country code from a server. */
+  country?: string | null;
+  /** Original visitor's region name or code from a server. */
+  region?: string | null;
+}
 
 export interface TrackOptions {
   /** true for success, false for failure; leave out for plain counts. */
@@ -24,9 +49,20 @@ export interface TrackOptions {
   distinctId?: string;
   /** The visitor's IP address, to count unique visitors from a server; hashed, never stored. Required on "$pv". */
   ip?: string;
+  /** Normalized page-view context; only on the built-in "$pv" event. */
+  web?: WebContext;
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
+  /** Opaque key (1-200 characters) that collapses identical retries for 24 hours. */
+  idempotencyKey?: string;
+}
+
+export interface GaugeOptions extends Pick<TrackOptions, "props" | "ts" | "idempotencyKey"> {
+  expectedInterval?: string | number;
+  expectedIntervalMs?: number;
+  grace?: string | number;
+  graceMs?: number;
 }
 
 /** Where events go unless `endpoint` names your own deployment. */
@@ -54,19 +90,45 @@ export interface ClientOptions {
 
 interface WireEvent {
   name: string;
-  type?: "gauge";
+  type?: "gauge" | "timing";
+  /** Timing histograms are v1 in milliseconds; both fields are optional on the wire and default to these. */
+  histogram?: "v1";
+  unit?: "ms";
   ts: number;
   ok?: boolean;
   reason?: string;
   value?: number;
   distinctId?: string;
   ip?: string;
+  web?: WebContext;
   props?: Record<string, PropValue>;
+  expectedIntervalMs?: number;
+  graceMs?: number;
+  idempotencyKey?: string;
 }
 
 interface Queued {
   event: WireEvent;
   attempts: number;
+}
+
+const MAX_DURATION_MS = 3650 * 86_400_000;
+const UNITS: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+const DURATION_RE = /^\s*\d+(?:\.\d+)?(?:ms|s|m|h|d)(?:\s*\d+(?:\.\d+)?(?:ms|s|m|h|d))*\s*$/i;
+const PART_RE = /(\d+(?:\.\d+)?)(ms|s|m|h|d)/gi;
+
+function durationMs(raw: string | number | undefined, label: string): number | undefined {
+  if (raw === undefined) return undefined;
+  let ms: number;
+  if (typeof raw === "number") ms = raw;
+  else if (DURATION_RE.test(raw)) {
+    ms = 0;
+    for (const part of raw.matchAll(PART_RE)) ms += Number(part[1]) * UNITS[part[2]!.toLowerCase()]!;
+    if (Math.abs(ms - Math.round(ms)) > 1e-6) throw new TypeError(`[opencounter] ${label} must normalize to a whole number of milliseconds`);
+    ms = Math.round(ms);
+  } else throw new TypeError(`[opencounter] ${label} must be milliseconds or a duration such as "30s", "5m", "1h" or "7d"`);
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms > MAX_DURATION_MS) throw new TypeError(`[opencounter] ${label} must be a whole number of milliseconds from 0 to ${MAX_DURATION_MS}`);
+  return ms;
 }
 
 /** Matches the server's per-request limit. */
@@ -103,7 +165,7 @@ export class OpenCounter {
     this.push({ ...options, name });
   }
 
-  private push(e: TrackOptions & { name: string; type?: "gauge" }): void {
+  private push(e: TrackOptions & { name: string; type?: "gauge" | "timing"; histogram?: "v1"; expectedIntervalMs?: number; graceMs?: number; unit?: "ms" }): void {
     if (this.options.disabled) return;
     if (this.queue.length >= this.maxQueueSize) {
       this.onError(new Error("queue is full"), 1);
@@ -129,8 +191,33 @@ export class OpenCounter {
    * Reports a reading, such as total users or queue depth. Charts show the latest reading
    * instead of adding readings up.
    */
-  gauge(name: string, value: number, options: Pick<TrackOptions, "props" | "ts"> = {}): void {
-    this.push({ ...options, name, type: "gauge", value });
+  gauge(name: string, value: number, options: GaugeOptions = {}): void {
+    const compact = durationMs(options.expectedInterval, "expectedInterval");
+    const millis = durationMs(options.expectedIntervalMs, "expectedIntervalMs");
+    if (compact !== undefined && millis !== undefined && compact !== millis) throw new TypeError("[opencounter] expectedInterval and expectedIntervalMs disagree");
+    const expectedIntervalMs = compact ?? millis;
+    if (expectedIntervalMs !== undefined && expectedIntervalMs <= 0) throw new TypeError("[opencounter] expectedInterval must be longer than zero");
+    const graceCompact = durationMs(options.grace, "grace");
+    const graceMillis = durationMs(options.graceMs, "graceMs");
+    if (graceCompact !== undefined && graceMillis !== undefined && graceCompact !== graceMillis) throw new TypeError("[opencounter] grace and graceMs disagree");
+    const graceMs = graceCompact ?? graceMillis;
+    if (graceMs !== undefined && expectedIntervalMs === undefined) throw new TypeError("[opencounter] grace needs expectedInterval");
+    const { expectedInterval: _expectedInterval, grace: _grace, ...rest } = options;
+    this.push({ ...rest, name, type: "gauge", value, ...(expectedIntervalMs !== undefined ? { expectedIntervalMs, graceMs: graceMs ?? 0 } : {}) });
+  }
+
+  /**
+   * Records one timing sample in milliseconds, for distributions: series and summaries carry its
+   * count, mean, p50, p95 and p99 from a bounded v1 histogram. A name cannot mix timings with
+   * counter, gauge or numeric track events. Throws a RangeError when `milliseconds` is not a
+   * finite nonnegative number.
+   */
+  timing(name: string, milliseconds: number, options: Omit<TrackOptions, "value"> = {}): void {
+    if (this.options.disabled) return;
+    if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) {
+      throw new RangeError("[opencounter] timing milliseconds must be a finite nonnegative number");
+    }
+    this.push({ ...options, name, type: "timing", histogram: "v1", unit: "ms", value: milliseconds });
   }
 
   result(name: string, ok: boolean, options: Omit<TrackOptions, "ok"> = {}): void {

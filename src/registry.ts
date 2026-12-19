@@ -229,10 +229,10 @@ export class Registry extends DurableObject<Env> {
     return this.store.useAllKey(hash, Date.now());
   }
 
-  /** Null when the project does not exist; "full" when it has as many marks as it may. */
+  /** Null when the project does not exist; otherwise what adding the mark did. */
   async addProjectMark(project: string, id: string, m: MarkInput) {
     if (!this.store.getProject(project)) return null;
-    return this.marks.add(project, id, m, Date.now()) ?? "full";
+    return this.marks.add(project, id, m, Date.now());
   }
 
   async listProjectMarks(project: string, q: { from: number; to: number; name: string | null; limit: number }) {
