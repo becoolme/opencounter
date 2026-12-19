@@ -277,6 +277,188 @@ describe("browser tracker", () => {
     expect(manual.outgoing[1]!.body.web).toMatchObject({ url: "https://shop.example/manually/:id", route: "/manually/:id" });
   });
 
+  it("fixture: disable and destroy restore original history methods without an outer wrapper", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    const originalPush = f.history.pushState;
+    const originalReplace = f.history.replaceState;
+    const t = tracker(f);
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.history.pushState).not.toBe(originalPush);
+    expect(f.history.replaceState).not.toBe(originalReplace);
+
+    t.disable();
+    expect(f.history.pushState).toBe(originalPush);
+    expect(f.history.replaceState).toBe(originalReplace);
+    f.history.pushState({}, "", "/after-disable-push");
+    f.history.replaceState({}, "", "/after-disable-replace");
+    expect(f.location.pathname).toBe("/after-disable-replace");
+    expect(f.outgoing).toHaveLength(1);
+
+    t.enable();
+    expect(f.outgoing).toHaveLength(2);
+    expect(f.outgoing[1]!.body.web.route).toBe("/after-disable-replace");
+    expect(f.history.pushState).not.toBe(originalPush);
+    expect(f.history.replaceState).not.toBe(originalReplace);
+    f.history.pushState({}, "", "/enabled-push");
+    f.history.replaceState({}, "", "/enabled-replace");
+    expect(f.outgoing).toHaveLength(4);
+    expect(f.outgoing[2]!.body.web.route).toBe("/enabled-push");
+    expect(f.outgoing[3]!.body.web.route).toBe("/enabled-replace");
+
+    t.destroy();
+    expect(f.history.pushState).toBe(originalPush);
+    expect(f.history.replaceState).toBe(originalReplace);
+    f.history.pushState({}, "", "/after-destroy-push");
+    f.history.replaceState({}, "", "/after-destroy-replace");
+    expect(f.location.pathname).toBe("/after-destroy-replace");
+    expect(f.outgoing).toHaveLength(4);
+  });
+
+  it("fixture: disable then enable with an outer history wrapper keeps navigation working and counts once", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    const t = tracker(f);
+    expect(f.outgoing).toHaveLength(1);
+    const innerPush = f.history.pushState;
+    const innerReplace = f.history.replaceState;
+    const outerPush = function (this: unknown, ...args: any[]) {
+      return innerPush.apply(this, args);
+    };
+    const outerReplace = function (this: unknown, ...args: any[]) {
+      return innerReplace.apply(this, args);
+    };
+    f.history.pushState = outerPush;
+    f.history.replaceState = outerReplace;
+
+    t.disable();
+    expect(() => f.history.pushState({}, "", "/disabled-push")).not.toThrow();
+    expect(() => f.history.replaceState({}, "", "/disabled-replace")).not.toThrow();
+    expect(f.location.pathname).toBe("/disabled-replace");
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.history.pushState).toBe(outerPush);
+    expect(f.history.replaceState).toBe(outerReplace);
+
+    t.enable();
+    expect(f.outgoing).toHaveLength(2);
+    expect(f.outgoing[1]!.body.web.route).toBe("/disabled-replace");
+    expect(() => f.history.pushState({}, "", "/enabled-push")).not.toThrow();
+    expect(f.location.pathname).toBe("/enabled-push");
+    expect(f.outgoing).toHaveLength(3);
+    expect(f.outgoing[2]!.body.web.route).toBe("/enabled-push");
+    expect(() => f.history.replaceState({}, "", "/enabled-replace")).not.toThrow();
+    expect(f.location.pathname).toBe("/enabled-replace");
+    expect(f.outgoing).toHaveLength(4);
+    expect(f.outgoing[3]!.body.web.route).toBe("/enabled-replace");
+
+    t.disable();
+    expect(f.history.pushState).toBe(outerPush);
+    expect(f.history.replaceState).toBe(outerReplace);
+  });
+
+  it("fixture: destroy with an outer history wrapper leaves it callable and stops reporting", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    const t = tracker(f);
+    expect(f.outgoing).toHaveLength(1);
+    const innerPush = f.history.pushState;
+    const innerReplace = f.history.replaceState;
+    const outerPush = function (this: unknown, ...args: any[]) {
+      return innerPush.apply(this, args);
+    };
+    const outerReplace = function (this: unknown, ...args: any[]) {
+      return innerReplace.apply(this, args);
+    };
+    f.history.pushState = outerPush;
+    f.history.replaceState = outerReplace;
+
+    t.destroy();
+    expect(() => f.history.pushState({}, "", "/after-destroy-push")).not.toThrow();
+    expect(f.location.pathname).toBe("/after-destroy-push");
+    expect(() => f.history.replaceState({}, "", "/after-destroy-replace")).not.toThrow();
+    expect(f.location.pathname).toBe("/after-destroy-replace");
+    expect(f.outgoing).toHaveLength(1);
+    expect(f.history.pushState).toBe(outerPush);
+    expect(f.history.replaceState).toBe(outerReplace);
+  });
+
+  it("fixture: repeated disable and enable calls with an outer wrapper do not accumulate active wrappers", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    const t = tracker(f);
+    expect(f.outgoing).toHaveLength(1);
+    const innerPush = f.history.pushState;
+    const innerReplace = f.history.replaceState;
+    f.history.pushState = function (this: unknown, ...args: any[]) {
+      return innerPush.apply(this, args);
+    };
+    f.history.replaceState = function (this: unknown, ...args: any[]) {
+      return innerReplace.apply(this, args);
+    };
+
+    for (let i = 0; i < 5; i++) {
+      t.disable();
+      t.enable();
+      expect(f.outgoing).toHaveLength(1);
+    }
+    f.history.pushState({}, "", "/cycle-push");
+    expect(f.outgoing).toHaveLength(2);
+    expect(f.outgoing[1]!.body.web.route).toBe("/cycle-push");
+    f.history.replaceState({}, "", "/cycle-replace");
+    expect(f.outgoing).toHaveLength(3);
+    expect(f.outgoing[2]!.body.web.route).toBe("/cycle-replace");
+
+    t.disable();
+    expect(() => f.history.pushState({}, "", "/final-push")).not.toThrow();
+    expect(f.location.pathname).toBe("/final-push");
+    expect(f.outgoing).toHaveLength(3);
+
+    const plain = browserFixture({ url: "https://shop.example/start" });
+    const originalPush = plain.history.pushState;
+    const originalReplace = plain.history.replaceState;
+    const plainTracker = tracker(plain);
+    expect(plain.outgoing).toHaveLength(1);
+    for (let i = 0; i < 5; i++) {
+      plainTracker.disable();
+      plainTracker.enable();
+    }
+    plain.history.pushState({}, "", "/plain-push");
+    expect(plain.outgoing).toHaveLength(2);
+    plain.history.replaceState({}, "", "/plain-replace");
+    expect(plain.outgoing).toHaveLength(3);
+    plainTracker.disable();
+    expect(plain.history.pushState).toBe(originalPush);
+    expect(plain.history.replaceState).toBe(originalReplace);
+  });
+
+  it("fixture: reuses its history wrapper when an outer wrapper is removed before re-enabling", () => {
+    const f = browserFixture({ url: "https://shop.example/start" });
+    const originalPush = f.history.pushState;
+    const originalReplace = f.history.replaceState;
+    const t = tracker(f);
+    expect(f.outgoing).toHaveLength(1);
+    const innerPush = f.history.pushState;
+    const innerReplace = f.history.replaceState;
+    f.history.pushState = function (this: unknown, ...args: any[]) {
+      return innerPush.apply(this, args);
+    };
+    f.history.replaceState = function (this: unknown, ...args: any[]) {
+      return innerReplace.apply(this, args);
+    };
+
+    t.disable();
+    f.history.pushState = innerPush;
+    f.history.replaceState = innerReplace;
+    t.enable();
+    expect(f.history.pushState).toBe(innerPush);
+    expect(f.history.replaceState).toBe(innerReplace);
+    f.history.pushState({}, "", "/reused-push");
+    f.history.replaceState({}, "", "/reused-replace");
+    expect(f.outgoing).toHaveLength(3);
+    expect(f.outgoing[1]!.body.web.route).toBe("/reused-push");
+    expect(f.outgoing[2]!.body.web.route).toBe("/reused-replace");
+
+    t.disable();
+    expect(f.history.pushState).toBe(originalPush);
+    expect(f.history.replaceState).toBe(originalReplace);
+  });
+
   it("fixture: duplicate script initialization counts one initial view and wraps history once", () => {
     const f = browserFixture({
       url: "https://shop.example/?utm_source=news#private",

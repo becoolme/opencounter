@@ -856,10 +856,13 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   };
 
   // History wrappers and listeners, installed only while collection is enabled.
-  let origPush: TrackerHistory["pushState"] | null = null;
-  let origReplace: TrackerHistory["replaceState"] | null = null;
-  let wrappedPush: TrackerHistory["pushState"] | null = null;
-  let wrappedReplace: TrackerHistory["replaceState"] | null = null;
+  interface HistoryWrapper {
+    original: TrackerHistory["pushState"];
+    wrapper: TrackerHistory["pushState"];
+    active: boolean;
+  }
+  let pushWrapper: HistoryWrapper | null = null;
+  let replaceWrapper: HistoryWrapper | null = null;
   const onNavigate = () => {
     if (!enabled) return;
     try {
@@ -886,28 +889,44 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   };
   const onHashChange = () => onNavigate();
 
+  const wrapHistory = (
+    method: "pushState" | "replaceState",
+    current: TrackerHistory["pushState"],
+    existing: HistoryWrapper | null,
+  ): HistoryWrapper => {
+    if (existing && current === existing.wrapper) {
+      existing.active = true;
+      return existing;
+    }
+    if (existing) existing.active = false;
+    const record: HistoryWrapper = { original: current, wrapper: current, active: false };
+    // Keep the original in this closure: another script may wrap our wrapper and leave it
+    // in the chain, so it must never depend on shared state that is later cleared.
+    const wrapper = function (this: unknown, ...args: any[]) {
+      const result = current.apply(history, args);
+      if (record.active) onNavigate();
+      return result;
+    };
+    record.wrapper = wrapper;
+    history![method] = wrapper;
+    record.active = true;
+    return record;
+  };
+
   const attach = () => {
     if (attached) return;
     attached = true;
     if (history) {
       try {
         if (typeof history.pushState === "function") {
-          origPush = history.pushState;
-          wrappedPush = function (this: unknown, ...args: any[]) {
-            const result = origPush!.apply(history, args);
-            onNavigate();
-            return result;
-          };
-          history.pushState = wrappedPush;
+          pushWrapper = wrapHistory("pushState", history.pushState, pushWrapper);
         }
+      } catch {
+        // Frozen history is rare; tracking still works for initial views.
+      }
+      try {
         if (typeof history.replaceState === "function") {
-          origReplace = history.replaceState;
-          wrappedReplace = function (this: unknown, ...args: any[]) {
-            const result = origReplace!.apply(history, args);
-            onNavigate();
-            return result;
-          };
-          history.replaceState = wrappedReplace;
+          replaceWrapper = wrapHistory("replaceState", history.replaceState, replaceWrapper);
         }
       } catch {
         // Frozen history is rare; tracking still works for initial views.
@@ -931,10 +950,19 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   const detach = () => {
     if (!attached) return;
     attached = false;
+    const push = pushWrapper;
+    const replace = replaceWrapper;
+    // A wrapper that is no longer outermost cannot be removed, so it stays as a pass-through.
+    if (push) push.active = false;
+    if (replace) replace.active = false;
     if (history) {
       try {
-        if (wrappedPush && history.pushState === wrappedPush && origPush) history.pushState = origPush;
-        if (wrappedReplace && history.replaceState === wrappedReplace && origReplace) history.replaceState = origReplace;
+        if (push && history.pushState === push.wrapper) history.pushState = push.original;
+      } catch {
+        // ignore
+      }
+      try {
+        if (replace && history.replaceState === replace.wrapper) history.replaceState = replace.original;
       } catch {
         // ignore
       }
@@ -952,10 +980,6 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     } catch {
       // ignore
     }
-    wrappedPush = null;
-    wrappedReplace = null;
-    origPush = null;
-    origReplace = null;
   };
 
   const startAuto = () => {
