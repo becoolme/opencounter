@@ -29,6 +29,7 @@ import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention }
 import { ARCHIVE_GENERATION_RE, archiveKeyForEvents, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
+import type { ConversionGoalInput } from "./goal-types";
 import type { EngagementUpdate } from "./engagement";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
 import { validationErrorCode, type EventFingerprintSet, type NormalizedEvent, type ValidationError } from "./validate";
@@ -278,12 +279,12 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** Revokes every ingest key and leaves only the one given. Null when the bucket does not exist. */
-  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null }) {
+  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean }) {
     return this.store.isReady() ? this.store.replaceIngestKeys({ ...k, now: Date.now() }) : null;
   }
 
   /** Null when the bucket does not exist or already has `max` ingest keys. */
-  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; max: number }) {
+  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; max: number }) {
     if (!this.store.isReady() || this.store.countIngestKeys() >= k.max) return null;
     return this.store.createIngestKey({ ...k, now: Date.now() });
   }
@@ -348,7 +349,8 @@ export class Bucket extends DurableObject<Env> {
     if (!key) return "unauthorized";
     if (!originAllowed(key.origins, origin)) return "forbidden";
     if (key.origins) {
-      if (events.some((e) => e.name !== "$pv" || e.expectedIntervalMs !== undefined)) return "forbidden";
+      const pageviewOnly = (e: NormalizedEvent) => e.name !== "$pv" && !(key.interactions && e.type === undefined && e.expectedIntervalMs === undefined);
+      if (events.some((e) => pageviewOnly(e) || e.expectedIntervalMs !== undefined)) return "forbidden";
       if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
     }
     if (name !== null) this.rememberName(name);
@@ -837,6 +839,11 @@ export class Bucket extends DurableObject<Env> {
     return { ...scanned, visits, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
 
+  /** Conversion-candidate event links inside the bucket; null when the bucket does not exist. */
+  async conversionLinks(q: { eventIds: number[]; maxBytes: number }) {
+    return this.store.isReady() ? this.store.conversionLinks(q.eventIds, q.maxBytes) : null;
+  }
+
   /**
    * Visitors over exactly [from, to), or null when raw events do not cover the whole range. None
    * when no raw event ever recorded who sent it, as the daily counts would also have none.
@@ -1260,6 +1267,26 @@ export class Bucket extends DurableObject<Env> {
         return out;
       }),
     };
+  }
+
+  async listGoals() {
+    return this.store.isReady() ? this.store.listGoals() : null;
+  }
+
+  async getGoal(id: string) {
+    return this.store.isReady() ? this.store.getGoal(id) : null;
+  }
+
+  async createGoal(id: string, input: ConversionGoalInput) {
+    return this.store.isReady() ? this.store.createGoal(id, input, Date.now()) : null;
+  }
+
+  async updateGoal(id: string, patch: Partial<ConversionGoalInput>) {
+    return this.store.isReady() ? this.store.updateGoal(id, patch, Date.now()) : null;
+  }
+
+  async deleteGoal(id: string): Promise<boolean> {
+    return this.store.isReady() && this.store.deleteGoal(id);
   }
 
   /** Null when the bucket does not exist; "full" when it has as many stats as it may; an error for an unsupported combination. */

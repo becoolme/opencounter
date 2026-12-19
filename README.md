@@ -55,20 +55,22 @@ without stopping the others. The dashboard's Keys page manages them; over the AP
 ```bash
 curl -X POST https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "web", "origins": ["https://shop.example"]}'
-# {"bucket":"myapp","id":"ing_…","label":"web","origins":["https://shop.example"],"prefix":"oc_myapp_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_myapp_…"}
+# {"bucket":"myapp","id":"ing_…","label":"web","origins":["https://shop.example"],"interactions":false,"prefix":"oc_myapp_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_myapp_…"}
 curl https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN"        # list: no secrets
 curl -X DELETE https://<worker>/v1/buckets/myapp/ingest-keys/ing_… -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
 `label` is optional (up to 100 characters). `origins` (optional, up to 10 site origins such as `https://shop.example`
-or `https://*.shop.example`) creates a public key for `$pv` only. It requires a matching
-`Origin` and cannot create marks or configure monitoring. Use a separate private key without origins for servers.
+or `https://*.shop.example`) creates a public key for `$pv` only by default. It requires a matching
+`Origin` and cannot create marks or configure monitoring. Add `"interactions": true` when the key belongs to the
+interaction tracker: it may then also send untyped ordinary custom events (never gauges, timings, typed counters or
+monitored streams). Use a separate private key without origins for servers.
 Existing keys with `origins: null` retain their behavior. Each restricted key accepts up to 120 requests a minute per IP and
 6,000 a minute per key; excess requests get `429 rate_limited` with `Retry-After: 60`. The list shows each key's label,
-origins, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
+origins, interaction opt-in, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
 revoked key gets `401` at once. A bucket with no keys left
-keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label` and
-`origins`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
+keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label`,
+`origins` and `interactions`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
 do not know which.
 
 ## Send events
@@ -308,7 +310,7 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); on live ingest an explicit counter's value is nonnegative (zero and fractions allowed), negative measurements and gauge readings are allowed, and imports keep historical negative counter increments; timing values are also nonnegative |
-| `web` | `$pv` only: normalized page, attribution and audience dimensions; see [Page views](#page-views-pv) |
+| `web` | normalized page, attribution and audience dimensions on `$pv` or ordinary counted custom events; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
 
@@ -415,6 +417,8 @@ counts back from `to`.
 | `GET /v1/buckets/:b/charts` | Saved [charts](#charts) with the caller's access |
 | `POST /v1/buckets/:b/charts/data` | The points of up to 8 charts in one request, saved (`ids`) or ad hoc (`charts`) |
 | `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views, visitors, finalized visits and engagement rates as a summary, aligned series and breakdown rows |
+| `GET`/`POST /v1/buckets/:b/web/goals` · `GET`/`PATCH`/`DELETE /v1/buckets/:b/web/goals/:id` | [Conversion goals](#conversion-goals): list/create and read/edit/delete bucket-scoped goal definitions (writes need a manage key) |
+| `GET /v1/buckets/:b/web/goals/report?id&range&interval&metrics&by&filters` | [Conversion report](#conversion-goals): conversion events, converted visitors and visits, finalized-visit conversion rate and acquisition breakdowns |
 | `GET /v1/buckets/:b/web/engagement?range&interval&limit` | [Engagement report](#engagement-reports): opt-in visible time, coverage and scroll-depth reach by canonical path |
 | `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
@@ -544,8 +548,8 @@ remain attributed to their own event time. The visit's end time is derived when 
 finalizes even when no later write arrives.
 
 Qualifying interactions are ordinary counted custom events, such as an explicit `signup` or `purchase` conversion.
-Gauges, timing samples, monitored heartbeat streams, and ambient event names containing `heartbeat`, `keepalive`,
-`ping`, `visibility` or `timer` never qualify; interactions never start a visit without a page view. In overlapping
+Gauges, timing samples, monitored heartbeat streams, and ambient event names with `heartbeat`, `keepalive`,
+`ping`, `visibility` or `timer` as a separated segment never qualify; interactions never start a visit without a page view. In overlapping
 visits on several hostnames, an interaction is attributed to the visit with the most recent activity, but that choice
 is not persisted as a cross-site identity. Qualifying activity extends duration and the idle deadline; internal page
 navigations update only `exit_path`, while the first external acquisition and `entry_path` stay fixed.
@@ -591,6 +595,68 @@ Exit pages and engagement use the same finalized-visit scope:
 curl "https://<worker>/v1/buckets/myapp/web/report?range=7d&interval=1d&metrics=visits,visit_duration,bounce_rate&by=exit_path&limit=100" \
   -H "authorization: Bearer $KEY"
 ```
+
+### Conversion goals
+
+A conversion goal is bucket-scoped configuration, not visitor data. It has a printable unique name and exactly one
+matcher:
+
+- `event`: one ordinary custom-event name such as `signup_completed` (not `$pv`); or
+- `route`: one canonical route such as `/checkout/complete`, matched against normalized page-view routes.
+
+Optional `props` are up to five exact scalar filters on the conversion event's properties; `null` matches a missing
+or null property. A bucket keeps at most 100 goals. Manage keys create, edit and delete them; read keys may list and
+read them:
+
+```bash
+curl -X POST "https://<worker>/v1/buckets/myapp/web/goals" \
+  -H "authorization: Bearer $MANAGE_KEY" -H "content-type: application/json" \
+  -d '{"name":"Free signup","event":"signup_completed","props":{"plan":"free"}}'
+# {"goal":{"id":"gl_…","name":"Free signup","type":"event","event":"signup_completed","route":null,"props":{"plan":"free"},…}}
+
+curl "https://<worker>/v1/buckets/myapp/web/goals" -H "authorization: Bearer $KEY"
+curl "https://<worker>/v1/buckets/myapp/web/goals/gl_…" -H "authorization: Bearer $KEY"
+curl -X PATCH "https://<worker>/v1/buckets/myapp/web/goals/gl_…" \
+  -H "authorization: Bearer $MANAGE_KEY" -H "content-type: application/json" -d '{"props":{}}'
+curl -X DELETE "https://<worker>/v1/buckets/myapp/web/goals/gl_…" -H "authorization: Bearer $MANAGE_KEY"
+```
+
+`GET /v1/buckets/:b/web/goals/report?id=gl_…` reads the goal's conversion report. It uses the same time-window, interval, timezone,
+row-limit, cursor, coverage and cost semantics as a web report, with these metrics:
+
+- `conversions`: matching conversion events at their own event time;
+- `converted_visitors`: distinct visitors with at least one conversion;
+- `converted_visits`: finalized visits with at least one conversion;
+- `visit_conversion_rate`: converted finalized visits divided by all finalized visits in scope, with explicit
+  `visit_conversion_rate_numerator` and `visit_conversion_rate_denominator`;
+- `orphaned_conversions`: conversions with no visit evidence;
+- `cross_boundary_conversions`: conversions in the window whose visit started before it;
+- `unfinalized_visit_conversions`: conversions in visits still inside the 30-minute idle timeout at read time.
+
+Several matching events in one visit count as several conversion events but only one converted visit. Conversion
+events count at their own time; denominator visits and converted visits count at visit start time, so a series rate remains a visit-start cohort rate even when the conversion happens in a later point. Orphan, cross-boundary and unfinalized
+conversions still count as conversion events and converted visitors, but are not numerator conversions. Gauges,
+timing samples, monitored streams and ambient heartbeat/ping/visibility/timer-style events do not extend or create
+visits. Acquisition dimensions (`source`, `channel`, referrer and UTM fields) plus `entry_path` and `exit_path` come
+from the visit; device, geography and audience fields use first-page context. A field the first page lacks is
+`Unknown` for the visit and its conversions alike; only a conversion without a visit in the report window uses its own
+event context. `by` accepts up to two conversion-report dimensions: acquisition (`source`, `channel`, referrer and UTM
+fields), `entry_path`, `exit_path`, `hostname`, geography, `device`, `browser`, `os`, `language` and `viewport`.
+Page-path and custom-property dimensions are deliberately absent because a denominator visit has no single conversion
+page or conversion-event property. `filters` exact-matches those dimensions, so filters such as `device=mobile` apply
+to the denominator too.
+
+```bash
+curl "https://<worker>/v1/buckets/myapp/web/goals/report?id=gl_…&range=7d&interval=1d&by=source,utm_campaign&limit=20" \
+  -H "authorization: Bearer $KEY"
+```
+
+The report is intentionally raw-event only: archived objects do not carry the derived visit links needed for this
+attribution, so `coverage` makes raw-retention and visit-evidence gaps explicit instead of silently mixing partial
+definitions. Conversion reports are bucket-scoped because goals are bucket-scoped; scoped project keys can read the
+buckets they cover. Public projects and share links never expose them. The MCP tools are
+`list_conversion_goals`, `conversion_report`, `create_conversion_goal`, `update_conversion_goal` and
+`delete_conversion_goal` (the writes only for manage keys).
 
 ### Engagement reports
 
@@ -747,11 +813,12 @@ credential survives.
 present. A server request never attributes the server's own User-Agent or geography: pass the original visitor's
 `web.userAgent`, `web.country` and `web.region` from the server SDK, and the user agent is reduced to the same bounded
 dimensions before storage. `viewportWidth` is bucketed into `sm` (<640), `md` (640–1023), `lg` (1024–1439) and `xl`
-(≥1440). `web` is accepted only on `$pv` and is stored separately from user `props`, so a property named `host` or
-`web` never collides with a built-in dimension.
+(≥1440). `web` is accepted on `$pv` and ordinary counted custom events, and is stored separately from user `props`, so a
+property named `host` or `web` never collides with a built-in dimension.
 
-**Field dictionary.** Every `$pv` has a `web` object on `GET /v1/buckets/:b/events` and in the R2 archive (other
-events, and raw events stored before this field existed, have `web: null`; older archive lines may omit it). All fields
+**Field dictionary.** Every `$pv` and context-carrying ordinary interaction event has a `web` object on
+`GET /v1/buckets/:b/events` and in the R2 archive (other events, and raw events stored before this field existed, have
+`web: null`; older archive lines may omit it). All fields
 are bounded; attribution `source` and `channel` are non-null strings and all other fields are nullable.
 
 | Field | Source | Nullable | Meaning |
@@ -785,8 +852,9 @@ query these normalized dimensions and visit metrics directly.
 
 ### Browser tracker
 
-The Worker serves a small standalone tracker at `/tracker.js` (about 19 KB minified, about 7 KB gzip). Add the deferred
-snippet to your pages; it sends the built-in `$pv` with the normalized `web` context:
+The Worker serves a small standalone tracker at `/tracker.js` (under 20 KB minified, about 7 KB gzip). Add the deferred
+snippet to your pages; it sends the built-in `$pv` with the normalized `web` context. Interaction collection is a
+separate opt-in asset, `/tracker-interactions.js`, so sites that only count pages do not pay for its bytes:
 
 ```html
 <script defer src="https://<worker>/tracker.js"
@@ -813,6 +881,34 @@ update traffic; see [engagement reports](#engagement-reports). A duplicated scri
 `disable()` and `destroy()` restore the original `history` methods when they are still the outermost wrapper; if
 another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
 re-enabling never counts a route twice.
+
+The interaction asset adds an explicit custom-event helper and category-based autocapture. It still sends ordinary
+events through the same bounded, fire-and-forget transport and never delays or blocks navigation:
+
+```html
+<script defer src="https://<worker>/tracker-interactions.js"
+        data-key="oc_myapp_…"
+        data-origins="https://shop.example"
+        data-autocapture-outbound-links
+        data-autocapture-downloads
+        data-autocapture-tagged-elements
+        data-autocapture-form-submissions></script>
+<script>
+window.opencounter = window.opencounter || function () { (window.opencounter.q = window.opencounter.q || []).push(arguments); };
+window.opencounter("track", "signup_completed", { props: { plan: "free" } });
+</script>
+```
+
+`tracker.track(name, { props, context })` sends one ordinary custom event with explicit scalar props. By default it
+adds the same sanitized current-page context as the page view (route template included); `context: false` sends none.
+The npm `opencounter/tracker` build includes the helper; the baseline standalone `/tracker.js` deliberately does not.
+`data-autocapture` enables all four categories, or opt into them individually as above: outbound links
+(`outbound_link_click`), recognized download files (`file_download`), elements explicitly tagged with
+`data-oc-event` and optional `data-oc-label`, and uncanceled native-validation-passing form submissions (`form_submission`).
+Destinations are normalized to host/path without query, fragment or credentials; tagged values use data attributes
+only. Autocapture never reads link or element inner text, form field values, cookies, localStorage or arbitrary DOM
+data, a tagged click represents that click instead of also emitting generic outbound/download capture, and a tagged submit control does not duplicate the form's own submission event. Public browser ingest keys
+need `"interactions": true` before these ordinary events are accepted.
 
 A template replaces the path in both the URL and route. If the encoded template path would exceed the URL
 path limit, the URL is omitted and the view is sent under its route alone, never under the original path.
@@ -871,7 +967,7 @@ attributed. See [examples/pageviews](examples/pageviews/README.md) for a runnabl
 unchanged; no archive or stored event is rewritten. Use `web.url` or `web.route` (or the browser tracker) for the
 normalized page dimensions instead. The tracker writes the existing `$pv`/`web` shape; engagement only adds the
 optional `web.engagementToken` field to sampled new views. Ingest key `origins` is an additive nullable field (`null`
-for older keys, which keep working from any origin).
+for older keys, which keep working from any origin); `interactions` defaults false, so existing public browser keys stay pageview-only.
 
 **A/B tests.** Send the variant as a property on the exposure and the conversion event, break both down by it, and
 divide conversion visitors by exposure visitors per variant:

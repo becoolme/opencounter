@@ -5,7 +5,7 @@ import { unstable_startWorker } from "wrangler";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createClient } from "../sdk/index";
 import { createPageviewTracker } from "../sdk/tracker";
-import { TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
 import { browserFixture } from "./fixtures/browser";
 
 /** Runs the real worker and Durable Objects in workerd through wrangler. */
@@ -94,6 +94,13 @@ describe("worker", () => {
     const versioned = await fetch(`${base}/tracker.js?v=${encodeURIComponent(TRACKER_VERSION)}`);
     expect(versioned.status).toBe(200);
     expect(versioned.headers.get("cache-control")).toContain("immutable");
+
+    const interaction = await fetch(`${base}/tracker-interactions.js`);
+    expect(interaction.status).toBe(200);
+    expect(interaction.headers.get("content-type")).toContain("text/javascript");
+    expect(await interaction.text()).toBe(TRACKER_INTERACTIONS_JS);
+    const interactionVersioned = await fetch(`${base}/tracker-interactions.js?v=${encodeURIComponent(TRACKER_INTERACTIONS_VERSION)}`);
+    expect(interactionVersioned.headers.get("cache-control")).toContain("immutable");
 
     const head = await fetch(`${base}/tracker.js`, { method: "HEAD" });
     expect(head.status).toBe(200);
@@ -1253,9 +1260,16 @@ describe("worker", () => {
     expect(made.status).toBe(201);
     const key = (await made.json()) as { id: string; origins: string[]; ingestKey: string };
     expect(key.origins).toEqual(["https://shop.example", "https://*.shop.example"]);
+    expect((key as Record<string, unknown>).interactions).toBe(false);
+    expect((await makeKey({ interactions: true })).status).toBe(400);
+    const interactionMade = await makeKey({ label: "site interactions", origins: ["https://shop.example"], interactions: true });
+    expect(interactionMade.status).toBe(201);
+    const interactionKey = (await interactionMade.json()) as { origins: string[]; interactions: boolean; ingestKey: string };
+    expect(interactionKey.interactions).toBe(true);
 
-    const listed = (await (await admin("/v1/buckets/tracked/ingest-keys")).json()) as { keys: { origins: string[] | null }[] };
-    expect(listed.keys.map((k) => k.origins)).toEqual([null, ["https://shop.example", "https://*.shop.example"]]);
+    const listed = (await (await admin("/v1/buckets/tracked/ingest-keys")).json()) as { keys: { origins: string[] | null; interactions: boolean }[] };
+    expect(listed.keys.map((k) => k.origins)).toEqual([null, ["https://shop.example", "https://*.shop.example"], ["https://shop.example"]]);
+    expect(listed.keys.map((k) => k.interactions)).toEqual([false, false, true]);
     expect(JSON.stringify(listed)).not.toContain(key.ingestKey);
 
     const fixture = browserFixture({
@@ -1285,6 +1299,14 @@ describe("worker", () => {
     expect((await send("https://shop.example", outgoing.body)).status).toBe(202);
     expect((await send("https://shop.example", {name:"ping"})).status).toBe(403);
     expect((await send("https://shop.example", {name:"$pv", expectedInterval:"5m"})).status).toBe(403);
+    const interactionEvent = { name: "signup", web: { url: "https://shop.example/pricing?token=query-secret", route: "/pricing" }, props: { plan: "free" } };
+    expect((await send("https://shop.example", interactionEvent)).status).toBe(403);
+    expect((await send("https://shop.example", interactionEvent, interactionKey.ingestKey)).status).toBe(202);
+    expect((await send("https://shop.example", { ...interactionEvent, type: "gauge", value: 1 }, interactionKey.ingestKey)).status).toBe(400);
+    expect((await send("https://shop.example", { name: "signup", type: "gauge", value: 1 }, interactionKey.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", { name: "signup", type: "counter", value: 2 }, interactionKey.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", { name: "signup", type: "timing", value: 10 }, interactionKey.ingestKey)).status).toBe(403);
+    expect((await send("https://shop.example", { name: "signup", expectedInterval: "5m" }, interactionKey.ingestKey)).status).toBe(403);
     expect((await send(null, {name:"$pv",ip:"203.0.113.8"})).status).toBe(403);
     expect((await fetch(base + "/v1/buckets/tracked/marks", {
       method: "POST", headers: {authorization: "Bearer " + key.ingestKey, origin: "https://shop.example"},
@@ -1425,7 +1447,13 @@ describe("worker", () => {
         )
       ).status,
     ).toBe(202);
-    expect((await send({ name: "signup", web: { url: "https://shop.example/" } })).status).toBe(400);
+    expect((await send({ name: "signup", web: { url: "https://shop.example/signup?utm_source=newsletter&token=secret" } })).status).toBe(202);
+    expect((await send({ name: "signup", type: "counter", web: { url: "https://shop.example/" } })).status).toBe(202);
+    expect((await send({ name: "signup", type: "gauge", value: 1, web: { url: "https://shop.example/" } })).status).toBe(400);
+    expect((await send({ name: "signup", type: "timing", value: 1, web: { url: "https://shop.example/" } })).status).toBe(400);
+
+    const interaction = (await (await admin("/v1/buckets/pages/events?name=signup&limit=10")).json()) as { events: { web: Record<string, unknown> }[] };
+    expect(interaction.events.find((event) => event.web.path === "/signup")!.web).toMatchObject({ host: "shop.example", source: "newsletter", channel: "Unknown" });
 
     const res = await admin("/v1/buckets/pages/events?name=$pv&limit=10");
     const body = (await res.json()) as { events: { name: string; props: unknown; web: Record<string, unknown> }[] };
@@ -1642,6 +1670,8 @@ describe("worker", () => {
       "success_rate",
       "breakdown",
       "web_report",
+      "list_conversion_goals",
+      "conversion_report",
       "web_engagement",
       "list_properties",
       "list_marks",
@@ -4421,6 +4451,201 @@ describe("worker", () => {
     expect(after.summary).toMatchObject({ visits: 2, bounce_rate: 0, bounce_rate_numerator: 0, bounce_rate_denominator: 2 });
   });
 
+  it("manages conversion goals and reports visit conversion with scoped access", async () => {
+    expect((await admin("/v1/buckets/conversions", { method: "PUT" })).status).toBe(201);
+    const asKey = (key: string, path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const readKey = ((await (await admin("/v1/buckets/conversions/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/conversions/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const projectReadKey = ((await (await admin("/v1/projects/conversions/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const projectManageKey = ((await (await admin("/v1/projects/conversions/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+
+    expect((await asKey(readKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Signup", event: "signup" }) })).status).toBe(403);
+    expect((await asKey(projectReadKey, "/v1/buckets/conversions/web/goals")).status).toBe(200);
+    expect((await asKey(projectReadKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Scoped", event: "signup" }) })).status).toBe(403);
+    const projectCreated = await asKey(projectManageKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Scoped", event: "signup" }) });
+    expect(projectCreated.status).toBe(201);
+    expect((await asKey(projectManageKey, `/v1/buckets/conversions/web/goals/${((await projectCreated.json()) as any).goal.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await asKey(manageKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Bad", event: "$pv" }) })).status).toBe(400);
+    const createdRes = await asKey(manageKey, "/v1/buckets/conversions/web/goals", {
+      method: "POST",
+      body: JSON.stringify({ name: "Signup", event: "signup", props: { plan: "free" } }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = ((await createdRes.json()) as any).goal;
+    expect(created).toMatchObject({ name: "Signup", type: "event", event: "signup", props: { plan: "free" } });
+    expect((await asKey(manageKey, "/v1/buckets/conversions/web/goals", { method: "POST", body: JSON.stringify({ name: "Signup", event: "other" }) })).status).toBe(409);
+    const list = (await (await asKey(readKey, "/v1/buckets/conversions/web/goals")).json()) as any;
+    expect(list.goals).toHaveLength(1);
+    expect(list.goals[0].id).toBe(created.id);
+    expect((await (await asKey(readKey, `/v1/buckets/conversions/web/goals/${created.id}`)).json()) as any).toMatchObject({ goal: { id: created.id, name: "Signup" } });
+    expect((await asKey(readKey, "/v1/buckets/conversions/web/goals/gl_missing")).status).toBe(404);
+
+    const now = Date.now();
+    const start = now - 50 * 60_000;
+    const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+    const safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1";
+    const view = (ts: number, user: "user-a" | "user-b", path: string, mobile = false) => ({
+      name: "$pv",
+      ts,
+      distinctId: user,
+      ip: user === "user-a" ? "203.0.113.50" : "203.0.113.51",
+      web: {
+        url: `https://shop.example${path}?utm_source=newsletter&utm_medium=email&utm_campaign=launch&token=query-secret#fragment-secret`,
+        userAgent: mobile ? safari : chrome,
+      },
+    });
+    const signup = (ts: number, plan: string, user: "user-a" | "user-c" = "user-a") => ({
+      name: "signup",
+      ts,
+      distinctId: user,
+      ip: user === "user-a" ? "203.0.113.50" : "203.0.113.52",
+      props: { plan },
+      web: { url: "https://shop.example/signup?token=query-secret#fragment-secret", userAgent: chrome },
+    });
+    const imported = await asKey(manageKey, "/v1/buckets/conversions/import", {
+      method: "POST",
+      body: JSON.stringify([
+        view(start, "user-a", "/offer"),
+        signup(start + 5 * 60_000, "free"),
+        signup(start + 10 * 60_000, "free"),
+        signup(start + 12 * 60_000, "pro"),
+        view(start + 20 * 60_000, "user-b", "/offer", true),
+      ]),
+    });
+    expect(imported.status).toBe(200);
+
+    const query = `from=${encodeURIComponent(new Date(start - 60_000).toISOString())}&to=${encodeURIComponent(new Date(start + 60 * 60_000).toISOString())}&interval=1h`;
+    const reportUrl = (extra = "") => `/v1/buckets/conversions/web/goals/report?id=${encodeURIComponent(created.id)}&${query}${extra}`;
+    expect((await fetch(`${base}${reportUrl()}`)).status).toBe(401);
+    expect((await asKey(readKey, reportUrl())).status).toBe(200);
+    const report = (await (await asKey(readKey, reportUrl("&by=source,device"))).json()) as any;
+    expect(report.goal).toMatchObject({ id: created.id, name: "Signup", type: "event" });
+    expect(report.summary).toMatchObject({
+      conversions: 2,
+      converted_visitors: 1,
+      converted_visits: 1,
+      visits: 2,
+      visit_conversion_rate: 0.5,
+      visit_conversion_rate_numerator: 1,
+      visit_conversion_rate_denominator: 2,
+      orphaned_conversions: 0,
+      cross_boundary_conversions: 0,
+      unfinalized_visit_conversions: 0,
+    });
+    expect(report.rateDenominator).toMatchObject({ metric: "visit_conversion_rate", kind: "finalized_visits" });
+    expect(report.series.reduce((n: number, point: any) => n + point.conversions, 0)).toBe(2);
+    expect(report.rows.find((row: any) => row.dimensions.device === "desktop")).toMatchObject({
+      dimensions: { source: "newsletter", device: "desktop" },
+      conversions: 2,
+      converted_visits: 1,
+      visits: 1,
+      visit_conversion_rate: 1,
+    });
+    expect(report.rows.find((row: any) => row.dimensions.device === "mobile")).toMatchObject({ conversions: 0, converted_visits: 0, visits: 1, visit_conversion_rate: 0 });
+    expect(report.coverage.archive.used).toBe(false);
+    expect(report.coverage.visits.complete).toBe(true);
+    expect(report.conversionModel.denominator).toContain("finalized visits");
+    expect(JSON.stringify(report)).not.toContain("query-secret");
+    expect(JSON.stringify(report)).not.toContain("fragment-secret");
+    expect(JSON.stringify(report)).not.toContain("visitorKey");
+
+    let rpcId = 0;
+    const rpc = async (token: string, name: string, args: Record<string, unknown>) =>
+      ((await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }),
+        })
+      ).json()) as any).result;
+    expect((await rpc(readKey, "list_conversion_goals", {})).structuredContent.goals[0].id).toBe(created.id);
+    const mcpReport = await rpc(readKey, "conversion_report", { id: created.id, range: "1h", interval: "1h", metrics: ["conversions", "converted_visits", "visit_conversion_rate"] });
+    expect(mcpReport.structuredContent.summary).toMatchObject({ conversions: 2, converted_visits: 1, visit_conversion_rate: 0.5 });
+    const mcpGoal = await rpc(manageKey, "create_conversion_goal", { name: "MCP signup", event: "signup" });
+    expect(mcpGoal.isError).toBeFalsy();
+    const mcpGoalId = mcpGoal.structuredContent.goal.id as string;
+    expect((await rpc(manageKey, "update_conversion_goal", { id: mcpGoalId, props: { plan: "pro" } })).structuredContent.goal.props).toEqual({ plan: "pro" });
+    expect((await rpc(manageKey, "delete_conversion_goal", { id: mcpGoalId })).isError).toBeFalsy();
+
+    const filtered = (await (await asKey(readKey, reportUrl(`&filters=${encodeURIComponent(JSON.stringify({ source: "newsletter", entry_path: "/offer" }))}`))).json()) as any;
+    expect(filtered.summary.visit_conversion_rate).toBe(0.5);
+    const noMatch = (await (await asKey(readKey, reportUrl(`&filters=${encodeURIComponent(JSON.stringify({ device: "tablet" }))}`))).json()) as any;
+    expect(noMatch.summary).toMatchObject({ conversions: 0, visits: 0, visit_conversion_rate: null, visit_conversion_rate_denominator: 0 });
+
+    const directImport = await asKey(manageKey, "/v1/buckets/conversions/import", {
+      method: "POST",
+      body: JSON.stringify([
+        {
+          name: "$pv",
+          ts: start + 10 * 60_000,
+          distinctId: "user-d",
+          ip: "203.0.113.53",
+          web: { url: "https://shop.example/direct", userAgent: chrome },
+        },
+      ]),
+    });
+    expect(directImport.status).toBe(200);
+    const withDirect = (await (await asKey(readKey, reportUrl("&by=source,device"))).json()) as any;
+    expect(withDirect.rows.find((row: any) => row.dimensions.source === "direct")).toMatchObject({ conversions: 0, visits: 1, visit_conversion_rate: 0 });
+
+    const firstPage = (await (await asKey(readKey, reportUrl("&by=source,device&limit=1"))).json()) as any;
+    expect(firstPage.rows).toHaveLength(1);
+    expect(firstPage.paging.totalRows).toBe(3);
+    expect(firstPage.paging.nextCursor).toBeTruthy();
+    const secondPage = (await (await asKey(readKey, reportUrl(`&by=source,device&limit=1&cursor=${encodeURIComponent(firstPage.paging.nextCursor)}`))).json()) as any;
+    expect(secondPage.rows).toHaveLength(1);
+    expect(secondPage.paging.totalRows).toBe(3);
+    expect(secondPage.rows[0].dimensions).not.toEqual(firstPage.rows[0].dimensions);
+
+    const orphanImport = await asKey(manageKey, "/v1/buckets/conversions/import", {
+      method: "POST",
+      body: JSON.stringify([signup(start + 40 * 60_000, "free", "user-c")]),
+    });
+    expect(orphanImport.status).toBe(200);
+    const orphaned = (await (await asKey(readKey, reportUrl())).json()) as any;
+    expect(orphaned.summary).toMatchObject({ conversions: 3, converted_visitors: 2, converted_visits: 1, orphaned_conversions: 1 });
+
+    const routeCreated = await asKey(manageKey, "/v1/buckets/conversions/web/goals", {
+      method: "POST",
+      body: JSON.stringify({ name: "Offer view", route: "/offer" }),
+    });
+    expect(routeCreated.status).toBe(201);
+    const routeGoal = ((await routeCreated.json()) as any).goal;
+    const routeReport = (await (await asKey(readKey, `/v1/buckets/conversions/web/goals/report?id=${routeGoal.id}&${query}`)).json()) as any;
+    expect(routeReport.summary).toMatchObject({ conversions: 2, converted_visitors: 2, converted_visits: 2, visits: 3, visit_conversion_rate: 2 / 3, orphaned_conversions: 0 });
+
+    const patched = await asKey(manageKey, `/v1/buckets/conversions/web/goals/${created.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Free signup", props: { plan: "free", source: "site" } }),
+    });
+    expect(patched.status).toBe(200);
+    expect(((await patched.json()) as any).goal).toMatchObject({ name: "Free signup", props: { plan: "free", source: "site" } });
+    expect((await asKey(readKey, `/v1/buckets/conversions/web/goals/${created.id}`, { method: "DELETE" })).status).toBe(403);
+    expect((await asKey(manageKey, `/v1/buckets/conversions/web/goals/${routeGoal.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await asKey(readKey, `/v1/buckets/conversions/web/goals/report?id=${routeGoal.id}&${query}`)).status).toBe(404);
+  });
+
+  it("charges page views, not their visit evidence, against the web report scan budget", async () => {
+    expect((await admin("/v1/buckets/visitbudget", { method: "PUT" })).status).toBe(201);
+    const start = Date.now() - 50 * 60_000;
+    const total = 13_000; // Within the per-bucket limit alone, above it once each view's evidence row is added.
+    const events = Array.from({ length: total }, (_, i) => ({
+      name: "$pv",
+      ts: start + i,
+      distinctId: `user-${i % 130}`,
+      ip: `203.0.113.${(i % 130) + 1}`,
+      web: { url: "https://shop.example/a" },
+    }));
+    for (let at = 0; at < total; at += 500) {
+      const res = await admin("/v1/buckets/visitbudget/import", { method: "POST", body: JSON.stringify(events.slice(at, at + 500)) });
+      expect(res.status).toBe(200);
+    }
+    const res = await admin("/v1/buckets/visitbudget/web/report?range=1h&interval=1h&metrics=pageviews,visits&by=pathname");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).summary).toMatchObject({ pageviews: total, visits: 130 });
+  }, 60_000);
+
   it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
     const a = (await (await admin("/v1/buckets/engage-a", { method: "PUT" })).json()) as { ingestKey: string };
     const b = (await (await admin("/v1/buckets/engage-b", { method: "PUT" })).json()) as { ingestKey: string };
@@ -4600,7 +4825,17 @@ describe("worker", () => {
     const viewed = Date.now() - 50 * 60_000;
     const sent = await admin("/v1/buckets/webarch/import", {
       method: "POST",
-      body: JSON.stringify([{ name: "$pv", ts: viewed, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive", engagementToken: `pv_${"f".repeat(32)}` } }]),
+      body: JSON.stringify([
+        { name: "$pv", ts: viewed, ip: "203.0.113.20", distinctId: "archive-user", web: { url: "https://shop.example/landing?utm_source=google&utm_campaign=archive", engagementToken: `pv_${"f".repeat(32)}` } },
+        {
+          name: "signup",
+          ts: viewed + 40 * 60_000,
+          ip: "203.0.113.20",
+          distinctId: "archive-user",
+          props: { plan: "free" },
+          web: { url: "https://shop.example/signup?token=query-secret#fragment-secret", userAgent: "Mozilla/5.0 secret-agent-token Chrome/120" },
+        },
+      ]),
     });
     expect(sent.status).toBe(200);
     const engagementSent = await fetch(`${base}/v1/engagement`, {
@@ -4617,6 +4852,9 @@ describe("worker", () => {
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
     expect((await objects()).length).toBeGreaterThan(0);
+    const archivedEvents = await (await admin("/v1/buckets/webarch/archive/events?range=2d")).text();
+    expect(archivedEvents).toContain("signup");
+    for (const forbidden of ["query-secret", "fragment-secret", "secret-agent-token"]) expect(archivedEvents).not.toContain(forbidden);
 
     const auto = (await (await admin("/v1/buckets/webarch/web/report?range=1h&by=utm_campaign&metrics=pageviews,visitors,visits,views_per_visit,bounce_rate")).json()) as any;
     expect(auto.summary).toEqual({

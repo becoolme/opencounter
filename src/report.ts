@@ -125,10 +125,16 @@ export interface WebReportQuery {
 export interface WebReportEventRow {
   id: number;
   ts: number;
+  /** The scanned event name, materialized when event metadata is requested. */
+  name?: string;
   distinctId: string | null;
   visitor: string | null;
   props: Record<string, PropValue> | null;
   web: Partial<WebContext> | null;
+  /** Populated only for scans that ask for event metadata, such as conversion matching. */
+  type?: "counter" | "gauge" | "timing" | null;
+  /** Populated only for scans that ask for event metadata, such as conversion matching. */
+  expectedIntervalMs?: number | null;
 }
 
 /** The stored `$pv` fields one report reads, so a scan carries nothing else. */
@@ -136,6 +142,8 @@ export interface WebReportFields {
   web: (keyof WebContext)[];
   props: string[];
   visitors: boolean;
+  /** Join type and monitoring metadata for ordinary-interaction matching. */
+  eventMeta?: boolean;
 }
 
 export function webReportFields(query: Pick<WebReportQuery, "metrics" | "dimensions" | "filters">): WebReportFields {

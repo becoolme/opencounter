@@ -69,7 +69,7 @@ export interface NormalizedEvent {
   props: Record<string, PropValue> | null;
   expectedIntervalMs?: number;
   graceMs?: number;
-  /** Normalized page-view dimensions, present on `$pv`. */
+  /** Normalized page dimensions, always present on `$pv` and optional on ordinary events. */
   web?: WebContext;
   /** Optional opaque key that collapses identical retries within the deduplication window. */
   idempotencyKey?: string;
@@ -123,7 +123,7 @@ export function validationErrorCode(message: string): string {
   if (message === "unit is only for timing events") return "unexpected_timing_unit";
   if (message === "histogram is only for timing events") return "unexpected_timing_histogram";
   if (message === "$pv is a counter") return "page_view_cannot_be_gauge";
-  if (message === "web is only allowed on $pv") return "unexpected_web_context";
+  if (message === "web is only allowed on ordinary events and $pv") return "unexpected_web_context";
   if (message.startsWith("web.")) return "invalid_web_context";
   if (message === "web must be an object" || message === "web has an unknown field") return "invalid_web_context";
   if (message.startsWith("distinctId must")) return "invalid_distinct_id";
@@ -303,9 +303,15 @@ export function normalizeEvent(
     if (histogram !== undefined && histogram !== null) return "histogram is only for timing events";
   }
   if ((type === "gauge" || type === "timing") && name === PAGE_VIEW) return "$pv is a counter";
-  if (web !== undefined && name !== PAGE_VIEW) return "web is only allowed on $pv";
+  const hasWeb = web !== undefined && web !== null;
+  if (hasWeb && name !== PAGE_VIEW && (type === "gauge" || type === "timing" || expectedIntervalMs !== undefined)) {
+    return "web is only allowed on ordinary events and $pv";
+  }
+  if (hasWeb && name !== PAGE_VIEW && isObject(web) && web.engagementToken !== undefined && web.engagementToken !== null) {
+    return "web.engagementToken is only allowed on $pv";
+  }
   let cleanWeb: WebContext | null = null;
-  if (name === PAGE_VIEW) {
+  if (name === PAGE_VIEW || hasWeb) {
     const normalized = normalizeWeb(web, options);
     if (typeof normalized === "string") return normalized;
     cleanWeb = normalized;
@@ -332,7 +338,8 @@ export function normalizeEvent(
         } else if (typeof v !== "boolean" && v !== null) {
           return `props.${key} must be a string, number, boolean or null`;
         }
-        cleanProps[key] = v as PropValue;
+        // `__proto__` is a valid analytics property key but a plain assignment would mutate the object.
+        Object.defineProperty(cleanProps, key, { value: v as PropValue, writable: true, enumerable: true, configurable: true });
       }
     }
   }

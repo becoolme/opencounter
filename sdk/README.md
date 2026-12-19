@@ -77,7 +77,8 @@ still wins. `result(name, ok, options)` reuses the ordinary event path and forwa
 
 `$pv` is the built-in page view event, and `counter.pageview(options)` is its helper. It accepts the same options as
 `track` (without `ok` and `value`). `web` accepts `url`, `referrer`, `language`, `viewportWidth`, `route`,
-`userAgent`, `country` and `region`. Browser pages send their own location, referrer, language and viewport; a server
+`userAgent`, `country` and `region`. Ordinary interaction events may carry the same context too, so conversion
+reports can attribute them to the page and visit in which they happened. Browser pages send their own location, referrer, language and viewport; a server
 sends the original visitor's context in `userAgent`, `country` and `region` (for example from the visitor's incoming
 request), never its own. Only normalized, bounded dimensions are stored: credentials, raw queries, fragments, click
 IDs, raw IP addresses and raw user agents are discarded. See [Page views](https://opencounter.app/docs#pageviews) for
@@ -85,8 +86,7 @@ the attribution rules and field dictionary.
 
 ### Browser tracker
 
-`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event (about 7 KB gzip as the
-standalone script served at `/tracker.js`). It tracks the first visible load and SPA navigations, deduplicates
+`opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event. It tracks the first visible load and SPA navigations, deduplicates
 unchanged routes, supports manual page views, opt-in hash routing, route exclusions and a before-send route template.
 It strips non-UTM queries, fragments, credentials and secrets before sending, reads no form fields, and uses no
 cookies, localStorage identifiers or fingerprinting.
@@ -103,14 +103,34 @@ const tracker = createPageviewTracker({
   // disabled: true, // start off until tracker.enable() after consent
   // manual: true,   // only explicit tracker.pageview({ props }) calls
   // engagement: { sampleRate: 0.1, intervalMs: 30_000 }, // opt-in visible time/scroll depth
+  // autocapture: { outboundLinks: true, formSubmissions: true }, // opt-in interaction capture
   // debug: true,
 });
 tracker.pageview({ props: { variant: "B" } }); // manual view; automatic views are deduplicated
+tracker.track("signup_completed", { props: { plan: "free" } }); // ordinary conversion event with page context
+tracker.track("server_side_event", { context: false }); // no browser page context
 ```
 
 Or load the same tracker with a deferred script tag; the snippet and options are in the
 [Browser tracker docs](https://opencounter.app/docs#tracker). For a self-hosted endpoint set `data-endpoint` (or
 `endpoint`), and allow the script and `connect-src` in your CSP.
+
+`tracker.track(name, options)` sends an ordinary counted custom event once. It validates the event name, uses only
+explicit scalar props, shares the tracker's consent state, exclusions, `beforeSend` route template and rolling event
+budget, and attaches the same sanitized current-page context unless `context: false`. It is meant for conversions
+and other person-initiated interactions, not gauges, timings or heartbeat streams; use the main client for those.
+
+Autocapture is off unless `autocapture` is set. It is category-based rather than a capture-everything recorder:
+`outboundLinks`, `downloads`, `taggedElements` and `formSubmissions` can be enabled together or individually. It
+records only normalized destination host/path metadata and explicit `data-oc-event`/`data-oc-label` attributes — never
+link or element inner text, form field values, queries, fragments, credentials, cookies, localStorage or arbitrary DOM
+data. Form capture fires only for uncanceled submissions that pass native validation, listeners are passive and removed when
+tracking is disabled, a tagged click represents that click instead of also emitting generic outbound/download capture, and a tagged submit control does not duplicate its form's submission event.
+
+The standalone baseline served at `/tracker.js` intentionally remains pageview-only and small. Use
+`/tracker-interactions.js` for script-tag custom events or autocapture. In either delivery mode, a public
+origin-restricted ingest key stays `$pv`-only unless it was created with `"interactions": true`; that opt-in accepts
+untyped ordinary interaction events, still never gauges, timings, typed counters or monitored streams.
 
 Engagement measurement is off unless `engagement` is set. For sampled views it correlates cumulative visible time
 and maximum scroll depth with a random per-route token whose measurement ends after at most ten minutes; it sends no per-scroll
@@ -123,7 +143,7 @@ measurement can add one update per interval plus a final update for each sampled
 
 Existing `$pv` events with `props: { page: "/pricing" }` keep working unchanged; nothing stored is rewritten. For the
 normalized page/attribution/audience dimensions use `web.url` or `web.route` (or the browser tracker). The ingest key
-`origins` option is additive: existing keys have `origins: null` and accept any origin.
+`origins` option is additive: existing keys have `origins: null` and accept any origin; `interactions` defaults false for existing keys.
 
 ## Timings
 

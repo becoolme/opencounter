@@ -4,7 +4,8 @@
  * original visitor's IP and web context instead.
  *
  * `OPENCOUNTER_KEY` is a bucket's public, write-only ingest key (`oc_<bucket>_…`). Configure the
- * key's `origins` to this site's origin. Never use the admin token or a read key in a page.
+ * key's `origins` to this site's origin and `interactions` true for the conversion example.
+ * Never use the admin token or a read key in a page.
  */
 
 export interface PageviewsEnv {
@@ -92,15 +93,22 @@ export default {
     const key = ingestKey(env);
     const snippet =
       req.method === "GET" && key
-        ? `<script defer src="${escapeHtml(endpoint(env))}/tracker.js" data-key="${escapeHtml(key)}" data-origins="${escapeHtml(site)}" data-engagement data-engagement-sample-rate="0.1" data-engagement-interval="30000"></script>`
+        ? `<script defer src="${escapeHtml(endpoint(env))}/tracker-interactions.js" data-key="${escapeHtml(key)}" data-origins="${escapeHtml(site)}" data-engagement data-engagement-sample-rate="0.1" data-engagement-interval="30000" data-autocapture></script>`
         : "";
 
     if (req.method === "GET" && url.pathname === "/") {
       return page(
         "Shop home",
-        `<h1>Shop home</h1><p><a href="/orders/123?utm_source=email&amp;token=secret#private">Order 123</a></p>`,
+        `<h1>Shop home</h1><p><a href="/orders/123?utm_source=email&amp;token=secret#private">Order 123</a></p>` +
+        `<p><button type="button" data-oc-event="signup_completed" data-oc-label="start-free">Start free</button></p>` +
+        `<form action="/checkout/complete" method="post"><label>Email <input name="email" type="email" required autocomplete="email"></label> <button type="submit">Complete checkout</button></form>` +
+        `<p><a href="https://external.example/docs?token=secret#private">External docs</a> · <a href="/files/pricing.pdf?token=secret" download>Pricing PDF</a></p>`,
         snippet,
       );
+    }
+
+    if (req.method === "POST" && url.pathname === "/checkout/complete") {
+      return page("Checkout complete", "<h1>Checkout complete</h1><p>The demo form was submitted.</p>");
     }
 
     const order = /^\/orders\/([a-z0-9-]+)$/i.exec(url.pathname);

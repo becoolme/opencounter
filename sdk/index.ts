@@ -55,7 +55,7 @@ export interface TrackOptions {
   distinctId?: string;
   /** The visitor's IP address, to count unique visitors from a server; hashed, never stored. Required on "$pv". */
   ip?: string;
-  /** Normalized page-view context; only on the built-in "$pv" event. */
+  /** Normalized page context for the built-in "$pv" or an ordinary counted custom event; engagementToken is only for "$pv". */
   web?: WebContext;
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */

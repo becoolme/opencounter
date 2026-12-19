@@ -91,6 +91,12 @@ describe("parseBatch", () => {
     expect(parseBatch({ name: "a", props: { "bad key": 1 } }, NOW).ok).toBe(false);
     expect(parseBatch({ name: "a", props: { nested: { x: 1 } } }, NOW).ok).toBe(false);
     expect(parseBatch({ name: "a", props: { s: "x".repeat(LIMITS.maxPropStringLength + 1) } }, NOW).ok).toBe(false);
+    const proto = parseBatch({ name: "a", props: JSON.parse('{"__proto__":"safe"}') }, NOW);
+    expect(proto.ok).toBe(true);
+    if (proto.ok) {
+      expect(Object.prototype.hasOwnProperty.call(proto.events[0]!.props, "__proto__")).toBe(true);
+      expect((proto.events[0]!.props as Record<string, unknown>).__proto__).toBe("safe");
+    }
   });
 
   it("limits the magnitude of value on ingest, imports and explicit counters", () => {
@@ -547,14 +553,26 @@ describe("parseBatch", () => {
       "xl",
       "xl",
     ]);
-    expect(parseBatch({ name: "signup", web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
+    const interaction = parseBatch({ name: "signup", web: { url: "https://shop.example/products/1", route: "/products/:id" } }, NOW);
+    expect(interaction).toMatchObject({ ok: true, events: [{ name: "signup", web: { path: "/products/1", route: "/products/:id" } }] });
+    expect(parseBatch({ name: "signup", type: "counter", web: { url: "https://shop.example/" } }, NOW)).toMatchObject({ ok: true });
+    expect(parseBatch({ name: "signup", type: "gauge", value: 1, web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
       ok: false,
-      errors: [{ message: "web is only allowed on $pv" }],
+      errors: [{ message: "web is only allowed on ordinary events and $pv" }],
     });
-    expect(parseBatch({ name: "signup", web: null }, NOW)).toMatchObject({
+    expect(parseBatch({ name: "signup", type: "timing", value: 1, web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
       ok: false,
-      errors: [{ message: "web is only allowed on $pv" }],
+      errors: [{ message: "web is only allowed on ordinary events and $pv" }],
     });
+    expect(parseBatch({ name: "signup", expectedIntervalMs: 60_000, web: { url: "https://shop.example/" } }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web is only allowed on ordinary events and $pv" }],
+    });
+    expect(parseBatch({ name: "signup", web: { engagementToken: `pv_${"a".repeat(32)}` } }, NOW)).toMatchObject({
+      ok: false,
+      errors: [{ message: "web.engagementToken is only allowed on $pv" }],
+    });
+    expect(parseBatch({ name: "signup", web: null }, NOW)).toMatchObject({ ok: true });
     expect(parseBatch({ name: "$pv", ip: "203.0.113.7", web: null }, NOW)).toMatchObject({ ok: true });
     expect(webOf({ route: "/products/:id" })).toMatchObject({ route: "/products/:id", path: null });
     const bad: [unknown, string][] = [

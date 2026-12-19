@@ -34,6 +34,8 @@ class FakeElement {
     this.dispatch("click");
   }
 
+  focus(): void {}
+
   setAttribute(name: string, value: string): void {
     this.attrs[name] = value;
   }
@@ -117,6 +119,8 @@ interface WebPageHarness {
 function makeWebAnalyticsPage(options: {
   view?: Record<string, unknown>;
   report?: (path: string) => unknown;
+  goals?: (path: string) => unknown;
+  conversionReport?: (path: string) => unknown;
   active?: unknown;
 } = {}): WebPageHarness {
   const script = dashboardInlineScript();
@@ -165,6 +169,19 @@ function makeWebAnalyticsPage(options: {
     paths.push(path);
     if (init?.signal) signals.push(init.signal);
     if (path.includes("/active?")) return options.active ?? { asOf: "2026-12-19T00:00:00.000Z", windowSeconds: 300, activeVisitors: 1, pageviews: 2, coverage: { from: "2026-12-18T23:55:00.000Z", to: "2026-12-19T00:00:00.000Z", complete: true } };
+    if (path.includes("/web/goals/report?")) {
+      if (options.conversionReport) return options.conversionReport(path);
+      return {
+        goal: { id: "gl_signup", name: "Signup", type: "event" },
+        summary: { conversions: 3, converted_visitors: 2, converted_visits: 2, visits: 4, visit_conversion_rate: 0.5, visit_conversion_rate_numerator: 2, visit_conversion_rate_denominator: 4, orphaned_conversions: 1, cross_boundary_conversions: 0, unfinalized_visit_conversions: 0 },
+        rows: [{ dimensions: { source: "newsletter" }, conversions: 3, converted_visitors: 2, converted_visits: 2, visits: 2, visit_conversion_rate: 1 }],
+        coverage: { complete: true, visits: { complete: true } },
+      };
+    }
+    if (path.endsWith("/web/goals")) {
+      if (options.goals) return options.goals(path);
+      return { goals: [{ id: "gl_signup", name: "Signup", type: "event", event: "signup_completed", route: null, props: {} }] };
+    }
     const body = reportBody(path);
     if (body instanceof Error) throw body;
     return body;
@@ -990,6 +1007,27 @@ describe("dashboard", () => {
     expect(chip).toBeDefined();
     chip!.click();
     expect(filtered.location.hash).not.toContain("wf=");
+  });
+
+  it("reads conversion goals and reports aggregate conversion attribution", async () => {
+    const ui = makeWebAnalyticsPage({ view: { wf: { source: "newsletter", pathname: "/pricing" } } });
+    await flushPromises();
+    const goalLists = ui.paths.filter((path) => path.endsWith("/web/goals"));
+    expect(goalLists).toEqual(["/v1/buckets/shop-web/web/goals"]);
+    const reports = ui.paths.filter((path) => path.includes("/web/goals/report?"));
+    expect(reports).toHaveLength(1);
+    const url = new URL(reports[0]!, "https://dashboard.test");
+    expect(url.searchParams.get("id")).toBe("gl_signup");
+    expect(url.searchParams.get("by")).toBe("source");
+    expect(url.searchParams.get("metrics")).toContain("visit_conversion_rate");
+    expect(JSON.parse(url.searchParams.get("filters") || "{}")).toEqual({ source: "newsletter" });
+    const text = ui.panel.text();
+    expect(text).toContain("Conversions");
+    expect(text).toContain("3 conversions");
+    expect(text).toContain("50.0% visit conversion");
+    expect(text).toContain("2 / 4 finalized visits");
+    expect(text).toContain("Boundary detail: 1 without visit evidence");
+    expect(text).toContain("newsletter");
   });
 
   it("polls the active count without rebuilding the rest of the page", async () => {

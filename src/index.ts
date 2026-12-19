@@ -21,7 +21,7 @@ import {
 } from "./authz";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
-import { TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
+import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
 import { ORIGIN_RE, normalizeOrigin } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
@@ -113,6 +113,21 @@ import {
   type WebReportFields,
 } from "./report";
 import { createCheckedCore, createCore, type CoreError, type CoreEventBatchInput } from "./core";
+import {
+  GOAL_REPORT_MODEL,
+  aggregateGoalReport,
+  decodeGoalReportCursor,
+  encodeGoalReportCursor,
+  goalEventMatches,
+  goalJson,
+  goalReportFields,
+  goalReportMetrics,
+  parseGoalCreate,
+  parseGoalPatch,
+  parseGoalReportQuery,
+  sortGoalReportRows,
+  type ConversionGoal,
+} from "./goals";
 import {
   aggregateEngagementEvents,
   decodeEngagementCursor,
@@ -301,9 +316,10 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   }
 
   // The browser page-view tracker: served deferred by the copyable snippet, with or without ?v=.
-  if (path === "/tracker.js" && (req.method === "GET" || req.method === "HEAD")) {
-    const versioned = url.searchParams.get("v") === TRACKER_VERSION;
-    return new Response(req.method === "HEAD" ? null : TRACKER_JS, {
+  if ((path === "/tracker.js" || path === "/tracker-interactions.js") && (req.method === "GET" || req.method === "HEAD")) {
+    const interactions = path === "/tracker-interactions.js";
+    const versioned = url.searchParams.get("v") === (interactions ? TRACKER_INTERACTIONS_VERSION : TRACKER_VERSION);
+    return new Response(req.method === "HEAD" ? null : interactions ? TRACKER_INTERACTIONS_JS : TRACKER_JS, {
       headers: {
         "content-type": "text/javascript; charset=utf-8",
         "x-content-type-options": "nosniff",
@@ -459,7 +475,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, web reports, marks, stats, alerts and comparisons only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, web and conversion reports, marks, stats, alerts and comparisons only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
@@ -950,8 +966,10 @@ async function scanWebReportRows(
   });
   if (!raw) return null;
   const rawBytes = raw.bytes + raw.visits.bytes;
-  if (raw.truncated || raw.visits.truncated || raw.events.length > scanCap.events || raw.events.length > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
-  budget.events -= raw.events.length;
+  // Visits and their evidence rows are bounded by the visit limit and the byte cap, not charged as event rows.
+  const rawRows = raw.events.length;
+  if (raw.truncated || raw.visits.truncated || rawRows > scanCap.events || rawRows > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
+  budget.events -= rawRows;
 
   let archiveUsed = false;
   let archiveCount = 0;
@@ -966,7 +984,7 @@ async function scanWebReportRows(
     if (objects !== null) archiveUsed = true;
     if (objects !== null && objects.length) {
       archiveStart = archiveCoverageStart(objects, query.from);
-      const archiveLimit = Math.min(scanCap.events - raw.events.length, budget.events);
+      const archiveLimit = Math.min(scanCap.events - rawRows, budget.events);
       const rows = await archivedReportEvents(
         r2,
         objects,
@@ -1174,6 +1192,152 @@ async function webReportRead(
       retention: "only bounded derivation state is kept, for as long as the raw events it is rebuilt from: the bucket's raw retention window, never less than the seven-day late-event reconciliation window",
     },
     ...(includeBuckets ? { buckets: targets.map((target) => target.bucket) } : {}),
+  });
+}
+
+/**
+ * Reads one bucket's conversion candidates and derived visits within the same bounded scan model as
+ * web reports. Conversion reports deliberately use retained raw rows only: archive objects do not
+ * contain the derived visit links needed to tell visit conversions, boundary crossings and orphans apart.
+ */
+async function goalReportRead(stub: BucketStub, bucket: string, goal: ConversionGoal, inputQuery: ReturnType<typeof parseGoalReportQuery> & object): Promise<Response | null> {
+  const initial = inputQuery;
+  const cursor = decodeGoalReportCursor(initial.cursor, goal, initial, bucket);
+  if (typeof cursor === "string") throw bad(cursor);
+  const query = { ...initial, from: cursor.from, to: cursor.to, asOf: cursor.asOf };
+  if (query.timeZoneName) query.offsetMinutes = namedTimeZoneOffsetMinutes(query.timeZoneName, query.from);
+  if (reportPointStarts(query).length > REPORT_LIMITS.maxPoints) throw bad(`At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`);
+
+  const fields = goalReportFields(goal, query);
+  const routeGoal = goal.kind === "route";
+  const conversionFields: WebReportFields = {
+    web: [...new Set([...fields.conversionWeb, ...(routeGoal ? fields.firstPageWeb : [])])],
+    props: fields.props,
+    visitors: true,
+    eventMeta: true,
+  };
+  let scannedEvents = 0;
+  let spentBytes = 0;
+  const read = async (args: { fields: WebReportFields; scan: boolean; name: string; visits: boolean }) => {
+    const remainingEvents = REPORT_LIMITS.maxScanEventsPerBucket - scannedEvents;
+    const remainingBytes = REPORT_LIMITS.maxScanBytesPerBucket - spentBytes;
+    if (remainingEvents < 1 || remainingBytes < 1) throw reportCostError();
+    const result = await stub.webReportEvents({
+      from: query.from,
+      to: query.to,
+      limit: remainingEvents,
+      maxBytes: remainingBytes,
+      fields: args.fields,
+      scan: args.scan,
+      name: args.name,
+      asOf: query.asOf,
+      visits: args.visits,
+      visitLimit: remainingEvents,
+    });
+    if (!result) return null;
+    const bytes = result.bytes + result.visits.bytes;
+    const rows = result.events.length;
+    if (result.truncated || result.visits.truncated || rows > remainingEvents || bytes > remainingBytes) throw reportCostError();
+    scannedEvents += rows;
+    spentBytes += bytes;
+    return result;
+  };
+
+  const conversion = await read({
+    fields: conversionFields,
+    scan: true,
+    name: routeGoal ? PAGE_VIEW : goal.eventName!,
+    visits: routeGoal,
+  });
+  if (!conversion) return null;
+  let visitScan = conversion;
+  let firstPages = conversion.events;
+  if (!routeGoal) {
+    const contextFields: WebReportFields = { web: fields.firstPageWeb, props: [], visitors: false };
+    const context = await read({
+      fields: contextFields,
+      scan: fields.firstPageWeb.length > 0,
+      name: PAGE_VIEW,
+      visits: true,
+    });
+    if (!context) return null;
+    visitScan = context;
+    firstPages = context.events;
+  }
+
+  const candidates = conversion.events.filter((event) => goalEventMatches(goal, event));
+  const eventIds = candidates.map((event) => event.id);
+  const remainingLinkBytes = REPORT_LIMITS.maxScanBytesPerBucket - spentBytes;
+  const linkedRows = eventIds.length ? await stub.conversionLinks({ eventIds, maxBytes: Math.max(1, remainingLinkBytes) }) : { links: [], bytes: 0, truncated: false };
+  if (!linkedRows) return null;
+  if (
+    linkedRows.truncated ||
+    spentBytes + linkedRows.bytes > REPORT_LIMITS.maxScanBytesPerBucket
+  ) throw reportCostError();
+  const links = new Map(linkedRows.links.map((link) => [link.eventId, link.session]));
+  const part = aggregateGoalReport(goal, conversion.events, firstPages, visitScan.visits.sessions, links, query);
+  const sorted = sortGoalReportRows(part.rows, query);
+  const offset = cursor.offset;
+  const pageRows = sorted.slice(offset, offset + query.limit);
+  const nextOffset = offset + query.limit;
+  const nextCursor = nextOffset < sorted.length ? encodeGoalReportCursor(nextOffset, goal, query, bucket) : null;
+  const starts = reportPointStarts(query);
+
+  const rawFrom = Math.max(conversion.rawFrom, visitScan.rawFrom);
+  const coverageStart = rawFrom <= query.from ? query.from : Math.min(rawFrom, query.to);
+  const rawGap = rawFrom > query.from ? { from: iso(query.from), to: iso(Math.min(rawFrom, query.to)), reason: "raw_retention" } : null;
+  const visitsComplete = !visitScan.visits.incomplete && visitScan.visits.availableFrom <= query.from;
+
+  return json(200, {
+    bucket,
+    goal: goalJson(goal),
+    from: iso(query.from),
+    to: iso(query.to),
+    timezone: query.timezone,
+    offsetMinutes: query.offsetMinutes,
+    interval: query.interval,
+    resolution: "raw",
+    source: "raw",
+    metrics: query.metrics,
+    dimensions: query.dimensions.map((dimension) => dimension.name),
+    filters: query.filterInput,
+    summary: goalReportMetrics(query, part.summary),
+    series: part.points.map((point, i) => ({ start: iso(starts[i]!), ...goalReportMetrics(query, point) })),
+    rows: pageRows.map((row) => ({ dimensions: row.dimensions, ...goalReportMetrics(query, row) })),
+    rateDenominator: {
+      metric: "visit_conversion_rate",
+      kind: "finalized_visits",
+      label: "finalized visits that started in the same half-open report window",
+    },
+    paging: {
+      limit: query.limit,
+      returned: pageRows.length,
+      totalRows: sorted.length,
+      nextCursor,
+    },
+    coverage: {
+      start: iso(coverageStart),
+      complete: rawFrom <= query.from,
+      rawFrom: iso(rawFrom),
+      rawGap,
+      sources: ["raw"],
+      archive: {
+        used: false,
+        reason: "conversion reports use retained raw events because archive objects do not carry derived visit links",
+      },
+      visits: {
+        used: true,
+        since: visitScan.visits.since ? iso(visitScan.visits.since) : null,
+        availableFrom: visitScan.visits.availableFrom ? iso(visitScan.visits.availableFrom) : null,
+        complete: visitsComplete,
+        finalizedAt: iso(query.asOf),
+        current: "reported_as_unfinalized_not_counted",
+        timeAttribution: "visit_start_for_denominator_and_converted_visits; conversion_event_time_for_conversion_events",
+      },
+    },
+    truncated: { rows: nextCursor !== null },
+    visitorModel: webReportVisitorModel(),
+    conversionModel: GOAL_REPORT_MODEL,
   });
 }
 
@@ -1463,6 +1627,24 @@ async function bucketAction(
     return replaced ? json(200, { bucket, ...replaced }) : error(404, "chart_not_found", "No such chart");
   }
 
+  const goalMatch = /^(GET|PATCH|DELETE) \/web\/goals\/(gl_[a-z0-9]+)$/.exec(action);
+  if (goalMatch) {
+    const id = goalMatch[2]!;
+    if (goalMatch[1] === "GET") {
+      const goal = await stub.getGoal(id);
+      return goal ? json(200, { bucket, goal: goalJson(goal) }) : error(404, "goal_not_found", "No such conversion goal");
+    }
+    if (goalMatch[1] === "DELETE") {
+      return (await stub.deleteGoal(id)) ? json(200, { deleted: id }) : error(404, "goal_not_found", "No such conversion goal");
+    }
+    const parsedPatch = parseGoalPatch(await readJson(req));
+    if (typeof parsedPatch === "string") throw new HttpError(400, "invalid_goal", parsedPatch);
+    const updated = await stub.updateGoal(id, parsedPatch);
+    if (updated === null) return error(404, "goal_not_found", "No such conversion goal");
+    if (updated === "exists") return error(409, "goal_exists", "A conversion goal with this name already exists");
+    return json(200, { bucket, goal: goalJson(updated) });
+  }
+
   switch (action) {
     case "PUT /": {
       // Every bucket sits in a project: the one named here, or else one of the bucket's own name.
@@ -1597,6 +1779,30 @@ async function bucketAction(
       const identifiedOnly = boolParam(q, ["identified", "identifiedOnly", "distinctIdOnly"]);
       const active = await stub.active({ name, windowMs, identifiedOnly, asOf: now });
       return active ? json(200, active) : missing();
+    }
+    case "GET /web/goals": {
+      const goals = await stub.listGoals();
+      return goals ? json(200, { bucket, goals: goals.map(goalJson) }) : missing();
+    }
+    case "POST /web/goals": {
+      const parsedGoal = parseGoalCreate(await readJson(req));
+      if (typeof parsedGoal === "string") throw new HttpError(400, "invalid_goal", parsedGoal);
+      const created = await stub.createGoal(`gl_${randomHex(8)}`, parsedGoal);
+      if (created === null) return missing();
+      if (created === "full") return error(409, "too_many_goals", "A bucket can have at most 100 conversion goals");
+      if (created === "exists") return error(409, "goal_exists", "A conversion goal with this name already exists");
+      return json(201, { bucket, goal: goalJson(created) });
+    }
+    case "GET /web/goals/report": {
+      const id = q.get("id") ?? q.get("goal");
+      if (!id) throw bad("pass the conversion goal id as id");
+      if (q.getAll("id").length + q.getAll("goal").length !== 1) throw bad("pass exactly one conversion goal id");
+      const goal = await stub.getGoal(id);
+      if (!goal) return (await stub.info()) ? error(404, "goal_not_found", "No such conversion goal") : missing();
+      const parsed = parseGoalReportQuery(q, now);
+      if (typeof parsed === "string") throw bad(parsed);
+      const report = await goalReportRead(stub, bucket, goal, parsed);
+      return report ?? missing();
     }
     case "GET /web/report": {
       const parsed = parseWebReportQuery(q, now);
@@ -1873,12 +2079,16 @@ async function ingestKeyRequest(req: Request, key: string) {
   const label = body.label ?? null;
   if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
   const origins = parseOrigins(body.origins);
+  if (body.interactions !== undefined && typeof body.interactions !== "boolean") throw bad("interactions must be true or false");
+  const interactions = body.interactions === true;
+  if (interactions && !origins) throw bad("interactions are for browser keys with origins");
   return {
     id: `ing_${randomHex(8)}`,
     hash: await sha256Hex(key),
     prefix: keyPrefix(key),
     label: label === null ? null : (label as string).trim() || null,
     origins,
+    interactions,
   };
 }
 

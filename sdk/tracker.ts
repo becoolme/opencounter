@@ -59,6 +59,26 @@ export interface EngagementOptions {
   intervalMs?: number;
 }
 
+/** Independent opt-ins for interaction autocapture. Everything is off by default. */
+export interface AutocaptureOptions {
+  /** Clicks on links whose resolved origin is another site. */
+  outboundLinks?: boolean;
+  /** Clicks on download links, whether same-site or cross-site. */
+  downloads?: boolean;
+  /** Clicks on elements explicitly tagged with data-oc-event and optionally data-oc-label. */
+  taggedElements?: boolean;
+  /** Form submit events, which browsers emit only after native constraint validation passes. */
+  formSubmissions?: boolean;
+}
+
+/** Options for an explicit browser event. */
+export interface TrackEventOptions {
+  /** Explicit event properties; never read from the DOM. */
+  props?: PageviewProps;
+  /** Attach the current sanitized page context. Default true. */
+  context?: boolean;
+}
+
 export interface TrackerOptions {
   /** A bucket's revocable, write-only ingest key (`oc_<bucket>_<secret>`). Never an admin or read key. */
   key: string;
@@ -87,6 +107,8 @@ export interface TrackerOptions {
    * page-view token, cumulative visible milliseconds, maximum depth percent and a sequence number.
    */
   engagement?: boolean | EngagementOptions;
+  /** Independent interaction autocapture opt-ins; omitted or false means no automatic capture. */
+  autocapture?: boolean | AutocaptureOptions;
 }
 
 /** Narrow browser surface used by the tracker; tests can supply a fake one. */
@@ -135,8 +157,8 @@ export interface TrackerDocument {
   querySelectorAll?(selector: string): ArrayLike<TrackerScript>;
   scripts?: ArrayLike<TrackerScript>;
   getElementsByTagName?(name: string): ArrayLike<TrackerScript>;
-  addEventListener?(type: string, listener: (event: any) => void): void;
-  removeEventListener?(type: string, listener: (event: any) => void): void;
+  addEventListener?(type: string, listener: (event: any) => void, options?: unknown): void;
+  removeEventListener?(type: string, listener: (event: any) => void, options?: unknown): void;
 }
 
 export interface TrackerNavigator {
@@ -176,6 +198,8 @@ export interface Tracker {
   readonly enabled: boolean;
   readonly started: boolean;
   pageview(options?: PageviewInput): void;
+  /** Send an ordinary custom event with explicit props and, by default, sanitized current page context. */
+  track(name: string, options?: TrackEventOptions): void;
   enable(): void;
   disable(): void;
   setProps(props: PageviewProps): void;
@@ -206,7 +230,15 @@ const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "
 const PROP_KEY_RE = /^[A-Za-z0-9_-]{1,50}$/;
 const LANGUAGE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/;
 const INGEST_KEY_RE = /^oc_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{1,200}$/;
+const EVENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}$/;
+const DOWNLOAD_FILE_RE = /\.(?:pdf|zip|gz|tgz|rar|7z|dmg|pkg|exe|msi|deb|rpm|iso|csv|tsv|xlsx?|docx?|pptx?|txt|md|json|xml|mp3|mp4|mov|avi|webm)$/i;
+const MAX_LABEL = 100;
 const ROUTE_RE = /^\/[^\s?#\\\u0000-\u001f\u007f]*$/;
+
+// The standalone baseline is built with this constant false so interaction code is tree-shaken out.
+// NPM builds leave it undefined and include the helper; tracker-interactions.js defines it true.
+declare const OC_TRACKER_INTERACTIONS: boolean | undefined;
+const TRACKER_INTERACTIONS = typeof OC_TRACKER_INTERACTIONS === "undefined" || OC_TRACKER_INTERACTIONS;
 
 function globalWindow(env?: TrackerEnvironment): TrackerWindow | undefined {
   if (env?.window) return env.window;
@@ -241,6 +273,7 @@ interface NormalizedConfig {
   debug: boolean;
   maxEventsPerMinute: number;
   engagement: { enabled: boolean; sampleRate: number; intervalMs: number };
+  autocapture?: Required<AutocaptureOptions>;
 }
 
 function cleanText(raw: string): string {
@@ -315,16 +348,18 @@ function normalizeExclude(raw: unknown): string[] {
 }
 
 function sanitizeProps(raw: unknown, base?: PageviewProps): PageviewProps {
-  const out: PageviewProps = {};
+  // A null prototype keeps even `__proto__` as ordinary data instead of mutating the object.
+  const out: PageviewProps = Object.create(null);
   const add = (input: unknown) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) return;
     for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
       if (Object.keys(out).length >= MAX_PROPS) break;
       if (!PROP_KEY_RE.test(key)) continue;
-      if (typeof value === "string") out[key] = truncateText(value, MAX_PROP_STRING);
-      else if (typeof value === "number") {
-        if (Number.isFinite(value)) out[key] = value;
-      } else if (typeof value === "boolean" || value === null) out[key] = value;
+      const clean =
+        typeof value === "string" ? truncateText(value, MAX_PROP_STRING) :
+        typeof value === "number" && Number.isFinite(value) ? value :
+        typeof value === "boolean" || value === null ? value : undefined;
+      if (clean !== undefined || value === null) out[key] = clean as string | number | boolean | null;
     }
   };
   add(base);
@@ -558,6 +593,17 @@ function normalizeEngagement(raw: TrackerOptions["engagement"]): NormalizedConfi
   };
 }
 
+function normalizeAutocapture(raw: TrackerOptions["autocapture"]): NormalizedConfig["autocapture"] {
+  const all = raw === true;
+  const options = raw && typeof raw === "object" ? raw : {};
+  return {
+    outboundLinks: all || options.outboundLinks === true,
+    downloads: all || options.downloads === true,
+    taggedElements: all || options.taggedElements === true,
+    formSubmissions: all || options.formSubmissions === true,
+  };
+}
+
 function normalizeOptions(input: TrackerConfigInput): NormalizedConfig {
   const key = typeof input.key === "string" ? input.key.trim() : "";
   const endpoint = input.endpoint === undefined ? DEFAULT_ENDPOINT : (normalizeEndpoint(input.endpoint) ?? "");
@@ -575,6 +621,7 @@ function normalizeOptions(input: TrackerConfigInput): NormalizedConfig {
     debug: input.debug === true,
     maxEventsPerMinute: Number.isInteger(max) && max > 0 && max <= 10_000 ? max : MAX_EVENTS_PER_MINUTE,
     engagement: normalizeEngagement(input.engagement),
+    ...(TRACKER_INTERACTIONS ? { autocapture: normalizeAutocapture(input.autocapture) } : {}),
   };
 }
 
@@ -647,6 +694,33 @@ function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPO
     if (interval !== null && /^\d+$/.test(interval.trim())) options.intervalMs = Number(interval.trim());
     out.engagement = { ...(typeof out.engagement === "object" ? out.engagement : {}), ...options };
   }
+  if (TRACKER_INTERACTIONS) {
+    const capture = scriptAttr(script, "data-autocapture");
+    if (capture !== null || (script && hasAttr(script, "data-autocapture"))) {
+      const parsed = parseBoolean(capture, true);
+      if (parsed !== undefined) out.autocapture = parsed;
+    }
+    const captureOptions: AutocaptureOptions = out.autocapture === true
+      ? { outboundLinks: true, downloads: true, taggedElements: true, formSubmissions: true }
+      : { ...(typeof out.autocapture === "object" ? out.autocapture : {}) };
+    let captureParts = false;
+    for (const [attribute, key] of [
+      ["data-autocapture-outbound-links", "outboundLinks"],
+      ["data-autocapture-downloads", "downloads"],
+      ["data-autocapture-tagged-elements", "taggedElements"],
+      ["data-autocapture-form-submissions", "formSubmissions"],
+    ] as const) {
+      const raw = scriptAttr(script, attribute);
+      if (raw !== null || (script && hasAttr(script, attribute))) {
+        const parsed = parseBoolean(raw, true);
+        if (parsed !== undefined) {
+          captureOptions[key] = parsed;
+          captureParts = true;
+        }
+      }
+    }
+    if (captureParts) out.autocapture = captureOptions;
+  }
   return out;
 }
 
@@ -673,6 +747,9 @@ function normalizedOptionsFromQueueEntry(raw: unknown): TrackerConfigInput | nul
   if (typeof o.maxEventsPerMinute === "number") out.maxEventsPerMinute = o.maxEventsPerMinute;
   if (typeof o.engagement === "boolean" || (o.engagement && typeof o.engagement === "object")) {
     out.engagement = o.engagement as boolean | EngagementOptions;
+  }
+  if (TRACKER_INTERACTIONS && (typeof o.autocapture === "boolean" || (o.autocapture && typeof o.autocapture === "object"))) {
+    out.autocapture = o.autocapture as boolean | AutocaptureOptions;
   }
   return out;
 }
@@ -1134,6 +1211,248 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     return true;
   };
 
+  let interactions: {
+    attach(): void;
+    detach(): void;
+    track(name: string, rawProps?: PageviewProps, context?: boolean): boolean;
+  } | null = null;
+  if (TRACKER_INTERACTIONS) {
+    const capture = config.autocapture ?? { outboundLinks: false, downloads: false, taggedElements: false, formSubmissions: false };
+    const createInteractions = () => {
+      const interactionContext = (): { web: PageviewWeb; path: string } | null => {
+        const ctx = contextFromLocation();
+        if (!ctx) return null;
+        const snap = locationSnapshot(loc);
+        const pageOrigin = snap?.origin ?? browsersOrigin(loc);
+        if (config.origins.length && (!pageOrigin || !originAllowed(config.origins, pageOrigin))) return null;
+        const pathname = snap?.pathname;
+        if (config.exclude.some((pattern) => globMatch(pattern, ctx.path) || (pathname && globMatch(pattern, pathname)))) return null;
+
+        const page: PageviewInfo = {
+          path: ctx.path,
+          route: ctx.path,
+          url: ctx.url,
+          // A conversion can be the first observable hit in manual mode (or after its page view was
+          // rate-limited). Preserve the same sanitized landing-referrer attribution a page view would have.
+          referrer: !sentAny && doc ? safeReferrer(doc.referrer, ctx.host) : null,
+          language: normalizeLanguage(nav?.languages?.[0] ?? nav?.language),
+          viewportWidth: coarseViewportWidth(viewportWidthInput),
+          props: { ...props },
+        };
+        if (beforeSend) {
+          try {
+            const result = beforeSend({ ...page, props: { ...page.props } });
+            if (result === false || result === null) return null;
+            if (typeof result === "string") {
+              const template = validRoute(result);
+              if (!template) return null;
+              page.route = template;
+            } else if (result && typeof result === "object" && result.route !== undefined) {
+              const template = validRoute(result.route);
+              if (template) page.route = template;
+              else if (result.route !== null) return null;
+            }
+          } catch (err) {
+            warn("beforeSend failed", err);
+            return null;
+          }
+        }
+        if (page.url && page.route !== page.path) {
+          try {
+            const safe = new URL(page.url);
+            safe.pathname = page.route;
+            const rewritten = safe.href;
+            page.url = safe.pathname.length <= MAX_PATH && rewritten.length <= MAX_URL ? rewritten : null;
+          } catch {
+            page.url = null;
+          }
+        }
+        if (page.route.length > MAX_ROUTE || !ROUTE_RE.test(page.route)) {
+          page.route = "";
+          page.url = null;
+        }
+        const web: PageviewWeb = {};
+        if (page.url) web.url = page.url;
+        if (page.route) web.route = page.route;
+        if (page.referrer) web.referrer = page.referrer;
+        if (page.language) web.language = page.language;
+        if (page.viewportWidth !== null) web.viewportWidth = page.viewportWidth;
+        return { web, path: page.route || page.path };
+      };
+
+      const sendInteraction = (name: string, rawProps?: PageviewProps, context = true): boolean => {
+        if (!enabled || typeof name !== "string" || !EVENT_NAME_RE.test(name)) return false;
+        const base = interactionContext();
+        if (!base) return false;
+        const payload: Record<string, unknown> = { name };
+        const cleanProps = sanitizeProps(rawProps);
+        if (Object.keys(cleanProps).length) payload.props = cleanProps;
+        if (context && Object.keys(base.web).length) payload.web = base.web;
+        return send(payload);
+      };
+
+      interface ElementLike {
+        getAttribute?(name: string): string | null;
+        closest?(selector: string): unknown;
+      }
+
+      const elementLike = (value: unknown): ElementLike | null => {
+        if (!value || typeof value !== "object") return null;
+        const element = value as ElementLike;
+        return typeof element.getAttribute === "function" || typeof element.closest === "function" ? element : null;
+      };
+
+      const closestElement = (value: unknown, selector: string): ElementLike | null => {
+        let current = value;
+        for (let depth = 0; current && typeof current === "object" && depth < 50; depth++) {
+          const element = elementLike(current);
+          if (element && typeof element.closest === "function") return elementLike(element.closest(selector));
+          const parent = (current as { parentElement?: unknown; parentNode?: unknown }).parentElement ?? (current as { parentNode?: unknown }).parentNode;
+          if (!parent || parent === current) return null;
+          current = parent;
+        }
+        return null;
+      };
+
+      const attribute = (element: ElementLike | null, name: string): string | null => {
+        if (!element || typeof element.getAttribute !== "function") return null;
+        const value = element.getAttribute(name);
+        return typeof value === "string" ? value : null;
+      };
+
+      const addLabel = (out: PageviewProps, element: ElementLike | null): PageviewProps => {
+        const label = attribute(element, "data-oc-label");
+        if (label) {
+          const cleaned = truncateText(cleanText(label), MAX_LABEL);
+          if (cleaned) out.label = cleaned;
+        }
+        return out;
+      };
+
+      const destinationProps = (raw: string | null): PageviewProps | null => {
+        if (raw === null) return {};
+        try {
+          const snap = locationSnapshot(loc);
+          const base = snap?.origin ? `${snap.origin}${snap.pathname || "/"}` : undefined;
+          const parsed = new URL(raw.trim(), base);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+          const path = parsed.pathname || "/";
+          if (path.length > MAX_PATH || !ROUTE_RE.test(path)) return null;
+          const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+          if (!hostname || hostname.length > 253) return null;
+          const port = parsed.port ? `:${parsed.port}` : "";
+          return { destination_host: `${hostname}${port}`, destination_path: path };
+        } catch {
+          return null;
+        }
+      };
+
+      const resolvedUrl = (raw: string): URL | null => {
+        try {
+          const snap = locationSnapshot(loc);
+          const base = snap?.origin ? `${snap.origin}${snap.pathname || "/"}` : undefined;
+          const parsed = new URL(raw.trim(), base);
+          return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const onClick = (event: { target?: unknown }) => {
+        if (!enabled || (!capture.outboundLinks && !capture.downloads && !capture.taggedElements)) return;
+        try {
+          const tagged = closestElement(event.target, "[data-oc-event]");
+          if (tagged && capture.taggedElements) {
+            // A tagged submit control inside a form is represented by the validated form submission,
+            // not by a second click event for the same action. Non-submit controls inside forms still
+            // count as the tagged elements they explicitly declare themselves to be.
+            const control = closestElement(event.target, "button,input");
+            const controlTagValue = (control as { tagName?: unknown; tag?: unknown } | null)?.tagName ?? (control as { tag?: unknown } | null)?.tag;
+            const controlTag = typeof controlTagValue === "string" ? controlTagValue.toLowerCase() : "";
+            const controlType = (attribute(control, "type") ?? "").toLowerCase();
+            const submits =
+              controlTag === "button" ? controlType !== "button" && controlType !== "reset" :
+              controlTag === "input" ? controlType === "submit" || controlType === "image" : false;
+            if (!(capture.formSubmissions && control && submits && closestElement(control, "form"))) {
+              const name = attribute(tagged, "data-oc-event");
+              if (name && EVENT_NAME_RE.test(name)) sendInteraction(name, addLabel({}, tagged));
+            }
+            return;
+          }
+          const anchor = closestElement(event.target, "a[href]");
+          const href = attribute(anchor, "href");
+          if (!anchor || !href) return;
+          const url = resolvedUrl(href);
+          if (!url) return;
+          const download = attribute(anchor, "download");
+          if (capture.downloads && (download !== null || DOWNLOAD_FILE_RE.test(url.pathname))) {
+            sendInteraction("file_download", addLabel(destinationProps(href) ?? {}, anchor));
+            return;
+          }
+          if (!capture.outboundLinks) return;
+          const snap = locationSnapshot(loc);
+          const pageOrigin = snap?.origin ?? browsersOrigin(loc);
+          if (!pageOrigin) return;
+          try {
+            if (new URL(pageOrigin).origin !== url.origin) {
+              sendInteraction("outbound_link_click", addLabel(destinationProps(href) ?? {}, anchor));
+            }
+          } catch {
+            // A malformed page origin denies comparison rather than blocking the click.
+          }
+        } catch {
+          // Event delegation must never affect navigation.
+        }
+      };
+
+      const onSubmit = (event: { target?: unknown; defaultPrevented?: boolean }) => {
+        if (!enabled || !capture.formSubmissions || event.defaultPrevented === true) return;
+        try {
+          const form = closestElement(event.target, "form");
+          if (!form) return;
+          const validity = form as { checkValidity?: () => boolean };
+          if (attribute(form, "novalidate") === null && typeof validity.checkValidity === "function" && !validity.checkValidity()) return;
+          const action = attribute(form, "action");
+          const props = action !== null ? (destinationProps(action) ?? {}) : {};
+          // The browser fires submit only after native constraint validation succeeds. The handler is
+          // passive and asynchronous; it never blocks or delays the submission itself.
+          sendInteraction("form_submission", addLabel(props, form));
+        } catch {
+          // ignore
+        }
+      };
+
+      let interactionsAttached = false;
+      const attachInteractions = () => {
+        if (interactionsAttached) return;
+        interactionsAttached = true;
+        try {
+          if (capture.outboundLinks || capture.downloads || capture.taggedElements) {
+            doc?.addEventListener?.("click", onClick, { passive: true });
+          }
+          if (capture.formSubmissions) doc?.addEventListener?.("submit", onSubmit, { passive: true });
+        } catch {
+          // ignore
+        }
+      };
+
+      const detachInteractions = () => {
+        if (!interactionsAttached) return;
+        interactionsAttached = false;
+        try {
+          doc?.removeEventListener?.("click", onClick);
+          doc?.removeEventListener?.("submit", onSubmit);
+        } catch {
+          // ignore
+        }
+      };
+
+
+      return { attach: attachInteractions, detach: detachInteractions, track: sendInteraction };
+    };
+    interactions = createInteractions();
+  }
+
   const maybeTrackCurrent = (fromLocation = true) => {
     if (!enabled) return;
     try {
@@ -1304,10 +1623,12 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       // ignore
     }
     attachVisibility();
+    interactions?.attach();
   };
 
   const detach = () => {
     if (!attached) {
+      interactions?.detach();
       detachMeasurement();
       detachVisibility();
       return;
@@ -1337,6 +1658,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     } catch {
       // ignore
     }
+    interactions?.detach();
     detachMeasurement();
     detachVisibility();
   };
@@ -1369,9 +1691,18 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
         warn("page view failed", err);
       }
     },
+    track(name: string, options: TrackEventOptions = {}) {
+      if (!enabled) return;
+      try {
+        interactions?.track(name, options.props, options.context !== false);
+      } catch (err) {
+        warn("event failed", err);
+      }
+    },
     enable() {
       if (!keyValid || !endpointValid) return;
       enabled = true;
+      interactions?.attach();
       if (config.manual) return;
       if (!started) startAuto();
       else if (!attached) {
@@ -1397,6 +1728,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       detach();
     },
   };
+  if (enabled) interactions?.attach();
   return tracker;
 }
 
@@ -1533,6 +1865,12 @@ export function autoInitTracker(env?: TrackerEnvironment): Tracker | null {
     const command = call[0];
     try {
       if (command === "pageview" && i >= firstAllowed) tracker.pageview((call[1] as PageviewInput) ?? {});
+      else if (TRACKER_INTERACTIONS && command === "track" && i >= firstAllowed) {
+        // The load page view is the visit's first hit. Run it before a queued interaction so
+        // that conversion joins the visit instead of becoming an orphan.
+        if (!config.manual && tracker.enabled && !tracker.started) tracker.enable();
+        tracker.track(typeof call[1] === "string" ? call[1] : "", (call[2] as TrackEventOptions) ?? {});
+      }
       else if (command === "setProps" || command === "props") tracker.setProps((call[1] as PageviewProps) ?? {});
       else if (command === "setBeforeSend") tracker.setBeforeSend((call[1] as BeforeSend) ?? null);
     } catch {

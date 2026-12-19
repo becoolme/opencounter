@@ -27,6 +27,7 @@ import {
 import type { WebContext } from "./web";
 import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
 import type { WebReportEventRow, WebReportFields } from "./report";
+import { GOAL_LIMITS, type ConversionGoal, type ConversionGoalInput } from "./goal-types";
 import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
 
 export const HOUR = 3_600_000;
@@ -47,8 +48,8 @@ export function parseInterval(raw: string): Interval | null {
 
 /** The most bound parameters Durable Object SQLite accepts in one query. */
 export const MAX_BOUND_PARAMS = 100;
-/** Visits whose evidence one statement reads: two parameters for each, and two for the window. */
-const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 2) / 2);
+/** Visits whose evidence one statement reads: two parameters for each, two for the window and one row cap. */
+const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 3) / 2);
 
 /** The slice of Durable Object `ctx.storage.sql` the store uses, so tests can run it on node:sqlite. */
 export interface SqlLike {
@@ -359,6 +360,8 @@ export interface IngestKey {
   prefix: string;
   /** Site origins allowed to send with this key; null allows any origin. */
   origins: string[] | null;
+  /** Whether an origin-restricted browser key may send ordinary interaction events as well as `$pv`. */
+  interactions: boolean;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -368,6 +371,7 @@ interface IngestKeyRow {
   prefix: string;
   label: string | null;
   origins?: string | null;
+  interactions?: number | null;
   created_at: number;
   last_used_at: number | null;
 }
@@ -390,8 +394,40 @@ function ingestKey(row: IngestKeyRow): IngestKey {
     label: row.label,
     prefix: row.prefix,
     origins: parseStoredOrigins(row.origins),
+    interactions: Number(row.interactions ?? 0) === 1,
     createdAt: iso(Number(row.created_at)),
     lastUsedAt: row.last_used_at === null ? null : iso(Number(row.last_used_at)),
+  };
+}
+
+interface ConversionGoalRow {
+  id: string;
+  name: string;
+  kind: string;
+  event_name: string | null;
+  route: string | null;
+  props: string;
+  created_at: number;
+  updated_at: number;
+}
+
+function conversionGoal(row: ConversionGoalRow): ConversionGoal {
+  let props: Record<string, PropValue> = {};
+  try {
+    const parsed: unknown = JSON.parse(row.props);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) props = parsed as Record<string, PropValue>;
+  } catch {
+    // Validation writes only JSON objects; a malformed legacy row behaves as unfiltered.
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind === "route" ? "route" : "event",
+    eventName: row.event_name,
+    route: row.route,
+    props,
+    createdAt: iso(Number(row.created_at)),
+    updatedAt: iso(Number(row.updated_at)),
   };
 }
 
@@ -604,6 +640,20 @@ const MIGRATIONS = [
   ...CHARTS_SCHEMA,
   // Receipt-order inspection of one name: raw-event ids increase in storage order.
   `CREATE INDEX IF NOT EXISTS events_name_id ON events (name, id)`,
+];
+
+/** Conversion-goal definitions. They are configuration, never visitor evidence. */
+const GOAL_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS conversion_goals (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    event_name TEXT,
+    route TEXT,
+    props TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -872,7 +922,7 @@ export function counts(row: CountRow, lastValue: number | null = null): Counts {
 
 /** The most a row takes when serialized: two bytes per character, with room for keys and numbers. */
 export function webReportRowBytes(event: WebReportEventRow): number {
-  let chars = (event.distinctId?.length ?? 0) + (event.visitor?.length ?? 0);
+  let chars = (event.name?.length ?? 0) + (event.distinctId?.length ?? 0) + (event.visitor?.length ?? 0);
   for (const part of [event.web, event.props]) {
     for (const [key, value] of Object.entries(part ?? {})) chars += key.length + 8 + (typeof value === "string" ? value.length : 0);
   }
@@ -886,8 +936,14 @@ export function webReportRowBytes(event: WebReportEventRow): number {
 export function webReportScanSql(fields: WebReportFields): string {
   // One JSON path is bound per field. `->` gives JSON text, which keeps booleans apart from numbers.
   const columns = [...fields.web.map((_, i) => `web -> ? AS w${i}`), ...fields.props.map((_, i) => `props -> ? AS p${i}`)];
-  return `SELECT ${["id", "ts", ...(fields.visitors ? ["distinct_id", "visitor"] : []), ...columns].join(", ")}
-  FROM events INDEXED BY events_name_ts WHERE name = ? AND ts >= ? AND ts < ? ORDER BY ts LIMIT ?`;
+  const meta = fields.eventMeta
+    ? ["events.name", "COALESCE(event_types.type, event_monitoring.type) AS event_type", "event_monitoring.expected_interval_ms AS expected_interval_ms"]
+    : [];
+  const joins = fields.eventMeta
+    ? " LEFT JOIN event_types ON event_types.name = events.name LEFT JOIN event_monitoring ON event_monitoring.name = events.name"
+    : "";
+  return `SELECT ${["events.id", "events.ts", ...(fields.visitors ? ["events.distinct_id", "events.visitor"] : []), ...columns, ...meta].join(", ")}
+  FROM events INDEXED BY events_name_ts${joins} WHERE events.name = ? AND events.ts >= ? AND events.ts < ? ORDER BY events.ts LIMIT ?`;
 }
 
 /** What an insert did with a batch, including duplicate and conflict reporting for idempotency keys. */
@@ -1089,6 +1145,7 @@ export class Store {
     ensureStatFormula(this.sql);
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
+    this.ensureIngestKeyInteractions();
     this.ensureIdempotencyFingerprintV2();
     this.ensureEventKinds();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
@@ -1100,6 +1157,7 @@ export class Store {
     this.ensureRawGap(now);
     if (archiveStateAdded) this.markLegacyArchiveUncertainty();
     for (const statement of VISIT_SCHEMA) this.sql.exec(statement);
+    for (const statement of GOAL_SCHEMA) this.sql.exec(statement);
     // Visits are derived only for writes after this version first opened the bucket. Earlier raw
     // events are not backfilled. A bucket with no events or counts yet has no such gap at all.
     if (this.getMeta("visits_since") === null) {
@@ -1206,6 +1264,15 @@ export class Store {
     if (!columns.length) return;
     if (!columns.some((c) => c.name === "origins")) {
       this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN origins TEXT`);
+    }
+  }
+
+  /** Interaction permission is opt-in so existing public browser keys stay pageview-only. */
+  private ensureIngestKeyInteractions(): void {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(ingest_keys)`).toArray();
+    if (!columns.length) return;
+    if (!columns.some((c) => c.name === "interactions")) {
+      this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN interactions INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -1677,22 +1744,87 @@ export class Store {
     this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, key, value);
   }
 
-  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; now: number }): IngestKey {
+  listGoals(): ConversionGoal[] {
+    return this.sql
+      .exec<ConversionGoalRow>(`SELECT * FROM conversion_goals ORDER BY name COLLATE NOCASE, id`)
+      .toArray()
+      .map(conversionGoal);
+  }
+
+  getGoal(id: string): ConversionGoal | null {
+    const row = this.sql.exec<ConversionGoalRow>(`SELECT * FROM conversion_goals WHERE id = ?`, id).toArray()[0];
+    return row ? conversionGoal(row) : null;
+  }
+
+  private goalNameTaken(name: string, exceptId: string | null = null): boolean {
+    return this.listGoals().some((goal) => goal.id !== exceptId && goal.name.toLowerCase() === name.toLowerCase());
+  }
+
+  createGoal(id: string, input: ConversionGoalInput, now: number): ConversionGoal | "exists" | "full" {
+    if (this.sql.exec(`SELECT 1 AS x FROM conversion_goals WHERE id = ?`, id).toArray().length) return "exists";
+    if (Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM conversion_goals`).toArray()[0]?.n ?? 0) >= GOAL_LIMITS.maxGoals) return "full";
+    if (this.goalNameTaken(input.name)) return "exists";
+    this.sql.exec(
+      `INSERT INTO conversion_goals (id, name, kind, event_name, route, props, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.name,
+      input.kind,
+      input.eventName,
+      input.route,
+      JSON.stringify(input.props),
+      now,
+      now,
+    );
+    return this.getGoal(id)!;
+  }
+
+  updateGoal(id: string, patch: Partial<ConversionGoalInput>, now: number): ConversionGoal | "exists" | null {
+    const current = this.getGoal(id);
+    if (!current) return null;
+    const next: ConversionGoalInput = {
+      name: patch.name ?? current.name,
+      kind: patch.kind ?? current.kind,
+      eventName: patch.eventName !== undefined ? patch.eventName : current.eventName,
+      route: patch.route !== undefined ? patch.route : current.route,
+      props: patch.props ?? current.props,
+    };
+    if (this.goalNameTaken(next.name, id)) return "exists";
+    this.sql.exec(
+      `UPDATE conversion_goals SET name = ?, kind = ?, event_name = ?, route = ?, props = ?, updated_at = ? WHERE id = ?`,
+      next.name,
+      next.kind,
+      next.eventName,
+      next.route,
+      JSON.stringify(next.props),
+      now,
+      id,
+    );
+    return this.getGoal(id);
+  }
+
+  deleteGoal(id: string): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM conversion_goals WHERE id = ?`, id).toArray().length > 0;
+    if (found) this.sql.exec(`DELETE FROM conversion_goals WHERE id = ?`, id);
+    return found;
+  }
+
+  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {
     const origins = k.origins && k.origins.length ? k.origins : null;
     this.sql.exec(
-      `INSERT INTO ingest_keys (id, hash, prefix, label, origins, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO ingest_keys (id, hash, prefix, label, origins, interactions, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       k.id,
       k.hash,
       k.prefix,
       k.label,
       origins ? JSON.stringify(origins) : null,
+      k.interactions === true ? 1 : 0,
       k.now,
     );
-    return { id: k.id, label: k.label, prefix: k.prefix, origins, createdAt: iso(k.now), lastUsedAt: null };
+    return { id: k.id, label: k.label, prefix: k.prefix, origins, interactions: k.interactions === true, createdAt: iso(k.now), lastUsedAt: null };
   }
 
   /** Revokes every ingest key and leaves only this one. */
-  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; now: number }): IngestKey {
+  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {
     return this.transaction(() => {
       this.sql.exec(`DELETE FROM ingest_keys`);
       return this.createIngestKey(k);
@@ -1705,7 +1837,7 @@ export class Store {
 
   listIngestKeys(): IngestKey[] {
     return this.sql
-      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, interactions, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
       .toArray()
       .map(ingestKey);
   }
@@ -1722,7 +1854,7 @@ export class Store {
    */
   useIngestKeyInfo(hash: string, now: number): IngestKey | null {
     const row = this.sql
-      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, created_at, last_used_at FROM ingest_keys WHERE hash = ?`, hash)
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, interactions, created_at, last_used_at FROM ingest_keys WHERE hash = ?`, hash)
       .toArray()[0];
     if (!row) return null;
     let lastUsedAt = row.last_used_at;
@@ -3570,6 +3702,7 @@ export class Store {
     let bytes = 0;
     // Read row by row: a full result could be more than the object can hold.
     for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, q.name ?? PAGE_VIEW, q.from, q.to, q.limit + 1)) {
+      const eventType = r.event_type;
       const event: WebReportEventRow = {
         id: Number(r.id),
         ts: Number(r.ts),
@@ -3577,6 +3710,13 @@ export class Store {
         visitor: (r.visitor as string | null | undefined) ?? null,
         props: props.length ? (read(r, "p", props) as Record<string, PropValue>) : null,
         web: web.length ? (read(r, "w", web) as Partial<WebContext>) : null,
+        ...(q.fields.eventMeta
+          ? {
+              name: String(r.name),
+              type: eventType === "gauge" || eventType === "timing" || eventType === "counter" ? (eventType as "counter" | "gauge" | "timing") : null,
+              expectedIntervalMs: r.expected_interval_ms === null || r.expected_interval_ms === undefined ? null : Number(r.expected_interval_ms),
+            }
+          : {}),
       };
       bytes += webReportRowBytes(event);
       if (events.length >= q.limit || bytes > q.maxBytes) return { events, bytes, truncated: true };
@@ -3671,31 +3811,31 @@ export class Store {
       });
     }
 
-    // Read evidence in small key chunks rather than one statement per session. The outer report
-    // budget bounds the number of sessions, and each visitor-day reconstruction is bounded too.
+    // Read evidence in small key chunks rather than one statement per session. The caller bounds the
+    // number of sessions; the byte cap stops the scan before too much evidence is materialized.
     const pairs = kept.map((row) => [row.visitor_key, Number(row.id)] as const);
-    for (let at = 0; at < pairs.length; at += VISIT_LINK_PAIRS) {
+    let evidenceTruncated = false;
+    for (let at = 0; at < pairs.length && !evidenceTruncated; at += VISIT_LINK_PAIRS) {
       const chunk = pairs.slice(at, at + VISIT_LINK_PAIRS);
       const where = chunk.map(() => `(visitor_key = ? AND session_id = ?)`).join(" OR ");
       const bindings = chunk.flatMap(([visitorKey, id]) => [visitorKey, id]);
-      const links = this.sql
-        .exec<{ visitor_key: string; session_id: number; event_id: number }>(
-          `SELECT visitor_key, session_id, event_id FROM visit_links
-           WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
-          q.from,
-          q.to,
-          ...bindings,
-        )
-        .toArray();
-      for (const link of links) {
+      for (const link of this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
+        `SELECT visitor_key, session_id, event_id FROM visit_links
+         WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
+        q.from,
+        q.to,
+        ...bindings,
+      )) {
+        if (bytes + 16 > q.maxBytes) {
+          truncated = true;
+          evidenceTruncated = true;
+          break;
+        }
+        bytes += 16;
         sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
       }
     }
-    for (const session of sessions.values()) {
-      session.eventIds.sort((a, b) => a - b);
-      bytes += session.eventIds.length * 16;
-    }
-    if (bytes > q.maxBytes) truncated = true;
+    for (const session of sessions.values()) session.eventIds.sort((a, b) => a - b);
 
     const incomplete = Number(
       this.sql
@@ -3707,6 +3847,92 @@ export class Store {
     // Keys not yet purged are still there to answer, whatever the current retention would say.
     const purged = Number(this.getMeta("visits_purged") ?? 0);
     return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
+  }
+
+  /**
+   * The derived visit each conversion-candidate raw event belongs to, looked up through the
+   * event-id link index. Unlike the denominator visit scan this also finds visits that started
+   * before the report window, which lets boundary-crossing events be reported distinctly.
+   */
+  conversionLinks(eventIds: number[], maxBytes: number): {
+    links: { eventId: number; session: StoredVisitSession }[];
+    bytes: number;
+    truncated: boolean;
+  } {
+    interface LinkRow {
+      event_id: number;
+      visitor_key: string;
+      id: number;
+      start_ts: number;
+      last_ts: number;
+      end_ts: number;
+      pageviews: number;
+      interactions: number;
+      entry_path: string | null;
+      exit_path: string | null;
+      source: string;
+      channel: string;
+      referrer_host: string | null;
+      utm_source: string | null;
+      utm_medium: string | null;
+      utm_campaign: string | null;
+      utm_content: string | null;
+      utm_term: string | null;
+    }
+    const links: { eventId: number; session: StoredVisitSession }[] = [];
+    const seen = new Set<number>();
+    let bytes = 0;
+    let truncated = false;
+    for (let at = 0; at < eventIds.length && !truncated; at += MAX_BOUND_PARAMS) {
+      const chunk = eventIds.slice(at, at + MAX_BOUND_PARAMS);
+      const rows = this.sql
+        .exec<LinkRow>(
+          `SELECT l.event_id, s.* FROM visit_links l
+           JOIN visit_sessions s ON s.visitor_key = l.visitor_key AND s.id = l.session_id
+           WHERE l.event_id IN (${chunk.map(() => "?").join(",")})
+           ORDER BY l.event_id, l.visitor_key, l.session_id`,
+          ...chunk,
+        )
+        .toArray();
+      for (const row of rows) {
+        const eventId = Number(row.event_id);
+        if (seen.has(eventId)) continue;
+        seen.add(eventId);
+        let chars = row.visitor_key.length;
+        for (const value of [row.entry_path, row.exit_path, row.source, row.channel, row.referrer_host, row.utm_source, row.utm_medium, row.utm_campaign, row.utm_content, row.utm_term]) {
+          chars += value?.length ?? 0;
+        }
+        bytes += 176 + 2 * chars;
+        if (bytes > maxBytes) {
+          truncated = true;
+          break;
+        }
+        links.push({
+          eventId,
+          session: {
+            visitorKey: row.visitor_key,
+            id: Number(row.id),
+            startTs: Number(row.start_ts),
+            lastTs: Number(row.last_ts),
+            endTs: Number(row.end_ts),
+            pageviews: Number(row.pageviews),
+            interactions: Number(row.interactions),
+            entryPath: row.entry_path,
+            exitPath: row.exit_path,
+            source: row.source,
+            channel: row.channel,
+            referrerHost: row.referrer_host,
+            utmSource: row.utm_source,
+            utmMedium: row.utm_medium,
+            utmCampaign: row.utm_campaign,
+            utmContent: row.utm_content,
+            utmTerm: row.utm_term,
+            eventIds: [],
+          },
+        });
+      }
+    }
+    return { links, bytes, truncated };
   }
 
   /** Raw events older than `before` that were not archived yet, oldest event time first. */

@@ -135,6 +135,18 @@ describe("stored visit derivation and report metrics", () => {
     return { q, part: aggregateWebReportEvents(scan.events, q, visits.sessions), stored: visits.sessions };
   }
 
+  it("stops reading session evidence at the byte cap", () => {
+    const store = seedAcceptance();
+    const q = { from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, maxBytes: 1024 * 1024 };
+    const full = store.webReportVisits({ ...q, limit: 100 });
+    expect(full.truncated).toBe(false);
+    expect(full.sessions.flatMap((session) => session.eventIds)).toHaveLength(3);
+    expect(store.webReportVisits({ ...q, limit: 100, maxBytes: full.bytes }).truncated).toBe(false);
+    const tight = store.webReportVisits({ ...q, limit: 100, maxBytes: full.bytes - 1 });
+    expect(tight.truncated).toBe(true);
+    expect(tight.sessions.flatMap((session) => session.eventIds)).toHaveLength(2);
+  });
+
   it("derives the acceptance fixture: visits, rates, entries, exits and acquisition", () => {
     const store = seedAcceptance();
     const { part, stored } = acceptanceReport(store);
