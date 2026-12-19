@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
 import { MarkStore, type MarkInput } from "./marks";
-import { StatStore, statProblem, statQuery, type StatInput } from "./stats";
+import { StatStore, statProblem, statQuery, type StatComparisonMode, type StatInput } from "./stats";
+import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKey, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
@@ -513,23 +514,66 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /**
-   * The bucket's stats with their counts over [from, to). `rawFrom` is from when raw events are
-   * kept, which is where counts of stats with property filters start.
+   * The bucket's stats with their counts over [from, to), optionally compared with a baseline.
+   * `rawFrom` is from when raw events are kept, which is where counts of stats with property filters start.
    */
-  async listStats(q: { from: number; to: number }) {
+  async listStats(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
-  private statCounts(q: { from: number; to: number }) {
+  private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
-    const counts = this.store.countStats(stats.map(statQuery), q.from, q.to);
+    const queries = stats.map(statQuery);
+    const counts = this.store.countStats(queries, q.from, q.to);
     const rawFrom = this.rawFrom(q.from, q.to);
+    const mode = q.comparison?.mode ?? "off";
+    // Every stat in a baseline window is read in one countStats call; the week average reuses the
+    // same batch for each of its seven windows rather than querying one stat at a time.
+    const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
+    // A clock change can collapse or reverse a shifted wall-clock interval.
+    // Do not turn an invalid baseline into a measured zero.
+    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
+    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
         const { value, trend, step } = counts[i]!;
         // A stat with property filters has no count for steps that end before raw events start.
         const raw = Object.keys(s.where).length > 0;
-        return { ...s, value, trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)), trendStep: step };
+        let comparison: StatComparison | null = null;
+        if (mode !== "off") {
+          const values = windows.map((w, j) => ({
+            ...w,
+            value: baseline[j]?.[i]?.value ?? null,
+            complete: w.to > w.from && (raw ? rawStarts[j]! : rollupStart) <= w.from,
+          }));
+          const compared = compareStatMetric({
+            mode,
+            metric: s.metric,
+            direction: s.direction,
+            current: value,
+            windows: values,
+            currentComplete: (raw ? rawFrom : rollupStart) <= q.from,
+          });
+          comparison = {
+            mode,
+            ...compared,
+            windows: values.map((w) => ({
+              from: new Date(w.from).toISOString(),
+              to: new Date(w.to).toISOString(),
+              value: w.value,
+              complete: w.complete,
+            })),
+          };
+        }
+        // Without a comparison the answer is exactly what it was before comparisons existed.
+        return {
+          ...s,
+          value,
+          trend: trend.map((v, j) => (raw && q.from + (j + 1) * step <= rawFrom ? null : v)),
+          trendStep: step,
+          ...(comparison ? { comparison } : {}),
+        };
       }),
       rawFrom,
     };

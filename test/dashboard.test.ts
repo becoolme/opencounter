@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
+import { STATS_COMPARE_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
 
 describe("dashboard", () => {
   it("ships an inline script that parses", () => {
@@ -38,6 +38,7 @@ describe("dashboard", () => {
     expect(scripts[0]!).toContain("TIMING_BOUNDS");
     expect(scripts[0]!).toContain("approx. bin lower edge");
     expect(scripts[0]).toContain(STATS_ORDER_SCRIPT);
+    expect(scripts[0]).toContain(STATS_COMPARE_SCRIPT);
     expect(scripts[0]).toContain("Custom order");
     expect(scripts[0]).toContain("Move stat left");
     // Monitored events expose their latest activity and an explicit overdue state.
@@ -115,5 +116,74 @@ describe("Stats card ordering", () => {
 
   it("uses a project-scoped browser storage key", () => {
     expect(order.statsSortStorageKey("my-project")).toBe("opencounter.statsOrder.my-project");
+  });
+});
+
+describe("Stat comparisons", () => {
+  type Delta = { cls: string; text: string; title: string } | null;
+  type Compare = {
+    normalizeStatsCompare(mode: unknown): string;
+    statsCompareStorageKey(project: string): string;
+    inferStatDirection(metric: string, status: string): string;
+    statDelta(value: number | null, comparison: unknown, metric: string, direction: string): Delta;
+  };
+  const cmp = new Function(STATS_COMPARE_SCRIPT + "; return { normalizeStatsCompare, statsCompareStorageKey, inferStatDirection, statDelta };")() as Compare;
+  const comparison = (over: Record<string, unknown> = {}) => ({ mode: "yesterday", baseline: 100, incomplete: false, ...over });
+
+  it("writes 100 to 125 as +25 with the relative change behind it", () => {
+    const d = cmp.statDelta(125, comparison(), "total", "higher")!;
+    expect(d.text).toBe("▲ +25 (+25.0%) vs 100");
+    expect(d.cls).toBe("good");
+    expect(d.title).toContain("100");
+    expect(d.title).toContain("125");
+    expect(d.title).toContain("better");
+  });
+
+  it("writes a rate's move in percentage points without a relative percentage", () => {
+    const d = cmp.statDelta(0.78, comparison({ baseline: 0.75 }), "successRate", "higher")!;
+    expect(d.text).toBe("▲ +3.0 pp vs 75.0%");
+    expect(d.cls).toBe("good");
+    expect(d.title).toContain("78.0%");
+    expect(d.title).toContain("75.0%");
+  });
+
+  it("calls a falling backlog good news when lower is better, and colors neutral moves flat", () => {
+    expect(cmp.statDelta(80, comparison(), "total", "lower")!.cls).toBe("good");
+    expect(cmp.statDelta(80, comparison(), "total", "lower")!.text).toBe("▼ −20 (−20.0%) vs 100");
+    expect(cmp.statDelta(120, comparison(), "total", "lower")!.cls).toBe("worse");
+    expect(cmp.statDelta(125, comparison(), "total", "neutral")!.cls).toBe("flat");
+    expect(cmp.statDelta(100, comparison(), "total", "higher")!.cls).toBe("flat");
+  });
+
+  it("shows no baseline or partial history instead of a difference without one", () => {
+    expect(cmp.statDelta(5, comparison({ baseline: null }), "total", "higher")!.text).toBe("— no baseline");
+    const partial = cmp.statDelta(5, comparison({ baseline: null, incomplete: true }), "total", "higher")!;
+    expect(partial.text).toBe("— partial history");
+    expect(partial.title).toContain("kept history");
+    expect(cmp.statDelta(null, comparison(), "total", "higher")!.text).toBe("— no data");
+  });
+
+  it("suppresses the relative percentage for a zero baseline", () => {
+    const d = cmp.statDelta(40, comparison({ baseline: 0 }), "total", "higher")!;
+    expect(d.text).toBe("▲ +40 vs 0");
+    expect(d.text).not.toContain("%");
+  });
+
+  it("normalizes modes, keys storage per project and mirrors the server's direction inference", () => {
+    expect(cmp.normalizeStatsCompare("lastWeek")).toBe("lastWeek");
+    expect(cmp.normalizeStatsCompare("bogus")).toBe("off");
+    expect(cmp.normalizeStatsCompare(null)).toBe("off");
+    expect(cmp.statsCompareStorageKey("my-project")).toBe("opencounter.statsCompare.my-project");
+    expect(cmp.inferStatDirection("fail", "all")).toBe("lower");
+    expect(cmp.inferStatDirection("total", "fail")).toBe("lower");
+    expect(cmp.inferStatDirection("successRate", "all")).toBe("higher");
+    expect(cmp.inferStatDirection("ok", "all")).toBe("higher");
+    expect(cmp.inferStatDirection("total", "ok")).toBe("higher");
+    expect(cmp.inferStatDirection("total", "all")).toBe("neutral");
+    expect(cmp.inferStatDirection("valueAvg", "all")).toBe("neutral");
+  });
+
+  it("returns nothing without a comparison", () => {
+    expect(cmp.statDelta(5, null, "total", "higher")).toBeNull();
   });
 });

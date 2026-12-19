@@ -12,7 +12,7 @@ import {
 } from "./active";
 import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
-import { STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
+import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
   HISTOGRAM_UNIT,
@@ -902,6 +902,8 @@ export class Store {
     }
     // Optional idempotency key for marks, added after marks first shipped.
     ensureMarkIdempotency(this.sql);
+    // Which movement a stat calls better, added after stats first shipped.
+    ensureStatDirection(this.sql);
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
     this.ensureEventIdCounter();
@@ -1213,6 +1215,11 @@ export class Store {
   /** Below this time a tier's counts may already be removed; 0 when nothing was removed. */
   private purgedBefore(tier: RollupTier): number {
     return Number(this.getMeta(`purged_${tier}`) ?? 0);
+  }
+
+  /** From when aggregate counts are complete; 0 when no daily counts were removed. */
+  rollupCoverageFrom(): number {
+    return this.purgedBefore("1d");
   }
 
   /**

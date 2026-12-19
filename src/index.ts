@@ -45,7 +45,7 @@ import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors }
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
-import { MAX_STATS, parseStat, type StatInput } from "./stats";
+import { MAX_STATS, STAT_COMPARISONS, parseStat, type StatComparisonMode, type StatInput } from "./stats";
 import {
   authorizationServerMetadata,
   exchangeToken,
@@ -1152,7 +1152,7 @@ async function bucketAction(
     }
     case "GET /stats": {
       const { from, to } = range(q, now, 1 * DAY);
-      const r = await stub.listStats({ from, to });
+      const r = await stub.listStats({ from, to, comparison: comparisonParam(q) });
       if (!r) return missing();
       return json(200, {
         from: iso(from),
@@ -1297,10 +1297,14 @@ async function projects(req: Request, env: Env, url: URL, path: string, as?: Pri
     }
     const refused = limitPublicRange(url.searchParams, use.ranges);
     if (refused) return error(403, "range_not_shared", refused, {}, READ_CORS);
+    // A comparison's baseline windows reach before the shared range, so share links do not compare.
+    const shared = new URL(url);
+    shared.searchParams.delete("compare");
+    shared.searchParams.delete("timeZone");
     const res =
       action === "GET /overview"
-        ? await overviewRead(env, use.buckets, url, { project }, "share")
-        : await projectRead(env, use.buckets, action, url, project);
+        ? await overviewRead(env, use.buckets, shared, { project }, "share")
+        : await projectRead(env, use.buckets, action, shared, project);
     for (const [k, v] of Object.entries(READ_CORS)) res.headers.set(k, v);
     return res;
   }
@@ -1637,7 +1641,8 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
     case "GET /stats": {
       // Each bucket's stats, in bucket order; a project has none of its own.
       const { from, to } = range(q, now, 1 * DAY);
-      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to })));
+      const comparison = comparisonParam(q);
+      const lists = await Promise.all(stubs.map((s) => s.listStats({ from, to, comparison })));
       const stats = lists.flatMap((r, i) => (r ? statRows(r, from).map((st) => ({ bucket: buckets[i]!, ...st })) : []));
       return json(200, { from: iso(from), to: iso(to), buckets, stats });
     }
@@ -1714,7 +1719,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     ...(span <= DAY ? { uvRange: { from, to } } : {}),
     marks: mq,
     ...(mode === "full" ? { recent: { name, before: null, limit: OVERVIEW_RECENT } } : {}),
-    ...(mode !== "public" ? { stats: { from, to } } : {}),
+    // Public pages have no stats, and a share link's stats do not compare: baselines read outside its ranges.
+    ...(mode !== "public" ? { stats: { from, to, comparison: mode === "share" ? undefined : comparisonParam(q) } } : {}),
     ...(one ? { top: { count: OVERVIEW_EVENT_CHARTS, reasons: OVERVIEW_REASONS } } : {}),
   };
   // Marks pinned to a project are about each of its buckets, so a bucket shows its projects' too.
@@ -2080,6 +2086,21 @@ function boolParam(q: URLSearchParams, keys: string[]): boolean {
     throw bad(`${key} must be true or false`);
   }
   return false;
+}
+
+/** `compare` and the IANA time zone daily comparison windows use; undefined preserves the pre-comparison response. */
+function comparisonParam(q: URLSearchParams): { mode: StatComparisonMode; timeZone: string } | undefined {
+  const raw = q.get("compare") ?? "off";
+  if (!(STAT_COMPARISONS as readonly string[]).includes(raw)) throw bad(`compare must be one of ${STAT_COMPARISONS.join(", ")}`);
+  const mode = raw as StatComparisonMode;
+  if (mode === "off") return undefined;
+  const requested = q.get("timeZone") ?? "UTC";
+  if (requested.length > 100) throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
+  try {
+    return { mode, timeZone: new Intl.DateTimeFormat("en-US", { timeZone: requested }).resolvedOptions().timeZone };
+  } catch {
+    throw bad("timeZone must be an IANA time zone such as UTC or Europe/Berlin");
+  }
 }
 
 /** `tz=+08:00`, `tz=-05:00`, `tz=+05:30` or `tz=Z`. A multiple of 5 minutes, because counts are stored per 5 minutes. */
