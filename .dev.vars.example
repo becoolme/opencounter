@@ -2,3 +2,5 @@
 ADMIN_TOKEN=change-me
 # Optional separate key sealing alert destination secrets.
 # ALERTS_SECRET_KEY=change-me-too
+# Optional sender address for email alert destinations. Also uncomment the EMAIL binding in wrangler.jsonc.
+# ALERTS_EMAIL_FROM=alerts@yourdomain.com

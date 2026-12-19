@@ -8,6 +8,10 @@ export interface Env {
   ADMIN_TOKEN?: string;
   /** Optional separate key encrypting alert destination secrets; ADMIN_TOKEN is the fallback. */
   ALERTS_SECRET_KEY?: string;
+  /** Optional Cloudflare Email Service binding used by email alert destinations. */
+  EMAIL?: SendEmail;
+  /** Sender address for alert email; required only when an email destination is used. */
+  ALERTS_EMAIL_FROM?: string;
   /** Optional public origin used for absolute dashboard links in outbound notifications. */
   PUBLIC_BASE_URL?: string;
   /** Days to keep raw events; hourly counts are kept forever. "0" keeps no raw events. */

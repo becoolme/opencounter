@@ -4,11 +4,11 @@
  * state. Incident transitions are queued durably before any network work starts, so evaluation
  * latency and process restarts do not decide whether a logical notification exists.
  */
-import type { AlertDeliveryEvent } from "./alerts";
+import type { AlertDeliveryEvent, AlertRuleSnapshot } from "./alerts";
 import { randomHex } from "./keys";
 import type { SqlLike, Transaction } from "./store";
 
-export const ALERT_DESTINATION_KINDS = ["webhook", "telegram"] as const;
+export const ALERT_DESTINATION_KINDS = ["webhook", "telegram", "slack", "email"] as const;
 export type AlertDestinationKind = (typeof ALERT_DESTINATION_KINDS)[number];
 
 export const MAX_ALERT_DESTINATIONS = 20;
@@ -26,6 +26,10 @@ export const ALERT_DELIVERY_MAX_ATTEMPTS = 8;
 const FIRST_RETRY_MS = 30_000;
 const MAX_BACKOFF_MS = 2 * 3_600_000;
 const MAX_RETRY_AFTER_MS = 24 * 3_600_000;
+const SLACK_HOSTS = new Set(["hooks.slack.com", "hooks.slack-gov.com"]);
+const SLACK_PATH = /^\/services\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/;
+const EMAIL_ADDRESS = /^[^\s@<>(),;:\\[\]"'\x00-\x20\x7f]+@[^\s@<>(),;:\\[\]"'\x00-\x20\x7f]+\.[^\s@<>(),;:\\[\]"'\x00-\x20\x7f]+$/;
+const EMAIL_TRANSIENT = /(?:RATE_LIMIT|QUOTA|UNAVAILABLE|TIMEOUT|INTERNAL)/;
 
 export type AlertFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -45,12 +49,21 @@ export interface AlertDestination {
   updatedAt: string;
 }
 
+/** The small part of a transactional email provider this adapter needs. Cloudflare's SendEmail binding satisfies it. */
+export interface AlertEmailProvider {
+  send(message: { to: string; from: string; subject: string; text: string; html: string }): Promise<unknown>;
+}
+
 export interface AlertDeliveryContext {
   bucket: string;
   project: string | null;
   /** Turns the stored relative dashboard path into a clickable link when a public base URL is known. */
   dashboardLink: (path: string) => string;
   fetcher?: AlertFetch;
+  /** Optional transactional email provider; without it email destinations report email_not_configured. */
+  emailProvider?: AlertEmailProvider;
+  /** Deployment-owned sender for alert email. */
+  emailFrom?: string;
   /** Test override; production uses ALERT_DELIVERY_TIMEOUT_MS. */
   timeoutMs?: number;
 }
@@ -129,7 +142,7 @@ const DESTINATION_COLUMNS =
   "id, kind, label, target, secret_enc, created_at, updated_at, last_success_at, last_failure_at, last_failure, last_delivery_id";
 const QUEUE_COLUMNS =
   "seq, delivery_id, event_id, destination_id, rule_id, kind, incident_id, event_json, status, attempts, next_attempt_at, created_at, updated_at, last_attempt_at, response_status, error";
-const DESTINATION_FIELDS = new Set(["kind", "label", "url", "secret", "botToken", "chatId"]);
+const DESTINATION_FIELDS = new Set(["kind", "label", "url", "secret", "botToken", "chatId", "email"]);
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled"]);
 
 function iso(t: number): string {
@@ -281,6 +294,32 @@ export function parseWebhookTarget(raw: unknown): string | { error: string } {
   return url.toString();
 }
 
+/**
+ * Canonical Slack incoming-webhook URL. The URL path is itself the credential, so only Slack's
+ * documented hosts and exact three-part service path are accepted; query strings and fragments
+ * cannot be used to smuggle a second target or secret material.
+ */
+export function parseSlackTarget(raw: unknown): string | { error: string } {
+  const parsed = parseWebhookTarget(raw);
+  if (typeof parsed !== "string") return parsed;
+  const url = new URL(parsed);
+  if (!SLACK_HOSTS.has(url.hostname)) return { error: "slack url must be an incoming webhook on hooks.slack.com" };
+  if (url.port) return { error: "slack url must use the default HTTPS port" };
+  if (!SLACK_PATH.test(url.pathname)) return { error: "slack url must have the /services/T…/B…/… path" };
+  if (url.search || url.hash) return { error: "slack url must not contain a query string or fragment" };
+  return `https://${url.hostname}${url.pathname}`;
+}
+
+/** Email recipient syntax strict enough to prevent header injection and obvious misconfiguration. */
+export function validEmailAddress(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 254 || raw !== raw.trim() || !EMAIL_ADDRESS.test(raw)) return null;
+  const at = raw.indexOf("@");
+  if (at <= 0 || at !== raw.lastIndexOf("@") || at > 64) return null;
+  const domain = raw.slice(at + 1);
+  if (domain.length > 253 || domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return null;
+  return raw;
+}
+
 function validWebhookSecret(raw: unknown): string | null {
   return typeof raw === "string" && raw.length >= 8 && raw.length <= 256 && !/[\x00-\x1f\x7f]/.test(raw) ? raw : null;
 }
@@ -296,6 +335,11 @@ function validChatId(raw: unknown): string | null {
 
 function redactedTarget(kind: AlertDestinationKind, target: string): string {
   if (kind === "telegram") return target.length <= 4 ? "…" : `…${target.slice(-4)}`;
+  if (kind === "email") {
+    const at = target.indexOf("@");
+    if (at < 0) return "…";
+    return `${at === 1 ? "" : target[0]}…@${target.slice(at + 1)}`;
+  }
   try {
     const url = new URL(target);
     return `${url.origin}${url.pathname === "/" && !url.search ? "/" : "/…"}`;
@@ -304,13 +348,17 @@ function redactedTarget(kind: AlertDestinationKind, target: string): string {
   }
 }
 
+function destinationKind(raw: string): AlertDestinationKind {
+  return (ALERT_DESTINATION_KINDS as readonly string[]).includes(raw) ? (raw as AlertDestinationKind) : "webhook";
+}
+
 function destinationStatus(row: DestinationRow): AlertDestination["status"] {
   if (row.last_failure_at !== null && (row.last_success_at === null || row.last_failure_at > row.last_success_at)) return "failing";
   return row.last_success_at === null ? "never_used" : "ok";
 }
 
 function toDestination(row: DestinationRow): AlertDestination {
-  const kind: AlertDestinationKind = row.kind === "telegram" ? "telegram" : "webhook";
+  const kind = destinationKind(row.kind);
   return {
     id: row.id,
     kind,
@@ -334,30 +382,51 @@ function parseDestinationCreate(body: Record<string, unknown>):
   | { kind: AlertDestinationKind; label: string; target: string; secret: string }
   | { error: string } {
   for (const key of Object.keys(body)) if (!DESTINATION_FIELDS.has(key)) return { error: `Unknown field "${key}"` };
-  const kind = body.kind;
-  if (kind !== "webhook" && kind !== "telegram") return { error: 'kind must be "webhook" or "telegram"' };
+  if (!ALERT_DESTINATION_KINDS.includes(body.kind as AlertDestinationKind)) return { error: 'kind must be "webhook", "telegram", "slack" or "email"' };
+  const kind = body.kind as AlertDestinationKind;
   const label = parseLabel(body.label);
   if (!label) return { error: "label must be 1 to 80 characters" };
   if (kind === "webhook") {
-    if (body.botToken !== undefined || body.chatId !== undefined) return { error: "botToken and chatId are for telegram destinations" };
+    if (body.botToken !== undefined || body.chatId !== undefined || body.email !== undefined) return { error: "botToken, chatId and email are for their own destination kinds" };
     const target = parseWebhookTarget(body.url);
     if (typeof target !== "string") return target;
     const secret = validWebhookSecret(body.secret);
     if (!secret) return { error: "secret must be 8 to 256 characters without control characters" };
     return { kind, label, target, secret };
   }
-  if (body.url !== undefined || body.secret !== undefined) return { error: "url and secret are for webhook destinations" };
-  const secret = validBotToken(body.botToken);
-  if (!secret) return { error: "botToken must look like a Telegram bot token" };
-  const target = validChatId(body.chatId);
-  if (!target) return { error: "chatId must be a Telegram chat id or @channel username" };
-  return { kind, label, target, secret };
+  if (kind === "telegram") {
+    if (body.url !== undefined || body.secret !== undefined || body.email !== undefined) return { error: "url, secret and email are for their own destination kinds" };
+    const secret = validBotToken(body.botToken);
+    if (!secret) return { error: "botToken must look like a Telegram bot token" };
+    const target = validChatId(body.chatId);
+    if (!target) return { error: "chatId must be a Telegram chat id or @channel username" };
+    return { kind, label, target, secret };
+  }
+  if (kind === "slack") {
+    if (body.secret !== undefined || body.botToken !== undefined || body.chatId !== undefined || body.email !== undefined) {
+      return { error: "slack destinations use only their incoming webhook url" };
+    }
+    const url = parseSlackTarget(body.url);
+    if (typeof url !== "string") return url;
+    // The incoming-webhook path is the credential. The plaintext target column therefore carries
+    // only the Slack origin; the sealed secret carries the whole canonical URL used when sending.
+    return { kind, label, target: new URL(url).origin, secret: url };
+  }
+  if (body.url !== undefined || body.secret !== undefined || body.botToken !== undefined || body.chatId !== undefined) {
+    return { error: "email destinations use only the email recipient field" };
+  }
+  const target = validEmailAddress(body.email);
+  if (!target) return { error: "email must be a single valid email address" };
+  // A recipient is routing configuration, not a credential; unlike the other kinds there is no secret to seal.
+  return { kind, label, target, secret: "" };
 }
 
 function toQueue(row: QueueRow): AlertDeliveryRow {
   let event: AlertDeliveryEvent;
   try {
     event = JSON.parse(row.event_json) as AlertDeliveryEvent;
+    // Rows queued before incident-start tracking do not have the property at all.
+    if (event.incidentStartedAt === undefined) event.incidentStartedAt = null;
   } catch {
     event = {
       eventId: row.event_id,
@@ -380,6 +449,7 @@ function toQueue(row: QueueRow): AlertDeliveryRow {
       },
       kind: row.kind === "recovered" ? "recovered" : "firing",
       incidentId: row.incident_id,
+      incidentStartedAt: null,
       observedValue: null,
       threshold: null,
       sampleCount: null,
@@ -461,6 +531,7 @@ function transitionWire(row: AlertDeliveryRow, context: AlertDeliveryContext): R
     timestamp: event.timestamp,
     transition: event.kind,
     incidentId: event.incidentId,
+    incidentStartedAt: event.incidentStartedAt,
     project: context.project,
     bucket: context.bucket,
     rule: event.rule,
@@ -481,6 +552,7 @@ function testWire(deliveryId: string, context: AlertDeliveryContext, now: number
     timestamp: iso(now),
     transition: "test",
     incidentId: null,
+    incidentStartedAt: null,
     project: context.project,
     bucket: context.bucket,
     rule: null,
@@ -514,6 +586,197 @@ function telegramText(wire: Record<string, unknown>): string {
   if (/^https?:\/\//.test(link)) lines.push(`<a href="${escapeTelegram(link)}">Open dashboard</a>`);
   else if (link) lines.push(`Dashboard: ${escapeTelegram(link)}`);
   return lines.join("\n");
+}
+
+function escapeSlack(value: unknown): string {
+  return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/** MIME headers are single-line tokens; user-controlled subject text must never become a second header. */
+function headerSafe(value: unknown): string {
+  return String(value).replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+function durationText(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const units: [number, string][] = [
+    [86_400_000, "d"],
+    [3_600_000, "h"],
+    [60_000, "m"],
+    [1000, "s"],
+  ];
+  const parts: string[] = [];
+  let left = Math.round(ms);
+  for (const [size, suffix] of units) {
+    const n = Math.floor(left / size);
+    if (!n) continue;
+    parts.push(`${n}${suffix}`);
+    left -= n * size;
+    if (parts.length === 2) break;
+  }
+  return parts.join(" ") || "0s";
+}
+
+function metricValue(rule: AlertRuleSnapshot, value: number | null): string {
+  if (value === null) return "—";
+  if (rule.condition === "noData" || rule.condition === "staleGauge") return durationText(value);
+  if (rule.condition === "drop") return `${displayNumber(value)}%`;
+  if (rule.metric === "successRate") return `${displayNumber(value * 100)}%`;
+  return displayNumber(value);
+}
+
+/** Human-readable expected range implied by the condition, in the same units as the observed value. */
+function expectedRange(rule: AlertRuleSnapshot, threshold: number | null): string {
+  if (rule.condition === "noData") return threshold === null ? "data in the window" : `data within ${durationText(threshold)}`;
+  if (rule.condition === "staleGauge") return threshold === null ? "a fresh gauge reading" : `age ≤ ${durationText(threshold)}`;
+  if (threshold === null) return "—";
+  const value = metricValue(rule, threshold);
+  if (rule.condition === "above") return `≤ ${value}`;
+  if (rule.condition === "drop") return `drop < ${value}`;
+  return `≥ ${value}`;
+}
+
+interface NotificationFacts {
+  title: string;
+  state: string;
+  project: string;
+  bucket: string;
+  ruleLabel: string | null;
+  ruleName: string | null;
+  observed: string | null;
+  expected: string | null;
+  incidentDuration: string | null;
+  window: string | null;
+  incidentId: string | null;
+  dashboardLink: string;
+}
+
+function notificationFacts(wire: Record<string, unknown>): NotificationFacts {
+  const transition = typeof wire.transition === "string" ? wire.transition : "firing";
+  const title = transition === "recovered" ? "OpenCounter alert recovered" : transition === "test" ? "OpenCounter alert test" : "OpenCounter alert firing";
+  const state = transition === "recovered" ? "recovered" : transition === "test" ? "test" : "firing";
+  const rule = wire.rule && typeof wire.rule === "object" ? (wire.rule as AlertRuleSnapshot) : null;
+  const observedValue = typeof wire.observedValue === "number" ? wire.observedValue : null;
+  const threshold = typeof wire.threshold === "number" ? wire.threshold : null;
+  const started = typeof wire.incidentStartedAt === "string" ? Date.parse(wire.incidentStartedAt) : NaN;
+  const ended = typeof wire.timestamp === "string" ? Date.parse(wire.timestamp) : NaN;
+  const incidentDuration = Number.isFinite(started) && Number.isFinite(ended) ? durationText(Math.max(0, ended - started)) : null;
+  const window = wire.window && typeof wire.window === "object" ? (wire.window as { from?: unknown; to?: unknown }) : null;
+  return {
+    title,
+    state,
+    project: String(wire.project ?? "unknown"),
+    bucket: String(wire.bucket ?? "unknown"),
+    ruleLabel: rule?.label ?? null,
+    ruleName: rule?.name ?? null,
+    observed: rule ? metricValue(rule, observedValue) : null,
+    expected: rule ? expectedRange(rule, threshold) : null,
+    incidentDuration: transition === "test" ? null : incidentDuration,
+    window: window?.from && window.to ? `${window.from} – ${window.to}` : null,
+    incidentId: typeof wire.incidentId === "string" ? wire.incidentId : null,
+    dashboardLink: String(wire.dashboardLink ?? ""),
+  };
+}
+
+function linkIsSlackSafe(link: string): boolean {
+  return /^https?:\/\/[^\s|<>]+$/.test(link);
+}
+
+function slackText(wire: Record<string, unknown>): string {
+  const f = notificationFacts(wire);
+  const lines = [
+    `*${escapeSlack(f.title)}*`,
+    `Project: ${escapeSlack(f.project)}`,
+    `Bucket: ${escapeSlack(f.bucket)}`,
+  ];
+  if (f.ruleLabel !== null) lines.push(`Rule: ${escapeSlack(f.ruleLabel)} (${escapeSlack(f.ruleName ?? "")})`);
+  lines.push(`State: ${escapeSlack(f.state)}`);
+  if (f.observed !== null) lines.push(`Observed: ${escapeSlack(f.observed)}`);
+  if (f.expected !== null) lines.push(`Expected: ${escapeSlack(f.expected)}`);
+  if (f.incidentDuration !== null) lines.push(`Incident duration: ${escapeSlack(f.incidentDuration)}`);
+  if (f.window !== null) lines.push(`UTC window: ${escapeSlack(f.window)}`);
+  if (f.incidentId !== null) lines.push(`Incident: ${escapeSlack(f.incidentId)}`);
+  if (linkIsSlackSafe(f.dashboardLink)) lines.push(`<${escapeSlack(f.dashboardLink)}|Open dashboard>`);
+  else if (f.dashboardLink) lines.push(`Dashboard: ${escapeSlack(f.dashboardLink)}`);
+  return lines.join("\n");
+}
+
+function slackPayload(wire: Record<string, unknown>): Record<string, unknown> {
+  const text = slackText(wire);
+  return {
+    text,
+    blocks: [{ type: "section", text: { type: "mrkdwn", text } }],
+  };
+}
+
+interface EmailContent {
+  subject: string;
+  text: string;
+  html: string;
+}
+
+function emailContent(wire: Record<string, unknown>): EmailContent {
+  const f = notificationFacts(wire);
+  const rows: [string, string][] = [
+    ["Project", f.project],
+    ["Bucket", f.bucket],
+  ];
+  if (f.ruleLabel !== null) rows.push(["Rule", `${f.ruleLabel} (${f.ruleName ?? ""})`]);
+  rows.push(["State", f.state]);
+  if (f.observed !== null) rows.push(["Observed", f.observed]);
+  if (f.expected !== null) rows.push(["Expected", f.expected]);
+  if (f.incidentDuration !== null) rows.push(["Incident duration", f.incidentDuration]);
+  if (f.window !== null) rows.push(["UTC window", f.window]);
+  if (f.incidentId !== null) rows.push(["Incident", f.incidentId]);
+
+  const subject = headerSafe(`[OpenCounter] ${f.state}: ${f.ruleLabel ?? "alert test"} in ${f.bucket}`);
+  const text = [f.title, ...rows.map(([label, value]) => `${label}: ${value}`), f.dashboardLink ? `Dashboard: ${f.dashboardLink}` : ""].filter(Boolean).join("\n");
+  const items = rows.map(([label, value]) => `<li><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</li>`).join("");
+  const link = /^https?:\/\//.test(f.dashboardLink)
+    ? `<p><a href="${escapeHtml(f.dashboardLink)}">Open dashboard</a></p>`
+    : f.dashboardLink
+      ? `<p><strong>Dashboard:</strong> ${escapeHtml(f.dashboardLink)}</p>`
+      : "";
+  const html = `<!doctype html><html><body><h2>${escapeHtml(f.title)}</h2><ul>${items}</ul>${link}</body></html>`;
+  return { subject, text, html };
+}
+
+/** Races the provider promise with a timeout; the provider itself has no standard abort signal. */
+async function sendEmailWithTimeout(provider: AlertEmailProvider, message: EmailContent & { to: string; from: string }, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      provider.send(message).then(() => undefined),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error("email send timed out");
+          err.name = "TimeoutError";
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function emailFailure(err: unknown): DeliveryAttemptOutcome {
+  const timeout = typeof err === "object" && err !== null && "name" in err && /(abort|timeout)/i.test(String((err as { name?: unknown }).name));
+  if (timeout) return { ok: false, responseStatus: null, error: "email_timeout", retryable: true, retryAfterMs: null };
+  const code = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+  if (EMAIL_TRANSIENT.test(code.toUpperCase())) return { ok: false, responseStatus: null, error: "email_unavailable", retryable: true, retryAfterMs: null };
+  if (code) return { ok: false, responseStatus: null, error: "email_rejected", retryable: false, retryAfterMs: null };
+  return { ok: false, responseStatus: null, error: "email_send_failed", retryable: true, retryAfterMs: null };
 }
 
 async function fetchWithTimeout(fetcher: AlertFetch, url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
@@ -560,8 +823,8 @@ export class AlertDeliveryStore {
     const parsed = parseDestinationCreate(body);
     if ("error" in parsed) return parsed;
     const keys = this.secretKeys();
-    if (!keys.length) return "not_configured";
-    const sealed = await encryptSecret(keys[0]!, parsed.secret);
+    if (parsed.secret && !keys.length) return "not_configured";
+    const sealed = parsed.secret ? await encryptSecret(keys[0]!, parsed.secret) : "";
     // Encryption is asynchronous, so the cap and id checks happen only after it: concurrent
     // management calls can interleave at that await, but not inside this synchronous transaction.
     return this.transaction(() => {
@@ -586,7 +849,7 @@ export class AlertDeliveryStore {
     const row = this.destinationRow(id);
     if (!row) return null;
     for (const key of Object.keys(body)) if (!DESTINATION_FIELDS.has(key)) return { error: `Unknown field "${key}"` };
-    const kind: AlertDestinationKind = row.kind === "telegram" ? "telegram" : "webhook";
+    const kind = destinationKind(row.kind);
     if (body.kind !== undefined && body.kind !== kind) return { error: "kind cannot be changed" };
 
     let suppliedLabel: string | null = null;
@@ -597,7 +860,7 @@ export class AlertDeliveryStore {
     let suppliedTarget: string | null = null;
     let plaintext: string | null = null;
     if (kind === "webhook") {
-      if (body.botToken !== undefined || body.chatId !== undefined) return { error: "botToken and chatId are for telegram destinations" };
+      if (body.botToken !== undefined || body.chatId !== undefined || body.email !== undefined) return { error: "botToken, chatId and email are for their own destination kinds" };
       if (body.url !== undefined) {
         const parsed = parseWebhookTarget(body.url);
         if (typeof parsed !== "string") return parsed;
@@ -607,8 +870,8 @@ export class AlertDeliveryStore {
         plaintext = validWebhookSecret(body.secret);
         if (!plaintext) return { error: "secret must be 8 to 256 characters without control characters" };
       }
-    } else {
-      if (body.url !== undefined || body.secret !== undefined) return { error: "url and secret are for webhook destinations" };
+    } else if (kind === "telegram") {
+      if (body.url !== undefined || body.secret !== undefined || body.email !== undefined) return { error: "url, secret and email are for their own destination kinds" };
       if (body.chatId !== undefined) {
         const parsed = validChatId(body.chatId);
         if (!parsed) return { error: "chatId must be a Telegram chat id or @channel username" };
@@ -617,6 +880,25 @@ export class AlertDeliveryStore {
       if (body.botToken !== undefined) {
         plaintext = validBotToken(body.botToken);
         if (!plaintext) return { error: "botToken must look like a Telegram bot token" };
+      }
+    } else if (kind === "slack") {
+      if (body.secret !== undefined || body.botToken !== undefined || body.chatId !== undefined || body.email !== undefined) {
+        return { error: "slack destinations use only their incoming webhook url" };
+      }
+      if (body.url !== undefined) {
+        const parsed = parseSlackTarget(body.url);
+        if (typeof parsed !== "string") return parsed;
+        suppliedTarget = new URL(parsed).origin;
+        plaintext = parsed;
+      }
+    } else {
+      if (body.url !== undefined || body.secret !== undefined || body.botToken !== undefined || body.chatId !== undefined) {
+        return { error: "email destinations use only the email recipient field" };
+      }
+      if (body.email !== undefined) {
+        const parsed = validEmailAddress(body.email);
+        if (!parsed) return { error: "email must be a single valid email address" };
+        suppliedTarget = parsed;
       }
     }
     let suppliedSeal: string | null = null;
@@ -837,9 +1119,26 @@ export class AlertDeliveryStore {
     wire: Record<string, unknown>,
     timeoutMs: number,
     fetcher: AlertFetch,
+    context: AlertDeliveryContext,
     stillPending?: () => boolean,
   ): Promise<DeliveryAttemptOutcome> {
-    const kind: AlertDestinationKind = destination.kind === "telegram" ? "telegram" : "webhook";
+    const kind = destinationKind(destination.kind);
+    if (kind === "email") {
+      const recipient = validEmailAddress(destination.target);
+      if (!recipient) return { ok: false, responseStatus: null, error: "blocked_destination", retryable: false, retryAfterMs: null };
+      const from = validEmailAddress(context.emailFrom);
+      if (!context.emailProvider || !from) return { ok: false, responseStatus: null, error: "email_not_configured", retryable: true, retryAfterMs: null };
+      // The pre-send check is the same cancellation boundary as the network channels: a recovery
+      // or deletion that committed before this point must not produce a user-visible email.
+      if (stillPending && !stillPending()) return { ok: false, responseStatus: null, error: "cancelled_before_send", retryable: false, retryAfterMs: null };
+      try {
+        await sendEmailWithTimeout(context.emailProvider, { to: recipient, from, ...emailContent(wire) }, timeoutMs);
+      } catch (err) {
+        return emailFailure(err);
+      }
+      return { ok: true, responseStatus: null, error: null, retryable: false, retryAfterMs: null };
+    }
+
     let url: string;
     let body: string;
     const headers: Record<string, string> = { "content-type": "application/json", "user-agent": "opencounter-alerts/1" };
@@ -855,6 +1154,11 @@ export class AlertDeliveryStore {
       headers["x-opencounter-event-id"] = String(wire.eventId);
       headers["x-opencounter-timestamp"] = String(timestamp);
       headers["x-opencounter-signature"] = `t=${timestamp},v1=${signature}`;
+    } else if (kind === "slack") {
+      const target = parseSlackTarget(secret);
+      if (typeof target !== "string") return { ok: false, responseStatus: null, error: "blocked_destination", retryable: false, retryAfterMs: null };
+      url = target;
+      body = JSON.stringify(slackPayload(wire));
     } else {
       url = `https://api.telegram.org/bot${secret}/sendMessage`;
       body = JSON.stringify({
@@ -911,7 +1215,9 @@ export class AlertDeliveryStore {
     await this.resealSecrets();
     const destination = this.destinationRow(id);
     if (!destination) return null;
-    const secret = await this.plaintext(destination);
+    // Email recipients are routing configuration rather than a credential; unlike webhook secrets,
+    // bot tokens and Slack webhook URLs they do not become unavailable when an encryption key rotates away.
+    const secret = destinationKind(destination.kind) === "email" ? "" : await this.plaintext(destination);
     const deliveryId = `adt_${randomHex(8)}`;
     const outcome = secret === null
       ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
@@ -921,6 +1227,7 @@ export class AlertDeliveryStore {
           testWire(deliveryId, context, now),
           context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS,
           context.fetcher ?? ((url, init) => fetch(url, init)),
+          context,
         );
     this.noteDestination(id, outcome, deliveryId, Date.now());
     return { deliveryId, ...outcome };
@@ -974,7 +1281,7 @@ export class AlertDeliveryStore {
     if (!destination) {
       outcome = { ok: false, responseStatus: null, error: "destination_deleted", retryable: false, retryAfterMs: null };
     } else {
-      const secret = await this.plaintext(destination);
+      const secret = destinationKind(destination.kind) === "email" ? "" : await this.plaintext(destination);
       outcome = secret === null
         ? { ok: false, responseStatus: null, error: "secret_unavailable", retryable: true, retryAfterMs: null }
         : await this.send(
@@ -983,6 +1290,7 @@ export class AlertDeliveryStore {
             transitionWire(current, context),
             context.timeoutMs ?? ALERT_DELIVERY_TIMEOUT_MS,
             fetcher,
+            context,
             () => this.queueRow(current.deliveryId)?.status === "pending",
           );
     }

@@ -9,7 +9,11 @@ import {
   AlertDeliveryStore,
   blockedHostname,
   deliveryBackoffMs,
+  parseSlackTarget,
   parseWebhookTarget,
+  validEmailAddress,
+  type AlertDeliveryContext,
+  type AlertEmailProvider,
   type AlertFetch,
 } from "../src/alert-deliveries";
 import { Store } from "../src/store";
@@ -51,6 +55,7 @@ function deliveryEvent(kind: "firing" | "recovered", destinationIds = ["ad_hook"
     rule: snapshot(destinationIds),
     kind,
     incidentId,
+    incidentStartedAt: new Date(T0).toISOString(),
     observedValue: 2,
     threshold: 5,
     sampleCount: 3,
@@ -82,8 +87,8 @@ function transport(handler: (call: Call, n: number) => Promise<Response> | Respo
   return { calls, fetcher };
 }
 
-function context(fetcher: AlertFetch, timeoutMs = 5_000) {
-  return { bucket: "test", project: "shop", dashboardLink: (path: string) => `https://dash.example.com${path}`, fetcher, timeoutMs };
+function context(fetcher: AlertFetch, timeoutMs = 5_000, extra: Partial<AlertDeliveryContext> = {}): AlertDeliveryContext {
+  return { bucket: "test", project: "shop", dashboardLink: (path: string) => `https://dash.example.com${path}`, fetcher, timeoutMs, ...extra };
 }
 
 async function createWebhook(deliveries: AlertDeliveryStore, id = "ad_hook") {
@@ -93,6 +98,20 @@ async function createWebhook(deliveries: AlertDeliveryStore, id = "ad_hook") {
     T0,
   );
   expect(created).toMatchObject({ id, kind: "webhook" });
+  return created;
+}
+
+const SLACK_URL = "https://hooks.slack.com/services/T01234567/B01234567/slackSecretToken";
+
+async function createSlack(deliveries: AlertDeliveryStore, id = "ad_slack", url = SLACK_URL) {
+  const created = await deliveries.createDestination(id, { kind: "slack", label: "Slack ops", url }, T0);
+  expect(created).toMatchObject({ id, kind: "slack" });
+  return created;
+}
+
+async function createEmail(deliveries: AlertDeliveryStore, id = "ad_email", email = "ops@example.com") {
+  const created = await deliveries.createDestination(id, { kind: "email", label: "Email ops", email }, T0);
+  expect(created).toMatchObject({ id, kind: "email" });
   return created;
 }
 
@@ -139,6 +158,72 @@ describe("alert destination configuration", () => {
     expect(parseWebhookTarget("http://hooks.example.com/hook")).toHaveProperty("error");
     expect(parseWebhookTarget("https://user:pass@hooks.example.com/hook")).toHaveProperty("error");
     expect(parseWebhookTarget("https://hooks.example.com/hook")).toBe("https://hooks.example.com/hook");
+  });
+
+  it("validates Slack webhook URLs and keeps their secret path out of stored targets and responses", async () => {
+    expect(parseSlackTarget(SLACK_URL)).toBe(SLACK_URL);
+    for (const url of [
+      "https://example.com/services/T01234567/B01234567/slackSecretToken",
+      "https://hooks.slack.com/services/T01234567/B01234567",
+      "https://hooks.slack.com/services/T01234567/B01234567/slackSecretToken/extra",
+      "https://hooks.slack.com/services/T01234567/B01234567/slackSecretToken?x=1",
+      "https://user@hooks.slack.com/services/T01234567/B01234567/slackSecretToken",
+      "http://hooks.slack.com/services/T01234567/B01234567/slackSecretToken",
+    ]) {
+      expect(parseSlackTarget(url), url).toHaveProperty("error");
+    }
+
+    const { deliveries, sql } = setup();
+    const created = await createSlack(deliveries);
+    expect(created).toMatchObject({ target: "https://hooks.slack.com/", status: "never_used" });
+    expect(JSON.stringify(created)).not.toContain("slackSecretToken");
+    const raw = sql.exec<{ target: string; secret_enc: string }>(`SELECT target, secret_enc FROM alert_destinations WHERE id = 'ad_slack'`).toArray()[0]!;
+    expect(raw.target).toBe("https://hooks.slack.com");
+    expect(raw.target).not.toContain("slackSecretToken");
+    expect(raw.secret_enc).not.toContain("slackSecretToken");
+
+    const replacement = "https://hooks.slack.com/services/T76543210/B76543210/replacementSecret";
+    const updated = await deliveries.updateDestination("ad_slack", { url: replacement }, T0 + 1000);
+    expect(updated).toMatchObject({ target: "https://hooks.slack.com/" });
+    expect(JSON.stringify(updated)).not.toContain("replacementSecret");
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+    expect(await deliveries.testDestination("ad_slack", context(fetcher), T0 + 2000)).toMatchObject({ ok: true });
+    expect(calls[0]!.url).toBe(replacement);
+    expect(String(calls[0]!.init.body)).not.toContain("replacementSecret");
+  });
+
+  it("validates and redacts email recipients, rejecting header-injection characters", async () => {
+    for (const email of [
+      "ops@example.com",
+      "first.last+alerts@example.co.uk",
+    ]) expect(validEmailAddress(email)).toBe(email);
+    for (const email of [
+      "ops@example.com\r\nBcc: attacker@example.com",
+      "ops@example.com\nBcc: attacker@example.com",
+      "ops@@example.com",
+      "ops example@example.com",
+      "ops@example",
+      "ops@.example.com",
+      "ops@example..com",
+      " ops@example.com",
+    ]) expect(validEmailAddress(email), JSON.stringify(email)).toBeNull();
+
+    const { deliveries, sql } = setup();
+    const created = await createEmail(deliveries);
+    expect(created).toMatchObject({ target: "o…@example.com", status: "never_used" });
+    expect(JSON.stringify(created)).not.toContain("ops@example.com");
+    expect(sql.exec<{ target: string }>(`SELECT target FROM alert_destinations WHERE id = 'ad_email'`).toArray()[0]!.target).toBe("ops@example.com");
+
+    const bad = await deliveries.createDestination("ad_bad", { kind: "email", label: "Bad", email: "ops@example.com\r\nBcc: attacker@example.com" }, T0);
+    expect(bad).toHaveProperty("error");
+    const updated = await deliveries.updateDestination("ad_email", { email: "alerts@example.org" }, T0 + 1000);
+    expect(updated).toMatchObject({ target: "a…@example.org" });
+    expect(JSON.stringify(updated)).not.toContain("alerts@example.org");
+
+    // Recipients are not credentials, so email configuration does not depend on the encryption key.
+    const keyless = setup([]);
+    expect(await keyless.deliveries.createDestination("ad_email", { kind: "email", label: "Email", email: "ops@example.com" }, T0)).toMatchObject({ kind: "email" });
+    expect(await keyless.deliveries.createDestination("ad_hook", { kind: "webhook", label: "Hook", url: "https://hooks.example.com/x", secret: "webhook-secret" }, T0)).toBe("not_configured");
   });
 
   it("updates destination metadata and rotates secrets without ever returning them", async () => {
@@ -261,6 +346,140 @@ describe("alert delivery transport", () => {
     expect(payload.text).toContain("Checkout &lt;low&gt; &amp; &quot;quoted&quot;");
     expect(payload.text).not.toContain("Checkout <low>");
     expect(payload.text).toContain('<a href="https://dash.example.com/dashboard#b/test/alerts?rule=al_rule">Open dashboard</a>');
+  });
+
+  it("sends compact escaped Slack firing and recovery messages without mention injection", async () => {
+    const { deliveries } = setup();
+    await createSlack(deliveries);
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+
+    const firing = deliveryEvent("firing", ["ad_slack"], "inc_slack");
+    firing.timestamp = new Date(T0 + 2 * MIN).toISOString();
+    firing.windowFrom = new Date(T0 + 2 * MIN - 5 * MIN).toISOString();
+    firing.windowTo = firing.timestamp;
+    firing.rule.label = "Checkout <!channel> <@U123> & ops";
+    deliveries.enqueue([firing], T0);
+    await deliveries.processDue(T0, 10, context(fetcher));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(SLACK_URL);
+    const headers = calls[0]!.init.headers as Record<string, string>;
+    expect(headers["x-opencounter-signature"]).toBeUndefined();
+    const firingPayload = JSON.parse(String(calls[0]!.init.body)) as { text: string; blocks: { text: { text: string } }[] };
+    expect(firingPayload.text).toBe(firingPayload.blocks[0]!.text.text);
+    expect(firingPayload.text).toContain("State: firing");
+    expect(firingPayload.text).toContain("Observed: 2");
+    expect(firingPayload.text).toContain("Expected: ≥ 5");
+    expect(firingPayload.text).toContain("Incident duration: 2m");
+    expect(firingPayload.text).toContain("UTC window:");
+    expect(firingPayload.text).toContain("<https://dash.example.com/dashboard#b/test/alerts?rule=al_rule|Open dashboard>");
+    expect(firingPayload.text).toContain("&lt;!channel&gt; &lt;@U123&gt; &amp; ops");
+    expect(firingPayload.text).not.toContain("<!channel>");
+    expect(firingPayload.text).not.toContain("<@U123>");
+
+    const recovered = deliveryEvent("recovered", ["ad_slack"], "inc_slack");
+    recovered.timestamp = new Date(T0 + 4 * MIN).toISOString();
+    recovered.windowFrom = new Date(T0 + 4 * MIN - 5 * MIN).toISOString();
+    recovered.windowTo = recovered.timestamp;
+    deliveries.enqueue([recovered], T0 + 1000);
+    await deliveries.processDue(T0 + 1000, 10, context(fetcher));
+    const recoveryPayload = JSON.parse(String(calls[1]!.init.body)) as { text: string };
+    expect(recoveryPayload.text).toContain("OpenCounter alert recovered");
+    expect(recoveryPayload.text).toContain("State: recovered");
+    expect(recoveryPayload.text).toContain("Incident duration: 4m");
+  });
+
+  it("sends compact escaped email firing and recovery messages with a header-safe subject", async () => {
+    const { deliveries } = setup();
+    await createEmail(deliveries);
+    const sent: Parameters<AlertEmailProvider["send"]>[0][] = [];
+    const emailProvider: AlertEmailProvider = { send: async (message) => { sent.push(message); } };
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+    const emailContext = (timeoutMs = 5_000) => context(fetcher, timeoutMs, { emailProvider, emailFrom: "alerts@example.com" });
+
+    const firing = deliveryEvent("firing", ["ad_email"], "inc_email");
+    firing.timestamp = new Date(T0 + 2 * MIN).toISOString();
+    firing.rule.label = "Checkout <script>\r\nBcc: attacker@example.com";
+    deliveries.enqueue([firing], T0);
+    await deliveries.processDue(T0, 10, emailContext());
+
+    expect(calls).toEqual([]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ to: "ops@example.com", from: "alerts@example.com" });
+    expect(sent[0]!.subject).not.toMatch(/[\r\n]/);
+    expect(sent[0]!.subject).toContain("firing");
+    expect(sent[0]!.text).toContain("State: firing");
+    expect(sent[0]!.text).toContain("Observed: 2");
+    expect(sent[0]!.text).toContain("Expected: ≥ 5");
+    expect(sent[0]!.text).toContain("Incident duration: 2m");
+    expect(sent[0]!.text).toContain("Dashboard: https://dash.example.com/dashboard#b/test/alerts?rule=al_rule");
+    expect(sent[0]!.html).toContain("Checkout &lt;script&gt;");
+    expect(sent[0]!.html).not.toContain("Checkout <script>");
+    expect(sent[0]!.html).toContain('<a href="https://dash.example.com/dashboard#b/test/alerts?rule=al_rule">Open dashboard</a>');
+
+    const recovered = deliveryEvent("recovered", ["ad_email"], "inc_email");
+    recovered.timestamp = new Date(T0 + 3 * MIN).toISOString();
+    deliveries.enqueue([recovered], T0 + 1000);
+    await deliveries.processDue(T0 + 1000, 10, emailContext());
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.subject).toContain("recovered");
+    expect(sent[1]!.text).toContain("State: recovered");
+    expect(sent[1]!.text).toContain("Incident duration: 3m");
+  });
+
+  it("reports missing email provider settings without using fetch or losing the queued delivery", async () => {
+    for (const withProvider of [false, true]) {
+      const { deliveries } = setup();
+      await createEmail(deliveries);
+      const emailProvider: AlertEmailProvider = { send: async () => ({ ok: true }) };
+      const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+      deliveries.enqueue([deliveryEvent("firing", ["ad_email"], `inc_missing_${withProvider}`)], T0);
+      await deliveries.processDue(T0, 10, context(fetcher, 5_000, withProvider ? { emailProvider } : {}));
+      expect(calls).toEqual([]);
+      expect(deliveries.listDeliveries()[0]).toMatchObject({ status: "pending", error: "email_not_configured", attempts: 1 });
+      expect(deliveries.getDestination("ad_email")).toMatchObject({ status: "failing", lastFailure: "email_not_configured" });
+    }
+  });
+
+  it("sanitizes email provider failures and retries transient provider errors", async () => {
+    for (const [code, expected, status] of [
+      ["E_VALIDATION_ERROR", "email_rejected", "failed"],
+      ["E_RATE_LIMIT_EXCEEDED", "email_unavailable", "pending"],
+    ] as const) {
+      const { deliveries } = setup();
+      await createEmail(deliveries);
+      const emailProvider: AlertEmailProvider = {
+        send: async () => {
+          throw Object.assign(new Error("recipient ops@example.com provider secret detail"), { code });
+        },
+      };
+      const { fetcher } = transport(() => new Response(null, { status: 200 }));
+      deliveries.enqueue([deliveryEvent("firing", ["ad_email"])], T0);
+      await deliveries.processDue(T0, 10, context(fetcher, 5_000, { emailProvider, emailFrom: "alerts@example.com" }));
+      expect(deliveries.listDeliveries()[0]).toMatchObject({ status, error: expected });
+      const rendered = JSON.stringify(deliveries.getDestination("ad_email"));
+      expect(rendered).not.toContain("provider secret detail");
+      expect(rendered).not.toContain("ops@example.com");
+    }
+  });
+
+  it("applies delivery success and retry state independently across webhook, Slack and email", async () => {
+    const { deliveries } = setup();
+    await createWebhook(deliveries);
+    await createSlack(deliveries);
+    await createEmail(deliveries);
+    const emailProvider: AlertEmailProvider = { send: async () => ({ ok: true }) };
+    const { calls, fetcher } = transport((call) => new Response(null, { status: call.url.startsWith("https://hooks.example.com") ? 500 : 200 }));
+    deliveries.enqueue([deliveryEvent("firing", ["ad_hook", "ad_slack", "ad_email"], "inc_mixed")], T0);
+    const result = await deliveries.processDue(T0, 10, context(fetcher, 5_000, { emailProvider, emailFrom: "alerts@example.com" }));
+
+    expect(result).toMatchObject({ attempted: 3, succeeded: 2, failed: 0, retried: 1 });
+    const rows = deliveries.listDeliveries();
+    expect(rows.find((row) => row.destinationId === "ad_hook")).toMatchObject({ status: "pending", error: "http_500" });
+    expect(rows.find((row) => row.destinationId === "ad_slack")).toMatchObject({ status: "succeeded", responseStatus: 200 });
+    expect(rows.find((row) => row.destinationId === "ad_email")).toMatchObject({ status: "succeeded", responseStatus: null });
+    expect(new Set(rows.map((row) => row.deliveryId)).size).toBe(3);
+    expect(calls.map((call) => call.url).sort()).toEqual([SLACK_URL, "https://hooks.example.com/opencounter?tenant=a"].sort());
   });
 
   it("keeps one logical delivery per transition and destination and reuses its delivery id across retries", async () => {
@@ -436,6 +655,22 @@ describe("alert delivery transport", () => {
     const { fetcher } = transport(() => new Response(null, { status: 200 }));
     await restored.processDue(withoutKeys.listDeliveries()[0]!.nextAttemptAt!, 10, context(fetcher));
     expect(restored.listDeliveries()[0]).toMatchObject({ status: "succeeded", attempts: 2 });
+  });
+
+  it("delivers queue rows written before incident-start tracking", async () => {
+    const { deliveries, sql } = setup();
+    await createWebhook(deliveries);
+    deliveries.enqueue([deliveryEvent("firing")], T0);
+    const row = deliveries.listDeliveries()[0]!;
+    const stored = sql.exec<{ event_json: string }>(`SELECT event_json FROM alert_deliveries WHERE delivery_id = ?`, row.deliveryId).toArray()[0]!.event_json;
+    const oldFormat = JSON.parse(stored) as Record<string, unknown>;
+    delete oldFormat.incidentStartedAt;
+    sql.exec(`UPDATE alert_deliveries SET event_json = ? WHERE delivery_id = ?`, JSON.stringify(oldFormat), row.deliveryId);
+
+    const { calls, fetcher } = transport(() => new Response(null, { status: 200 }));
+    await deliveries.processDue(T0, 10, context(fetcher));
+    expect(deliveries.listDeliveries()[0]).toMatchObject({ status: "succeeded" });
+    expect(JSON.parse(String(calls[0]!.init.body))).toMatchObject({ incidentStartedAt: null });
   });
 
   it("survives a restart because queue rows, event payloads and encrypted secrets are durable", async () => {

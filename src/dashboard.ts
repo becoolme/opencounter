@@ -3544,22 +3544,30 @@ function alertsPage(v, main) {
   const dBucketSelect = el("select", { "aria-label": "Destination bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
   const dKindSel = el("select", {},
     el("option", { value: "webhook", text: "HTTPS webhook" }),
-    el("option", { value: "telegram", text: "Telegram" }));
+    el("option", { value: "telegram", text: "Telegram" }),
+    el("option", { value: "slack", text: "Slack" }),
+    el("option", { value: "email", text: "Email" }));
   const dLabelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Operations" });
   const dUrlInput = el("input", { type: "url", placeholder: "https://hooks.example.com/opencounter" });
   const dSecretInput = el("input", { type: "password", autocomplete: "new-password", placeholder: "Signing secret" });
   const dTokenInput = el("input", { type: "password", autocomplete: "off", placeholder: "123456:…" });
   const dChatInput = el("input", { type: "text", placeholder: "-100… or @channel" });
+  const dSlackInput = el("input", { type: "url", placeholder: "https://hooks.slack.com/services/…" });
+  const dEmailInput = el("input", { type: "email", placeholder: "ops@example.com" });
   const dUrlLabel = el("label", {}, "Webhook URL", dUrlInput);
   const dSecretLabel = el("label", {}, "Signing secret", dSecretInput);
   const dTokenLabel = el("label", {}, "Bot token", dTokenInput);
   const dChatLabel = el("label", {}, "Chat or channel", dChatInput);
+  const dSlackLabel = el("label", {}, "Slack webhook URL", dSlackInput);
+  const dEmailLabel = el("label", {}, "Email recipient", dEmailInput);
   const syncDestinationFields = () => {
-    const telegram = dKindSel.value === "telegram";
-    dUrlLabel.hidden = telegram;
-    dSecretLabel.hidden = telegram;
-    dTokenLabel.hidden = !telegram;
-    dChatLabel.hidden = !telegram;
+    const kind = dKindSel.value;
+    dUrlLabel.hidden = kind !== "webhook";
+    dSecretLabel.hidden = kind !== "webhook";
+    dTokenLabel.hidden = kind !== "telegram";
+    dChatLabel.hidden = kind !== "telegram";
+    dSlackLabel.hidden = kind !== "slack";
+    dEmailLabel.hidden = kind !== "email";
   };
   dKindSel.addEventListener("change", syncDestinationFields);
   const buildDestinationBody = () => {
@@ -3573,11 +3581,21 @@ function alertsPage(v, main) {
       if (!secret && !editingDestination) return "Enter the webhook signing secret.";
       return { bucket: dBucketSelect.value, body: { kind, label, ...(url ? { url } : {}), ...(secret ? { secret } : {}) } };
     }
-    const botToken = dTokenInput.value.trim();
-    const chatId = dChatInput.value.trim();
-    if (!botToken && !editingDestination) return "Enter the Telegram bot token.";
-    if (!chatId && !editingDestination) return "Enter the Telegram chat id or @channel username.";
-    return { bucket: dBucketSelect.value, body: { kind, label, ...(chatId ? { chatId } : {}), ...(botToken ? { botToken } : {}) } };
+    if (kind === "telegram") {
+      const botToken = dTokenInput.value.trim();
+      const chatId = dChatInput.value.trim();
+      if (!botToken && !editingDestination) return "Enter the Telegram bot token.";
+      if (!chatId && !editingDestination) return "Enter the Telegram chat id or @channel username.";
+      return { bucket: dBucketSelect.value, body: { kind, label, ...(chatId ? { chatId } : {}), ...(botToken ? { botToken } : {}) } };
+    }
+    if (kind === "slack") {
+      const url = dSlackInput.value.trim();
+      if (!url && !editingDestination) return "Enter the Slack incoming webhook URL.";
+      return { bucket: dBucketSelect.value, body: { kind, label, ...(url ? { url } : {}) } };
+    }
+    const email = dEmailInput.value.trim();
+    if (!email && !editingDestination) return "Enter the email recipient.";
+    return { bucket: dBucketSelect.value, body: { kind, label, ...(email ? { email } : {}) } };
   };
   const closeDestinationForm = () => {
     editingDestination = null;
@@ -3597,6 +3615,8 @@ function alertsPage(v, main) {
     dSecretInput.value = "";
     dTokenInput.value = "";
     dChatInput.value = "";
+    dSlackInput.value = "";
+    dEmailInput.value = "";
     syncDestinationFields();
     destinationForm.hidden = false;
     addDestinationBtn.hidden = true;
@@ -3628,9 +3648,9 @@ function alertsPage(v, main) {
   } },
     el("div", { class: "two" }, el("label", {}, "Bucket", dBucketSelect), el("label", {}, "Kind", dKindSel)),
     el("label", {}, "Label", dLabelInput),
-    el("div", { class: "two" }, dUrlLabel, dSecretLabel, dTokenLabel, dChatLabel),
+    el("div", { class: "two" }, dUrlLabel, dSecretLabel, dTokenLabel, dChatLabel, dSlackLabel, dEmailLabel),
     el("div", { class: "row" }, saveDestinationBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeDestinationForm }), dMsg),
-    el("span", { class: "msg", text: "Webhook endpoints must be public HTTPS and redirects are not followed. Telegram content is escaped. Targets are shown here only redacted." }));
+    el("span", { class: "msg", text: "Webhook endpoints must be public HTTPS and redirects are not followed. Slack and email content is escaped. Email uses the deployment's optional email provider. Targets are shown here only redacted." }));
 
   const destinationRow = (d) => {
     const state = d.status === "never_used" ? "not used" : d.status;
@@ -3956,7 +3976,7 @@ function alertsPage(v, main) {
       destinations.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       count.textContent = String(rows.length);
       destinationCount.textContent = String(destinations.length);
-      destinationRowsBox.replaceChildren(...(destinations.length ? destinations.map(destinationRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No destinations yet. Add a webhook or Telegram destination, test it, then select it on alert rules." })]));
+      destinationRowsBox.replaceChildren(...(destinations.length ? destinations.map(destinationRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No destinations yet. Add a webhook, Telegram, Slack or email destination, test it, then select it on alert rules." })]));
       rowsBox.replaceChildren(...(rows.length ? rows.map(alertRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No alerts yet. Add one to watch for silence, stale gauges, thresholds, drops or low success rates." })]));
       if (!form.hidden) renderRuleDestinations(firstList ? editing.destinationIds : undefined);
       if (wanted && !historyKey && !historyOpen) {
@@ -3973,7 +3993,7 @@ function alertsPage(v, main) {
     el("div", { style: "max-width:820px" },
       el("div", { class: "crumb", text: "Alerts" }),
       el("h1", { text: "Alerts" }),
-      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once, and selected destinations receive signed webhooks or Telegram messages with retries." })),
+      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once, and selected destinations receive signed webhooks, Telegram, Slack or email messages with retries." })),
     el("section", { class: "panel", "aria-label": "Alert destinations" },
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Destinations" }), destinationCount), addDestinationBtn),
       destinationRowsBox, destinationForm),

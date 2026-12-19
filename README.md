@@ -30,6 +30,8 @@ pnpm deploy
 
 Locally: copy `.dev.vars.example` to `.dev.vars`, then `pnpm dev`.
 
+Optional email alert destinations use Cloudflare Email Service: onboard a sending domain (for example `pnpm wrangler email sending enable yourdomain.com`; the domain must use Cloudflare DNS), uncomment the `EMAIL` `send_email` binding in `wrangler.jsonc`, and set the `ALERTS_EMAIL_FROM` var to a sender on that domain. The binding can optionally restrict sender or recipient addresses. No additional API token is needed; without this optional setup the deployment and all other alert destinations work normally, and email deliveries report `email_not_configured`. See [Alert destinations and delivery](#alert-destinations-and-delivery).
+
 The Worker serves a landing page at `/`, the API reference at `/docs` (with examples that use its own URL) and the
 dashboard at `/dashboard`. `GET /health` returns JSON.
 
@@ -996,9 +998,9 @@ curl -X DELETE https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization
 
 ### Alert destinations and delivery
 
-A destination is a public HTTPS webhook or a Telegram chat. Webhook endpoints must use HTTPS without credentials in
+A destination is a public HTTPS webhook, Telegram chat, Slack incoming webhook or email recipient. Webhook endpoints must use HTTPS without credentials in
 the URL; loopback, private, link-local, local and single-label internal hostnames are rejected, and redirects are
-never followed. Create, test and inspect redacted status with a manage key:
+never followed. Slack accepts only the exact incoming-webhook path on `hooks.slack.com` or `hooks.slack-gov.com`; the webhook URL is its credential and is write-only. Email recipients are validated as a single address. Create, test and inspect redacted status with a manage key:
 
 ```bash
 # Generic signed webhook; the secret is write-only and never appears in responses
@@ -1007,6 +1009,12 @@ curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authoriza
 # Telegram; chatId can be a numeric chat id or @channel username
 curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
   -d '{"kind":"telegram","label":"Operations Telegram","botToken":"123456:…","chatId":"-1001234567890"}'
+# Slack incoming webhook; the URL is write-only and never appears in responses
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"slack","label":"Operations Slack","url":"https://hooks.slack.com/services/T…/B…/…"}'
+# Email recipient; requires the optional EMAIL binding and ALERTS_EMAIL_FROM sender described in Deploy
+curl -X POST https://<worker>/v1/buckets/myapp/alerts/destinations -H "authorization: Bearer $MANAGE_KEY" \
+  -d '{"kind":"email","label":"Operations email","email":"ops@example.com"}'
 
 DESTINATION_ID=ad_0123456789abcdef
 curl -X POST "https://<worker>/v1/buckets/myapp/alerts/destinations/$DESTINATION_ID/test" -H "authorization: Bearer $MANAGE_KEY"
@@ -1017,9 +1025,9 @@ curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization:
   -d "{\"destinationIds\":[\"$DESTINATION_ID\"]}"
 ```
 
-Destination responses show only a redacted target (the webhook origin, or the end of the Telegram chat id), status,
+Destination responses show only a redacted target (the webhook or Slack origin, the end of the Telegram chat id, or a masked email address), status,
 last success, a sanitized failure code and last delivery ID. Secrets are sealed with `ALERTS_SECRET_KEY` when set,
-otherwise `ADMIN_TOKEN`. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
+otherwise `ADMIN_TOKEN`; Slack's complete webhook URL is stored only in that sealed form. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
 minute, then answers `429 rate_limited` with `retry-after`.
 
 After introducing `ALERTS_SECRET_KEY`, secrets sealed with the admin token stay readable for as long as `ADMIN_TOKEN`
@@ -1029,14 +1037,14 @@ test notification itself fails. Without `ALERTS_SECRET_KEY`, rotating `ADMIN_TOK
 they are entered again, and so does changing `ALERTS_SECRET_KEY` itself.
 
 Keep Workers Traces disabled for alert delivery, as this repository's default configuration does: automatic fetch
-spans can record outbound URLs, including webhook query strings and Telegram's required bot-token path.
+spans can record outbound URLs, including webhook query strings, Slack webhook secret paths and Telegram's required bot-token path.
 
 Webhook payloads contain `project`, `bucket`, the sanitized `rule` snapshot, `observedValue`, `threshold`,
 `sampleCount`, UTC `window`, `incidentId`, `transition`, `eventId`, a stable `deliveryId` and `dashboardLink`.
 Webhook requests carry `x-opencounter-timestamp` and `x-opencounter-signature` as
 `t=<unix seconds>,v1=<hex HMAC-SHA256>`; the signed string is `<timestamp>.<raw request body>`. Receivers should use
 the timestamp for replay tolerance and deduplicate retried attempts by `deliveryId`. Telegram messages carry the same
-details in escaped HTML.
+details in escaped HTML. Slack and email messages are compact firing/recovery notifications with the state, observed value, expected range, incident duration, UTC window and authenticated dashboard link. Slack user-controlled text is mrkdwn-escaped so `<!channel>` and `<@user>` cannot become mentions; email is sent as both HTML and text, with HTML escaped and control characters removed from the subject so recipients and subjects cannot inject headers.
 
 Firing and recovery notifications are queued atomically with their incident transitions, keyed by transition and
 destination, so restarts and duplicate alarms do not create another logical notification. A bucket sends to up to 5
@@ -1055,7 +1063,7 @@ so idle buckets detect silence and stale gauges. Alert evaluations and delivery 
 work continues on later wakes. The dashboard **Alerts** tab has destination setup and tests, per-rule destination
 selection, the rule editor, preview, pause/resume, history and delete. Storage is additive: opening an existing bucket
 creates or upgrades `alerts`, `alert_transitions`, `alert_incidents`, `alert_destinations` and `alert_deliveries`
-automatically; existing rules start with no destinations, and existing clients, counts, marks, stats, monitors and
+automatically; existing rules start with no destinations, transitions written before incident-start tracking have `incidentStartedAt: null`, and existing clients, counts, marks, stats, monitors and
 scoped access are unchanged. A runnable curl walkthrough lives in [examples/alerts](examples/alerts/README.md).
 
 ## Charts
@@ -1475,6 +1483,8 @@ open.
 | `ADMIN_TOKEN` | secret | — | Required for every admin endpoint and for queries without an API key |
 | `ALERTS_SECRET_KEY` | secret | — | Optional separate key sealing alert destination secrets; `ADMIN_TOKEN` is the fallback. [Reseal](#alert-destinations-and-delivery) before rotating `ADMIN_TOKEN` |
 | `PUBLIC_BASE_URL` | var | — | Optional public origin used for absolute dashboard links in alert notifications |
+| `EMAIL` | `send_email` binding | — | Optional Cloudflare Email Service binding for email alert destinations |
+| `ALERTS_EMAIL_FROM` | var | — | Sender address required only when email alert destinations are used; must belong to the onboarded sending domain |
 | `RAW_RETENTION_DAYS` | var | `90` | Default days to keep raw events; `0` keeps none. A saved [retention setting](#data-retention) overrides it |
 | `ARCHIVE` | R2 binding | — | Optional. [Archives](#archive-to-r2) raw events before retention removes them |
 

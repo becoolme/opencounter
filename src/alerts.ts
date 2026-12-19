@@ -78,6 +78,7 @@ export const ALERTS_SCHEMA = [
     observed_value REAL,
     threshold REAL,
     sample_count INTEGER,
+    incident_started_at INTEGER,
     window_from INTEGER,
     window_to INTEGER,
     dashboard_link TEXT NOT NULL
@@ -145,6 +146,7 @@ export function ensureAlertSchema(sql: SqlLike): void {
   const rules = columns("alerts");
   if (rules.size && !rules.has("destination_ids")) sql.exec(`ALTER TABLE alerts ADD COLUMN destination_ids TEXT NOT NULL DEFAULT '[]'`);
   const transitions = columns("alert_transitions");
+  if (transitions.size && !transitions.has("incident_started_at")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN incident_started_at INTEGER`);
   if (transitions.size && !transitions.has("window_from")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN window_from INTEGER`);
   if (transitions.size && !transitions.has("window_to")) sql.exec(`ALTER TABLE alert_transitions ADD COLUMN window_to INTEGER`);
 }
@@ -242,6 +244,8 @@ export interface AlertTransition {
   observedValue: number | null;
   threshold: number | null;
   sampleCount: number | null;
+  /** When the incident opened, ISO 8601. Null for non-incident transitions and rows written before it was stored. */
+  incidentStartedAt: string | null;
   /** UTC evaluation window that produced the transition, ISO 8601. Null only in rows written before it was stored. */
   windowFrom: string | null;
   windowTo: string | null;
@@ -256,6 +260,8 @@ export interface AlertDeliveryEvent {
   rule: AlertRuleSnapshot;
   kind: AlertTransitionKind;
   incidentId: string | null;
+  /** When the incident opened; null on rows queued before the field existed. */
+  incidentStartedAt: string | null;
   observedValue: number | null;
   threshold: number | null;
   sampleCount: number | null;
@@ -626,6 +632,7 @@ export function alertDelivery(transition: AlertTransition): AlertDeliveryEvent {
     rule: transition.rule,
     kind: transition.kind,
     incidentId: transition.incidentId,
+    incidentStartedAt: transition.incidentStartedAt,
     observedValue: transition.observedValue,
     threshold: transition.threshold,
     sampleCount: transition.sampleCount,
@@ -674,6 +681,7 @@ interface TransitionRow {
   observed_value: number | null;
   threshold: number | null;
   sample_count: number | null;
+  incident_started_at: number | null;
   window_from: number | null;
   window_to: number | null;
   dashboard_link: string;
@@ -815,6 +823,7 @@ function toTransition(row: TransitionRow): AlertTransition {
     observedValue: row.observed_value === null ? null : Number(row.observed_value),
     threshold: row.threshold === null ? null : Number(row.threshold),
     sampleCount: row.sample_count === null ? null : Number(row.sample_count),
+    incidentStartedAt: row.incident_started_at === null ? null : iso(Number(row.incident_started_at)),
     windowFrom: row.window_from === null ? null : iso(Number(row.window_from)),
     windowTo: row.window_to === null ? null : iso(Number(row.window_to)),
     dashboardLink: row.dashboard_link,
@@ -1078,11 +1087,13 @@ export class AlertStore {
     let cooldownUntil = rule.cooldownUntil === null ? null : Date.parse(rule.cooldownUntil);
     let transitionKind: AlertTransitionKind | null = null;
     let transitionIncidentId: string | null = null;
+    let transitionIncidentStartedAt: number | null = null;
 
     if (evaluation.outcome === "ok") {
       if (status === "firing") {
         transitionKind = "recovered";
         transitionIncidentId = incidentId;
+        transitionIncidentStartedAt = incidentStartedAt;
         status = "recovered";
         consecutive = 0;
         cooldownUntil = now + rule.cooldownMs;
@@ -1110,6 +1121,7 @@ export class AlertStore {
           incidentStartedAt = now;
           transitionKind = "firing";
           transitionIncidentId = id;
+          transitionIncidentStartedAt = now;
           consecutive = 1;
           cooldownUntil = null;
         }
@@ -1124,6 +1136,7 @@ export class AlertStore {
           incidentStartedAt = now;
           transitionKind = "firing";
           transitionIncidentId = id;
+          transitionIncidentStartedAt = now;
           consecutive = 1;
           cooldownUntil = null;
         } else {
@@ -1167,6 +1180,7 @@ export class AlertStore {
           timestamp: atIso,
           kind: transitionKind,
           incidentId: transitionIncidentId,
+          incidentStartedAt: transitionIncidentStartedAt === null ? null : iso(transitionIncidentStartedAt),
           ruleId: rule.id,
           rule: alertRuleSnapshot(updated),
           observedValue: evaluation.observedValue,
@@ -1178,8 +1192,8 @@ export class AlertStore {
         };
         lastTransitionAt = atIso;
         this.sql.exec(
-          `INSERT INTO alert_transitions (event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, window_from, window_to, dashboard_link)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO alert_transitions (event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, incident_started_at, window_from, window_to, dashboard_link)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           transition.eventId,
           transition.ruleId,
           transition.incidentId,
@@ -1189,6 +1203,7 @@ export class AlertStore {
           transition.observedValue,
           transition.threshold,
           transition.sampleCount,
+          transitionIncidentStartedAt,
           Date.parse(evaluation.from),
           Date.parse(evaluation.to),
           transition.dashboardLink,
@@ -1299,7 +1314,7 @@ export class AlertStore {
     const filter = where.length ? `WHERE ${where.join(" AND ")}` : "";
     return this.sql
       .exec<TransitionRow>(
-        `SELECT event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, window_from, window_to, dashboard_link
+        `SELECT event_id, rule_id, incident_id, kind, timestamp, rule_snapshot, observed_value, threshold, sample_count, incident_started_at, window_from, window_to, dashboard_link
          FROM alert_transitions ${filter} ORDER BY seq DESC LIMIT ?`,
         ...bindings,
         Math.max(1, Math.min(1000, Math.floor(q.limit))),
