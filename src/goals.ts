@@ -160,7 +160,19 @@ export interface GoalReportFilter {
   input: string | null;
 }
 
+export const GOAL_REPORT_METRICS = [
+  "conversions",
+  "converted_visitors",
+  "converted_visits",
+  "visit_conversion_rate",
+  "orphaned_conversions",
+  "cross_boundary_conversions",
+  "unfinalized_visit_conversions",
+] as const;
+export type GoalReportMetric = (typeof GOAL_REPORT_METRICS)[number];
+
 export interface GoalReportQuery extends ReportTimeQuery {
+  metrics: GoalReportMetric[];
   dimensions: GoalDimensionRef[];
   filters: GoalReportFilter[];
   filterInput: Record<string, string | null>;
@@ -185,6 +197,23 @@ export function goalReportDimension(rawName: string): GoalDimensionRef | string 
 export function parseGoalReportQuery(q: URLSearchParams, now: number): GoalReportQuery | string {
   const time = parseReportTimeQuery(q, now);
   if (typeof time === "string") return time;
+  const metrics: GoalReportMetric[] = [];
+  const metricKeys = new Set<string>();
+  const rawMetrics = q.get("metrics");
+  if (rawMetrics !== null && rawMetrics !== "") {
+    for (const part of rawMetrics.split(",")) {
+      if (!(GOAL_REPORT_METRICS as readonly string[]).includes(part)) {
+        return `Unknown conversion metric "${part}"; use ${GOAL_REPORT_METRICS.join(", ")}`;
+      }
+      if (metricKeys.has(part)) return `metric "${part}" is repeated`;
+      metricKeys.add(part);
+      metrics.push(part as GoalReportMetric);
+    }
+    if (!metrics.length) return "metrics must not be empty";
+  } else {
+    metrics.push(...GOAL_REPORT_METRICS);
+  }
+
   const dimensions: GoalDimensionRef[] = [];
   const dimensionKeys = new Set<string>();
   if (q.has("by") && q.get("by") !== "") {
@@ -232,6 +261,7 @@ export function parseGoalReportQuery(q: URLSearchParams, now: number): GoalRepor
   if (!Number.isInteger(limit) || limit < 1 || limit > REPORT_LIMITS.maxRows) return `limit must be an integer from 1 to ${REPORT_LIMITS.maxRows}`;
   const built: GoalReportQuery = {
     ...time,
+    metrics,
     dimensions,
     filters,
     filterInput,
@@ -547,6 +577,18 @@ export function sortGoalReportRows(rows: GoalReportRow[], query: GoalReportQuery
   });
 }
 
+/** The selected public metrics, always beside the finalized-visit population that makes the rate auditable. */
+export function goalReportMetrics(query: GoalReportQuery, counts: GoalReportCounts): Record<string, number | null> {
+  const out: Record<string, number | null> = {};
+  for (const metric of query.metrics) out[metric] = counts[metric];
+  if (query.metrics.includes("visit_conversion_rate")) {
+    out.visit_conversion_rate_numerator = counts.visit_conversion_rate_numerator;
+    out.visit_conversion_rate_denominator = counts.visit_conversion_rate_denominator;
+  }
+  out.visits = counts.visits;
+  return out;
+}
+
 function canonicalGoalQuery(goal: ConversionGoal, query: GoalReportQuery, bucket: string): string {
   return JSON.stringify({
     bucket,
@@ -557,6 +599,7 @@ function canonicalGoalQuery(goal: ConversionGoal, query: GoalReportQuery, bucket
       to: query.timeInput.to === null ? null : String(query.to),
     },
     interval: query.interval,
+    metrics: query.metrics,
     offsetMinutes: query.timeZoneName ? null : query.offsetMinutes,
     timeZoneName: query.timeZoneName,
     dimensions: query.dimensions.map((dimension) => [dimension.canonical, dimension.name]),

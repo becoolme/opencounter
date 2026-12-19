@@ -116,6 +116,17 @@ describe("conversion goal definitions", () => {
     expect(parseGoalCreate({ name: "Bad", event: "signup", route: "/x" })).toBe("pass exactly one of event or route");
     expect(parseGoalCreate({ name: "Bad", event: "signup", props: { nested: {} } })).toBe("props.nested must be a string, number, boolean or null");
     expect(parseGoalPatch({})).toBe("A goal update must change name, event, route or props");
+    expect(query().metrics).toEqual([
+      "conversions",
+      "converted_visitors",
+      "converted_visits",
+      "visit_conversion_rate",
+      "orphaned_conversions",
+      "cross_boundary_conversions",
+      "unfinalized_visit_conversions",
+    ]);
+    expect(query({ metrics: "conversions,visit_conversion_rate" }).metrics).toEqual(["conversions", "visit_conversion_rate"]);
+    expect(parseGoalReportQuery(new URLSearchParams("metrics=pageviews"), T0)).toContain("Unknown conversion metric");
   });
 
   it("matches exact properties and treats null as missing", () => {

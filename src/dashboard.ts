@@ -3061,6 +3061,244 @@ function webAnalyticsPage(v) {
       chartNote].filter(Boolean));
   };
 
+  /**
+   * Bucket-scoped conversion goals inside the project-level traffic view. The traffic reports stay
+   * project aggregates; goals deliberately name one bucket because their definitions and raw-visit
+   * evidence live there. The panel reads only aggregate goal/report endpoints and applies the
+   * subset of traffic filters that conversion reports support.
+   */
+  const conversionSection = (() => {
+    const supportedFilters = new Set(["hostname", "host", "source", "channel", "referrer", "referrer_host", "referrerHost", "utm_source", "utmSource", "utm_medium", "utmMedium", "utm_campaign", "utmCampaign", "campaign", "utm_content", "utmContent", "utm_term", "utmTerm", "country", "region", "browser", "os", "device", "language", "viewport", "viewport_band", "entry_path", "entryPath", "entry_page", "landing_path", "entry", "exit_path", "exitPath", "exit_page", "exit"]);
+    const state = { bucket: buckets[0], goals: null, goalsError: null, goal: null, report: null, reportError: null, dimension: "source", editing: null };
+    let seq = 0;
+    let formOpen = false;
+
+    const bucketSelect = el("select", { "aria-label": "Conversion goal bucket", onchange: () => {
+      state.bucket = bucketSelect.value;
+      state.goal = null;
+      readGoals();
+    } }, buckets.map((bucket) => el("option", { value: bucket, text: bucket })));
+    bucketSelect.value = state.bucket;
+    const picker = buckets.length > 1 ? el("label", { class: "s" }, "Bucket ", bucketSelect) : null;
+
+    const nameInput = el("input", { type: "text", maxlength: "100", required: true, placeholder: "Signup completed" });
+    const kindInput = el("select", { "aria-label": "Match by" },
+      el("option", { value: "event", text: "custom event" }),
+      el("option", { value: "route", text: "canonical route" }));
+    const matcherInput = el("input", { type: "text", maxlength: "300", required: true, placeholder: "signup_completed or /checkout/complete" });
+    const propsInput = el("input", { type: "text", maxlength: "500", placeholder: '{"plan":"free"} (optional exact props)' });
+    const formMsg = el("span", { class: "msg" });
+    const saveButton = el("button", { class: "btn primary small", type: "submit", text: "Create goal" });
+    const deleteButton = el("button", { class: "btn small danger", type: "button", text: "Delete", hidden: true });
+    const cancelButton = el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { formOpen = false; draw(); } });
+    const toggleButton = el("button", { class: "btn small", type: "button", text: "New goal", onclick: () => openForm(null) });
+
+    const openForm = (goal) => {
+      state.editing = goal;
+      formOpen = true;
+      nameInput.value = goal ? goal.name : "";
+      kindInput.value = goal && goal.type === "route" ? "route" : "event";
+      matcherInput.value = goal ? (goal.type === "route" ? goal.route : goal.event) || "" : "";
+      propsInput.value = goal && goal.props && Object.keys(goal.props).length ? JSON.stringify(goal.props) : "";
+      saveButton.textContent = goal ? "Save goal" : "Create goal";
+      deleteButton.hidden = !goal;
+      formMsg.textContent = "";
+      formMsg.className = "msg";
+      draw();
+      nameInput.focus();
+    };
+
+    const readGoals = async () => {
+      const my = ++seq;
+      state.goals = null;
+      state.goalsError = null;
+      state.report = null;
+      state.reportError = null;
+      draw();
+      try {
+        const body = await api("/v1/buckets/" + encodeURIComponent(state.bucket) + "/web/goals", undefined, undefined, { signal: controller.signal });
+        if (!alive() || my !== seq) return;
+        state.goals = Array.isArray(body.goals) ? body.goals : [];
+        if (!state.goal || !state.goals.some((goal) => goal.id === state.goal.id)) state.goal = state.goals[0] || null;
+        draw();
+        if (state.goal) readReport();
+      } catch (x) {
+        if (!alive() || my !== seq) return;
+        if (x instanceof Unauthorized) { fail(x); return; }
+        state.goalsError = x;
+        draw();
+      }
+    };
+
+    const readReport = async () => {
+      if (!state.goal) return;
+      const my = ++seq;
+      const goalId = state.goal.id;
+      state.report = null;
+      state.reportError = null;
+      draw();
+      const q = new URLSearchParams({
+        id: goalId,
+        from: String(from),
+        to: String(to),
+        interval,
+        metrics: "conversions,converted_visitors,converted_visits,visit_conversion_rate,orphaned_conversions,cross_boundary_conversions,unfinalized_visit_conversions",
+        by: state.dimension,
+        limit: "10",
+      });
+      const usableFilters = Object.fromEntries(Object.entries(filters).filter(([dimension]) => supportedFilters.has(dimension)));
+      if (Object.keys(usableFilters).length) q.set("filters", JSON.stringify(usableFilters));
+      try {
+        const body = await api("/v1/buckets/" + encodeURIComponent(state.bucket) + "/web/goals/report?" + q, undefined, undefined, { signal: controller.signal });
+        if (!alive() || my !== seq) return;
+        state.report = body;
+        state.reportError = null;
+        draw();
+      } catch (x) {
+        if (!alive() || my !== seq) return;
+        if (x instanceof Unauthorized) { fail(x); return; }
+        state.reportError = x;
+        draw();
+      }
+    };
+
+    const form = el("form", { class: "mform", onsubmit: async (event) => {
+      event.preventDefault();
+      let props;
+      if (propsInput.value.trim()) {
+        try {
+          props = JSON.parse(propsInput.value);
+        } catch {
+          formMsg.className = "msg bad";
+          formMsg.textContent = "Props filters must be a JSON object.";
+          return;
+        }
+        if (!props || typeof props !== "object" || Array.isArray(props)) {
+          formMsg.className = "msg bad";
+          formMsg.textContent = "Props filters must be a JSON object.";
+          return;
+        }
+      }
+      const body = { name: nameInput.value.trim() };
+      body[kindInput.value] = matcherInput.value.trim();
+      if (props !== undefined) body.props = props;
+      saveButton.disabled = true;
+      formMsg.className = "msg";
+      formMsg.textContent = "Saving…";
+      try {
+        const saved = await api("/v1/buckets/" + encodeURIComponent(state.bucket) + "/web/goals" + (state.editing ? "/" + encodeURIComponent(state.editing.id) : ""), state.editing ? "PATCH" : "POST", body);
+        state.goal = saved.goal;
+        formOpen = false;
+        saveButton.disabled = false;
+        readGoals();
+      } catch (x) {
+        if (fail(x)) return;
+        saveButton.disabled = false;
+        formMsg.className = "msg bad";
+        formMsg.textContent = x.message;
+      }
+    } },
+      el("div", { class: "two" }, el("label", {}, "Goal name", nameInput), el("label", {}, "Match by", kindInput)),
+      el("label", {}, "Event or canonical route", matcherInput),
+      el("label", {}, "Exact props filters", propsInput),
+      el("div", { class: "row" }, saveButton, deleteButton, cancelButton, formMsg));
+
+    deleteButton.addEventListener("click", async () => {
+      if (!state.editing) return;
+      if (!(await ask("Delete the conversion goal \\u201c" + state.editing.name + "\\u201d? Stored events and visits are unaffected.", "Delete"))) return;
+      deleteButton.disabled = true;
+      try {
+        await api("/v1/buckets/" + encodeURIComponent(state.bucket) + "/web/goals/" + encodeURIComponent(state.editing.id), "DELETE");
+        state.goal = null;
+        formOpen = false;
+        deleteButton.disabled = false;
+        readGoals();
+      } catch (x) {
+        if (!fail(x)) {
+          deleteButton.disabled = false;
+          formMsg.className = "msg bad";
+          formMsg.textContent = x.message;
+        }
+      }
+    });
+
+    const rateText = (value) => value === null || value === undefined ? "—" : (value * 100).toFixed(1) + "%";
+    const dimensionOptions = ["source", "utm_campaign", "channel", "referrer", "entry_path", "device", "country", "browser"];
+    const goalSelectId = "conversion-goal-select";
+    const content = el("div", {});
+    const section = el("section", { class: "panel", "aria-label": "Conversion goals" },
+      el("div", { class: "phead" },
+        el("span", { class: "ctitle" }, el("span", { class: "t", text: "Conversions" }), el("span", { class: "s", text: "goal-scoped · finalized visit rates" })),
+        el("span", { class: "wactions" }, picker, toggleButton)),
+      content);
+
+    function draw() {
+      const pieces = [];
+      if (state.goalsError) {
+        pieces.push(el("p", { class: state.goalsError.status === 401 || state.goalsError.status === 403 ? "wempty" : "werror", text: state.goalsError.status === 401 || state.goalsError.status === 403 ? "Restricted: this access level cannot read conversion goals for " + state.bucket + "." : state.goalsError.message }));
+      } else if (!state.goals) {
+        pieces.push(el("p", { class: "wempty", text: "Loading conversion goals…" }));
+      } else if (!state.goals.length) {
+        pieces.push(el("p", { class: "wempty", text: "No conversion goals in " + state.bucket + " yet. Define one from a custom event or canonical route; stored events and visits are not rewritten." }));
+      } else {
+        const goalSelect = el("select", { id: goalSelectId, "aria-label": "Conversion goal", onchange: () => {
+          state.goal = state.goals.find((goal) => goal.id === goalSelect.value) || null;
+          readReport();
+        } }, state.goals.map((goal) => el("option", { value: goal.id, text: goal.name })));
+        goalSelect.value = state.goal ? state.goal.id : goalSelect.value;
+        const dimensionSelect = el("select", { "aria-label": "Conversion breakdown", onchange: () => {
+          state.dimension = dimensionSelect.value;
+          readReport();
+        } }, dimensionOptions.map((dimension) => el("option", { value: dimension, text: dimension.replace(/_/g, " ") })));
+        dimensionSelect.value = state.dimension;
+        const edit = state.goal ? el("button", { type: "button", class: "btn small", text: "Edit", onclick: () => openForm(state.goal) }) : null;
+        pieces.push(el("div", { class: "webmeta" },
+          el("label", {}, "Goal ", goalSelect),
+          el("label", {}, "Breakdown ", dimensionSelect),
+          edit));
+        if (state.reportError) pieces.push(el("p", { class: "werror", text: state.reportError.message }));
+        else if (!state.report) pieces.push(el("p", { class: "wempty", text: "Loading conversion report…" }));
+        else {
+          const summary = state.report.summary || {};
+          const numerator = summary.visit_conversion_rate_numerator || 0;
+          const denominator = summary.visit_conversion_rate_denominator || 0;
+          pieces.push(el("div", { class: "webmeta" },
+            el("span", { text: fmt(summary.conversions || 0, "total") + " conversions" }),
+            el("span", { text: fmt(summary.converted_visitors || 0, "total") + " converting visitors" }),
+            el("span", { text: fmt(summary.converted_visits || 0, "total") + " converted visits" }),
+            el("span", { text: rateText(summary.visit_conversion_rate) + " visit conversion" }),
+            el("span", { class: "s", text: numerator + " / " + denominator + " finalized visits" })));
+          const special = [];
+          if (summary.orphaned_conversions) special.push(summary.orphaned_conversions + " without visit evidence");
+          if (summary.cross_boundary_conversions) special.push(summary.cross_boundary_conversions + " in visits that started before the window");
+          if (summary.unfinalized_visit_conversions) special.push(summary.unfinalized_visit_conversions + " in still-open visits");
+          if (special.length) pieces.push(el("p", { class: "wfoot", text: "Boundary detail: " + special.join("; ") + ". These count as conversion events and converting visitors, not as numerator converted visits." }));
+          if (state.report.coverage && (!state.report.coverage.complete || (state.report.coverage.visits && !state.report.coverage.visits.complete))) {
+            pieces.push(el("p", { class: "webnote partial", text: "Partial conversion history: raw-event or visit evidence does not cover the whole range. The report is raw-only and does not silently substitute archive rows." }));
+          }
+          const rows = state.report.rows || [];
+          if (!rows.length) pieces.push(el("p", { class: "wempty", text: "No conversion-report rows match this range and filter scope." }));
+          else pieces.push(el("div", { class: "wrows" },
+            el("div", { class: "wrow h" }, el("span", { text: state.dimension.replace(/_/g, " ") }), el("span", { class: "c", text: "Conversions" }), el("span", { class: "c", text: "Visits" }), el("span", { class: "c", text: "Rate" })),
+            rows.map((row) => {
+              const value = row.dimensions ? row.dimensions[state.dimension] : null;
+              return el("div", { class: "wrow" },
+                el("span", { class: "k", text: value === null || value === undefined || value === "Unknown" ? "Unknown" : String(value) }),
+                el("span", { class: "c", text: fmt(row.conversions || 0, "total") }),
+                el("span", { class: "c", text: fmt(row.converted_visits || 0, "total") + "/" + fmt(row.visits || 0, "total") }),
+                el("span", { class: "c m", text: rateText(row.visit_conversion_rate) }));
+            })));
+        }
+      }
+      if (formOpen) pieces.push(form);
+      else pieces.push(el("p", { class: "wfoot", text: "Goals are bucket-scoped because their events, exact prop filters and visit evidence are bucket-scoped. Public projects and share links do not expose conversion reports." }));
+      content.replaceChildren(...pieces);
+    }
+
+    draw();
+    return { node: section, readGoals };
+  })();
+
   const groupPanel = (group) => {
     const picker = dropdown({ cls: "wdim", label: group.title + " dimension", value: group.dimension,
       groups: [{ items: group.dimensions.map((dimension) => ({ value: dimension.name, text: dimension.label })) }],
@@ -3198,8 +3436,10 @@ function webAnalyticsPage(v) {
     head,
     el("section", { class: "panel kpis webkpis", "aria-label": "Web analytics summary" }, activeTile.node, visitorsTile.node, pageviewsTile.node),
     chartPanel,
+    conversionSection.node,
     el("div", { class: "webgroups" }, panels.map((panel) => panel.node)));
   runLimited(jobs, 3, (job) => job());
+  conversionSection.readGoals();
   return box;
 }
 

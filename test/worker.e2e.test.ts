@@ -1447,7 +1447,13 @@ describe("worker", () => {
         )
       ).status,
     ).toBe(202);
-    expect((await send({ name: "signup", web: { url: "https://shop.example/" } })).status).toBe(400);
+    expect((await send({ name: "signup", web: { url: "https://shop.example/signup?utm_source=newsletter&token=secret" } })).status).toBe(202);
+    expect((await send({ name: "signup", type: "counter", web: { url: "https://shop.example/" } })).status).toBe(202);
+    expect((await send({ name: "signup", type: "gauge", value: 1, web: { url: "https://shop.example/" } })).status).toBe(400);
+    expect((await send({ name: "signup", type: "timing", value: 1, web: { url: "https://shop.example/" } })).status).toBe(400);
+
+    const interaction = (await (await admin("/v1/buckets/pages/events?name=signup&limit=10")).json()) as { events: { web: Record<string, unknown> }[] };
+    expect(interaction.events.find((event) => event.web.path === "/signup")!.web).toMatchObject({ host: "shop.example", source: "newsletter", channel: "Unknown" });
 
     const res = await admin("/v1/buckets/pages/events?name=$pv&limit=10");
     const body = (await res.json()) as { events: { name: string; props: unknown; web: Record<string, unknown> }[] };
