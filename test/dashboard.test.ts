@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STATS_COMPARE_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
+import { STATS_COMPARE_SCRIPT, STATS_FORMULA_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
 
 type FakeChild = FakeElement | string | null | undefined | false;
 
@@ -190,6 +190,13 @@ describe("dashboard", () => {
     expect(scripts[0]!).toContain("approx. bin lower edge");
     expect(scripts[0]).toContain(STATS_ORDER_SCRIPT);
     expect(scripts[0]).toContain(STATS_COMPARE_SCRIPT);
+    expect(scripts[0]).toContain(STATS_FORMULA_SCRIPT);
+    expect(scripts[0]).toContain("Formula from stats");
+    expect(scripts[0]).toContain("seconds is the range duration in seconds");
+    expect(scripts[0]).toContain("estimated drain time");
+    // Regex escapes survive the nested template literals rather than turning into control characters.
+    expect(scripts[0]).toContain(String.raw`/\bst_[0-9a-f]+\b/g`);
+    expect(scripts[0]).toContain(String.raw`[\s(+\-*/]`);
     expect(scripts[0]).toContain("Custom order");
     expect(scripts[0]).toContain("Move stat left");
     // Monitored events expose their latest activity and an explicit overdue state.
@@ -417,5 +424,43 @@ describe("Stat comparisons", () => {
 
   it("returns nothing without a comparison", () => {
     expect(cmp.statDelta(5, null, "total", "higher")).toBeNull();
+  });
+});
+
+
+describe("Stat formulas in the dashboard script", () => {
+  type FormulaScript = {
+    parseStatFormula(source: string): unknown;
+    statFormulaInputs(node: unknown): string[];
+    evalStatFormula(node: unknown, resolve: (id: string) => { found: boolean; value: number | null; unavailable?: string | null }, seconds: number): { value: number | null; unavailable: string | null; input?: string };
+    evaluateStatFormula(source: string, stats: Record<string, unknown>[], bucket: string, selfId: string, seconds: number, point: number | null): { value: number | null; unavailable: string | null; input?: string; error?: string };
+  };
+  const formulas = new Function(STATS_FORMULA_SCRIPT + "; return { parseStatFormula, statFormulaInputs, evalStatFormula, evaluateStatFormula };")() as FormulaScript;
+
+  it("parses precedence and evaluates constants, inputs, zero and seconds without eval", () => {
+    const ast = formulas.parseStatFormula("2 * (st_a + 3) - 4 / 2 + seconds / 60");
+    expect(typeof ast).not.toBe("string");
+    const resolve = (id: string) => ({ found: id === "st_a", value: id === "st_a" ? 0 : null });
+    expect(formulas.statFormulaInputs(ast)).toEqual(["st_a"]);
+    expect(formulas.evalStatFormula(ast, resolve, 120)).toMatchObject({ value: 0 + 6 - 2 + 2, unavailable: null });
+    expect(formulas.evalStatFormula(formulas.parseStatFormula("st_a / st_a"), resolve, 120)).toMatchObject({ value: null, unavailable: "division_by_zero" });
+    expect(formulas.evalStatFormula(formulas.parseStatFormula("st_missing + 1"), resolve, 120)).toMatchObject({ value: null, unavailable: "missing_input", input: "st_missing" });
+  });
+
+  it("evaluates nested same-bucket stats for cards and reports missing inputs and cycles", () => {
+    const stats = [
+      { id: "st_a", label: "A", bucket: "web", value: 7, trend: [7], pointUnavailable: [null] },
+      { id: "st_b", label: "B", bucket: "web", value: 5, trend: [5], pointUnavailable: [null] },
+      { id: "st_sum", label: "Sum", bucket: "web", formula: "st_a + st_b" },
+      { id: "st_other", label: "Other", bucket: "api", value: 100 },
+    ];
+    expect(formulas.evaluateStatFormula("2 * st_sum", stats, "web", "st_new", 60, null)).toMatchObject({ value: 24, unavailable: null });
+    expect(formulas.evaluateStatFormula("st_sum", stats, "web", "st_new", 60, 0)).toMatchObject({ value: 12, unavailable: null });
+    expect(formulas.evaluateStatFormula("st_other + 1", stats, "web", "st_new", 60, null).error).toContain("not a stat in this bucket");
+    const cyclic = [...stats, { id: "st_c", label: "C", bucket: "web", formula: "st_d + 1" }, { id: "st_d", label: "D", bucket: "web", formula: "st_c + 1" }];
+    expect(formulas.evaluateStatFormula("st_c + 1", cyclic, "web", "st_new", 60, null).unavailable).toBe("input_unavailable");
+    expect(formulas.evaluateStatFormula("st_a + 1", stats, "web", "st_a", 60, null).error).toContain("cycle");
+    const indirect = [...stats, { id: "st_edit", label: "Edit", bucket: "web", value: 1 }, { id: "st_back", label: "Back", bucket: "web", formula: "st_edit + 1" }];
+    expect(formulas.evaluateStatFormula("st_back + 1", indirect, "web", "st_edit", 60, null).error).toContain("cycle");
   });
 });

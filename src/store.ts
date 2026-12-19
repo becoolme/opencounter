@@ -13,7 +13,7 @@ import {
 import { monitorState, type Freshness, type MonitorState, type MonitorStatus } from "./monitor";
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { ALERTS_SCHEMA } from "./alerts";
-import { ensureStatDirection, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
+import { ensureStatDirection, ensureStatFormula, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
 import { totalIncrement, eventFingerprint, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import {
   HISTOGRAM_UNIT,
@@ -915,6 +915,8 @@ export class Store {
     ensureMarkIdempotency(this.sql);
     // Which movement a stat calls better, added after stats first shipped.
     ensureStatDirection(this.sql);
+    // Formula stats and their display units, added after metric stats.
+    ensureStatFormula(this.sql);
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
@@ -2565,6 +2567,13 @@ export class Store {
       });
   }
 
+  /** The step and point count every stat trend uses over this range, even when no metric query remains. */
+  statTrendShape(from: number, to: number): { step: number; points: number } {
+    const t = TIER_TABLES[this.tierFor(from)];
+    const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
+    return { step, points: Math.max(1, Math.ceil((to - from) / step)) };
+  }
+
   /**
    * Each stat's value over [from, to), and the same metric in equal steps of `step` ms from
    * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property filters
@@ -2573,8 +2582,7 @@ export class Store {
    */
   countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number; samples: number; parts: StatMetricParts }[] {
     const t = TIER_TABLES[this.tierFor(from)];
-    const step = Math.max(t.size, Math.ceil((to - from) / STAT_TREND_POINTS / t.size) * t.size);
-    const n = Math.max(1, Math.ceil((to - from) / step));
+    const { step, points: n } = this.statTrendShape(from, to);
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
     type Bin = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
     type Base = { bins: Bin[]; before: number | null };

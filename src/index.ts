@@ -1719,8 +1719,12 @@ async function shareBody(req: Request): Promise<ShareChange> {
 }
 
 /** Stats as the API gives them. One with property filters counts raw events, which are kept for a while only; `since` says from when. */
-function statRows<T extends { where: Record<string, unknown> }>(r: { stats: T[]; rawFrom: number }, from: number) {
-  return r.stats.map((st) => ({ ...st, since: Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null }));
+function statRows<T extends { where: Record<string, unknown>; since?: string | null }>(r: { stats: T[]; rawFrom: number }, from: number) {
+  return r.stats.map((st) => ({
+    ...st,
+    // Formula stats already carry `since` when any transitive input is filtered; metric stats derive it from their own filter.
+    since: st.since !== undefined ? st.since : Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null,
+  }));
 }
 
 /**
