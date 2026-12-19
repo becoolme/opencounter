@@ -654,7 +654,9 @@ navigation counts normally. `data-exclude` takes route globs; `data-manual` turn
 another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
 re-enabling never counts a route twice.
 
-A template replaces the path in both the URL and route. If the encoded template path would exceed the URL path limit, the URL is omitted and the view is sent under its route alone, never under the original path. A thrown hook or invalid template drops the view.
+A template replaces the path in both the URL and route. If the encoded template path would exceed the URL
+path limit, the URL is omitted and the view is sent under its route alone, never under the original path.
+A thrown hook or invalid template drops the view.
 
 Configure `beforeSend` and consent by queueing calls before the deferred script loads:
 

@@ -287,7 +287,7 @@ describe("browser tracker", () => {
     expect(JSON.stringify(broken.outgoing)).not.toContain("javascript");
   });
 
-  it("shortens UTM values without splitting emoji or keeping lone surrogates", () => {
+  it("shortens UTM values without splitting an emoji", () => {
     const emoji = "🎉";
     const cases: [string, string, string][] = [
       ["under the limit", "a".repeat(97) + emoji, "a".repeat(97) + emoji],
@@ -306,7 +306,6 @@ describe("browser tracker", () => {
       expect(parsed.ok, label).toBe(true);
       if (parsed.ok) expect(parsed.events[0]!.web?.utmCampaign, label).toBe(expected);
     }
-
   });
 
   it("compares the encoded path after a beforeSend template and omits an oversized URL", () => {
@@ -345,9 +344,9 @@ describe("browser tracker", () => {
 
   it("bounds prop strings without splitting emoji or keeping lone surrogates", () => {
     const f = browserFixture({ url: "https://shop.example/" });
-    tracker(f, { props: { note: "x".repeat(499) + "🎉", lone: "a\ud83cb" } });
+    tracker(f, { props: { note: "x".repeat(499) + "🎉", high: "a\ud83cb", low: "c\udc00d" } });
     expect(f.outgoing).toHaveLength(1);
-    expect(f.outgoing[0]!.body.props).toEqual({ note: "x".repeat(499), lone: "ab" });
+    expect(f.outgoing[0]!.body.props).toEqual({ note: "x".repeat(499), high: "ab", low: "cd" });
     const parsed = parseBatch(f.outgoing[0]!.body, Date.now(), "live", { browser: true });
     expect(parsed.ok).toBe(true);
   });
