@@ -123,7 +123,7 @@ type BucketLike = {
   compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
   byProp(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
   propKeys(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
-  chartData(ask: Record<string, unknown>, q: Record<string, unknown>): Promise<{ charts: { data: { rawFrom: string } }[] } | null>;
+  chartData(ask: Record<string, unknown>, q: Record<string, unknown>): Promise<{ charts: { data: { rawFrom: string; series: { limitedFrom?: string | null }[] } }[] } | null>;
 };
 async function loadBucket(): Promise<{ Bucket: new (ctx: never, env: never) => BucketLike }> {
   return (await import(BUCKET_MODULE)) as { Bucket: new (ctx: never, env: never) => BucketLike };
