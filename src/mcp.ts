@@ -347,7 +347,8 @@ function automaticDeploymentInterval(windowMs: number, warmupMs: number): Interv
 }
 
 function metricUnit(metric: StatMetric, series?: { summary?: { timing?: { unit?: string | null } | null } }): string {
-  if (metric === "total" || metric === "ok" || metric === "fail") return "events";
+  if (metric === "ok" || metric === "fail") return "events";
+  if (metric === "total") return "total";
   if (metric === "successRate") return "ratio";
   if (metric === "lastValue") return "gauge-reading";
   return series?.summary?.timing?.unit ?? "event-value";
@@ -1069,7 +1070,7 @@ const TOOLS: Tool[] = [
     name: "list_events",
     chart: true,
     description:
-      "Every event name seen in the range with its type (counter, gauge or timing), totals, ok and fail counts, success rate, value sum and average, freshness (lastSeenAt, staleAt and state), uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
+      "Every event name seen in the range with its type (counter, gauge or timing), mixed (true when it has received both explicit counters and untyped events with a value), kinds (recorded uses: explicit_counter, untyped_value, untyped, gauge, timing), totals, ok and fail counts, success rate, value sum and average, freshness (lastSeenAt, staleAt and state), uniques (unique visitors summed over the UTC days in the range, null when none were counted), and timing: for timing events, count, sum, mean and approximate histogram percentiles p50, p95 and p99 in ms (null for empty intervals or other types). Most used first.",
     inputSchema: {
       type: "object",
       properties: { range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(1000), default: 100 } },
@@ -1081,7 +1082,7 @@ const TOOLS: Tool[] = [
     name: "query_series",
     chart: true,
     description:
-      "Counts over time for one event, or for all events when name is left out: total, ok, fail, success rate, value sum and average per point, plus a summary of the whole range. For a gauge, lastValue is the reading at the end of each point. For a timing event, each point and the summary carry timing: count, sum, mean, p50, p95, p99 (approximate histogram bin lower edges in ms, null when empty or incompatible), unit, histogram and bins. uniques is unique visitors (a person once per UTC day): per point with interval 1d in UTC, and summed over the days in the summary.",
+      "Counts over time for one event, or for all events when name is left out: total, ok, fail, success rate, value sum and average per point, plus a summary of the whole range. mixed is true when the named event has received both explicit counter increments and untyped values, and kinds lists its recorded uses. For a gauge, lastValue is the reading at the end of each point. For a timing event, each point and the summary carry timing: count, sum, mean, p50, p95, p99 (approximate histogram bin lower edges in ms, null when empty or incompatible), unit, histogram and bins. uniques is unique visitors (a person once per UTC day): per point with interval 1d in UTC, and summed over the days in the summary.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1631,7 +1632,7 @@ const TOOLS: Tool[] = [
     target: "bucket",
     manage: true,
     description:
-      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default event count), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
+      "Pins a stat on the dashboard. Either aggregate one event with name plus optional where, status and metric, or give formula combining other stats of the same bucket by their stable ids, using +, -, *, /, parentheses, numeric constants and seconds (the range duration). Metrics: total (default; the sum of increments, one for an ordinary event), valueSum, valueAvg, lastValue (gauges only), successRate, ok or fail. Metrics other than total need status all. Formulas reject missing inputs and cycles. Shown last; reorder_stats moves it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1639,7 +1640,7 @@ const TOOLS: Tool[] = [
         name: NAME,
         where: WHERE,
         status: { type: "string", enum: ["all", "ok", "fail"], description: "Outcome filter for a metric stat; total defaults to all." },
-        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total event count (the default), valueSum, valueAvg, lastValue for gauges, successRate from 0 to 1, ok or fail." },
+        metric: { type: "string", enum: [...STAT_METRICS], description: "What a metric stat computes: total, the default sum of increments (one for an ordinary event); valueSum; valueAvg; lastValue for gauges; successRate from 0 to 1; ok or fail." },
         formula: {
           type: "string",
           maxLength: 500,

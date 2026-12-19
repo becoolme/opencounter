@@ -157,6 +157,39 @@ describe("worker", () => {
     expect(names.names.map((n) => n.name)).toEqual(["signup"]);
   });
 
+  it("rejects negative live counters and keeps historical negative increments on import", async () => {
+    const created = (await (await admin("/v1/buckets/negative-counter", { method: "PUT" })).json()) as { ingestKey: string };
+    const ts = Date.now() - 60_000;
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) });
+
+    const rejected = await send([
+      { name: "rows", type: "counter", value: 10, ts },
+      { name: "rows", type: "counter", value: -30, ts: ts + 1 },
+    ]);
+    expect(rejected.status).toBe(400);
+    const body = (await rejected.json()) as { error: { details: { index: number; message: string }[] } };
+    expect(body.error.details).toHaveLength(1);
+    expect(body.error.details[0]!.index).toBe(1);
+    expect(body.error.details[0]!.message).toMatch(/value.*nonnegative.*gauge/i);
+    const empty = (await (await admin("/v1/buckets/negative-counter/names?range=24h")).json()) as { names: unknown[] };
+    expect(empty.names).toEqual([]);
+
+    // Restoring historical rows keeps negative explicit-counter increments instead of clamping them.
+    const imported = await admin("/v1/buckets/negative-counter/import", {
+      method: "POST",
+      body: JSON.stringify([
+        { name: "rows", type: "counter", value: 10, ts },
+        { name: "rows", type: "counter", value: -30, ts: ts + 1 },
+      ]),
+    });
+    expect(imported.status).toBe(200);
+    const series = (await (await admin("/v1/buckets/negative-counter/series?name=rows&interval=1h&range=24h")).json()) as {
+      summary: { total: number; valueSum: number; valueAvg: number };
+    };
+    expect(series.summary).toMatchObject({ total: -20, valueSum: -20, valueAvg: -10 });
+  });
+
   it("manages freshness monitors and reports their state with event names", async () => {
     const created = (await (await admin("/v1/buckets/monitored", { method: "PUT" })).json()) as { ingestKey: string };
     const readKey = ((await (await admin("/v1/buckets/monitored/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
@@ -628,6 +661,94 @@ describe("worker", () => {
       summary: { total: number; valueSum: number; valueAvg: number };
     };
     expect(latency.summary).toMatchObject({ total: 2, valueSum: 300, valueAvg: 150 });
+  });
+
+  it("marks mixed explicit counters and untyped values in API, overview and MCP metadata", async () => {
+    const created = (await (await admin("/v1/buckets/mixed-events", { method: "PUT" })).json()) as { ingestKey: string };
+    const now = Date.now();
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${created.ingestKey}` },
+        body: JSON.stringify(events),
+      });
+    expect(
+      (
+        await send([
+          { name: "rows", type: "counter", value: 618, ts: now - 60_000 },
+          { name: "plain_rows", type: "counter", value: 5, ts: now - 59_000 },
+          { name: "plain_rows", ts: now - 58_000 },
+        ])
+      ).status,
+    ).toBe(202);
+    expect(
+      (
+        await send([
+          { name: "rows", value: 250, ts: now - 55_000 },
+          { name: "measurements", value: 2, ts: now - 54_000 },
+        ])
+      ).status,
+    ).toBe(202);
+
+    type NameRow = { name: string; type: string; total: number; valueSum: number; mixed: boolean; kinds: string[] };
+    const names = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
+    expect(names.names.find((n) => n.name === "rows")).toMatchObject({
+      name: "rows",
+      type: "counter",
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+    expect(names.names.find((n) => n.name === "plain_rows")).toMatchObject({
+      total: 6,
+      mixed: false,
+      kinds: ["explicit_counter", "untyped"],
+    });
+    expect(names.names.find((n) => n.name === "measurements")).toMatchObject({ total: 1, mixed: false });
+
+    const series = (await (await admin("/v1/buckets/mixed-events/series?name=rows&range=24h&interval=1h")).json()) as {
+      type: string;
+      mixed: boolean;
+      kinds: string[];
+      summary: { total: number; valueSum: number };
+    };
+    expect(series).toMatchObject({
+      type: "counter",
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+      summary: { total: 619, valueSum: 868 },
+    });
+    const plainSeries = (await (await admin("/v1/buckets/mixed-events/series?name=plain_rows&range=24h&interval=1h")).json()) as {
+      mixed: boolean;
+    };
+    expect(plainSeries.mixed).toBe(false);
+
+    const overview = (await (await admin("/v1/buckets/mixed-events/overview?range=24h&interval=1h")).json()) as { names: NameRow[] };
+    expect(overview.names.find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(overview.names.find((n) => n.name === "plain_rows")!.mixed).toBe(false);
+
+    const readKey = ((await (await admin("/v1/buckets/mixed-events/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const mcp = (await (
+      await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "list_events", arguments: { bucket: "mixed-events", range: "24h" } },
+        }),
+      })
+    ).json()) as { result: { structuredContent: { names: NameRow[] } } };
+    expect(mcp.result.structuredContent.names.find((n) => n.name === "rows")!.mixed).toBe(true);
+    expect(mcp.result.structuredContent.names.find((n) => n.name === "plain_rows")!.mixed).toBe(false);
+
+    // Deleting the name clears its recorded kinds so a fresh use starts unmixed.
+    expect((await admin("/v1/buckets/mixed-events/events?name=rows", { method: "DELETE" })).status).toBe(200);
+    expect((await send([{ name: "rows", type: "counter", value: 4, ts: now - 50_000 }])).status).toBe(202);
+    const fresh = (await (await admin("/v1/buckets/mixed-events/names?range=24h")).json()) as { names: NameRow[] };
+    expect(fresh.names.find((n) => n.name === "rows")).toMatchObject({ total: 4, valueSum: 4, mixed: false });
   });
 
   it("exposes optional submission counts and extrema on bucket and project series", async () => {
@@ -1432,6 +1553,40 @@ describe("worker", () => {
     expect((await read("/v1/buckets/charts/names")).status).toBe(401);
     expect((await fetch(`${base}/embed/charts?key=${created.key}`)).status).toBe(401);
   });
+  it("embeds all-events counts without explicit counter inflation", async () => {
+    await admin("/v1/buckets/embed-count", { method: "PUT" });
+    const ingest = ((await (await admin("/v1/buckets/embed-count/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
+    const sent = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingest}` },
+      body: JSON.stringify([
+        { name: "bytes_exported", type: "counter", value: 5_000_000 },
+        { name: "signup" },
+        { name: "signup" },
+      ]),
+    });
+    expect(sent.status).toBe(202);
+    const created = (await (await admin("/v1/buckets/embed-count/keys", { method: "POST" })).json()) as { key: string };
+
+    const embed = async (query = "") => {
+      const page = await fetch(`${base}/embed/embed-count?key=${created.key}${query}`);
+      expect(page.status).toBe(200);
+      return page.text();
+    };
+    const all = await embed();
+    expect(all).toContain('<div class="headline">3</div>');
+    expect(all).toContain("events · last 24h");
+    expect(all).not.toContain('<div class="headline">5M</div>');
+
+    const weighted = await embed("&metric=total");
+    expect(weighted).toContain('<div class="headline">5M</div>');
+    expect(weighted).toContain("total · last 24h");
+
+    const named = await embed("&name=signup");
+    expect(named).toContain('<div class="headline">2</div>');
+    expect(named).toContain("total · last 24h");
+  });
+
   it("answers MCP tool calls with a read-only key", async () => {
     await admin("/v1/buckets/agent", { method: "PUT" });
     const ingest = ((await (await admin("/v1/buckets/agent/rotate-key", { method: "POST" })).json()) as { ingestKey: string }).ingestKey;
@@ -3547,8 +3702,8 @@ describe("worker", () => {
       return res.text();
     };
     expect(await embed("users")).toContain("175 latest value");
-    expect(await embed("users&metric=total")).toContain("3 events");
-    expect(await embed("signup")).toContain("1 events");
+    expect(await embed("users&metric=total")).toContain("3 total");
+    expect(await embed("signup")).toContain("1 total");
   });
 
   it("deletes one event by exact name with a manage key and lets it start fresh", async () => {
@@ -3695,7 +3850,7 @@ describe("worker", () => {
     expect(Object.keys(JSON.parse(await aggregates)).sort()).toEqual(["at", "items", "type"]);
     viewer.close();
     expect(pushed.items).toEqual([
-      { name: "signup", slot: hour, total: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
+      { name: "signup", slot: hour, total: 2, submissionCount: 2, ok: 1, fail: 1, valueSum: 10, valueCount: 1, last: ts + 1000, lastValue: 10, lastValueTs: ts },
     ]);
 
     // A duplicate keyed event is not pushed again; a new one beside it is.
@@ -3711,7 +3866,7 @@ describe("worker", () => {
     expect(await retried.json()).toEqual({ accepted: 1, duplicates: 1 });
     const pushed2 = JSON.parse(await next((m) => m.includes('"events"'))) as { items: unknown[] };
     expect(pushed2.items).toEqual([
-      { name: "signup", slot: hour, total: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
+      { name: "signup", slot: hour, total: 1, submissionCount: 1, ok: 1, fail: 0, valueSum: 5, valueCount: 1, last: ts + 2000, lastValue: 5, lastValueTs: ts + 2000 },
     ]);
 
     // An explicit counter reaches a live push as a weighted increment, not as one event.
@@ -3723,7 +3878,7 @@ describe("worker", () => {
     expect(counterRes.status).toBe(202);
     const counterPush = JSON.parse(await next((m) => m.includes('"jobs"'))) as { items: unknown[] };
     expect(counterPush.items).toEqual([
-      { name: "jobs", slot: hour, total: 738, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
+      { name: "jobs", slot: hour, total: 738, submissionCount: 1, ok: 0, fail: 0, valueSum: 738, valueCount: 1, last: ts + 2000, lastValue: 738, lastValueTs: ts + 2000 },
     ]);
 
     // Deleting the bucket closes its live sockets.

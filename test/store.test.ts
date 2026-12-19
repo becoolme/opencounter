@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
-import { eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
+import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
@@ -179,6 +179,88 @@ describe("Store", () => {
     expect(store.usage(usageMonth(T0))).toBe(6);
   });
 
+  it("marks a name mixed when explicit counters and untyped values are both accepted", () => {
+    const q = { from: T0, to: T0 + DAY, limit: 10 };
+
+    // The reported example: explicit increment first, then an untyped measurement in another batch.
+    const store = readyStore();
+    store.insert([ev("rows", T0 + 1, { type: "counter", value: 618 })], T0, false);
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 618, valueSum: 618, mixed: false });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({ mixed: false });
+    expect(store.typeConflicts([ev("rows", T0 + 2, { value: 250 })])).toEqual([]);
+    expect(() => store.insert([ev("rows", T0 + 2, { value: 250 })], T0, false)).not.toThrow();
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({
+      total: 619,
+      valueSum: 868,
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+    expect(store.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 })).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+
+    // The order does not matter, either across batches or inside one accepted batch.
+    const reverse = readyStore();
+    reverse.insert([ev("rows", T0 + 1, { value: 250 })], T0, false);
+    expect(reverse.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    reverse.insert([ev("rows", T0 + 2, { type: "counter", value: 618 })], T0, false);
+    expect(reverse.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
+
+    const sameBatch = readyStore();
+    expect(() =>
+      sameBatch.insert(
+        [ev("rows", T0 + 1, { value: 250 }), ev("rows", T0 + 2, { type: "counter", value: 618 })],
+        T0,
+        false,
+      ),
+    ).not.toThrow();
+    expect(sameBatch.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 619, valueSum: 868, mixed: true });
+
+    // Untyped events without a value next to explicit counters are harmless and stay unmixed.
+    const plain = readyStore();
+    plain.insert([ev("rows", T0 + 1, { type: "counter", value: 5 }), ev("rows", T0 + 2)], T0, false);
+    expect(plain.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 6, mixed: false });
+    expect(plain.series({ name: "rows", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).mixed).toBe(false);
+
+    // Gauge and timing conflict checks are unchanged and never look mixed.
+    const typed = readyStore();
+    typed.insert([ev("users", T0 + 1, { type: "gauge", value: 1 })], T0, false);
+    expect(typed.typeConflicts([ev("users", T0 + 2)])).toMatchObject([{ index: 0, message: expect.stringContaining("already a gauge") }]);
+    expect(() => typed.insert([ev("users", T0 + 3, { value: 2 })], T0, false)).toThrow(TypeConflictError);
+    expect(typed.names(q).find((n) => n.name === "users")!.mixed).toBe(false);
+
+    // Deleting the event clears its recorded kinds; a fresh start with one kind is not mixed.
+    store.deleteEvent("rows", T0 + 10);
+    expect(store.names(q).find((n) => n.name === "rows")).toBeUndefined();
+    store.insert([ev("rows", T0 + 20, { type: "counter", value: 2 })], T0, false);
+    expect(store.names(q).find((n) => n.name === "rows")).toMatchObject({ total: 2, mixed: false, kinds: ["explicit_counter"] });
+  });
+
+  it("keeps pre-upgrade event names unknown until new events show both kinds", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = memoryTransaction(db);
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    first.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { value: 5 })], T0, true);
+    // Simulate a bucket written before kinds were recorded: the table did not exist yet.
+    db.exec(`DROP TABLE IF EXISTS event_kinds`);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    const q = { from: T0, to: T0 + DAY, limit: 10 };
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({ mixed: false, kinds: [] });
+    // Only one new kind: the old unknown history does not warn.
+    upgraded.insert([ev("rows", T0 + 3, { type: "counter", value: 2 })], T0, false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")!.mixed).toBe(false);
+    upgraded.insert([ev("rows", T0 + 4, { value: 3 })], T0, false);
+    expect(upgraded.names(q).find((n) => n.name === "rows")).toMatchObject({
+      mixed: true,
+      kinds: ["explicit_counter", "untyped_value"],
+    });
+  });
+
   it("exposes optional submission counts and mergeable extrema across batches, slots and tiers", () => {
     const store = readyStore();
     // Two explicit counters in separate batches: total 1354, two submissions and two samples.
@@ -257,6 +339,30 @@ describe("Store", () => {
     expect(daily.resolution).toBe("1d");
     expect(daily.summary).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
     expect(daily.points[0]).toMatchObject({ total: 2, submissionCount: 2, valueMin: 616, valueMax: 738, valueAvg: 677 });
+  });
+
+  it("keeps bucket-wide event counts unweighted beside mixed explicit counters", () => {
+    const store = readyStore();
+    const parsed = parseBatch(
+      [
+        { name: "bytes_exported", type: "counter", value: 5_000_000, ts: T0 + 1 },
+        { name: "signup", ts: T0 + 2 },
+        { name: "signup", ts: T0 + 3 },
+      ],
+      T0 + 10,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    store.insert(parsed.events, T0 + 10, false);
+
+    const s = store.series({ name: null, from: T0, to: T0 + 5 * 60_000, interval: "5m", offsetMinutes: 0, include: ["submissionCount"] });
+    expect(s.summary).toMatchObject({ total: 5_000_002, submissionCount: 3 });
+    expect(s.summary).not.toHaveProperty("coverage");
+    expect(s.points[0]).toMatchObject({ total: 5_000_002, submissionCount: 3 });
+
+    const plain = store.series({ name: null, from: T0, to: T0 + 5 * 60_000, interval: "5m", offsetMinutes: 0 });
+    expect(plain.summary.total).toBe(5_000_002);
+    expect(plain.summary).not.toHaveProperty("submissionCount");
   });
 
   it("averages unequal sample counts per slot from the summed values and counts", () => {
@@ -637,11 +743,101 @@ describe("Store", () => {
     });
   });
 
+  it("stores and sums the largest allowed value with both signs as a finite number", () => {
+    const store = readyStore();
+    const max = LIMITS.maxValue;
+    const positive = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "amount", value: max })), T0);
+    const negative = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "amount", value: -max })), T0 + 1);
+    expect(positive.ok && negative.ok).toBe(true);
+    if (!positive.ok || !negative.ok) return;
+    store.insert(positive.events, T0, false);
+    store.insert(negative.events, T0, false);
+
+    const q = { name: "amount", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const series = store.series(q);
+    expect(series.summary).toMatchObject({ valueSum: 0, valueCount: 2 * LIMITS.maxBatch, valueAvg: 0 });
+    expect(JSON.parse(JSON.stringify(series.summary))).toMatchObject({ valueSum: 0 });
+    const named = store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === "amount")!;
+    expect(named.valueSum).toBe(0);
+    expect(store.countStats([{ name: "amount", where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value).toBe(0);
+
+    const positiveCounters = parseBatch(Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: max })), T0);
+    // Live ingest rejects negative counters; imports keep them so historical data can be restored.
+    const rejectedCounter = parseBatch({ name: "weighted", type: "counter", value: -max }, T0);
+    expect(rejectedCounter).toMatchObject({ ok: false, errors: [{ index: 0, message: expect.stringContaining("gauge") }] });
+    const negativeCounters = parseBatch(
+      Array.from({ length: LIMITS.maxBatch }, () => ({ name: "weighted", type: "counter", value: -max, ts: T0 + 1 })),
+      T0 + 1,
+      "import",
+    );
+    expect(positiveCounters.ok && negativeCounters.ok).toBe(true);
+    if (!positiveCounters.ok || !negativeCounters.ok) return;
+    store.insert(positiveCounters.events, T0, false);
+    store.insert(negativeCounters.events, T0 + 1, false);
+    const weighted = store.series({ ...q, name: "weighted" });
+    expect(weighted.summary).toMatchObject({ total: 0, valueSum: 0 });
+    expect(JSON.parse(JSON.stringify(weighted.summary))).toMatchObject({ total: 0, valueSum: 0 });
+  });
+
+  it("keeps stored sums finite when a slot overflows and accepts new events in it", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const store = new Store(sql, memoryTransaction(db));
+    expect(store.initialize("hash", T0)).toBe(true);
+    expect(store.useIngestKey("hash", T0)).toBe(true);
+
+    // Slots left with non-finite sums by an older release.
+    for (const [name, spill, expected] of [
+      ["spilled_pos", Infinity, Number.MAX_VALUE],
+      ["spilled_neg", -Infinity, -Number.MAX_VALUE],
+    ] as const) {
+      store.insert([ev(name, T0 + 1, { value: 5 })], T0, false);
+      for (const table of ["rollups", "rollups_1h", "rollups_1d"]) {
+        db.prepare(`UPDATE ${table} SET value_sum = ? WHERE name = ?`).run(spill, name);
+      }
+      expect(() => store.insert([ev(name, T0 + 2, { value: -3 }), ev(name, T0 + 3, { value: 1 })], T0, false)).not.toThrow();
+      const series = store.series({ name, from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 });
+      expect(series.summary.valueSum).toBe(expected);
+      expect(JSON.stringify(series.summary)).toContain(String(expected));
+      expect(series.points[0]!.valueSum).toBe(expected);
+      expect(store.names({ from: T0, to: T0 + HOUR, limit: 10 }).find((n) => n.name === name)!.valueSum).toBe(expected);
+      const stat = store.countStats([{ name, where: [], status: "all", metric: "valueSum" }], T0, T0 + HOUR)[0]!.value;
+      expect(stat).toBe(expected);
+    }
+  });
+
+  it("keeps direct insert sums finite when events exceed the JSON range", () => {
+    const store = readyStore();
+    store.insert([ev("huge", T0 + 1, { value: 1e308 }), ev("huge", T0 + 2, { value: 1e308 })], T0, false);
+    expect(() => store.insert([ev("huge", T0 + 3, { value: -1e308 }), ev("huge", T0 + 4, { value: -1e308 })], T0, false)).not.toThrow();
+    const summary = store.series({ name: "huge", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary;
+    expect(Number.isFinite(summary.valueSum)).toBe(true);
+    expect(Number.isFinite(summary.valueAvg!)).toBe(true);
+    const chart = store.chartData(
+      [{ name: "huge", metric: "valueSum", where: {}, status: "none", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+      { from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 },
+      T0,
+    );
+    expect(Number.isFinite(chart.series[0]!.summary.value!)).toBe(true);
+  });
+
   it("keeps fractional counter increments", () => {
     const store = readyStore();
     store.insert([ev("usage_units", T0, { type: "counter", value: 1.5 })], T0, false);
     store.insert([ev("usage_units", T0 + 1, { type: "counter", value: 0.25 })], T0, false);
     expect(store.series({ name: "usage_units", from: T0, to: T0 + HOUR, interval: "1h", offsetMinutes: 0 }).summary.total).toBe(1.75);
+  });
+
+  it("keeps existing negative increments readable and archivable without changing totals", () => {
+    const store = readyStore();
+    // Rows stored before this rule bypass parseBatch, as older data does.
+    store.insert([ev("rows", T0 + 1, { type: "counter", value: 10 }), ev("rows", T0 + 2, { type: "counter", value: -30 })], T0, true);
+    const q = { name: "rows", from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    expect(store.series(q).summary).toMatchObject({ total: -20, valueSum: -20, valueCount: 2 });
+    expect(store.recentReceived({ name: "rows", limit: 10 }).map((e) => e.increment)).toEqual([-30, 10]);
+    expect(store.recent({ name: "rows", before: null, limit: 10 }).map((e) => e.value)).toEqual([-30, 10]);
+    const archived = store.archivable(T0 + DAY, 0, 10);
+    expect(archived.map((e) => [e.increment, e.value])).toEqual([[10, 10], [-30, -30]]);
   });
 
   it("answers 5, 15 and 30 minute intervals from the same counts", () => {

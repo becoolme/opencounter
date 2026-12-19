@@ -18,6 +18,8 @@ export const LIMITS = {
   maxIdempotencyKeyLength: 200,
   maxProps: 25,
   maxPropStringLength: 500,
+  /** Largest magnitude of an event `value`: measurements, gauges, timings and typed counter increments. */
+  maxValue: 1_000_000_000_000,
   /** Events may arrive up to this late (queued SDKs, offline clients). */
   maxPastMs: 7 * 86_400_000,
   /** Small allowance for client clock skew. */
@@ -273,11 +275,17 @@ export function normalizeEvent(
       return `reason must be a string of 1-${LIMITS.maxReasonLength} characters`;
     }
   }
-  if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
-    return "value must be a finite number";
+  if (value !== undefined && value !== null) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return "value must be a finite number";
+    if (Math.abs(value) > LIMITS.maxValue) return `value must be between -${LIMITS.maxValue} and ${LIMITS.maxValue}`;
   }
   if (type !== undefined && type !== null && type !== "counter" && type !== "gauge" && type !== "timing") {
     return 'type must be "counter", "gauge" or "timing"';
+  }
+  // Imports keep historical explicit counters, including negative increments, so restoring old data
+  // neither fails nor rewrites totals. Live ingest and the SDK require nonnegative increments.
+  if (mode === "live" && type === "counter" && typeof value === "number" && value < 0) {
+    return 'value must be nonnegative when type is "counter"; use a gauge for a number that goes up and down';
   }
   if (type === "gauge" && typeof value !== "number") return "a gauge needs a value";
   if (type === "timing") {

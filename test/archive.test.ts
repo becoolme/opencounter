@@ -97,6 +97,19 @@ describe("archive", () => {
     expect(text.trim().split("\n").map((l) => JSON.parse(l).id)).toEqual([3, 4]);
   });
 
+  it("reads and exports archived events with negative increments unchanged", async () => {
+    const { r2 } = fakeR2();
+    const at = (id: number, increment: number): ArchivedEvent => ({ ...ev(id, `2026-11-01T1${id}:00:00.000Z`, { variant: "A" }), name: "rows", value: increment, increment });
+    await put(r2, "site", GEN_A, "2026-11-01", [at(1, 10), at(2, -30)]);
+    const from = Date.parse("2026-11-01T00:00:00Z");
+    const to = Date.parse("2026-11-02T00:00:00Z");
+    const objects = await listArchive(r2, "site", GEN_A, from, to);
+    const rows = await archiveBreakdown(r2, objects, { name: "rows", key: "variant", where: [], from, to, limit: 10 });
+    expect(rows).toMatchObject([{ key: "A", total: -20 }]);
+    const text = await new Response(archivedNdjson(r2, objects, { name: "rows", where: [], from, to })).text();
+    expect(text.trim().split("\n").map((line) => JSON.parse(line).increment)).toEqual([10, -30]);
+  });
+
   it("hides archived rows a deletion covers while keeping unrelated and later rows", async () => {
     const { r2 } = fakeR2();
     const other = { ...ev(2, "2026-11-01T11:00:00.000Z", { variant: "A" }), name: "other" };

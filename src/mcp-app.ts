@@ -135,11 +135,11 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     var gauge = s.type === "gauge";
     var pts = s.points, sum = s.summary, daily = s.interval === "1d";
     var tagged = !gauge && pts.some(function (p) { return p.ok + p.fail > 0; });
-    app.appendChild(head(gauge ? "Latest value" : "Events over time", span(s.from, s.to) + " · " + s.interval));
+    app.appendChild(head(gauge ? "Latest value" : "Total over time", span(s.from, s.to) + " · " + s.interval));
     var k = el("div", { class: "kpis" });
     if (gauge) { k.appendChild(kpi("Latest", num(sum.lastValue))); k.appendChild(kpi("Average", num(sum.valueAvg))); k.appendChild(kpi("Readings", num(sum.total))); }
     else {
-      k.appendChild(kpi("Events", num(sum.total)));
+      k.appendChild(kpi("Total", num(sum.total)));
       if (sum.successRate !== null) { k.appendChild(kpi("Success rate", pct(sum.successRate))); k.appendChild(kpi("Failed", num(sum.fail))); }
       if (sum.valueAvg !== null) k.appendChild(kpi("Avg value", num(sum.valueAvg)));
     }
@@ -160,7 +160,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     if (max === min) max = min + 1;
     var stp = niceStep((max - min) / 4, !gauge), nice = min + stp * Math.ceil((max - min) / stp), lines = Math.round((nice - min) / stp);
     var y = function (v) { return T + (H - T - B) * (1 - (v - min) / (nice - min)); };
-    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, height: H, role: "img", "aria-label": (gauge ? "Latest value" : "Events") + " over time" });
+    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, height: H, role: "img", "aria-label": (gauge ? "Latest value" : "Total") + " over time" });
     for (var g = 0; g <= lines; g++) {
       var gv = min + stp * g, gy = y(gv);
       svg.appendChild(svgEl("line", { x1: L, x2: W - R, y1: gy, y2: gy, class: g === 0 ? "base" : "gl" }));
@@ -201,7 +201,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
       cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
       tip.textContent = "";
       tip.appendChild(el("b", { text: when(p.start, daily) }));
-      var lines = gauge ? [["Latest", num(p.lastValue)], ["Average", num(p.valueAvg)]] : [["Events", num(p.total)]];
+      var lines = gauge ? [["Latest", num(p.lastValue)], ["Average", num(p.valueAvg)]] : [["Total", num(p.total)]];
       if (!gauge && p.ok + p.fail > 0) { lines.push(["Succeeded", num(p.ok)]); lines.push(["Failed", num(p.fail)]); lines.push(["Success rate", pct(p.successRate)]); }
       if (!gauge && p.valueAvg !== null) lines.push(["Avg value", num(p.valueAvg)]);
       lines.forEach(function (l) { tip.appendChild(el("div", { class: "r" }, [el("span", { text: l[0] }), el("span", { text: l[1] })])); });
@@ -229,7 +229,7 @@ td.n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padd
     app.appendChild(head(s.name ? "Compare " + s.name : "Compare all events", "Last range vs. the one before"));
     var a = s.current, b = s.previous, c = s.change, k = el("div", { class: "kpis" });
     var dt = c.totalPct === null ? ["was " + num(b.total), ""] : [(c.totalPct > 0 ? "+" : "") + pct(c.totalPct) + " (was " + num(b.total) + ")", c.totalPct === 0 ? "" : c.totalPct > 0 ? "up" : "down"];
-    k.appendChild(kpi("Events", num(a.total), dt[0], dt[1]));
+    k.appendChild(kpi("Total", num(a.total), dt[0], dt[1]));
     if (a.successRate !== null || b.successRate !== null) {
       var sr = c.successRate;
       k.appendChild(kpi("Success rate", pct(a.successRate), sr === null ? "was " + pct(b.successRate) : (sr > 0 ? "+" : "") + (Math.round(sr * 1000) / 10) + " pts (was " + pct(b.successRate) + ")", sr === null || sr === 0 ? "" : sr > 0 ? "up" : "down"));
