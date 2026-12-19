@@ -545,6 +545,62 @@ describe("worker", () => {
     expect(await summary("history", "idem-import")).toMatchObject({ total: 1 });
   });
 
+  it("deduplicates a browser page view retried from another network without dropping new events", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/idem-pv", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}`, ...headers }, body: JSON.stringify(body) });
+    const summary = async (name: string) =>
+      ((await (await admin(`/v1/buckets/idem-pv/series?name=${name}&interval=1h&range=24h`)).json()) as { summary: { total: number } }).summary;
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const pageview = {
+      name: "$pv",
+      idempotencyKey: "pv-network-retry",
+      web: { url: "https://shop.example/pricing", language: "en-CA", viewportWidth: 1366 },
+    };
+    const firstNetwork = {
+      origin: "https://shop.example",
+      "user-agent": iphone,
+      "cf-ipcountry": "DE",
+      "cf-region-code": "BE",
+    };
+    const otherNetwork = {
+      origin: "https://shop.example",
+      "user-agent": chrome,
+      "cf-ipcountry": "FR",
+      "cf-region-code": "IDF",
+    };
+
+    const first = await send([pageview], firstNetwork);
+    expect([first.status, await first.json()]).toEqual([202, { accepted: 1, duplicates: 0 }]);
+    const retry = await send({ events: [pageview, { name: "after_retry", idempotencyKey: "after-retry" }] }, otherNetwork);
+    expect([retry.status, await retry.json()]).toEqual([202, { accepted: 1, duplicates: 1 }]);
+    expect(await summary("$pv")).toMatchObject({ total: 1 });
+    expect(await summary("after_retry")).toMatchObject({ total: 1 });
+
+    // Audience and geography explicitly sent by a server remain sender content under the key.
+    const serverPage = {
+      name: "$pv",
+      ip: "203.0.113.7",
+      idempotencyKey: "explicit-country",
+      web: { url: "https://shop.example/pricing", userAgent: iphone, country: "DE", region: "BE" },
+    };
+    expect((await send([serverPage])).status).toBe(202);
+    const conflict = await send({
+      events: [
+        { ...serverPage, web: { ...serverPage.web, country: "FR" } },
+        { name: "conflict_companion" },
+      ],
+    });
+    expect(conflict.status).toBe(400);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "invalid_events", details: [{ index: 0, message: expect.stringContaining("idempotencyKey") }] },
+    });
+    expect(await summary("conflict_companion")).toMatchObject({ total: 0 });
+  });
+
   it("uses value as the increment for explicitly typed counters", async () => {
     const created = (await (await admin("/v1/buckets/explicit-counter", { method: "PUT" })).json()) as { ingestKey: string };
     const ts = Date.now() - 60_000;

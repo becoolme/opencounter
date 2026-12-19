@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
 import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
-import { parseBatch, type NormalizedEvent } from "../src/validate";
+import { eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
 const T0 = Date.UTC(2026, 11, 9, 0, 0, 0); // midnight UTC
@@ -2092,6 +2092,55 @@ describe("Store idempotency", () => {
     expect(await submitView("203.0.113.8")).toMatchObject({ok:false});
   });
 
+  it("upgrades a pre-change browser fingerprint when a retry proves the old content", async () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0, GEN_A)).toBe(true);
+    const iphone =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const parse = (country: string, region: string, userAgent: string, now: number) => {
+      const parsed = parseBatch(
+        { name: "$pv", idempotencyKey: "upgrade", web: { url: "https://shop.example/pricing" } },
+        now,
+        "live",
+        { browser: true, userAgent, country, region },
+      );
+      if (!parsed.ok) throw new Error("page view rejected");
+      return parsed.events;
+    };
+    const insert = async (events: NormalizedEvent[], receivedAt: number) =>
+      store.insertIdempotent(events, receivedAt, true, [], {}, { generation: GEN_A, fingerprints: await eventFingerprints(events) });
+
+    // A row written before the upgrade holds only the old digest, including the first network's context.
+    const first = parse("DE", "BE", iphone, T0);
+    const firstPrints = await eventFingerprints(first);
+    expect(firstPrints[0]?.legacy).toMatch(/^[0-9a-f]{64}$/);
+    db.prepare(`INSERT INTO idempotency_keys (generation, key, fingerprint, expires_at, name) VALUES (?, ?, ?, ?, ?)`).run(
+      GEN_A,
+      "upgrade",
+      firstPrints[0]!.legacy!,
+      T0 + IDEMPOTENCY_WINDOW_MS,
+      "$pv",
+    );
+
+    // The first retry in the old network matches that digest and rewrites the row to the new form.
+    const sameNetwork = parse("DE", "BE", iphone, T0 + 1);
+    const samePrints = await eventFingerprints(sameNetwork);
+    expect(await insert(sameNetwork, T0 + 1)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+    expect(
+      (db.prepare(`SELECT fingerprint, fingerprint_v2 FROM idempotency_keys WHERE generation = ? AND key = ?`).get(GEN_A, "upgrade") as {
+        fingerprint: string;
+        fingerprint_v2: string | null;
+      }),
+    ).toEqual({ fingerprint: firstPrints[0]!.legacy, fingerprint_v2: samePrints[0]!.current });
+
+    // Once upgraded, the same body is a duplicate even when the request-derived context changes.
+    const roaming = parse("FR", "IDF", chrome, T0 + 2);
+    expect(await insert(roaming, T0 + 2)).toMatchObject({ ok: true, accepted: 0, duplicates: 1 });
+  });
+
   it("rejects a key reused with different content with indexed errors and writes nothing", () => {
     const store = readyStore();
     store.insertIdempotent([charge()], T0, true, [], {}, { generation: GEN_A });
@@ -2239,7 +2288,7 @@ it("counts a keyed web visit once, uses the normalized route and forgets deleted
   const parsed = parseBatch({name:"$pv", ip:"203.0.113.3", web:{url:"https://site.example/post?private=yes"}, idempotencyKey:"x"}, T0);
   if (!parsed.ok) throw new Error("page rejected");
   const q = {name:"$pv", windowMs:300000, identifiedOnly:false, asOf:T0 + 200};
-  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:["same"]});
+  for (let i=0;i<2;i++) store.insert(parsed.events, T0+i, false, ["visitor"], {}, {fingerprints:[{current:"same"}]});
   expect(store.active(q)).toMatchObject({activeVisitors:1, pageviews:1, pages:{rows:[{path:"/post", visitors:1}]}});
   store.deleteEvent("$pv", T0+100);
   expect(store.active(q).pageviews).toBe(0);
