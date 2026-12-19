@@ -22,6 +22,7 @@ import {
 } from "./merge";
 import { overlappingMarks } from "./marks";
 import { CHART_HTML, CHART_URI, MCP_APP_MIME } from "./mcp-app";
+import { MAX_PROJECT_BUCKETS } from "./projects";
 import { INTERVALS, type Interval, type SeriesPoint } from "./store";
 import {
   QUEUE_COUNTER_METRICS,
@@ -116,6 +117,14 @@ function int(args: Record<string, unknown>, key: string): string | undefined {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== "number" || !Number.isInteger(v)) throw new ToolError(`${key} must be an integer`);
   return String(v);
+}
+
+/** A list of strings as the endpoints take it: comma-separated, or nothing when empty. */
+function list(args: Record<string, unknown>, key: string, max: number): string | undefined {
+  const v = args[key];
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string") || v.length > max) throw new ToolError(`${key} must be a list of at most ${max} strings`);
+  return v.length ? (v as string[]).join(",") : undefined;
 }
 
 /** Drops parameters that were left out. */
@@ -1147,6 +1156,76 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "web_report",
+    chart: true,
+    description:
+      "Page-view analytics over $pv events: pageviews and visitors in a summary, an aligned time series and breakdown rows. Dimensions: hostname, pathname, route, source, channel, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, country, region, browser, os, device, language, viewport, or prop:<key>; pass up to two in by for a bounded secondary breakdown. filters exact-match the same dimensions, custom properties keep their stored scalar type, and missing values are the Unknown group. Visitor semantics are explicit in visitorModel: anonymous visitors are daily-salted per UTC day, while a distinctId counts once in the report scope. coverage tells how far back raw events reach and whether archive objects filled older data; truncation and cost/cardinality errors mean the scope must be narrowed rather than partial aggregates trusted. In a project, per-bucket visitor counts add because visitor salts are bucket-scoped.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: { ...RANGE, default: "24h" },
+        from: { type: "string", description: "Absolute start as an ISO 8601 time or epoch milliseconds. Overrides the range start." },
+        to: { type: "string", description: "Absolute end as an ISO 8601 time or epoch milliseconds. Defaults to now." },
+        interval: { type: "string", enum: ["5m", "15m", "30m", "1h", "1d", "hour", "day"], description: "Point size. Defaults to 1h." },
+        tz: { type: "string", description: "Fixed UTC offset for point boundaries, such as +08:00 or -05:00, or an IANA timezone such as America/New_York. Defaults to UTC." },
+        timezone: { type: "string", description: "Alias of tz; pass one, not both." },
+        metrics: { type: "array", items: { type: "string", enum: ["pageviews", "visitors"] }, minItems: 1, maxItems: 2, default: ["pageviews", "visitors"] },
+        by: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 2,
+          description: "Breakdown dimensions, or leave out for only the summary and series. Use prop:<key> for a custom event property.",
+        },
+        filters: {
+          type: "object",
+          description: 'Exact dimension values, such as {"source":"google","utm_campaign":"launch"}; null matches missing values through Unknown. Up to 5 entries.',
+          additionalProperties: { type: ["string", "number", "boolean", "null"] },
+          maxProperties: 5,
+        },
+        limit: { ...LIMIT(100), default: 20 },
+        cursor: { type: "string", description: "nextCursor from the previous page of the identical report query; it pins the first page's absolute time window." },
+        source: { type: "string", enum: ["auto", "raw", "archive"], description: "auto (default): raw plus archive when configured and authorized; read-only keys use raw only. raw: retained events only. archive: archived events only, requires manage access", default: "auto" },
+        buckets: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: MAX_PROJECT_BUCKETS,
+          description: "For a project target only, narrow the report to some of its buckets.",
+        },
+      },
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const filters = args.filters;
+      if (filters !== undefined && filters !== null && (typeof filters !== "object" || Array.isArray(filters))) throw new ToolError("filters must be an object of dimension values");
+      if (Array.isArray(args.metrics) && args.metrics.length === 0) throw new ToolError("metrics must not be empty");
+      const bucketSubset = list(args, "buckets", MAX_PROJECT_BUCKETS);
+      if (args.buckets !== undefined && args.buckets !== null) {
+        if (!bucketSubset) throw new ToolError("buckets must not be empty");
+        if (!ctx.at.startsWith("projects/")) throw new ToolError("buckets only narrows a project report");
+      }
+      return ok(
+        ctx,
+        "web/report",
+        params({
+          range: str(args, "range", "24h"),
+          from: str(args, "from"),
+          to: str(args, "to"),
+          interval: str(args, "interval"),
+          tz: str(args, "tz"),
+          timezone: str(args, "timezone"),
+          metrics: list(args, "metrics", 2),
+          by: list(args, "by", 2),
+          filters: filters && typeof filters === "object" && !Array.isArray(filters) && Object.keys(filters).length ? JSON.stringify(filters) : undefined,
+          limit: int(args, "limit"),
+          cursor: str(args, "cursor"),
+          source: str(args, "source"),
+          buckets: bucketSubset,
+        }),
+      );
+    },
+  },
+  {
     name: "list_properties",
     description:
       "The property keys sent with one event in the range, with how many events carried each, most used first. Read from raw events, so only as far back as they are kept (rawFrom). Pass where to see what is left to split by after narrowing, then use breakdown with by: \"prop:<key>\".",
@@ -1853,7 +1932,7 @@ async function handle(msg: RpcRequest, scope: McpScope, call: McpCall): Promise<
       });
     case "resources/list":
       return reply(id, {
-        resources: [{ uri: CHART_URI, name: "chart", title: "OpenCounter chart", description: "Draws series, breakdowns and comparisons from a tool result.", mimeType: MCP_APP_MIME }],
+        resources: [{ uri: CHART_URI, name: "chart", title: "OpenCounter chart", description: "Draws series, breakdowns, comparisons and web reports from a tool result.", mimeType: MCP_APP_MIME }],
       });
     case "resources/templates/list":
       return reply(id, { resourceTemplates: [] });

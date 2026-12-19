@@ -36,6 +36,8 @@ type BucketLike = {
   create(keyHash: string, name?: string | null): Promise<boolean>;
   alarm(): Promise<void>;
   ingest(keyHash: string, events: NormalizedEvent[], anons?: (string | null)[], name?: string | null): Promise<unknown>;
+  importEvents(events: NormalizedEvent[]): Promise<unknown>;
+  webReportEvents(q: Record<string, unknown>): Promise<{ events: unknown[]; rawFrom: number; lostBefore: number } | null>;
   recent(q: { name: string | null; before: number | null; limit: number }): Promise<unknown>;
   setRetention(r: Record<string, number | null>): Promise<boolean>;
   setMonitoring(name: string, settings: Record<string, unknown>): Promise<unknown>;
@@ -452,6 +454,57 @@ describe("bucket alarm with alerts", () => {
         "firing",
       ]);
       expect(await restarted.listAlertIncidents({ ruleId: "al_restart", limit: 10 }).then((list) => list![0]!.id)).toBe(incident);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("raw coverage for web reports", () => {
+  const DAY = 86_400_000;
+  const from = T0 - 60 * DAY;
+  const read = async (bucket: BucketLike, start = from) =>
+    (await bucket.webReportEvents({ from: start, to: Date.now(), limit: 100, maxBytes: 1_000_000, fields: { web: [], props: [], visitors: true }, scan: true }))!;
+  const view = (ts: number) => ev("$pv", ts);
+
+  it("remembers what was purged when raw retention is raised afterwards", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.setRetention({ raw: 90 });
+      await bucket.importEvents([view(T0 - 5 * DAY), view(T0 - 3 * DAY), view(T0 - 1000)]);
+      expect(await read(bucket)).toMatchObject({ rawFrom: from, lostBefore: 0 });
+
+      await bucket.setRetention({ raw: 1 });
+      await bucket.alarm();
+      await bucket.setRetention({ raw: 90 });
+      // Nothing was archived either, so no archive may fill the range.
+      const after = await read(bucket);
+      expect(after.events).toHaveLength(1);
+      expect(after).toMatchObject({ rawFrom: T0 - 3 * DAY + 1, lostBefore: T0 - 3 * DAY + 1 });
+      expect(await read(bucket, T0 - 2 * DAY)).toMatchObject({ rawFrom: T0 - 2 * DAY });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts events never stored raw as missing", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await bucketHarness();
+      await bucket.setRetention({ raw: 0 });
+      await bucket.ingest("hash", [view(T0 - 1000)], [null]);
+      await bucket.setRetention({ raw: 90 });
+      expect(await read(bucket)).toMatchObject({ events: [], rawFrom: T0 - 999, lostBefore: T0 - 999 });
+
+      // An import older than raw retention reaches the counts only.
+      const other = (await bucketHarness()).bucket;
+      await other.setRetention({ raw: 7 });
+      await other.importEvents([view(T0 - 20 * DAY)]);
+      await other.setRetention({ raw: 90 });
+      expect(await read(other)).toMatchObject({ rawFrom: T0 - 20 * DAY + 1, lostBefore: T0 - 20 * DAY + 1 });
     } finally {
       vi.useRealTimers();
     }

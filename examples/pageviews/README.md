@@ -54,6 +54,14 @@ curl http://localhost:8787/            # includes the deferred tracker snippet
 curl http://localhost:8787/orders/123  # sends a server-side $pv with the visitor context
 ```
 
-Then read the bucket's raw events or dashboard. The browser key is public in the page source:
+Then read the report or dashboard:
+
+```bash
+curl "https://<worker>/v1/buckets/shop-web/web/report?range=24h&interval=1h&metrics=pageviews,visitors&by=source,pathname&limit=20" \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+The report aggregates the normalized `$pv` dimensions by page, source, campaign, device and geography; use
+`GET /v1/buckets/shop-web/web/dimensions` for the catalog. The browser key is public in the page source:
 use a key made only for this site, narrow its `origins`, and revoke or rotate it if it leaks.
 Never put the admin token or a read key (`ocr_…`, `ocp_…`, `ocg_…`) in a page.

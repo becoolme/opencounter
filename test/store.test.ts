@@ -2114,3 +2114,33 @@ it("counts a keyed web visit once, uses the normalized route and forgets deleted
   store.purge({raw:null,"5m":null,"1h":null,"1d":null}, T0+DAY, 100);
   expect(store.hasActiveState()).toBe(false);
 });
+
+describe("raw gap of a bucket from before it was recorded", () => {
+  const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const event = (ts: number) => ({ name: "$pv", ts, ok: null, reason: null, value: null, distinctId: null, props: null });
+  /** A bucket with `events`, opened again as if the gap had never been recorded. */
+  const reopened = (events: [ts: number, receivedAt: number][], before: (db: DatabaseSync) => void = () => {}) => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    store.initialize("hash", NOW, `gen_${"d".repeat(32)}`);
+    for (const [ts, at] of events) store.insert([event(ts)], at, true);
+    before(db);
+    db.exec(`DELETE FROM meta WHERE k IN ('purged_raw', 'lost_raw')`);
+    const again = new Store(memorySql(db), memoryTransaction(db));
+    expect(again.isReady()).toBe(true);
+    return again;
+  };
+
+  it("is nothing while every event is still there", () => {
+    expect(reopened([]).rawGap()).toEqual({ purged: 0, lost: 0 });
+    expect(reopened([[NOW - 20 * DAY, NOW - 20 * DAY], [NOW, NOW]]).rawGap()).toEqual({ purged: 0, lost: 0 });
+  });
+
+  it("reaches to the first live event left once some were purged", () => {
+    const events: [number, number][] = [[NOW - 20 * DAY, NOW - 20 * DAY], [NOW - 2 * DAY, NOW - 2 * DAY], [NOW - 30 * DAY, NOW]];
+    const purge = (db: DatabaseSync) => db.exec(`DELETE FROM events WHERE id = 1`);
+    // The import left behind is older than the purged event, so it proves nothing.
+    expect(reopened(events, purge).rawGap()).toEqual({ purged: NOW - 2 * DAY, lost: NOW - 2 * DAY });
+    expect(reopened(events, (db) => db.exec(`DELETE FROM events`)).rawGap().purged).toBeGreaterThanOrEqual(NOW);
+  });
+});

@@ -1,5 +1,6 @@
 import { randomHex } from "./keys";
-import type { ArchivedEvent, BreakdownRow, PropFilter } from "./store";
+import { webReportRowBytes, type ArchivedEvent, type BreakdownRow, type PropFilter } from "./store";
+import type { WebReportEventRow, WebReportFields } from "./report";
 import type { PropValue } from "./validate";
 
 /**
@@ -55,6 +56,9 @@ export interface ArchiveObject {
   day: string;
   size: number;
   events: number | null;
+  /** First and last event times recorded when the object was written; null in older objects. */
+  first: string | null;
+  last: string | null;
   uploaded: string;
 }
 
@@ -75,7 +79,17 @@ export async function listArchive(r2: ArchiveBucket, bucket: string, generation:
       if (day > last) return out;
       if (out.length >= MAX_ARCHIVE_OBJECTS) throw new ArchiveTooLarge();
       const n = Number(o.customMetadata?.events);
-      out.push({ key: o.key, day, size: o.size, events: Number.isFinite(n) ? n : null, uploaded: o.uploaded.toISOString() });
+      const firstAt = o.customMetadata?.first;
+      const lastAt = o.customMetadata?.last;
+      out.push({
+        key: o.key,
+        day,
+        size: o.size,
+        events: Number.isFinite(n) ? n : null,
+        first: typeof firstAt === "string" && Number.isFinite(Date.parse(firstAt)) ? firstAt : null,
+        last: typeof lastAt === "string" && Number.isFinite(Date.parse(lastAt)) ? lastAt : null,
+        uploaded: o.uploaded.toISOString(),
+      });
     }
     cursor = page.truncated ? page.cursor : undefined;
     startAfter = undefined;
@@ -208,8 +222,13 @@ function matches(e: ArchivedEvent, f: ArchiveFilter): boolean {
   return f.where.every((w) => (e.props?.[w.key] ?? null) === w.value);
 }
 
-/** Calls `each` for every archived event in `objects` that passes `filter`, one object at a time. */
-export async function eachArchived(r2: ArchiveBucket, objects: ArchiveObject[], filter: ArchiveFilter, each: (e: ArchivedEvent) => void): Promise<void> {
+/** Calls `each` for every archived event in `objects` that passes `filter`, one object at a time. Return false to stop early. */
+export async function eachArchived(
+  r2: ArchiveBucket,
+  objects: ArchiveObject[],
+  filter: ArchiveFilter,
+  each: (e: ArchivedEvent) => void | boolean,
+): Promise<void> {
   for (const o of objects) {
     const obj = await r2.get(o.key);
     if (!obj) continue;
@@ -217,9 +236,75 @@ export async function eachArchived(r2: ArchiveBucket, objects: ArchiveObject[], 
     for (const line of text.split("\n")) {
       if (!line) continue;
       const e = JSON.parse(line) as ArchivedEvent;
-      if (matches(e, filter)) each(e);
+      if (matches(e, filter) && each(e) === false) return;
     }
   }
+}
+
+/** Only `keys` of a stored object; null when none is asked for. */
+function pick<T extends object>(from: T | null | undefined, keys: readonly string[]): Partial<T> | null {
+  if (!from || !keys.length) return null;
+  return Object.fromEntries(keys.filter((key) => Object.hasOwn(from, key)).map((key) => [key, from[key as keyof T]])) as Partial<T>;
+}
+
+/** From when `objects` cover [from, …): the UTC day of the oldest one, as each holds events of one whole day. Null without any. */
+export function archiveCoverageStart(objects: ArchiveObject[], from: number): number | null {
+  return objects.length ? Math.max(from, Date.parse(`${objects[0]!.day}T00:00:00.000Z`)) : null;
+}
+
+/** What reading `objects` takes, from their listing alone. Older objects without a count add only their size. */
+export function archiveReadCost(objects: ArchiveObject[]): { events: number; bytes: number } {
+  return {
+    events: objects.reduce((n, o) => n + (o.events ?? 0), 0),
+    bytes: objects.reduce((n, o) => n + o.size, 0),
+  };
+}
+
+/** What one archive read for a web report may take. */
+export interface ArchiveReportBudget {
+  /** Matching rows, and the size of the `fields` kept of them. */
+  limit: number;
+  maxBytes: number;
+  /** Events of any name in the objects and their compressed size, checked before fetching any. */
+  objectEvents: number;
+  objectBytes: number;
+}
+
+/**
+ * Archived rows for a web report, bounded in the same way as the raw scan. `truncated` means at
+ * least one matching row was or could be left unread, so an aggregate over `events` must not be
+ * presented as covering the requested scope.
+ */
+export async function archivedReportEvents(
+  r2: ArchiveBucket,
+  objects: ArchiveObject[],
+  filter: ArchiveFilter,
+  fields: WebReportFields,
+  budget: ArchiveReportBudget,
+): Promise<{ events: WebReportEventRow[]; truncated: boolean }> {
+  const cost = archiveReadCost(objects);
+  if (cost.events > budget.objectEvents || cost.bytes > budget.objectBytes) return { events: [], truncated: true };
+  const events: WebReportEventRow[] = [];
+  let bytes = 0;
+  let truncated = false;
+  await eachArchived(r2, objects, filter, (e) => {
+    const event: WebReportEventRow = {
+      id: e.id,
+      ts: Date.parse(e.ts),
+      distinctId: (fields.visitors ? e.distinctId : null) ?? null,
+      visitor: (fields.visitors ? e.visitor : null) ?? null,
+      props: pick(e.props, fields.props) as Record<string, PropValue> | null,
+      web: pick(e.web, fields.web),
+    };
+    bytes += webReportRowBytes(event);
+    if (events.length >= budget.limit || bytes > budget.maxBytes) {
+      truncated = true;
+      return false;
+    }
+    events.push(event);
+    return true;
+  });
+  return { events, truncated };
 }
 
 /** The archived events that pass `filter`, as NDJSON, streamed object by object. */
@@ -230,7 +315,9 @@ export function archivedNdjson(r2: ArchiveBucket, objects: ArchiveObject[], filt
     async pull(controller) {
       if (i >= objects.length) return controller.close();
       const lines: string[] = [];
-      await eachArchived(r2, [objects[i++]!], filter, (e) => lines.push(JSON.stringify(e)));
+      await eachArchived(r2, [objects[i++]!], filter, (e) => {
+        lines.push(JSON.stringify(e));
+      });
       if (lines.length) controller.enqueue(enc.encode(lines.join("\n") + "\n"));
     },
   });

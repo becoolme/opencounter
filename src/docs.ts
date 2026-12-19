@@ -26,6 +26,7 @@ export function renderDocs(origin: string): string {
     ["ingest", "Send events"],
     ["query", "Query"],
     ["series", "Series"],
+    ["web-reports", "Web reports"],
     ["uniques", "Unique visitors"],
     ["active", "Active visitors"],
     ["tracker", "Browser tracker"],
@@ -84,7 +85,7 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <tr><th>Key</th><th>Format</th><th>Can</th></tr>
 <tr><td>Admin token</td><td><code>ADMIN_TOKEN</code> secret</td><td>Everything: manage buckets and keys, read all data</td></tr>
 <tr><td>Ingest key</td><td><code>oc_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Send events to its bucket and add <a href="#marks">marks</a> to it. Up to 20 per bucket, each named and revocable: see <a href="#ingest-keys">ingest keys</a></td></tr>
-<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>monitoring</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>props</code>, <code>marks</code>, <code>stats</code>, <code>alerts</code> and <code>compare</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
+<tr><td>API key</td><td><code>ocr_&lt;bucket&gt;_&lt;64 hex&gt;</code></td><td>Read <code>names</code>, <code>monitoring</code>, <code>series</code>, <code>overview</code>, <code>breakdown</code>, <code>web/report</code>, <code>props</code>, <code>marks</code>, <code>stats</code>, <code>alerts</code> and <code>compare</code> of its bucket, render embedded charts, and use <a href="#mcp">MCP</a></td></tr>
 <tr><td>Project key</td><td><code>ocp_&lt;project&gt;_&lt;64 hex&gt;</code></td><td>The same reads, added up over the buckets of its <a href="#projects">project</a>, and the same reads on each of those buckets</td></tr>
 <tr><td>All-scope key</td><td><code>ocg_&lt;64 hex&gt;</code></td><td>The same reads on every bucket and project, including ones created later; lists buckets and projects. See <a href="#all-keys">all-scope keys</a></td></tr>
 </table>
@@ -318,6 +319,49 @@ curl "${o}/v1/buckets/myapp/breakdown?name=subscribed&amp;by=prop:variant&amp;ra
 {"interval":"15m","from":"…","to":"…","points":[{"start":"…","total":12,"ok":11,"fail":1,"successRate":0.9167,…}, …],
  "summary":{"total":340,"ok":322,"fail":18,…}}</code></pre>
 
+<h2 id="web-reports">Web reports</h2>
+<p><code>GET /v1/buckets/:bucket/web/report</code> is the reusable page-view read for dashboards, server clients and MCP. It aggregates only the normalized <code>$pv</code> scope: no raw page URLs or full referrer URLs, user agents, IP-derived visitor hashes or event rows leave the API.</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/web/report<span class="who">admin or API key</span></div>
+<pre><code>curl "${o}/v1/buckets/myapp/web/report?range=24h&amp;interval=1h&amp;metrics=pageviews,visitors&amp;by=source&amp;limit=20" \\
+  -H "authorization: Bearer $KEY"</code></pre>
+<table>
+<tr><th>Parameter</th><th>Default</th><th></th></tr>
+<tr><td><code>range</code> / <code>from</code> / <code>to</code></td><td>last 24 h</td><td>Last 30 days when <code>interval=1d</code>; ISO times or epoch ms</td></tr>
+<tr><td><code>interval</code></td><td><code>1h</code></td><td>${intervals} (<code>hour</code> and <code>day</code> also work), at most 2000 aligned points</td></tr>
+<tr><td><code>tz</code> / <code>timezone</code></td><td><code>UTC</code></td><td>Fixed UTC offset such as <code>+08:00</code>, <code>-05:00</code> or <code>+05:30</code>, or an IANA zone such as <code>America/New_York</code>. Named-zone <code>1d</code> points follow local midnight across DST transitions; <code>offsetMinutes</code> is the zone's effective offset at <code>from</code></td></tr>
+<tr><td><code>metrics</code></td><td><code>pageviews,visitors</code></td><td>One or both, comma-separated</td></tr>
+<tr><td><code>by</code></td><td>no rows</td><td>Up to two comma-separated dimensions, for a bounded secondary breakdown such as <code>source,pathname</code></td></tr>
+<tr><td><code>filters</code></td><td></td><td>URL-encoded JSON object of up to 5 exact dimension values; <code>null</code> matches a missing value</td></tr>
+<tr><td><code>limit</code></td><td><code>20</code></td><td>Rows per page, 1 to 100</td></tr>
+<tr><td><code>cursor</code></td><td></td><td><code>paging.nextCursor</code> from the previous page of the identical report query; it pins the first page's absolute time window</td></tr>
+<tr><td><code>source</code></td><td><code>auto</code></td><td><code>auto</code> reads raw events plus the archive when configured for data older than raw retention; <code>raw</code> or <code>archive</code> selects one. With a read-only key, <code>auto</code> uses raw events only and <code>archive</code> returns 403. Archive reports require admin or scoped manage access.</td></tr>
+</table>
+<p>The dimensions are <code>hostname</code> (alias <code>host</code>), <code>pathname</code> (alias <code>path</code>), <code>route</code>, <code>source</code>, <code>channel</code>, <code>referrer</code>, <code>utm_source</code>, <code>utm_medium</code>, <code>utm_campaign</code> (alias <code>campaign</code>), <code>utm_content</code>, <code>utm_term</code>, <code>country</code>, <code>region</code>, <code>browser</code>, <code>os</code>, <code>device</code>, <code>language</code>, <code>viewport</code> and a validated user property as <code>prop:&lt;key&gt;</code>. Built-in dimension values are strings; custom properties keep their stored scalar type, so <code>true</code>, <code>"true"</code>, <code>1</code> and <code>"1"</code> are distinct report values. Missing values group as <code>Unknown</code>; filtering a dimension to <code>null</code> selects that group. The catalog is also available:</p>
+<div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/web/dimensions<span class="who">admin or API key</span></div>
+<pre><code>curl "${o}/v1/buckets/myapp/web/report?range=7d&amp;interval=1d&amp;by=utm_campaign,pathname&amp;filters=%7B%22source%22%3A%22google%22%7D" \\
+  -H "authorization: Bearer $KEY"
+{"from":"…","to":"…","timezone":"UTC","offsetMinutes":0,"interval":"1d","resolution":"raw",
+ "metrics":["pageviews","visitors"],"dimensions":["utm_campaign","pathname"],"filters":{"source":"google"},
+ "summary":{"pageviews":820,"visitors":410},
+ "series":[{"start":"…","pageviews":120,"visitors":70}, …],
+ "rows":[{"dimensions":{"utm_campaign":"launch","pathname":"/pricing"},"pageviews":210,"visitors":104}, …],
+ "paging":{"limit":20,"returned":20,"totalRows":34,"nextCursor":"wr_k_…"},
+ "coverage":{"start":"…","complete":true,"rawFrom":"…","rawGap":null,"sources":["raw"],"archive":{"used":false,"objects":0,"start":null}},
+ "truncated":{"rows":true},
+ "visitorModel":{"anonymous":"daily-salted","detail":"…","crossBucket":"additive: …"}}</code></pre>
+<p>Rows sort by the requested metrics descending, then by every dimension value ascending (strings, then numbers, then booleans when a custom property mixes scalar types), so equal rows have one deterministic order. <code>summary</code> and every series point recompute distinct visitors over their own scope independently of grouped rows; a person can appear in several breakdown rows. Page views count every <code>$pv</code> once, even one carrying a value.</p>
+<p>Anonymous visitors keep the current daily-salted semantics stated in <code>visitorModel</code>: an anonymous visitor is a bucket-scoped hash whose salt changes every UTC day, so one anonymous person counts once per UTC day represented in the report scope rather than once over an arbitrary multi-day range. Within one bucket, a <code>distinctId</code> counts once over the whole scope. In a project, per-bucket visitor counts add: anonymous salts are bucket-scoped, and the same additive rule applies to identified visitors.</p>
+<p>Reports scan event rows rather than materializing a cross-product. Raw scans use the bucket's <code>(name, ts)</code> index; archive scans use the existing immutable NDJSON objects. The cost budget is 50,000 candidate <code>$pv</code> rows per report, at most 25,000 rows and 24 MiB of the fields the report reads in one bucket, and at most 5,000 dimension combinations after merging. Crossing one answers <code>400</code> with <code>report_cost_exceeded</code> or <code>report_cardinality_exceeded</code>; narrow the range or read fewer buckets instead of treating partial input as complete. Archive objects are bounded to the existing 1000-object read limit, and to 200,000 events of any name and 32 MiB compressed per report; both are checked from each bucket's object listing before its objects are fetched.</p>
+<p><code>coverage.start</code> is where evidence of report coverage begins, <code>complete</code> says whether it reaches the requested <code>from</code>, <code>rawFrom</code> is from when raw events are complete (kept by the current retention and not purged under an earlier one) and <code>rawGap</code> names the raw-retention gap even when archived data fills it. A bucket that purged events before this was recorded may report less coverage than it has. Archived coverage counts from the start of the first archived UTC day. <code>resolution</code> is <code>raw</code> because both raw and archived inputs are event rows. <code>truncated.rows</code> means more rows are available through <code>nextCursor</code>; scan and cardinality excesses are errors, not silently truncated aggregates.</p>
+<p>Yesterday's paths by campaign use absolute boundaries and the two-level breakdown:</p>
+<pre><code>curl "${o}/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&amp;to=2026-01-15T00:00:00Z&amp;interval=1d&amp;metrics=pageviews,visitors&amp;by=utm_campaign,pathname&amp;limit=100" \\
+  -H "authorization: Bearer $KEY"</code></pre>
+<p>There is no session model yet, so this ranks all page paths by campaign rather than strictly landing paths. If the first view of a session is marked with a custom property such as <code>landing: true</code> — the forward-compatible shape to populate when session metrics exist — the exact landing report is:</p>
+<pre><code>curl "${o}/v1/buckets/myapp/web/report?from=2026-01-14T00:00:00Z&amp;to=2026-01-15T00:00:00Z&amp;interval=1d&amp;metrics=pageviews,visitors&amp;by=utm_campaign,pathname&amp;filters=%7B%22prop%3Alanding%22%3Atrue%7D&amp;limit=100" \\
+  -H "authorization: Bearer $KEY"</code></pre>
+<p>The project form is <code>GET /v1/projects/:project/web/report</code>, with the same contract plus <code>buckets</code> and per-bucket coverage; <code>buckets=a,b</code> narrows the read. Public projects and share links do not expose web reports.</p>
+<p>Compatibility: the report is additive and read-only; no event, rollup or archive stored format changes. <code>$pv</code> rows written before the normalized <code>web</code> field existed, or without it, group its dimensions as <code>Unknown</code>.</p>
+
 <h2 id="uniques">Unique visitors</h2>
 <p>Besides counting events, OpenCounter counts the people who sent them: each person counts once per UTC day, for each event name and for the bucket as a whole. A person is</p>
 <ul>
@@ -510,6 +554,7 @@ curl -X POST ${o}/v1/keys -H "authorization: Bearer $ADMIN_TOKEN" -d '{"label": 
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/series<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/overview<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/breakdown<span class="who">admin · project key</span></div>
+<div class="ep"><span class="m GET">GET</span>/v1/projects/:project/web/report<span class="who">admin · project key</span></div>
 <div class="ep"><span class="m GET">GET</span>/v1/projects/:project/props<span class="who">admin · project key</span></div>
 <p>The same parameters and response as the bucket endpoints, plus <code>buckets</code>, the buckets that were read. Timing percentiles are recomputed from merged bin counts across buckets, never averaged; buckets with incompatible histogram versions or units return null percentiles with <code>incompatible: true</code>. Optional series metrics merge across buckets too: submission counts are summed, <code>valueMin</code> is the smallest minimum and <code>valueMax</code> the largest maximum, while <code>valueAvg</code> is recomputed from the merged <code>valueSum</code> and <code>valueCount</code>, and coverage is partial when any bucket lacks it. <code>buckets=shop-web,shop-ios</code> reads only those of the project's buckets; a list naming none of them is <code>400</code>. <code>series?by=bucket</code> also returns <code>byBucket</code>: each bucket's own points and summary, to compare them.</p>
 <pre><code>curl "${o}/v1/projects/shop/series?name=checkout&amp;range=7d&amp;interval=1d&amp;by=bucket" -H "authorization: Bearer ocp_shop_…"
@@ -745,13 +790,14 @@ curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN
   }
 }</code></pre>
 <h3>Charts</h3>
-<p>Every tool returns its data as JSON text and <code>structuredContent</code>. Clients that support MCP Apps also draw it: the chart tools point at <code>ui://opencounter/chart.html</code> (<code>_meta.ui.resourceUri</code>), a self-contained view that draws series, success rates, breakdowns and comparisons and makes no network requests.</p>
+<p>Every tool returns its data as JSON text and <code>structuredContent</code>. Clients that support MCP Apps also draw it: the chart tools point at <code>ui://opencounter/chart.html</code> (<code>_meta.ui.resourceUri</code>), a self-contained view that draws series, success rates, breakdowns, web reports and comparisons and makes no network requests.</p>
 <table>
 <tr><th>Tool</th><th>What it returns</th><th>Chart</th></tr>
 <tr><td><code>list_events</code></td><td>Every event name in the range with totals, ok, fail, success rate and when it was last seen</td><td>bars</td></tr>
 <tr><td><code>query_series</code></td><td>Counts over time for one event or all of them, with a summary; timing events include count, mean and approximate P50/P95/P99</td><td>stacked bars, or a line for a gauge</td></tr>
 <tr><td><code>success_rate</code></td><td>Events reported with ok or fail, most failures first</td><td>success and failure split</td></tr>
 <tr><td><code>breakdown</code></td><td>One event split by failure reason or by a property, with visitors per value; <code>where</code> narrows to property values, to split several levels deep; <code>source: "archive"</code> reads the R2 archive</td><td>bars</td></tr>
+<tr><td><code>web_report</code></td><td>The <a href="#web-reports">web report</a>: page views and visitors in a summary, aligned series and breakdown rows by page, source, campaign, device, geography or custom properties</td><td>bars</td></tr>
 <tr><td><code>list_properties</code></td><td>The property keys sent with one event, most used first</td><td>—</td></tr>
 <tr><td><code>list_stats</code></td><td>The <a href="#stats">stats</a> pinned on the dashboard, each with its label, metric and value over the range</td><td>—</td></tr>
 <tr><td><code>list_marks</code></td><td>The <a href="#marks">marks</a> in the range: what was changed, and when</td><td>—</td></tr>
@@ -875,7 +921,7 @@ curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN
            "details": [{"index": 3, "message": "ok must be true or false"}]}}</code></pre>
 <table>
 <tr><th>Status</th><th>Codes</th></tr>
-<tr><td>400</td><td><code>invalid_chart</code>, <code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_alert</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code></td></tr>
+<tr><td>400</td><td><code>invalid_chart</code>, <code>invalid_json</code>, <code>invalid_events</code>, <code>invalid_query</code>, <code>invalid_bucket</code>, <code>invalid_project</code>, <code>unknown_buckets</code>, <code>invalid_mark</code>, <code>invalid_stat</code>, <code>invalid_alert</code>, <code>invalid_retention</code>, <code>invalid_monitoring</code>, <code>report_cost_exceeded</code>, <code>report_cardinality_exceeded</code></td></tr>
 <tr><td>401</td><td><code>unauthorized</code>: missing, wrong, rotated or revoked key</td></tr>
 <tr><td>403</td><td><code>forbidden</code>: the key does not reach the bucket or project, is read-only for a write, or cannot do this at all (such as a manage key on an embed); <code>range_not_shared</code>: a share link asked for a range it does not show</td></tr>
 <tr><td>404</td><td><code>not_found</code>, <code>bucket_not_found</code>, <code>project_not_found</code>, <code>key_not_found</code>, <code>mark_not_found</code>, <code>chart_not_found</code>, <code>stat_not_found</code>, <code>alert_not_found</code>, <code>share_not_found</code>, <code>monitoring_not_found</code></td></tr>

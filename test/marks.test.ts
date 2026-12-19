@@ -103,9 +103,9 @@ describe("marks idempotency", () => {
   it("migrates an older bucket marks table when the bucket opens", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);
-    sql.exec(`CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
-    sql.exec(`CREATE TABLE events (id INTEGER PRIMARY KEY)`);
-    sql.exec(`INSERT INTO meta (k, v) VALUES ('schema', '9999')`);
+    // A complete bucket, with its marks table put back to the shape it first shipped with.
+    new Store(sql, memoryTransaction(db)).initialize("hash", T0);
+    sql.exec(`DROP TABLE marks`);
     sql.exec(
       `CREATE TABLE marks (
         id TEXT PRIMARY KEY, scope TEXT NOT NULL, ts INTEGER NOT NULL, title TEXT NOT NULL,
