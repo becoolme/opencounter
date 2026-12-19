@@ -472,7 +472,7 @@ The response carries `summary`, `series` (aligned points with empty intervals as
 `offsetMinutes`, `coverage` and `truncated`. `coverage.start`, `coverage.complete`, `coverage.rawFrom` and
 `coverage.rawGap` make raw-retention gaps explicit even when the archive fills older data. A current-retention cutoff inside
 the requested range and no more than 10 seconds after its `from` counts as reaching `from`, because the request and bucket
-clocks are read moments apart; a recorded purge gap ending after `from` still makes coverage incomplete.
+clocks are read moments apart; a recorded purge gap ending after `from` is not absorbed by that edge.
 Coverage follows what was actually removed, so raising raw retention later does not make a purged range complete; a bucket
 from before this was recorded may report less coverage than it has. Archived coverage counts from the start of the first
 archived UTC day.
