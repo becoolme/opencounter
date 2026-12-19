@@ -647,6 +647,9 @@ restores (`pageshow.persisted`), and never counts tab switches. `data-exclude` t
 automatic page views off; `data-disabled` or `data-require-consent` starts with collection off until
 `window.opencounter.enable()`; `data-props` supplies explicit JSON props; `data-debug` logs locally;
 `data-max-events-per-minute` caps traffic. A duplicated script tag is ignored after its first initialization.
+`disable()` and `destroy()` restore the original `history` methods when they are still the outermost wrapper; if
+another script wrapped them afterwards, they stay as pass-through functions, so navigation keeps working and
+re-enabling never counts a route twice.
 
 A template replaces the path in both the URL and route. A thrown hook or invalid template drops the view.
 
