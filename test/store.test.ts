@@ -806,6 +806,23 @@ describe("Store", () => {
     expect(store.archivable(T0 + 10, 2, 10).map((e) => e.id)).toEqual([3]);
   });
 
+  it("reports when aggregate count coverage starts in series and chart data", () => {
+    const store = readyStore();
+    store.insert([ev("a", T0 + 1)], T0, true);
+    const q = { name: "a", from: T0, to: T0 + 2 * DAY, interval: "1d" as const, offsetMinutes: 0 };
+    expect(store.series(q).countsFrom).toBeNull();
+    store.purge({ raw: 1, "5m": 1, "1h": 1, "1d": 1 }, T0 + 2 * DAY, 100);
+    const countsFrom = new Date(T0 + DAY).toISOString();
+    expect(store.rollupCoverageFrom()).toBe(T0 + DAY);
+    expect(store.series(q).countsFrom).toBe(countsFrom);
+    const chart = store.chartData(
+      [{ name: "a", metric: "total", where: {}, status: "all", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+      q,
+      T0,
+    );
+    expect(chart.countsFrom).toBe(countsFrom);
+  });
+
   it("drills into raw events by property values", () => {
     const store = readyStore();
     store.insert(

@@ -1371,7 +1371,11 @@ describe("worker", () => {
     });
     expect(note.status).toBe(202);
 
-    const tools = ((await (await rpc("tools/list")).json()) as any).result.tools.map((t: { name: string }) => t.name);
+    const listedTools = ((await (await rpc("tools/list")).json()) as any).result.tools;
+    const tools = listedTools.map((t: { name: string }) => t.name);
+    for (const name of ["detect_anomalies", "get_metric_correlations", "compare_before_after_deploy"]) {
+      expect(listedTools.find((t: { name: string }) => t.name === name).annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+    }
     expect(tools).toEqual([
       "list_events",
       "query_series",
@@ -1384,6 +1388,9 @@ describe("worker", () => {
       "estimate_queue_completion",
       "find_stale_metrics",
       "compare_periods",
+      "detect_anomalies",
+      "get_metric_correlations",
+      "compare_before_after_deploy",
     ]);
 
     const events = await call("list_events", { range: "1h" });
@@ -1815,6 +1822,72 @@ describe("worker", () => {
     expect(resumed.structuredContent.metrics).toEqual(page2.structuredContent.metrics);
     expect((await call(readKeyA, "find_stale_metrics", { cursor: btoa("0") })).isError).toBe(true);
     expect((await call(readKeyA, "find_stale_metrics", { name: "invalid name" })).isError).toBe(true);
+  });
+
+  it("reads filtered correlations and deployment evidence over MCP through the real APIs", async () => {
+    const created = (await (await admin("/v1/buckets/evidence", { method: "PUT" })).json()) as { ingestKey: string };
+    const slot = 300_000;
+    const last = Math.floor(Date.now() / slot) * slot;
+    const first = last - 12 * slot;
+    const events: Record<string, unknown>[] = [];
+    for (let i = 0; i < 12; i++) {
+      const ts = first + i * slot + 30_000;
+      const phase = i % 2;
+      events.push({ name: "ready_ips", type: "gauge", value: phase + 1, ts });
+      for (let n = 0; n < phase + 1; n++) events.push({ name: "fetch", ok: false, ts, props: { provider: "webshare", status: 403 } });
+      for (let n = 0; n < 2 - phase; n++) events.push({ name: "fetch", ok: true, ts, props: { provider: "webshare", status: 200 } });
+    }
+    expect((await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${created.ingestKey}` }, body: JSON.stringify(events) })).status).toBe(202);
+    const readKey = ((await (await admin("/v1/buckets/evidence/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    let id = 0;
+    const call = async (name: string, args: unknown) => {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${readKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }),
+      });
+      return ((await res.json()) as any).result;
+    };
+
+    const correlated = await call("get_metric_correlations", {
+      range: "20m",
+      interval: "5m",
+      series: [
+        { name: "ready_ips", metric: "lastValue" },
+        { name: "fetch", metric: "fail", where: { provider: "webshare", status: 403 } },
+        { name: "fetch", metric: "ok", where: { provider: "webshare" } },
+      ],
+    });
+    expect(correlated.isError).toBeFalsy();
+    expect(correlated.structuredContent.status).toBe("ok");
+    expect(correlated.structuredContent.series).toMatchObject([
+      { name: "ready_ips", source: "rollup" },
+      { name: "fetch", metric: "fail", source: "raw" },
+      { name: "fetch", metric: "ok", source: "raw" },
+    ]);
+    const coefficients = correlated.structuredContent.correlations.map((c: any) => c.coefficient);
+    expect(coefficients[0]).toBeCloseTo(1);
+    expect(coefficients[1]).toBeCloseTo(-1);
+    expect(coefficients[2]).toBeCloseTo(-1);
+    expect(correlated.structuredContent.correlations.every((c: any) => c.pairedSampleCount >= 3)).toBe(true);
+
+    const deployAt = first + 10 * slot;
+    const made = (await (await admin("/v1/buckets/evidence/marks", { method: "POST", body: JSON.stringify({ title: "Deploy evidence", at: deployAt }) })).json()) as { id: string };
+    const compared = await call("compare_before_after_deploy", { id: made.id, name: "fetch", metric: "total", window: "10m", interval: "5m" });
+    expect(compared.isError).toBeFalsy();
+    expect(compared.structuredContent).toMatchObject({ status: "ok", causation: "not-established" });
+    expect(compared.structuredContent.windows.before.compared).toEqual({ from: new Date(deployAt - 2 * slot).toISOString(), to: new Date(deployAt).toISOString() });
+    expect(compared.structuredContent.windows.after.compared).toEqual({ from: new Date(deployAt).toISOString(), to: new Date(deployAt + 2 * slot).toISOString() });
+    expect(compared.structuredContent.coverage).toMatchObject({ requestedSlots: 2, comparedSlots: 2, wallClock: "complete", complete: true });
+    expect(compared.structuredContent.comparison.baseline).not.toBeNull();
+    expect(compared.structuredContent.before.samples).toBeGreaterThan(0);
+    expect(compared.structuredContent.after.samples).toBeGreaterThan(0);
+
+    await admin("/v1/buckets/evidence-other", { method: "PUT" });
+    const foreign = (await (await admin("/v1/buckets/evidence-other/marks", { method: "POST", body: JSON.stringify({ title: "Other deploy", at: deployAt }) })).json()) as { id: string };
+    const denied = await call("compare_before_after_deploy", { id: foreign.id, name: "fetch", metric: "total", window: "10m", interval: "5m" });
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toMatch(/No authorized mark/);
   });
 
   it("groups buckets into a project that reads and charts them together", async () => {

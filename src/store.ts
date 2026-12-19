@@ -226,6 +226,8 @@ export interface SeriesResult extends Freshness {
    * range were already removed. `interval` is never finer than this.
    */
   resolution: RollupTier;
+  /** From when aggregate counts are complete, or null when no counts were removed. */
+  countsFrom: string | null;
   from: string;
   to: string;
   points: SeriesPoint[];
@@ -2242,6 +2244,7 @@ export class Store {
       type,
       interval,
       resolution,
+      countsFrom: this.rollupCoverageFrom() ? iso(this.rollupCoverageFrom()) : null,
       from: iso(q.from),
       to: iso(q.to),
       ...freshness,
@@ -2514,6 +2517,7 @@ export class Store {
     return {
       interval,
       resolution,
+      countsFrom: this.rollupCoverageFrom() ? iso(this.rollupCoverageFrom()) : null,
       from: iso(q.from),
       to: iso(q.to),
       rawFrom: iso(rawFrom),
