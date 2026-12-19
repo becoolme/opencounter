@@ -115,7 +115,10 @@ function statDelta(value, comparison, metric, direction) {
   }
   var rate = metric === "successRate";
   var compact = function (v) {
-    return new Intl.NumberFormat("en", Math.abs(v) >= 1e4 ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: 1 }).format(v);
+    // Formatters are costly enough to be worth keeping rather than rebuilding for every tile.
+    compact.full = compact.full || new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
+    compact.short = compact.short || new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+    return (Math.abs(v) >= 1e4 ? compact.short : compact.full).format(v);
   };
   var plain = function (v) {
     return rate ? (v * 100).toFixed(1) + "%" : compact(v);
@@ -2931,7 +2934,8 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const orderKey = statsSortStorageKey(view.name);
   let sortMode = normalizeStatsSortMode(read(orderKey));
   const cmpKey = statsCompareStorageKey(view.name);
-  let cmpMode = normalizeStatsCompare(read(cmpKey));
+  // Share and public pages never compare; the server would strip the parameter anyway.
+  let cmpMode = PUB ? "off" : normalizeStatsCompare(read(cmpKey));
   /** The browser's own zone, so a baseline window lands on the viewer's yesterday, not the server's. */
   const zoneName = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const cmpParams = () => cmpMode === "off" ? {} : { compare: cmpMode, timeZone: zoneName() };

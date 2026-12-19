@@ -2272,6 +2272,12 @@ describe("worker", () => {
     expect(projected.stats.find((st) => st.label === "Signups")).toMatchObject({ bucket: "statscmp" });
     expect(projected.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ baseline: 4, difference: 1 });
 
+    // The overview carries the same comparison through the bucket's RPC answer.
+    const ov = (await (await admin(`/v1/projects/statscmpproj/overview?range=1h&compare=yesterday&timeZone=UTC`)).json()) as {
+      stats: { stats: { label: string; comparison?: Cmp }[] };
+    };
+    expect(ov.stats.stats.find((st) => st.label === "Signups")!.comparison).toMatchObject({ mode: "yesterday", baseline: 4, difference: 1 });
+
     // MCP list_stats passes compare and timeZone through.
     const { key } = (await (await admin("/v1/buckets/statscmp/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string };
     const mcp = await fetch(`${base}/mcp`, {
