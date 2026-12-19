@@ -331,6 +331,7 @@ button.ev:hover{background:var(--sel)}
 .mrow .x:hover{color:var(--fail-ink)}
 .mform{display:grid;gap:10px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg)}
 .mform[hidden]{display:none}
+.mform label[hidden]{display:none}
 .mform label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
 .mform input,.mform textarea{width:100%;padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
 .mform textarea{min-height:56px;resize:vertical}
@@ -407,6 +408,21 @@ button.ev:hover{background:var(--sel)}
 .acc.m{color:var(--ink);border-color:var(--ink2)}
 .krow.ik{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 96px 96px 56px}
 .knote{padding:12px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line2)}
+.arow{display:grid;grid-template-columns:minmax(0,1.5fr) 108px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
+.arow:first-child{border-top:0}
+.arow .an{min-width:0;display:flex;flex-direction:column;gap:2px}
+.arow .an b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arow .an span,.arow .ad{font-family:"IBM Plex Mono",monospace;font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arow .ad{display:flex;flex-direction:column;gap:2px}
+.astate{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;border:1px solid var(--line);border-radius:4px;padding:1px 6px;color:var(--muted)}
+.astate.firing{color:var(--fail-ink);border-color:var(--warn-line);background:var(--warn-bg)}
+.astate.pending{color:var(--mark);border-color:var(--mark)}
+.astate.recovered{color:var(--green-ink);border-color:var(--green-soft)}
+.arow .aacts{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.apreview{margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:4px;background:var(--panel);font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink2);white-space:pre-wrap}
+.atrans{padding:10px 18px;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:11.5px;display:flex;flex-direction:column;gap:5px}
+.atrans .ah{color:var(--muted)}
+@media (max-width:900px){.arow{grid-template-columns:minmax(0,1fr) auto}.arow .ad{grid-column:1/-1}.arow .aacts{grid-column:1/-1;justify-content:flex-start}}
 .fresh{display:grid;gap:8px;padding:14px 18px;border-top:1px solid var(--line);background:var(--sel)}
 .fresh[hidden]{display:none}
 .fresh code{font-family:"IBM Plex Mono",monospace;font-size:12.5px;word-break:break-all;color:var(--ink)}
@@ -1159,7 +1175,7 @@ function parseHash() {
   }
   // Keys are not tied to a project; older project and bucket key links open the one keys page.
   if (/^#(p|b)[/][^/]+[/]keys$/.test(h)) return { kind: "global", name: "", tab: "keys", sel: [] };
-  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys))?$/.exec(h);
+  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys|alerts))?$/.exec(h);
   if (m) {
     const name = decodeURIComponent(m[2]);
     const tab = m[3] || "overview";
@@ -1208,7 +1224,7 @@ function renderBar() {
   const tab = v && !making ? v.tab : "overview";
   const cur = v && (v.kind === "project" || making && v.name) ? "p/" + v.name : making ? "+new" : "";
   const groups = [];
-  if (tab !== "overview") groups.push({ items: [{ value: "", text: "global" }] });
+  if (tab === "retention" || tab === "keys") groups.push({ items: [{ value: "", text: "global" }] });
   if (side.projects.length) groups.push({ label: "Projects", items: side.projects.map((p) => ({ value: "p/" + p.name, text: p.name })) });
   groups.push({ items: [{ value: "+new", text: "+ New project" }] });
   const scope = dropdown({ cls: "scope", label: "Project", value: cur, groups, onChange: (val) => {
@@ -1224,6 +1240,7 @@ function renderBar() {
   };
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
     el("a", { href: target("overview"), "aria-current": !making && tab === "overview" ? "page" : null, text: "Overview" }),
+    el("a", { href: target("alerts"), "aria-current": !making && tab === "alerts" ? "page" : null, text: "Alerts" }),
     el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
     el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }),
     el("a", { href: "/docs", text: "Docs" }));
@@ -1403,7 +1420,7 @@ function route() {
     const page = el("div", {});
     if (view.kind === "project") mainEl.append(el("div", { class: "meta" }, bucketChips(view)));
     mainEl.append(page);
-    (view.tab === "retention" ? retentionPage : keysPage)(page);
+    (view.tab === "retention" ? retentionPage : view.tab === "alerts" ? (p) => alertsPage(view, p) : keysPage)(page);
     return;
   }
   load(mainEl);
@@ -2811,6 +2828,347 @@ async function shareForm(meta, sh) {
     ranges: rangeBoxes.filter((b) => b.checked).map((b) => b.value),
     live: live.checked,
   };
+}
+
+/* ---------------- Alerts ---------------- */
+
+function alertsPage(v, main) {
+  const enc = encodeURIComponent;
+  const buckets = shownBuckets(v).filter((b) => side.buckets.some((x) => x.name === b));
+  if (!buckets.length) {
+    main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "No buckets in this view." })));
+    return;
+  }
+  const seq = loadSeq;
+  const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
+  let rows = [];
+  let editing = null;
+  let historyKey = "";
+  let historyOpen = null;
+  const count = el("span", { class: "s", text: "" });
+  const rowsBox = el("div", {});
+  const historyBox = el("section", { class: "panel", "aria-label": "Alert history", hidden: true });
+  const msg = el("span", { class: "msg" });
+  const previewBox = el("pre", { class: "apreview", hidden: true });
+  const CONDITION_LABELS = {
+    noData: "No data for the window",
+    staleGauge: "Stale gauge (freshness monitor)",
+    above: "Above threshold",
+    below: "Below threshold",
+    drop: "Percentage drop vs previous window",
+    lowSuccessRate: "Low success rate",
+  };
+
+  const bucketSelect = el("select", { "aria-label": "Bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
+  const labelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Silent workers" });
+  const eventInput = el("input", { type: "text", maxlength: "100", required: true, placeholder: "worker_heartbeat", list: "alert-event-names" });
+  const namesList = el("datalist", { id: "alert-event-names" });
+  const conditionSel = el("select", {}, Object.keys(CONDITION_LABELS).map((k) => el("option", { value: k, text: CONDITION_LABELS[k] })));
+  const metricSel = el("select", {},
+    el("option", { value: "total", text: "Event count" }),
+    el("option", { value: "valueSum", text: "Value sum" }),
+    el("option", { value: "valueAvg", text: "Average value" }),
+    el("option", { value: "lastValue", text: "Latest value (gauge)" }),
+    el("option", { value: "successRate", text: "Success rate" }),
+    el("option", { value: "ok", text: "Succeeded count" }),
+    el("option", { value: "fail", text: "Failed count" }));
+  const thresholdInput = el("input", { type: "number", step: "any", placeholder: "10" });
+  const thresholdCaption = el("span", { text: "Threshold" });
+  const windowInput = el("input", { type: "text", value: "15m", placeholder: "15m, 1h or 7d" });
+  const minInput = el("input", { type: "number", min: "0", step: "1", value: "0" });
+  const consecutiveInput = el("input", { type: "number", min: "1", step: "1", value: "1" });
+  const cooldownInput = el("input", { type: "text", value: "5m", placeholder: "5m or 0m" });
+  const filterInput = el("input", { type: "text", placeholder: '{"provider":"webshare"}' });
+  const statusSel = el("select", {},
+    el("option", { value: "all", text: "All events" }),
+    el("option", { value: "ok", text: "Succeeded only" }),
+    el("option", { value: "fail", text: "Failed only" }));
+
+  const fixedMetric = () => {
+    const c = conditionSel.value;
+    return c === "noData" ? "total" : c === "staleGauge" ? "lastValue" : c === "lowSuccessRate" ? "successRate" : null;
+  };
+  const syncFields = () => {
+    const c = conditionSel.value;
+    const fixed = fixedMetric();
+    metricSel.disabled = !!fixed;
+    if (fixed) metricSel.value = fixed;
+    const noThreshold = c === "noData" || c === "staleGauge";
+    thresholdInput.disabled = noThreshold;
+    thresholdInput.parentNode.hidden = noThreshold;
+    thresholdCaption.textContent = c === "lowSuccessRate" ? "Threshold (percent, 0–100; 20 means 20%)" : c === "drop" ? "Drop percent (above 0, up to 100)" : noThreshold ? "Threshold" : "Threshold value";
+    filterInput.disabled = noThreshold;
+    filterInput.parentNode.hidden = noThreshold;
+    statusSel.parentNode.hidden = noThreshold || metricSel.value !== "total";
+  };
+  conditionSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
+  metricSel.addEventListener("change", () => { syncFields(); previewBox.hidden = true; });
+  conditionSel.value = "noData";
+  bucketSelect.addEventListener("change", () => { loadNames(); });
+
+  const fmtAlert = (r, value) => {
+    if (value === null || value === undefined) return "—";
+    if (r.condition === "lowSuccessRate") return fmt(value, "successRate");
+    if (r.condition === "drop") return fmt(value, "total") + "%";
+    if (r.condition === "noData" || r.condition === "staleGauge") return durationText(Math.max(0, Math.round(value)));
+    return fmt(value, r.metric || "total");
+  };
+  const ruleSummary = (r) => {
+    let text = r.name + " · ";
+    if (r.condition === "noData") text += "no data for " + durationText(r.windowMs);
+    else if (r.condition === "staleGauge") text += "stale gauge";
+    else {
+      const cmp = r.condition === "above" ? "above " : r.condition === "below" ? "below " : r.condition === "drop" ? "drop at least " : "success below ";
+      const threshold = r.condition === "lowSuccessRate" ? fmt(r.threshold, "successRate") : r.condition === "drop" ? fmt(r.threshold, "total") + "%" : fmt(r.threshold, r.metric);
+      text += r.metric + " · " + cmp + threshold + " · " + durationText(r.windowMs);
+      if (r.minSamples) text += " · " + r.minSamples + "+ samples";
+      if (r.consecutiveViolations > 1) text += " · " + r.consecutiveViolations + " in a row";
+      if (r.cooldownMs) text += " · cooldown " + durationText(r.cooldownMs);
+      if (r.status !== "all") text += " · " + r.status + " only";
+      if (Object.keys(r.where || {}).length) text += " · " + JSON.stringify(r.where);
+    }
+    return text;
+  };
+
+  const loadNames = async () => {
+    try {
+      const r = await api("/v1/buckets/" + enc(bucketSelect.value) + "/names?limit=100");
+      namesList.replaceChildren(...r.names.map((n) => el("option", { value: n.name })));
+    } catch (x) { soft(x); }
+  };
+
+  const buildBody = () => {
+    const label = labelInput.value.trim();
+    if (!label) return "Give the alert a label.";
+    const name = eventInput.value.trim();
+    if (!name) return "Enter the event name this alert watches.";
+    const condition = conditionSel.value;
+    const windowMs = durationValue(windowInput.value);
+    if (windowMs === null || windowMs <= 0) return "Window must be a duration such as 15m, 1h or 7d.";
+    const cdText = cooldownInput.value.trim();
+    const cooldownMs = cdText === "" ? 0 : durationValue(cdText);
+    if (cooldownMs === null) return "Cooldown must be a duration such as 5m, or 0m for none.";
+    const minSamples = Number(minInput.value);
+    if (!Number.isInteger(minSamples) || minSamples < 0) return "Minimum samples must be a whole number from 0 up.";
+    const consecutiveViolations = Number(consecutiveInput.value);
+    if (!Number.isInteger(consecutiveViolations) || consecutiveViolations < 1) return "Consecutive violations must be a whole number from 1 up.";
+    const noThreshold = condition === "noData" || condition === "staleGauge";
+    let threshold = null;
+    if (!noThreshold) {
+      if (thresholdInput.value.trim() === "") return "Enter a numeric threshold.";
+      let raw = Number(thresholdInput.value);
+      if (!Number.isFinite(raw)) return "Enter a numeric threshold.";
+      if (condition === "lowSuccessRate") raw = raw / 100;
+      threshold = raw;
+    }
+    let where = {};
+    if (!noThreshold) {
+      const text = filterInput.value.trim();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 'Filter must be a JSON object of property values such as {"plan":"pro"}.';
+          where = parsed;
+        } catch (x) { return 'Filter must be valid JSON such as {"plan":"pro"}, or empty for no property filter.'; }
+      }
+    }
+    const metric = fixedMetric() || metricSel.value;
+    const status = noThreshold || metric !== "total" ? "all" : statusSel.value;
+    return { bucket: bucketSelect.value, body: { label, name, metric, condition, threshold, windowMs, minSamples, consecutiveViolations, cooldownMs, where, status } };
+  };
+
+  const closeForm = () => {
+    editing = null;
+    form.hidden = true;
+    addBtn.hidden = false;
+    previewBox.hidden = true;
+    msg.className = "msg";
+    msg.textContent = "";
+  };
+  const fillForm = (r) => {
+    editing = r && r.id ? r : null;
+    bucketSelect.value = r.bucket || buckets[0];
+    bucketSelect.disabled = !!editing;
+    labelInput.value = r.label || "";
+    eventInput.value = r.name || "";
+    conditionSel.value = r.condition || "noData";
+    metricSel.value = r.metric || "total";
+    thresholdInput.value = r.threshold === null || r.threshold === undefined ? "" : String(r.condition === "lowSuccessRate" ? Math.round(r.threshold * 100000) / 1000 : r.threshold);
+    windowInput.value = durationText(r.windowMs || 15 * 60000);
+    minInput.value = String(r.minSamples === undefined ? 0 : r.minSamples);
+    consecutiveInput.value = String(r.consecutiveViolations === undefined ? 1 : r.consecutiveViolations);
+    cooldownInput.value = durationText(r.cooldownMs === undefined ? 5 * 60000 : r.cooldownMs);
+    filterInput.value = r.where && Object.keys(r.where).length ? JSON.stringify(r.where) : "";
+    statusSel.value = r.status || "all";
+    syncFields();
+    previewBox.hidden = true;
+    msg.className = "msg";
+    msg.textContent = "";
+    form.hidden = false;
+    addBtn.hidden = true;
+    saveBtn.textContent = editing ? "Save alert" : "Add alert";
+    loadNames();
+    labelInput.focus();
+  };
+  const openNew = () => fillForm({ bucket: bucketSelect.value || buckets[0], condition: "noData", metric: "total", windowMs: 15 * 60000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 5 * 60000, where: {}, status: "all" });
+  const openEdit = (r) => {
+    fillForm(r);
+    form.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+
+  const previewBtn = el("button", { class: "btn small", type: "button", text: "Preview", onclick: async () => {
+    const built = buildBody();
+    if (typeof built === "string") { msg.className = "msg bad"; msg.textContent = built; return; }
+    previewBtn.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Checking…";
+    try {
+      const r = await api("/v1/buckets/" + enc(built.bucket) + "/alerts/preview", "POST", built.body);
+      const e = r.evaluation;
+      const word = e.outcome === "violation" ? "would violate" : e.outcome === "ok" ? "healthy" : "cannot decide";
+      let line = "Preview: " + word + " · observed " + fmtAlert(r.rule, e.observedValue) + " · threshold " + fmtAlert(r.rule, e.threshold);
+      if (e.sampleCount !== null && e.sampleCount !== undefined) line += " · samples " + e.sampleCount;
+      if (e.reason) line += " · " + e.reason;
+      previewBox.textContent = line;
+      previewBox.hidden = false;
+      msg.textContent = "";
+    } catch (x) {
+      if (fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+    previewBtn.disabled = false;
+  } });
+
+  const saveBtn = el("button", { class: "btn primary small", type: "submit", text: "Add alert" });
+  const form = el("form", { class: "mform", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    const built = buildBody();
+    if (typeof built === "string") { msg.className = "msg bad"; msg.textContent = built; return; }
+    saveBtn.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Saving…";
+    try {
+      if (editing) await api("/v1/buckets/" + enc(editing.bucket) + "/alerts/" + editing.id, "PATCH", built.body);
+      else await api("/v1/buckets/" + enc(built.bucket) + "/alerts", "POST", built.body);
+      saveBtn.disabled = false;
+      closeForm();
+      await reload();
+    } catch (x) {
+      saveBtn.disabled = false;
+      if (fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    }
+  } },
+    el("label", {}, "Bucket", bucketSelect),
+    el("div", { class: "two" }, el("label", {}, "Label", labelInput), el("label", {}, "Event", eventInput)),
+    namesList,
+    el("div", { class: "two" }, el("label", {}, "Condition", conditionSel), el("label", {}, "Metric", metricSel)),
+    el("div", { class: "two" }, el("label", {}, thresholdCaption, thresholdInput), el("label", {}, "Window", windowInput)),
+    el("div", { class: "two" }, el("label", {}, "Minimum samples", minInput), el("label", {}, "Consecutive violations", consecutiveInput)),
+    el("div", { class: "two" }, el("label", {}, "Cooldown", cooldownInput), el("label", {}, "Outcome filter", statusSel)),
+    el("label", {}, "Property filter (optional JSON object)", filterInput),
+    previewBox,
+    el("div", { class: "row" }, saveBtn, previewBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), msg),
+    el("span", { class: "msg", text: "Condition noData watches silence for the event; staleGauge uses its freshness monitor. Thresholds use the metric's units, except lowSuccessRate and drop which take percentages. Property filters read raw events, so only as far back as raw events are kept." }));
+
+  const showHistory = async (r) => {
+    historyKey = r.bucket + ":" + r.id;
+    historyOpen = r;
+    historyBox.hidden = false;
+    historyBox.replaceChildren(el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "History · " + r.label }), el("span", { class: "s", text: r.name })),
+      el("button", { class: "btn small", type: "button", text: "Close", onclick: () => { historyBox.hidden = true; historyKey = ""; historyOpen = null; } })),
+      el("p", { class: "empty", text: "Loading…" }));
+    try {
+      const [tr, inc] = await Promise.all([
+        api("/v1/buckets/" + enc(r.bucket) + "/alerts/transitions?ruleId=" + enc(r.id) + "&limit=50"),
+        api("/v1/buckets/" + enc(r.bucket) + "/alerts/incidents?ruleId=" + enc(r.id) + "&limit=20"),
+      ]);
+      if (seq !== loadSeq) return;
+      const lines = [];
+      if (inc.incidents.length) {
+        lines.push(el("div", { class: "ah", text: "Incidents (newest first)" }));
+        for (const i of inc.incidents) {
+          lines.push(el("div", { text: (i.status === "firing" ? "open" : "recovered") + " · " + i.id + " · started " + stamp(Date.parse(i.startedAt)) + (i.recoveredAt ? " · recovered " + stamp(Date.parse(i.recoveredAt)) : "") }));
+        }
+      }
+      lines.push(el("div", { class: "ah", text: "Transitions (newest first)" }));
+      if (!tr.transitions.length) lines.push(el("div", { class: "msg", text: "No transitions yet." }));
+      for (const t of tr.transitions) {
+        lines.push(el("div", { text: stamp(Date.parse(t.timestamp)) + " · " + t.kind + (t.incidentId ? " · " + t.incidentId : "") + " · observed " + fmtAlert(t.rule, t.observedValue) + " · threshold " + fmtAlert(t.rule, t.threshold) + " · event " + t.eventId }));
+      }
+      historyBox.replaceChildren(
+        el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "History · " + r.label }), el("span", { class: "s", text: r.name })),
+          el("button", { class: "btn small", type: "button", text: "Close", onclick: () => { historyBox.hidden = true; historyKey = ""; historyOpen = null; } })),
+        el("div", { class: "atrans" }, ...lines));
+      historyBox.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    } catch (x) {
+      if (seq !== loadSeq) return;
+      if (fail(x)) return;
+      historyBox.replaceChildren(el("p", { class: "empty err", text: x.message }));
+    }
+  };
+
+  const alertRow = (r) => {
+    const stateClass = r.paused ? "" : r.state;
+    const summary = ruleSummary(r);
+    const previous = r.lastEvaluatedAt ? "checked " + stamp(Date.parse(r.lastEvaluatedAt)) + (r.lastObservedValue !== null ? " · observed " + fmtAlert(r, r.lastObservedValue) : "") : "not checked yet";
+    const row = el("div", { class: "arow" },
+      el("div", { class: "an" }, el("b", { text: r.label }), el("span", { text: (buckets.length > 1 ? r.bucket + " · " : "") + summary })),
+      el("span", { class: "astate " + stateClass, text: r.paused ? "paused" : r.state }),
+      el("div", { class: "ad" }, el("span", { text: previous }), r.incidentId ? el("span", { text: "incident " + r.incidentId }) : null, r.lastError ? el("span", { text: "last note: " + r.lastError }) : null),
+      el("div", { class: "aacts" },
+        el("button", { class: "btn small", type: "button", text: "Edit", onclick: () => openEdit(r) }),
+        el("button", { class: "btn small", type: "button", text: r.paused ? "Resume" : "Pause", onclick: async () => {
+          try {
+            await api("/v1/buckets/" + enc(r.bucket) + "/alerts/" + r.id + "/" + (r.paused ? "resume" : "pause"), "POST");
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+        } }),
+        el("button", { class: "btn small", type: "button", text: "History", onclick: () => showHistory(r) }),
+        el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: async () => {
+          if (!(await ask('Delete the alert "' + r.label + '" and its history?', "Delete"))) return;
+          try {
+            await api("/v1/buckets/" + enc(r.bucket) + "/alerts/" + r.id, "DELETE");
+            if (historyOpen && historyOpen.id === r.id) { historyBox.hidden = true; historyKey = ""; historyOpen = null; }
+            await reload();
+          } catch (x) { if (!fail(x)) notice(x.message); }
+        } })));
+    return row;
+  };
+
+  const addBtn = el("button", { class: "btn small", type: "button", text: "Add alert", onclick: openNew });
+  const reload = async () => {
+    try {
+      const lists = await Promise.all(buckets.map((b) =>
+        api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; })));
+      if (seq !== loadSeq) return;
+      rows = lists.flat();
+      rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+      count.textContent = String(rows.length);
+      rowsBox.replaceChildren(...(rows.length ? rows.map(alertRow) : [el("p", { class: "empty", style: "padding:12px 18px", text: "No alerts yet. Add one to watch for silence, stale gauges, thresholds, drops or low success rates." })]));
+      if (wanted && !historyKey && !historyOpen) {
+        const hit = rows.find((r) => r.id === wanted);
+        if (hit) showHistory(hit);
+      }
+    } catch (x) {
+      if (seq !== loadSeq) return;
+      if (!fail(x)) notice(x.message);
+    }
+  };
+
+  main.replaceChildren(el("div", { class: "stack" },
+    el("div", { style: "max-width:820px" },
+      el("div", { class: "crumb", text: "Alerts" }),
+      el("h1", { text: "Alerts" }),
+      el("p", { class: "lede", text: "Watch an event for silence, stale gauge readings, values above or below a threshold, a percentage drop from the previous equal window, or a low success rate. Rules are evaluated by each bucket's alarm even when no new events arrive; each incident fires once and recovers once. Delivery is separate; the REST history carries the delivery event fields." })),
+    el("section", { class: "panel", "aria-label": "Alerts" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Alert rules" }), count), addBtn),
+      rowsBox, form),
+    historyBox));
+  syncFields();
+  reload();
 }
 
 /* ---------------- Marks ---------------- */

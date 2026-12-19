@@ -294,6 +294,60 @@ describe("worker", () => {
     expect(scroll.summary).toMatchObject({ total: 1, valueSum: 850, valueCount: 1, valueAvg: 850 });
   });
 
+  it("manages alert rules with scoped access, previews them and keeps readers read-only", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/alerted", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/alerted/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/alerted/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const asKey = (key: string, path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const call = (key: string, path: string, method: string, body?: unknown) =>
+      asKey(key, path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+
+    expect(await call(readKey, "/v1/buckets/alerted/alerts", "GET").then(async (r) => [r.status, (await r.json()).alerts])).toEqual([200, []]);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts", "POST", { label: "Nope", name: "heartbeat", condition: "noData", window: "15m" }).then((r) => r.status)).toBe(403);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/preview", "POST", { label: "Nope", name: "heartbeat", condition: "noData", window: "15m" }).then((r) => r.status)).toBe(403);
+
+    const bad = await call(manageKey, "/v1/buckets/alerted/alerts", "POST", { label: "Bad", name: "heartbeat", condition: "noData", window: "0m" });
+    expect([bad.status, (await bad.json()).error.code]).toEqual([400, "invalid_alert"]);
+
+    const created = await call(manageKey, "/v1/buckets/alerted/alerts", "POST", { label: "Silent worker", name: "heartbeat", condition: "noData", window: "15m" });
+    expect(created.status).toBe(201);
+    const rule = (await created.json()) as Record<string, unknown>;
+    expect(rule).toMatchObject({ id: expect.stringMatching(/^al_/), label: "Silent worker", metric: "total", threshold: null, windowMs: 900_000, minSamples: 0, consecutiveViolations: 1, cooldownMs: 0, where: {}, status: "all", paused: false, state: "healthy" });
+    const id = rule.id as string;
+
+    const preview = await call(manageKey, "/v1/buckets/alerted/alerts/preview", "POST", { label: "Low ready IPs", name: "ready_ips", condition: "below", metric: "lastValue", threshold: 10, window: "5m" });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({ bucket: "alerted", rule: { label: "Low ready IPs", metric: "lastValue" }, evaluation: { outcome: "unavailable" } });
+
+    const paused = await call(manageKey, `/v1/buckets/alerted/alerts/${id}/pause`, "POST");
+    expect(paused.status).toBe(200);
+    expect(await paused.json()).toMatchObject({ id, paused: true });
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}/resume`, "POST").then(async (r) => (await r.json()).paused)).toBe(false);
+    const patched = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { label: "Silent workers", window: "20m", cooldown: "5m" });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ id, label: "Silent workers", windowMs: 1_200_000, cooldownMs: 300_000 });
+
+    const listed = (await call(readKey, "/v1/buckets/alerted/alerts", "GET").then((r) => r.json())) as { alerts: Record<string, unknown>[] };
+    expect(listed.alerts).toHaveLength(1);
+    expect(listed.alerts[0]).toMatchObject({ id, state: "healthy", paused: false });
+    expect(Object.keys(listed.alerts[0]!).sort()).toEqual(expect.arrayContaining(["id", "label", "name", "condition", "state", "lastEvaluatedAt", "nextEvaluationAt"]));
+
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/transitions", "GET").then(async (r) => [r.status, (await r.json()).transitions])).toEqual([200, []]);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/incidents", "GET").then(async (r) => [r.status, (await r.json()).incidents])).toEqual([200, []]);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/transitions?kind=bogus", "GET").then((r) => r.status)).toBe(400);
+    expect(await call(readKey, "/v1/buckets/alerted/alerts/incidents?status=bogus", "GET").then((r) => r.status)).toBe(400);
+
+    // An event can be ingested normally and the rule's state stays readable; no delivery is required.
+    expect(await fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify({ name: "heartbeat" }) }).then((r) => r.status)).toBe(202);
+    expect(await call(readKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { paused: true }).then((r) => r.status)).toBe(403);
+
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "DELETE").then((r) => r.status)).toBe(200);
+    const gone = await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "PATCH", { label: "Gone" });
+    expect([gone.status, (await gone.json()).error.code]).toEqual([404, "alert_not_found"]);
+    expect(await call(manageKey, `/v1/buckets/alerted/alerts/${id}`, "DELETE").then((r) => r.status)).toBe(404);
+  });
+
   it("deduplicates retried event submissions by idempotencyKey", async () => {
     const { ingestKey } = (await (await admin("/v1/buckets/idem", { method: "PUT" })).json()) as { ingestKey: string };
     const send = (body: unknown, key = ingestKey) =>

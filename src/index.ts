@@ -45,6 +45,7 @@ import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors }
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
 import { readTicket, signTicket } from "./live";
 import { MAX_MARKS, parseMark, type Mark } from "./marks";
+import { ALERT_INCIDENT_STATUSES, ALERT_TRANSITIONS, MAX_ALERTS, type AlertIncidentStatus, type AlertTransitionKind } from "./alerts";
 import { MAX_STATS, parseStat, type StatInput } from "./stats";
 import {
   authorizationServerMetadata,
@@ -93,7 +94,7 @@ const READ_CORS: Record<string, string> = {
 };
 
 /** What a read-only key may call within its scope; a manage key may call everything else there too. */
-const API_KEY_ACTIONS = new Set(["GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active"]);
+const API_KEY_ACTIONS = new Set(["GET /names", "GET /monitoring", "GET /series", "GET /breakdown", "GET /props", "GET /marks", "GET /stats", "GET /overview", "GET /active", "GET /alerts", "GET /alerts/transitions", "GET /alerts/incidents"]);
 
 /**
  * What anyone can read from a public project: counts, failure reasons and marks. Property values
@@ -395,7 +396,7 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
   return res;
 }
 
-const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks and stats only", {}, READ_CORS);
+const readOnly = () => error(403, "forbidden", "This key is read-only; it can read names, monitoring, series, breakdowns, properties, marks, stats and alerts only", {}, READ_CORS);
 
 /** The matrix operation an endpoint action performs on its bucket or project. */
 function actionOperation(action: string): { operation: "create" | "read" | "update" | "delete" | "retention"; retentionMode: "read" | "write" } {
@@ -920,6 +921,22 @@ async function bucketAction(
     if (updated && "error" in updated) throw new HttpError(400, "invalid_stat", updated.error);
     return updated ? json(200, { bucket, ...updated }) : error(404, "stat_not_found", "No such stat");
   }
+  const alertMatch = /^(PATCH|DELETE) \/alerts\/([a-z0-9_]+)$/.exec(action);
+  if (alertMatch) {
+    const id = alertMatch[2]!;
+    if (alertMatch[1] === "DELETE") {
+      return (await stub.deleteAlert(id)) ? json(200, { deleted: id }) : error(404, "alert_not_found", "No such alert");
+    }
+    const updated = await stub.updateAlert(id, await readJson(req));
+    if (updated && "error" in updated) throw new HttpError(400, "invalid_alert", updated.error);
+    return updated ? json(200, { bucket, ...updated }) : error(404, "alert_not_found", "No such alert");
+  }
+  const alertControl = /^POST \/alerts\/([a-z0-9_]+)\/(pause|resume)$/.exec(action);
+  if (alertControl) {
+    const id = alertControl[1]!;
+    const updated = await stub.setAlertPaused(id, alertControl[2] === "pause");
+    return updated ? json(200, { bucket, ...updated }) : error(404, "alert_not_found", "No such alert");
+  }
 
   switch (action) {
     case "PUT /": {
@@ -1149,6 +1166,54 @@ async function bucketAction(
       ];
       marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
       return json(200, { marks: marks.slice(-mq.limit) });
+    }
+    case "GET /alerts": {
+      const alerts = await stub.listAlerts();
+      return alerts ? json(200, { bucket, alerts }) : missing();
+    }
+    case "POST /alerts": {
+      const id = `al_${randomHex(8)}`;
+      const result = await stub.createAlert(id, await readJson(req));
+      if (result === null) return missing();
+      if (result === "full") return error(409, "too_many_alerts", `A bucket can have at most ${MAX_ALERTS} alerts`);
+      if ("error" in result) throw new HttpError(400, "invalid_alert", result.error);
+      return json(201, { bucket, ...result });
+    }
+    case "POST /alerts/preview": {
+      const result = await stub.previewAlert(await readJson(req));
+      if (result === null) return missing();
+      if ("error" in result) throw new HttpError(400, "invalid_alert", result.error);
+      return json(200, { bucket, ...result });
+    }
+    case "GET /alerts/transitions": {
+      const kind = q.get("kind");
+      if (kind !== null && !ALERT_TRANSITIONS.includes(kind as AlertTransitionKind)) {
+        throw bad(`kind must be one of ${ALERT_TRANSITIONS.join(", ")}`);
+      }
+      const from = q.has("from") ? timeParam(q, "from") : null;
+      const to = q.has("to") ? timeParam(q, "to") : null;
+      if (from !== null && to !== null && from >= to) throw bad("from must be before to");
+      const transitions = await stub.listAlertTransitions({
+        ruleId: q.get("ruleId"),
+        incidentId: q.get("incidentId"),
+        kind: kind as AlertTransitionKind | null,
+        from,
+        to,
+        limit: intParam(q, "limit", 100, 1, 1000),
+      });
+      return transitions ? json(200, { bucket, transitions }) : missing();
+    }
+    case "GET /alerts/incidents": {
+      const status = q.get("status");
+      if (status !== null && !ALERT_INCIDENT_STATUSES.includes(status as AlertIncidentStatus)) {
+        throw bad(`status must be one of ${ALERT_INCIDENT_STATUSES.join(", ")}`);
+      }
+      const incidents = await stub.listAlertIncidents({
+        ruleId: q.get("ruleId"),
+        status: status as AlertIncidentStatus | null,
+        limit: intParam(q, "limit", 100, 1, 1000),
+      });
+      return incidents ? json(200, { bucket, incidents }) : missing();
     }
     case "GET /stats": {
       const { from, to } = range(q, now, 1 * DAY);
