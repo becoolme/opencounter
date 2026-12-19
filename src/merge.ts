@@ -259,7 +259,7 @@ export function compareStatMetric(q: {
   /** Whether stored data covers the current window; true unless the caller says otherwise. */
   currentComplete?: boolean;
 }): MetricComparison {
-  const complete = (q.currentComplete ?? true) && q.windows.length > 0 && q.windows.every((w) => w.complete);
+  const complete = (q.currentComplete ?? true) && q.windows.length > 0 && q.windows.every((w) => w.complete && w.to > w.from);
   let baseline: number | null = null;
   if (complete && q.windows.every((w) => w.value !== null)) {
     const values = q.windows.map((w) => w.value!);

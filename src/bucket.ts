@@ -521,12 +521,6 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.statCounts(q) : null;
   }
 
-  /** Whether stored data covers all of [from, to) for this stat's source. */
-  private statCoverageComplete(s: { where: Record<string, unknown> }, from: number, to: number): boolean {
-    const coverageFrom = Object.keys(s.where).length ? this.rawFrom(from, to) : this.store.rollupCoverageFrom();
-    return coverageFrom <= from;
-  }
-
   private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
     const queries = stats.map(statQuery);
@@ -536,7 +530,11 @@ export class Bucket extends DurableObject<Env> {
     // Every stat in a baseline window is read in one countStats call; the week average reuses the
     // same batch for each of its seven windows rather than querying one stat at a time.
     const windows = mode === "off" ? [] : comparisonWindows(mode, q.from, q.to, q.comparison!.timeZone);
-    const baseline = windows.map((w) => this.store.countStats(queries, w.from, w.to));
+    // A clock change can collapse or reverse a shifted wall-clock interval.
+    // Do not turn an invalid baseline into a measured zero.
+    const baseline = windows.map((w) => w.to > w.from ? this.store.countStats(queries, w.from, w.to) : null);
+    const rollupStart = windows.length ? this.store.rollupCoverageFrom() : 0;
+    const rawStarts = windows.map((w) => this.rawFrom(w.from, w.to));
     return {
       stats: stats.map((s, i) => {
         const { value, trend, step } = counts[i]!;
@@ -546,8 +544,8 @@ export class Bucket extends DurableObject<Env> {
         if (mode !== "off") {
           const values = windows.map((w, j) => ({
             ...w,
-            value: baseline[j]![i]!.value,
-            complete: this.statCoverageComplete(s, w.from, w.to),
+            value: baseline[j]?.[i]?.value ?? null,
+            complete: w.to > w.from && (raw ? rawStarts[j]! : rollupStart) <= w.from,
           }));
           const compared = compareStatMetric({
             mode,
@@ -555,7 +553,7 @@ export class Bucket extends DurableObject<Env> {
             direction: s.direction,
             current: value,
             windows: values,
-            currentComplete: this.statCoverageComplete(s, q.from, q.to),
+            currentComplete: (raw ? rawFrom : rollupStart) <= q.from,
           });
           comparison = {
             mode,

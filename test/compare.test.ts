@@ -162,3 +162,12 @@ describe("comparisonWindows", () => {
     expect(comparisonWindows("off", T0, T0 + HOUR, "UTC")).toEqual([]);
   });
 });
+
+it("does not compare with a reversed wall-clock window after a fall-back", () => {
+  const [w] = comparisonWindows("yesterday", Date.parse("2026-11-01T05:50Z"), Date.parse("2026-11-01T06:10Z"), "America/New_York");
+  expect(w!.to).toBeLessThan(w!.from);
+  expect(compareStatMetric({
+    mode: "yesterday", metric: "total", direction: "higher", current: 12,
+    windows: [{ ...w!, value: 0, complete: true }],
+  })).toMatchObject({ incomplete: true, baseline: null, difference: null, favorable: null });
+});
