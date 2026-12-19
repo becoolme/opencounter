@@ -668,7 +668,7 @@ function toRule(row: AlertRow): AlertRule {
   };
 }
 
-function parseSnapshot(raw: string, fallback: { id: string; ruleId: string }): AlertRuleSnapshot {
+function parseSnapshot(raw: string, fallback: { ruleId: string }): AlertRuleSnapshot {
   try {
     const v = JSON.parse(raw) as Partial<AlertRuleSnapshot>;
     if (v && typeof v === "object" && typeof v.name === "string") {
@@ -716,7 +716,7 @@ function toTransition(row: TransitionRow): AlertTransition {
     kind,
     incidentId: row.incident_id,
     ruleId: row.rule_id,
-    rule: parseSnapshot(row.rule_snapshot, { id: row.event_id, ruleId: row.rule_id }),
+    rule: parseSnapshot(row.rule_snapshot, { ruleId: row.rule_id }),
     observedValue: row.observed_value === null ? null : Number(row.observed_value),
     threshold: row.threshold === null ? null : Number(row.threshold),
     sampleCount: row.sample_count === null ? null : Number(row.sample_count),
@@ -728,7 +728,7 @@ function toIncident(row: IncidentRow): AlertIncident {
   return {
     id: row.id,
     ruleId: row.rule_id,
-    rule: parseSnapshot(row.rule_snapshot, { id: row.id, ruleId: row.rule_id }),
+    rule: parseSnapshot(row.rule_snapshot, { ruleId: row.rule_id }),
     status: row.status === "recovered" ? "recovered" : "firing",
     startedAt: iso(Number(row.started_at)),
     recoveredAt: row.recovered_at === null ? null : iso(Number(row.recovered_at)),
@@ -1126,7 +1126,7 @@ export class AlertStore {
     return transition;
   }
 
-  preview(body: Record<string, unknown>, now: number): { rule: AlertInput & { id: string }; evaluation: AlertEvaluation } | { error: string } {
+  preview(body: Record<string, unknown>, now: number): { rule: AlertInput; evaluation: AlertEvaluation } | { error: string } {
     const parsed = parseAlertInput(body, null);
     if (typeof parsed === "string") return { error: parsed };
     const draft: AlertRule = {
@@ -1151,7 +1151,7 @@ export class AlertStore {
     } catch {
       evaluation = unavailable("evaluation_failed", now - parsed.windowMs, now, parsed.threshold, null);
     }
-    const { state: _s, consecutive: _c, incidentId: _i, incidentStartedAt: _is, cooldownUntil: _cu, lastEvaluatedAt: _le, lastTransitionAt: _lt, lastObservedValue: _lo, lastError: _err, nextEvaluationAt: _ne, createdAt: _cr, updatedAt: _up, ...input } = draft;
+    const { id: _id, state: _s, consecutive: _c, incidentId: _i, incidentStartedAt: _is, cooldownUntil: _cu, lastEvaluatedAt: _le, lastTransitionAt: _lt, lastObservedValue: _lo, lastError: _err, nextEvaluationAt: _ne, createdAt: _cr, updatedAt: _up, ...input } = draft;
     return { rule: input, evaluation };
   }
 
