@@ -990,6 +990,9 @@ describe("exact alert windows", () => {
     const alignedFrom = T0 - 5 * MIN;
     const alignedTo = T0;
     const counted = events.filter((e) => e.ts >= alignedFrom && e.ts < alignedTo).length;
+    expect(
+      store.countStatsExact([{ name: "hit", where: [], status: "all", metric: "total" }], alignedFrom, alignedTo)[0],
+    ).toMatchObject({ complete: true, value: counted, samples: counted });
     const previousFrom = alignedFrom - 5 * MIN;
     const previousCount = events.filter((e) => e.ts >= previousFrom && e.ts < alignedFrom).length;
     const high = evaluate(

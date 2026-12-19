@@ -2935,7 +2935,7 @@ export class Store {
           .exec<{ value_last: number | null; value_last_ts: number }>(
             `SELECT value_last, value_last_ts FROM ${TIER_TABLES[tier].rollups}
              WHERE name = ? AND slot < ? AND value_last IS NOT NULL AND value_last_ts IS NOT NULL AND value_last_ts < ?
-             ORDER BY value_last_ts DESC LIMIT 1`,
+             ORDER BY slot DESC LIMIT 1`,
             name,
             before,
             before,
@@ -2957,8 +2957,10 @@ export class Store {
       if (from < to) {
         const startSlot = floorTo(from, SLOT);
         const endSlot = floorTo(to - 1, SLOT);
-        if (startSlot === endSlot) segments.push({ kind: "raw", lo: from, hi: to });
-        else {
+        if (startSlot === endSlot) {
+          if (from === startSlot && to === startSlot + SLOT) segments.push({ kind: "rollup", lo: from, hi: to });
+          else segments.push({ kind: "raw", lo: from, hi: to });
+        } else {
           let firstWhole = from;
           if (from > startSlot) {
             segments.push({ kind: "raw", lo: from, hi: startSlot + SLOT });
