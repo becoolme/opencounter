@@ -150,12 +150,19 @@ ${sections.map(([id, title]) => `<a href="#${id}">${title}</a>`).join("\n")}
 <pre><code>npm install opencounter</code></pre>
 <pre><code>import { createClient } from "opencounter";
 const counter = createClient({ key: INGEST_KEY${o === "https://opencounter.app" ? "" : `, endpoint: "${o}"`} });
-counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" }, idempotencyKey: "signup-123" });
-counter.success("export_run", { value: 1240 });
-counter.failure("export_run", "timeout");
+counter.track("user_signed_up", { distinctId: user.id, props: { plan: "free" }, idempotencyKey: "signup-123" }); // ordinary event
+counter.increment("whois_inserted", 618); // explicit counter increment (omitted = 1, 0 is kept)
+counter.heartbeat("whois_worker", { expectedInterval: "5m" }); // liveness with freshness monitor
+counter.result("import_csv", ok, { reason: ok ? undefined : "invalid_csv" }); // outcome with optional reason
 counter.gauge("users_total", 12873, { expectedInterval: "5m", grace: "1m" });
 counter.timing("request_duration", 350); // ms histogram sample
 await counter.shutdown();</code></pre>
+<p>The SDK helpers mirror the wire fields: <code>increment(name, amount, options)</code> sends an explicit <code>"type": "counter"</code> event, defaults the amount to 1, keeps zero, and forwards <code>ts</code>, <code>props</code> and <code>idempotencyKey</code>; <code>heartbeat(name, options)</code> sends a counted event with <code>expectedIntervalMs</code>/<code>graceMs</code> and forwards <code>ts</code>, <code>props</code> and <code>idempotencyKey</code>; <code>result(name, ok, options)</code> reuses the ordinary outcome path.</p>
+<ul>
+<li><strong>Counts</strong> are <code>total</code>: one per ordinary event, or the explicit increment amount on a counter event. A duration on an ordinary <code>track</code> event is a measurement and does not inflate <code>total</code>.</li>
+<li><strong>Sample values</strong> are measurements: a gauge's latest reading, a numeric <code>value</code> on an ordinary or outcome event (summed and averaged), or a timing histogram sample.</li>
+<li><strong>Success rates</strong> are <code>ok / (ok + fail)</code> over only events that carried <code>ok</code>. <code>result(name, false, { reason: "timeout" })</code> counts as one failure and one reason entry; events without <code>ok</code> do not affect the rate.</li>
+</ul>
 <table>
 <tr><th>Option</th><th>Default</th><th></th></tr>
 <tr><td><code>key</code></td><td>required</td><td>The bucket's ingest key</td></tr>
@@ -193,7 +200,7 @@ await counter.shutdown();</code></pre>
 
 <h3 id="freshness">Freshness monitors</h3>
 <p>An event can have an expected reporting interval and grace per bucket. With <code>expectedIntervalMs</code> 300000 and <code>graceMs</code> 60000, a sample at 12:00 is fresh until 12:06 and stale at 12:06. The newest event time is kept independently of raw events and rollup retention, and only moves forward: importing an older event neither moves it back nor makes that old sample look new. Each <code>names</code> row carries <code>lastSeenAt</code>, <code>staleAt</code>, <code>expectedIntervalMs</code>, <code>graceMs</code> and <code>state</code>: <code>never_seen</code>, <code>fresh</code>, <code>stale</code> or <code>unmonitored</code>. Monitoring itself is optional; failed sends and failed reads simply produce no newer sample and are never confused with a successful zero reading. In a project the state is conservative: a stale or missing bucket makes the merged event stale, or never_seen when none of its monitored buckets has reported yet; the tightest interval and grace are shown.</p>
-<p>Producers can declare their interval on each event, as in <code>counter.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" })</code>. A manager's setting wins over later producer declarations; clearing a monitor turns it off until a manager sets it again. The dashboard shows a dash before the first sample, a real zero for a fresh zero reading, and a muted last reading with its age when stale.</p>
+<p>Producers can declare their interval on each event, as in <code>counter.gauge("pool_size", 0, { expectedInterval: "5m", grace: "1m" })</code> or <code>counter.heartbeat("whois_worker", { expectedInterval: "5m" })</code>. A heartbeat is an ordinary counted liveness event with those monitor fields: use one stable name per service or worker role, not one per process ID, so beats share one series; repeated identical configuration updates the monitor only when it changes. A manager's setting wins over later producer declarations; clearing a monitor turns it off until a manager sets it again. The dashboard shows a dash before the first sample, a real zero for a fresh zero reading, and a muted last reading with its age when stale. Each monitored event also shows its latest activity in the <b>Last seen</b> column and an overdue (stale) state once <code>staleAt</code> passes.</p>
 <div class="ep"><span class="m GET">GET</span>/v1/buckets/:bucket/monitoring<span class="who">admin or API key</span></div>
 <p>Lists the bucket's monitors. With <code>?name=</code>, returns one, or <code>404 monitoring_not_found</code>.</p>
 <div class="ep"><span class="m PUT">PUT</span>/v1/buckets/:bucket/monitoring<span class="who">admin · manage key</span></div>
