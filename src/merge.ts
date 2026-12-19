@@ -75,7 +75,7 @@ function includedMetrics(include: SeriesInclude[], items: SeriesOptionalStats[])
 }
 
 /** Merges optional submission counts and extrema from several buckets. */
-function mergeOptional(list: SeriesOptionalStats[], include: SeriesInclude[]): SeriesOptionalStats {
+function mergeOptional(list: (SeriesOptionalStats & Counts)[], include: SeriesInclude[]): SeriesOptionalStats {
   const wanted = includedMetrics(include, list);
   const wantSubmission = wanted.has("submissionCount");
   const wantMin = wanted.has("valueMin");
@@ -86,7 +86,11 @@ function mergeOptional(list: SeriesOptionalStats[], include: SeriesInclude[]): S
   let min: number | null = null;
   let max: number | null = null;
   for (const item of list) {
-    states.push(item.coverage ?? "complete");
+    // An empty bucket contributes no evidence about legacy rows in other buckets.
+    // A zero-valued counter is a real sample, even when its weighted total is zero.
+    if (item.coverage || item.submissionCount || item.total || item.valueCount) {
+      states.push(item.coverage ?? "complete");
+    }
     if (wantSubmission && typeof item.submissionCount === "number" && Number.isFinite(item.submissionCount)) submissions += item.submissionCount;
     if (wantMin && typeof item.valueMin === "number" && Number.isFinite(item.valueMin)) {
       min = min === null ? item.valueMin : Math.min(min, item.valueMin);

@@ -351,8 +351,8 @@ describe("worker", () => {
     expect(minOnly.summary).not.toHaveProperty("submissionCount");
     expect(minOnly.summary).not.toHaveProperty("valueMax");
 
-    for (const bad of ["nope", "submissionCount,nope", ""]) {
-      const res = await admin(`/v1/buckets/inc-a/series?name=whois_inc&include=${encodeURIComponent(bad)}`);
+    for (const bad of ["nope", "submissionCount,nope", "submissionCount&include=nope", ""]) {
+      const res = await admin(`/v1/buckets/inc-a/series?name=whois_inc&include=${bad}`);
       expect(res.status, bad).toBe(400);
       expect(((await res.json()) as { error: { code: string } }).error.code).toBe("invalid_query");
     }

@@ -2080,8 +2080,8 @@ function seriesParams(q: URLSearchParams, now: number, chart: boolean) {
 
 /** `include=submissionCount,valueMin,valueMax,valueAvg`: optional series metrics to add to points and summary. */
 function includeParam(q: URLSearchParams): SeriesInclude[] {
-  const raw = q.get("include");
-  if (raw === null) return [];
+  if (!q.has("include")) return [];
+  const raw = q.getAll("include").join(",");
   const out: SeriesInclude[] = [];
   for (const part of raw.split(",")) {
     const token = part.trim();

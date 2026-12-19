@@ -203,6 +203,16 @@ describe("merge optional series metrics", () => {
     });
     expect(merged.points[0]).toMatchObject({ submissionCount: 1, valueMin: 10, valueMax: 10, coverage: "partial" });
 
+    const empty = readyStore().series({ ...q, include: [...include] });
+    const onlyOld = mergeSeries([empty, unavailable], FALLBACK, [...include]);
+    for (const row of [onlyOld.summary, onlyOld.points[0]]) {
+      expect(row).toMatchObject({ submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" });
+    }
+    const zero = readyStore();
+    zero.insert([{ ...mk("m", T0 + 3, 0), type: "counter" }], T0, false);
+    const mixed = mergeSeries([zero.series({ ...q, include: ["valueMin"] }), unavailable], FALLBACK, ["valueMin"]);
+    expect(mixed.summary).toMatchObject({ valueMin: 0, coverage: "partial" });
+
     const bothUnavailable = mergeSeries([unavailable, unavailable], FALLBACK, [...include]);
     expect(bothUnavailable.summary).toMatchObject({ submissionCount: null, valueMin: null, valueMax: null, coverage: "unavailable" });
 
