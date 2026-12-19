@@ -929,6 +929,7 @@ let side = null;
 let view = null;
 let mainEl = null;
 let loadSeq = 0;
+let overviewSections = null;
 /** How often an open overview moves its time window and ages its "last seen" times. */
 const CLOCK_MS = 20000;
 let clockTimer = 0;
@@ -963,7 +964,7 @@ document.addEventListener("visibilitychange", () => {
   }
   if (staleSeq === loadSeq && mainEl && mainEl.isConnected) {
     staleSeq = -1;
-    load(mainEl, true, true);
+    load(mainEl, true, true, true);
     if (openDrill && openDrill.el.refresh) openDrill.el.refresh();
   }
 });
@@ -1783,6 +1784,7 @@ function route() {
   if (!view || !target || view.kind !== target.kind || view.name !== target.name || view.sel.join() !== target.sel.join()) view = target ? Object.assign({ event }, target) : null;
   else view.tab = target.tab;
   narrow = null;
+  overviewSections = null;
   renderBar();
   mainEl = el("main", {});
   app.replaceChildren(mainEl);
@@ -2808,10 +2810,11 @@ function pct(a, b, vs) {
  * Loads and draws the current view. A quiet load redraws in place; with keepLive it also keeps
  * the open sockets, for a refresh that live events asked for.
  */
-async function load(main, quiet, keepLive) {
+async function load(main, quiet, keepLive, preserveForms) {
   clearInterval(activeTimer);
   clearInterval(clockTimer);
   const seq = ++loadSeq;
+  if (!preserveForms) overviewSections = null;
   const v = view;
   const meta = side.projects.find((p) => p.name === v.name) || null;
   const known = new Set(side.buckets.map((b) => b.name));
@@ -2820,6 +2823,7 @@ async function load(main, quiet, keepLive) {
   // project, narrowed to the picked buckets when not all of them are.
   const single = buckets.length === 1 && !PUB;
   const root = single ? "/v1/buckets/" + encodeURIComponent(buckets[0]) : "/v1/projects/" + encodeURIComponent(v.name);
+  const sectionKey = JSON.stringify([v.kind, v.name, v.sel, v.event || "", prefs.range, root, buckets]);
   narrow = !single && v.sel.length ? { root, buckets: v.sel.join(",") } : null;
   if (!quiet) { stopLive(); nums = new Map(); main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "Loading…" }))); }
   const interval = RANGES[prefs.range];
@@ -2911,12 +2915,41 @@ async function load(main, quiet, keepLive) {
     return { pv: n.total, uv: uvNames.has("$pv") ? uvNames.get("$pv") : null, daily: !exact, points: s ? s.series.points : null, days, charted: v.event === "$pv" };
   };
   const readOnly = PUB || !stats;
-  statsUi = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData
-    ? statsSection(root, stats || { stats: [] }, () => d.names.map((n) => n.name), () => seq === loadSeq, single ? null : buckets, readOnly, gaugeCards, focus, pvCard, activeControl) : null;
+  const statsArgs = {
+    root,
+    data: stats || { stats: [] },
+    eventNames: () => d.names.map((n) => n.name),
+    current: () => seq === loadSeq,
+    multi: single ? null : buckets,
+    readOnly,
+    gauges: gaugeCards,
+    chart: focus,
+    pageViews: pvCard,
+    active: activeControl,
+  };
+  const previousSections = preserveForms && overviewSections && overviewSections.key === sectionKey ? overviewSections : null;
+  const withStats = !readOnly || (stats && stats.stats.length) || gaugeCards().length || pvCard() || !!activeData;
+  if (withStats && previousSections && previousSections.statsUi) {
+    statsUi = previousSections.statsUi;
+    statsUi.rebind(statsArgs);
+  } else {
+    statsUi = withStats
+      ? statsSection(statsArgs.root, statsArgs.data, statsArgs.eventNames, statsArgs.current, statsArgs.multi, statsArgs.readOnly, statsArgs.gauges, statsArgs.chart, statsArgs.pageViews, statsArgs.active)
+      : null;
+  }
   pinStat = statsUi && !readOnly ? statsUi.pin : null;
   // Manager-only: public pages and share links keep the small Recent panel instead.
   const inspectorUi = !PUB && Array.isArray(o.recent) && buckets.length ? liveInspector(buckets, seq) : null;
-  const chartsUi = single && !PUB ? chartsSection(root, () => d.names.map((n) => n.name), () => seq === loadSeq, readOnly, d.marks) : null;
+  const chartArgs = { root, eventNames: () => d.names.map((n) => n.name), current: () => seq === loadSeq, initiallyReadOnly: readOnly, marks: d.marks };
+  let chartsUi = null;
+  if (single && !PUB && previousSections && previousSections.chartsUi) {
+    chartsUi = previousSections.chartsUi;
+    chartsUi.rebind(chartArgs);
+    chartsUi.refresh(true);
+  } else {
+    chartsUi = single && !PUB ? chartsSection(chartArgs.root, chartArgs.eventNames, chartArgs.current, chartArgs.initiallyReadOnly, chartArgs.marks) : null;
+  }
+  overviewSections = { key: sectionKey, statsUi, chartsUi };
   const rowEls = new Map();
   const chartBtn = (name) => el("button", { type: "button", class: "linkbtn", text: v.event === name ? "show all events" : "show only this event", onclick: () => focus(name) });
   const openPanel = (name) => {
@@ -3212,11 +3245,24 @@ async function load(main, quiet, keepLive) {
     drawPulse();
     if (box.isConnected) flushNums();
   };
+  const focusBefore = preserveForms && document.activeElement && [statsUi, chartsUi].some((ui) => ui && typeof ui.panel.contains === "function" && ui.panel.contains(document.activeElement))
+    ? document.activeElement
+    : null;
+  let selection = null;
+  try {
+    if (focusBefore && typeof focusBefore.selectionStart === "number" && typeof focusBefore.selectionEnd === "number") selection = [focusBefore.selectionStart, focusBefore.selectionEnd];
+  } catch {}
   const box = el("div", { class: "stack" });
   render();
   main.replaceChildren(...head, box);
   flushNums();
   drawPulse();
+  if (focusBefore && focusBefore.isConnected) {
+    try {
+      focusBefore.focus({ preventScroll: true });
+      if (selection) focusBefore.setSelectionRange(selection[0], selection[1]);
+    } catch {}
+  }
 
   // Live: counts pushed by each bucket go into the data above and the panels redraw.
   let frame = 0;
@@ -3302,11 +3348,11 @@ async function load(main, quiet, keepLive) {
     // A gauge's latest reading is worked out by the server, so it fetches again on a new point.
     if (gauge || d.perEvent.some((e) => e.series && e.series.type === "gauge")) {
       const n = d.series.points.length;
-      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { if (!holdWhileHidden()) load(main, true, true); return; }
+      if (n && t >= Date.parse(d.series.points[n - 1].start) + step) { if (!holdWhileHidden()) load(main, true, true, true); return; }
     } else {
       if (document.hidden) { holdWhileHidden(); return; }
       const added = slideTo(d.series, t, step);
-      if (added > 1) { load(main, true, true); return; }
+      if (added > 1) { load(main, true, true, true); return; }
       for (const b of d.series.byBucket || []) slideTo(b, t, step);
       for (const e of d.perEvent) if (e.series) slideTo(e.series, t, step);
       if (added) {
@@ -3332,7 +3378,7 @@ async function load(main, quiet, keepLive) {
       inspectorUi.refresh();
     }
   };
-  const onResync = () => load(main, true);
+  const onResync = () => load(main, true, false, true);
   // Refresh the rolling active card every 20 s while the tab is visible. Public pages with polling
   // refresh through their overview; a live share reloads its overview quietly to age the window.
   clearInterval(activeTimer);
@@ -3344,14 +3390,14 @@ async function load(main, quiet, keepLive) {
   } else if (!POLLS) {
     activeTimer = setInterval(() => {
       if (seq !== loadSeq) { clearInterval(activeTimer); return; }
-      if (!document.hidden) load(main, true, true);
+      if (!document.hidden) load(main, true, true, true);
     }, ACTIVE_POLL_MS);
   }
   if (LIVE_SHARE && !d.recent.length) refreshRecent();
   if (POLLS) {
     // No live sockets on a public page: fetch again now and then.
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => { if (seq === loadSeq && !holdWhileHidden()) load(main, true); }, PUBLIC_POLL_MS);
+    pollTimer = setTimeout(() => { if (seq === loadSeq && !holdWhileHidden()) load(main, true, false, true); }, PUBLIC_POLL_MS);
   } else if (!buckets.length) { stopLive(); drawPulse(); }
   else if (keepLive && live && live.key === buckets.join(",")) {
     Object.assign(live, { onItems, onStatus, onResync });
@@ -4549,7 +4595,14 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
     for (const draw of redraws) draw();
   });
   resize.observe(panel);
-  return { panel, saw, refresh };
+  const rebind = (next) => {
+    root = next.root;
+    eventNames = next.eventNames;
+    current = next.current;
+    initiallyReadOnly = next.initiallyReadOnly;
+    marks = next.marks;
+  };
+  return { panel, saw, refresh, rebind, formOpen: () => formOpen };
 }
 
 /**
@@ -5100,7 +5153,22 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     open({ name, where, status: "all" });
     panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
-  return { panel, saw, pin, draw, refresh };
+  const rebind = (next) => {
+    root = next.root;
+    eventNames = next.eventNames;
+    current = next.current;
+    multi = next.multi;
+    readOnly = next.readOnly;
+    gauges = next.gauges;
+    chart = next.chart;
+    pageViews = next.pageViews;
+    active = next.active;
+    list = next.data.stats;
+    propSeq++;
+    syncMove();
+    draw();
+  };
+  return { panel, saw, pin, draw, refresh, rebind, formOpen: () => !form.hidden };
 }
 
 function marksSection(v, root, marks, buckets, reload) {
