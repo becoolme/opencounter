@@ -152,16 +152,21 @@ describe("stored visit derivation and report metrics", () => {
     const other = db.prepare(`INSERT INTO events (id, ts, received_at, name, visitor, increment) VALUES (?, ?, ?, '$pv', ?, 1)`);
     for (let i = 0; i < 1000; i++) other.run(i + 1, T0 + i, T0 + i, `other-${i % 100}`);
     db.prepare(`UPDATE meta SET v = ? WHERE k = 'events_next_id'`).run("1001");
-    db.exec(`ANALYZE`);
     store.insert([ev("$pv", T0, { web: web("/offer") })], T0, true, ["visitor"]);
     if (!evidenceQuery) throw new Error("visit evidence query was not run");
 
-    const plan = db
-      .prepare(`EXPLAIN QUERY PLAN ${evidenceQuery}`)
-      .all("visitor", T0, T0 + 24 * HOUR, "$pv", VISIT_REBUILD_MAX_EVENTS + 1) as { detail: string }[];
-    const details = plan.map((row) => row.detail).join("\n");
-    expect(details).toMatch(/SEARCH events USING INDEX events_visitor_ts \(visitor=\? AND ts>\? AND ts<\?\)/);
-    expect(details).not.toMatch(/SEARCH events USING INDEX events_ts/);
+    const planDetails = () =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${evidenceQuery}`).all("visitor", T0, T0 + 24 * HOUR, "$pv", VISIT_REBUILD_MAX_EVENTS + 1) as { detail: string }[])
+        .map((row) => row.detail)
+        .join("\n");
+    const expectVisitorIndex = () => {
+      const details = planDetails();
+      expect(details).toMatch(/SEARCH events USING INDEX events_visitor_ts \(visitor=\? AND ts>\? AND ts<\?\)/);
+      expect(details).not.toMatch(/SEARCH events USING INDEX events_ts/);
+    };
+    expectVisitorIndex();
+    db.exec(`ANALYZE`);
+    expectVisitorIndex();
   });
 
   it("adds the visitor index to an existing bucket without losing raw events or visits", () => {
