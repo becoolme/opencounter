@@ -174,6 +174,30 @@ without extending its window, after which network or User-Agent changes collapse
 that upgrade already arrives with different request-derived context, the old fingerprint cannot prove the content is
 the same and the key can still conflict until that acceptance expires, never longer than 24 hours from first acceptance.
 
+### Event name and failure reason limits
+
+A bucket holds at most 1,000 distinct event names and at most 100 distinct failure reasons per event name.
+Measured locally on an on-disk `node:sqlite` store, each extra distinct name added about 0.5 KB across the raw
+row, monitoring and rollup rows, and each extra distinct reason about 0.4 KB; 1,000 names added about 0.5 MB and
+100 reasons per event name about 40 KB, while 20,000 distinct names or reasons took roughly 8–10 MB in total.
+These limits keep a bucket's metadata bounded and its event list usable; the figures are a local trend, not a
+production measurement.
+
+- **Event names.** A new name past the limit is rejected with `400 invalid_events` and an indexed `details` entry
+  saying to move the variable part into `props`; nothing in that batch is stored. Names already stored keep
+  working, including in a bucket already over the limit after an upgrade. Deleting an event name's data with
+  `DELETE /v1/buckets/:bucket/events?name=…` frees its place. Renaming an event means sending a new name, which
+  counts as a new name; the old name keeps its place until deleted. Imports and restores of archived events follow
+  the same rules as live ingest.
+- **Failure reasons.** Each event name keeps its first 100 distinct reasons as their own rows; existing reasons
+  keep working even in a bucket already over the limit after an upgrade. A new reason past the limit is counted in
+  the rollups under a reserved `other` row instead of its own, while the raw event keeps its own reason. Totals,
+  `ok`, `fail` and `successRate` stay exact. `breakdown?by=reason` returns that grouped row with key `"other"` and
+  `"other": true`; a real reason literally named `other` stays a separate row without the flag, and the dashboard
+  shows the grouped row as `other (grouped)`.
+- **Dashboard.** The dashboard warns at 80% of either limit, and each event row shows a `reasons` warning when its
+  distinct failure reasons approach the limit.
+
 ### Counters and measurements
 
 Without `type`, every event counts once in `total`. Its `value` is then a measurement, such as a duration in ms, and is

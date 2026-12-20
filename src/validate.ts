@@ -26,7 +26,17 @@ export const LIMITS = {
   maxFutureMs: 5 * 60_000,
   /** How far back an import may reach; a bucket refuses what its daily counts no longer keep. */
   maxImportPastMs: 3650 * 86_400_000,
+  /** Distinct event names one bucket may hold; existing names keep working. */
+  maxEventNamesPerBucket: 1000,
+  /** Distinct failure reasons one event name may hold in its rollups; later reasons are grouped as other. */
+  maxReasonsPerEventName: 100,
 } as const;
+
+/**
+ * Internal rollup key for failure reasons past the per-event limit. It is longer than any valid
+ * reason (LIMITS.maxReasonLength), so it can never collide with a real reason, including "other".
+ */
+export const OTHER_REASON = `other:${"x".repeat(LIMITS.maxReasonLength)}`;
 
 /** How a batch is read: live events, or an import of past events that must each carry `ts`. */
 export type BatchMode = "live" | "import";
@@ -136,6 +146,7 @@ export function validationErrorCode(message: string): string {
   if (message.startsWith("props.")) return "invalid_prop_value";
   if (message.startsWith("expectedInterval") || message.startsWith("grace")) return "invalid_monitoring_schedule";
   if (message.startsWith("event \"") && message.includes("is already a")) return "event_type_conflict";
+  if (message.startsWith("event name \"") && message.includes("would exceed the bucket limit")) return "event_name_limit";
   if (message.startsWith("event \"") && message.includes("uses histogram")) return "timing_metadata_conflict";
   if (message.startsWith("timing histograms support only")) return "unsupported_timing_histogram";
   return "invalid_event";

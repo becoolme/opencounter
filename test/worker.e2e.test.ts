@@ -7,6 +7,7 @@ import { createClient } from "../sdk/index";
 import { createPageviewTracker } from "../sdk/tracker";
 import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
 import { browserFixture } from "./fixtures/browser";
+import { LIMITS } from "../src/validate";
 
 /** Runs the real worker and Durable Objects in workerd through wrangler. */
 const ADMIN = "test-admin-token";
@@ -5540,5 +5541,72 @@ describe("usage", () => {
     expect((await usage("?month=2001-01")).events).toBe(0);
     expect((await admin("/v1/usage?month=2026-13")).status).toBe(400);
     expect((await fetch(`${base}/v1/usage`)).status).toBe(401);
+  });
+});
+
+describe("event name and failure reason limits", () => {
+  it("enforces the event name limit, frees deleted names and groups excess reasons over HTTP", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/limits", { method: "PUT" })).json()) as { ingestKey: string };
+    const send = (events: unknown[]) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${ingestKey}` }, body: JSON.stringify(events) });
+    const limit = LIMITS.maxEventNamesPerBucket;
+    for (let i = 0; i < limit; i += 500) {
+      const batch = Array.from({ length: Math.min(500, limit - i) }, (_, j) => ({ name: `e_${i + j}`, ok: true }));
+      expect((await send(batch)).status).toBe(202);
+    }
+    const over = await send([{ name: "e_0", ok: true }, { name: "new_name" }]);
+    expect(over.status).toBe(400);
+    const body = (await over.json()) as { error: { code: string; message: string; details: { index: number; message: string }[] } };
+    expect(body.error.code).toBe("invalid_events");
+    expect(body.error.details).toEqual([{ index: 1, message: expect.stringContaining("props") }]);
+    // Existing names still work, and nothing from the rejected batch was stored.
+    expect((await send([{ name: "e_0", ok: true }])).status).toBe(202);
+    const first = (await (await admin("/v1/buckets/limits/overview?range=24h")).json()) as {
+      limits: { eventNames: { used: number; limit: number; bucket: string }; reasons: { limit: number } };
+      names: { name: string; total: number }[];
+    };
+    expect(first.limits.eventNames).toEqual({ used: limit, limit, bucket: "limits" });
+    expect(first.limits.reasons).toEqual({ limit: LIMITS.maxReasonsPerEventName });
+    expect(first.names.find((n) => n.name === "e_0")!.total).toBe(2);
+
+    // Deleting one name frees its place for a new one.
+    expect((await admin("/v1/buckets/limits/events?name=e_1", { method: "DELETE" })).status).toBe(200);
+    expect((await send([{ name: "new_name", ok: true }])).status).toBe(202);
+    const second = (await (await admin("/v1/buckets/limits/overview?range=24h")).json()) as typeof first;
+    expect(second.limits.eventNames.used).toBe(limit);
+
+    // Imports follow the same name rule: an existing name is accepted, a new one over the limit is rejected.
+    const importBody = (events: unknown[]) =>
+      admin("/v1/buckets/limits/import", { method: "POST", body: JSON.stringify(events) });
+    const oldTs = new Date(Date.now() - 60_000).toISOString();
+    const importOver = await importBody([{ name: "e_2", ts: oldTs, ok: true }, { name: "import_new", ts: oldTs, ok: true }]);
+    expect(importOver.status).toBe(400);
+    expect(((await importOver.json()) as { error: { code: string; details: { index: number; message: string }[] } }).error).toMatchObject({
+      code: "invalid_events",
+      details: [{ index: 1, message: expect.stringContaining("props") }],
+    });
+    expect((await importBody([{ name: "e_2", ts: oldTs, ok: true }])).status).toBe(200);
+
+    // Failure reasons on one existing name: the first limit stay separate, a new one joins the grouped other row.
+    const reasonLimit = LIMITS.maxReasonsPerEventName;
+    const reasons = ["other", ...Array.from({ length: reasonLimit - 1 }, (_, i) => `r_${i}`)];
+    expect((await send(reasons.map((reason, i) => ({ name: "e_0", ok: i % 2 === 0, reason })))).status).toBe(202);
+    expect((await send([{ name: "e_0", ok: false, reason: "overflow_reason" }])).status).toBe(202);
+    const breakdown = (await (await admin("/v1/buckets/limits/breakdown?name=e_0&by=reason&limit=200")).json()) as {
+      rows: { key: string; total: number; other?: true }[];
+    };
+    expect(breakdown.rows.filter((r) => r.other === true)).toEqual([{ key: "other", total: 1, ok: 0, fail: 0, successRate: null, other: true }]);
+    expect(breakdown.rows.filter((r) => r.key === "other" && !r.other)).toEqual([{ key: "other", total: 1, ok: 0, fail: 0, successRate: null }]);
+    const recent = (await (await admin("/v1/buckets/limits/events?name=e_0&limit=1")).json()) as { events: { reason: string }[] };
+    expect(recent.events[0]!.reason).toBe("overflow_reason");
+    const summary = (await (await admin("/v1/buckets/limits/series?name=e_0&range=24h")).json()) as {
+      summary: { total: number; ok: number; fail: number; successRate: number };
+    };
+    expect(summary.summary).toMatchObject({ total: reasonLimit + 3, ok: 52, fail: 51 });
+    expect(summary.summary.successRate).toBeCloseTo(52 / 103);
+    const focused = (await (await admin("/v1/buckets/limits/overview?range=24h&name=e_0")).json()) as {
+      reasons: { name: string; used: number };
+    };
+    expect(focused.reasons).toMatchObject({ name: "e_0", used: reasonLimit });
   });
 });

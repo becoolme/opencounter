@@ -11,8 +11,9 @@ describe("validationErrorCode", () => {
     expect(validationErrorCode("ts is required when importing")).toBe("missing_ts");
     expect(validationErrorCode("props may have at most 25 keys")).toBe("too_many_props");
     expect(validationErrorCode('props.token must be a string, number, boolean or null')).toBe("invalid_prop_value");
+    expect(validationErrorCode('event name "order_12345" would exceed the bucket limit of 1000 distinct event names; move the variable part into props or delete an unused event name')).toBe("event_name_limit");
     expect(validationErrorCode("something unforeseen")).toBe("invalid_event");
-    for (const code of ["unknown_field", "invalid_name", "missing_ts", "too_many_props", "invalid_prop_value", "invalid_event"]) {
+    for (const code of ["unknown_field", "invalid_name", "missing_ts", "too_many_props", "invalid_prop_value", "event_name_limit", "invalid_event"]) {
       expect(code).toMatch(/^[a-z][a-z0-9_]*$/);
     }
   });

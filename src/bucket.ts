@@ -362,7 +362,7 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
     const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints, aliases });
-    if (!outcome.ok && outcome.typeConflict) {
+    if (!outcome.ok && (outcome.typeConflict || outcome.nameLimit)) {
       this.rememberStorageErrors(outcome.errors);
       return { errors: outcome.errors };
     }
@@ -475,7 +475,7 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
     const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints, active: false });
-    if (!outcome.ok && outcome.typeConflict) {
+    if (!outcome.ok && (outcome.typeConflict || outcome.nameLimit)) {
       this.rememberStorageErrors(outcome.errors);
       return { errors: outcome.errors };
     }
@@ -1218,7 +1218,8 @@ export class Bucket extends DurableObject<Env> {
       recent: a.recent ? s.recent(a.recent) : null,
       stats: a.stats ? this.statCounts(a.stats) : null,
       each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
-      reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons) } : null,
+      reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons), used: s.reasonCount(reasons.name) } : null,
+      limits: s.limits(),
     };
   }
 
