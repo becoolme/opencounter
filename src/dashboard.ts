@@ -472,6 +472,18 @@ dialog.dlg label.check{display:flex;align-items:center;gap:8px;font-size:13px}
 dialog.dlg label.check input{accent-color:var(--ink);margin:0}
 dialog.dlg .msg.bad{color:var(--fail-ink)}
 dialog.dlg.wide{width:min(560px,calc(100vw - 32px))}
+dialog.sheet{position:fixed;inset:0 0 0 auto;margin:0;width:min(520px,100vw);max-width:100vw;height:100dvh;max-height:100dvh;padding:0;border:0;border-left:1px solid var(--line);background:var(--panel);color:var(--ink);box-shadow:-12px 0 40px rgba(0,0,0,.18);overflow-y:auto;overscroll-behavior:contain}
+dialog.sheet.wide{width:min(760px,100vw)}
+dialog.sheet[open]{animation:sheet-in .18s ease-out}
+@keyframes sheet-in{from{transform:translateX(32px);opacity:0}}
+@media (prefers-reduced-motion:reduce){dialog.sheet[open]{animation:none}}
+dialog.sheet::backdrop{background:rgba(10,14,12,.38)}
+html:has(dialog.sheet[open]){overflow:hidden}
+.sheet-h{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+.sheet-h h2{margin:0;font-size:15px;font-weight:600}
+.sheet-x{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border:1px solid transparent;border-radius:4px;background:none;color:var(--muted);font-size:20px;line-height:1;cursor:pointer}
+.sheet-x:hover,.sheet-x:focus-visible{border-color:var(--line);color:var(--ink)}
+dialog.sheet .mform{border-top:0;background:var(--panel);padding:16px 18px 20px}
 dialog.dlg .lbl{font-size:12px;color:var(--ink2);margin-bottom:-6px}
 dialog.dlg input[type=text],dialog.dlg select{width:100%;height:34px;padding:0 10px;border:1px solid var(--field);border-radius:4px;background:var(--panel);color:var(--ink);font:inherit}
 dialog.dlg .links{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:4px;max-height:50vh;overflow:auto}
@@ -1053,6 +1065,58 @@ function dialog({ title, message, body = [], ok = "OK", cancel = "Cancel", dange
 function ask(message, ok, danger = true) { return dialog({ message, ok, danger }); }
 /** Shows a message with one button, for errors. */
 function notice(message) { return dialog({ title: "Something went wrong", message, cancel: null }); }
+/**
+ * Moving an open modal dialog (a refresh re-inserts the panels) drops it out of the top layer: it stays
+ * open but without its backdrop. Show those sheets as modal again once they are back in the page.
+ */
+function keepSheetsModal(root) {
+  if (!root || !root.isConnected || typeof root.querySelectorAll !== "function") return;
+  for (const d of root.querySelectorAll("dialog.sheet[open]")) {
+    if (d.matches(":modal")) continue;
+    d.close();
+    d.showModal();
+  }
+}
+
+/**
+ * Note the focused field inside these sections and its selection; the returned function puts both
+ * back after the sections were moved, which drops focus.
+ */
+function keptFocus(uis) {
+  const at = document.activeElement;
+  if (!at || !uis.some((ui) => ui && typeof ui.panel.contains === "function" && ui.panel.contains(at))) return () => {};
+  let sel = null;
+  try { if (typeof at.selectionStart === "number") sel = [at.selectionStart, at.selectionEnd]; } catch {}
+  return () => {
+    if (!at.isConnected || document.activeElement === at) return;
+    try { at.focus({ preventScroll: true }); if (sel) at.setSelectionRange(sel[0], sel[1]); } catch {}
+  };
+}
+
+/**
+ * A panel's add/edit form in a sheet that slides in from the right over the dimmed page, so an open
+ * form can't go unnoticed below the fold. It lives inside the panel, so it goes away with it.
+ * Escape, the close button and a click on the dimmed page all go through onClose.
+ */
+function sideSheet(form, onClose, wide = false) {
+  const title = el("h2", {});
+  const d = el("dialog", { class: "sheet" + (wide ? " wide" : "") },
+    el("div", { class: "sheet-h" }, title, el("button", { type: "button", class: "sheet-x", "aria-label": "Close", title: "Close", text: "\\u00d7", onclick: () => onClose() })),
+    form);
+  d.addEventListener("cancel", (e) => { e.preventDefault(); onClose(); });
+  d.addEventListener("click", (e) => { if (e.target === d) onClose(); });
+  form.hidden = false;
+  return {
+    node: d,
+    open(text) {
+      title.textContent = text;
+      d.setAttribute("aria-label", text);
+      if (!d.open && d.isConnected) d.showModal();
+    },
+    close() { if (d.open) d.close(); },
+    isOpen: () => d.open,
+  };
+}
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -4300,9 +4364,12 @@ async function load(main, quiet, keepLive, preserveForms) {
           spark(b.points, gauge ? "lastValue" : countKey, gauge ? "var(--gauge)" : "var(--green)")))));
     }
     if (statsUi) statsUi.draw();
+    const keep = keptFocus([statsUi, chartsUi]);
     const putBack = inspectorUi ? inspectorUi.hold() : null;
     box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
     if (putBack) putBack();
+    keepSheetsModal(box);
+    keep();
     drawPulse();
     if (box.isConnected) flushNums();
   };
@@ -4316,6 +4383,7 @@ async function load(main, quiet, keepLive, preserveForms) {
   const box = el("div", { class: "stack" });
   render();
   main.replaceChildren(...head, box);
+  keepSheetsModal(box);
   flushNums();
   drawPulse();
   if (focusBefore && focusBefore.isConnected) {
@@ -5545,13 +5613,14 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
     el("div", { class: "row" }, saveBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeForm }), delBtn, msg),
     el("span", { class: "msg", text: "All series share the range, timezone and resolution shown above. Filters and property groups use raw events, so older slots stay empty where raw events are no longer kept." }));
   const datalist = el("datalist", { id: "ch-event-names" });
+  const sheet = sideSheet(form, () => closeForm(), true);
 
   function openForm(ch) {
     editing = ch;
     formOpen = true;
     fillForm(ch);
     datalist.replaceChildren(...eventNames().map((name) => el("option", { value: name })));
-    form.hidden = false;
+    sheet.open(ch ? "Edit chart" : "Add chart");
     addBtn.hidden = true;
     drawList();
     titleInput.focus();
@@ -5559,7 +5628,7 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
   function closeForm() {
     editing = null;
     formOpen = false;
-    form.hidden = true;
+    sheet.close();
     addBtn.hidden = readOnly();
     drawList();
   }
@@ -5676,7 +5745,7 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
     }, CHART_REFRESH_MS);
   };
 
-  panel.replaceChildren(head, list, form, datalist);
+  panel.replaceChildren(head, list, sheet.node, datalist);
   drawList();
   refresh(true);
   const resize = new ResizeObserver(() => {
@@ -5879,7 +5948,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     const shown = grid.children.length;
     grid.hidden = !shown;
     sub.textContent = shown ? RANGE_NAMES[prefs.range] : "";
-    hint.hidden = !!shown || !form.hidden;
+    hint.hidden = !!shown || sheet.isOpen();
     drawActiveDetails();
     if (panel.isConnected) flushNums();
   };
@@ -6121,12 +6190,12 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     save.textContent = editing ? "Save" : "Add stat";
     syncMove();
     msg.className = "msg"; msg.textContent = "";
-    form.hidden = false; addBtn.hidden = true;
+    sheet.open(editing ? "Edit stat" : "Add stat"); addBtn.hidden = true;
     draw();
     label.focus();
     label.select();
   };
-  const close = () => { editing = null; syncMove(); form.hidden = true; addBtn.hidden = false; draw(); };
+  const close = () => { editing = null; syncMove(); sheet.close(); if (addBtn) addBtn.hidden = false; draw(); };
   const send = async (call) => {
     save.disabled = true;
     msg.className = "msg"; msg.textContent = "Saving…";
@@ -6203,6 +6272,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     el("label", {}, "Label", label),
     el("div", { class: "row" }, save, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: close }), moveL, moveR, del, msg),
     formNote);
+  const sheet = sideSheet(form, () => close());
   const addBtn = readOnly ? null : el("button", { class: "btn small", type: "button", text: "Add stat", onclick: () => open({}) });
   let sortPick = null;
   const makeSortPick = () => dropdown({ cls: "ssort", label: "Sort stats", value: sortMode, align: "end", title: "Sort the Stats cards. Value sorting puts missing readings last.",
@@ -6248,7 +6318,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   const hint = el("p", { class: "empty", style: "padding:14px 18px 16px", text: readOnly ? "No stats here." : "Show numbers here: one event and a metric (count, outcome, value sum or average, latest gauge reading, success rate), filtered by properties and by ok or fail, or a formula of other stats, under your own label. Or right-click an event or one of its values below and choose “Add to stats”." });
   const panel = el("section", { class: "panel statp", "aria-label": "Stats" },
     el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Stats" }), sub), el("span", { class: "acts2" }, cmpPick, sortPick, addBtn)),
-    hint, grid, activeDetails, form);
+    hint, grid, activeDetails, sheet.node);
   draw();
 
   // Live: a stat without property filters and with an additive metric adds the pushed counts up
@@ -6303,7 +6373,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
     syncMove();
     draw();
   };
-  return { panel, saw, pin, draw, refresh, rebind, formOpen: () => !form.hidden };
+  return { panel, saw, pin, draw, refresh, rebind, formOpen: () => sheet.isOpen() };
 }
 
 function marksSection(v, root, marks, buckets, reload) {

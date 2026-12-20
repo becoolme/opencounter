@@ -350,6 +350,25 @@ interface StatsHarness {
   setHidden: (value: boolean) => void;
 }
 
+function sideSheetSource(): string {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("function sideSheet(");
+  const end = script.indexOf("\nfunction ", start + 1);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return script.slice(start, end);
+}
+
+/** The bits of a modal <dialog> that sideSheet uses. */
+function asDialog(node: FakeElement): FakeElement {
+  if (node.tagName !== "dialog") return node;
+  return Object.assign(node, {
+    open: false,
+    showModal() { (node as FakeElement & { open: boolean }).open = true; },
+    close() { (node as FakeElement & { open: boolean }).open = false; },
+  });
+}
+
 function statsSectionSource(): string {
   const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
   const start = script.indexOf("function statsSection(");
@@ -388,9 +407,10 @@ function makeStatsSection(options: {
     },
     replaceWith: () => {},
     style: {},
+    isConnected: true,
   });
   const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
-    const node = wrap(fakeEl(tag, attrs, ...children));
+    const node = asDialog(wrap(fakeEl(tag, attrs, ...children)));
     for (const [key, value] of Object.entries(attrs)) {
       if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value as () => void);
     }
@@ -414,6 +434,7 @@ function makeStatsSection(options: {
      ${STATS_ORDER_SCRIPT}
      ${STATS_COMPARE_SCRIPT}
      ${STATS_FORMULA_SCRIPT}
+     ${sideSheetSource()}
      ${statsSectionSource()}
      return statsSection;`,
   ) as (...args: unknown[]) => (
@@ -529,7 +550,7 @@ function makeChartsSection(options: {
     isConnected: true,
   });
   const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
-    const node = wrap(fakeEl(tag, attrs, ...children));
+    const node = asDialog(wrap(fakeEl(tag, attrs, ...children)));
     for (const [key, value] of Object.entries(attrs)) {
       if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value as () => void);
     }
@@ -546,6 +567,7 @@ function makeChartsSection(options: {
      const CHART_REFRESH_MS = 5000;
      const chartUnit = (metric) => metric === "total" || metric === "ok" || metric === "fail" ? "events" : metric === "successRate" ? "rate" : metric;
      const tz = () => "+00:00";
+     ${sideSheetSource()}
      ${chartsSectionSource()}
      return chartsSection;`,
   ) as (...args: unknown[]) => (
