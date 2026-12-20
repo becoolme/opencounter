@@ -149,6 +149,10 @@ describe("stored visit derivation and report metrics", () => {
       memoryTransaction(db),
     );
     store.initialize("hash", T0 - HOUR);
+    const other = db.prepare(`INSERT INTO events (id, ts, received_at, name, visitor, increment) VALUES (?, ?, ?, '$pv', ?, 1)`);
+    for (let i = 0; i < 1000; i++) other.run(i + 1, T0 + i, T0 + i, `other-${i % 100}`);
+    db.prepare(`UPDATE meta SET v = ? WHERE k = 'events_next_id'`).run("1001");
+    db.exec(`ANALYZE`);
     store.insert([ev("$pv", T0, { web: web("/offer") })], T0, true, ["visitor"]);
     if (!evidenceQuery) throw new Error("visit evidence query was not run");
 
