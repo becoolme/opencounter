@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { StatStore, evaluateFormula, formulaProblem, parseFormula, parseStat, statProblem, statUsesRaw, type Stat } from "../src/stats";
+import { StatStore, evaluateFormula, formulaProblem, parseFormula, parseStat, statProblem } from "../src/stats";
 import { Store } from "../src/store";
 import { memorySql, memoryTransaction } from "./memory-store";
 
@@ -240,31 +240,5 @@ describe("formula stats", () => {
     const second = stats.add("st_secondf", { label: "Second", formula: `${first.id} + 1` }, T0 + 2)!;
     expect(formulaProblem(`${second.id} + 1`, stats.list(), first.id)).toBe("formula inputs must not form a cycle");
     expect(formulaProblem(`${first.id} + 1`, stats.list(), first.id)).toBe("formula inputs must not form a cycle");
-  });
-
-  it("finds filtered inputs through nested formulas, cycles and dense graphs in one walk", () => {
-    const byId = new Map<string, Stat>();
-    let reads = 0;
-    const add = (id: string, inputs: string[] | null, where = {}) =>
-      byId.set(id, { id, where, formula: inputs && inputs.join(" + "), get inputs() { reads++; return inputs ?? []; } } as unknown as Stat);
-    const uses = (id: string) => statUsesRaw(byId.get(id)!, byId);
-    add("st_all", null);
-    add("st_pro", null, { plan: "pro" });
-    add("st_sum", ["st_all", "st_gone"]);
-    add("st_pct", ["st_sum", "st_pro"]);
-    add("st_nested", ["st_sum", "st_pct"]);
-    // Saved formulas cannot form a cycle; one still ends, and finds its raw input from either side.
-    add("st_x", ["st_y", "st_pro"]);
-    add("st_y", ["st_x"]);
-    expect(["st_all", "st_pro", "st_sum", "st_pct", "st_nested", "st_x", "st_y"].map(uses)).toEqual([false, true, false, true, true, true, true]);
-
-    const ids = ["st_all"];
-    for (let i = 1; i < 24; i++) {
-      add("st_" + i, ids.slice(-12));
-      ids.push("st_" + i);
-    }
-    reads = 0;
-    expect(uses("st_23")).toBe(false);
-    expect(reads).toBe(23);
   });
 });

@@ -1,7 +1,7 @@
 import { randomHex } from "./keys";
 import { durationField, type MonitorStatus } from "./monitor";
 import { parseWhere, type StatMetric, type StatQuery, type StatStatus } from "./stats";
-import { RAW_EDGE_MS, rawScanErrorInfo, type PropFilter, type RawScanErrorInfo, type SqlLike, type Transaction } from "./store";
+import { rawScanErrorInfo, type PropFilter, type RawScanErrorInfo, type SqlLike, type Transaction } from "./store";
 import { NAME_RE, type EventType, type PropValue } from "./validate";
 
 /**

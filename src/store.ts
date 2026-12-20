@@ -2435,6 +2435,10 @@ export class Store {
   } | null {
     const setting = this.propertyRollupConfig(name, key);
     if (!setting || from >= to) return null;
+    // No registered value means no write was ever aggregated: either nothing arrived yet, or the
+    // name's writes do not build rollups at all (engagement evidence bypasses them). Rows cannot
+    // tell the two apart, so the bounded raw path answers instead of a silently empty middle.
+    if (!this.sql.exec(`SELECT 1 AS x FROM property_rollup_values WHERE name = ? AND key = ? LIMIT 1`, name, key).toArray().length) return null;
     const firstWhole = Math.ceil(from / SLOT) * SLOT;
     const lastWholeEnd = Math.floor(to / SLOT) * SLOT;
     if (firstWhole >= lastWholeEnd) return null;

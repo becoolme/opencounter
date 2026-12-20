@@ -1200,6 +1200,20 @@ describe("Store", () => {
     expect(upgraded.countStatsExact([stat], exactFrom, T0 + 20 * 60_000, rawFrom)[0]).toMatchObject({ value: 1, complete: true });
   });
 
+  it("does not read empty write-time rows for a property whose writes bypass rollups", () => {
+    const store = readyStore();
+    store.setPropertyRollups("$engagement", ["path"], T0);
+    store.insertEngagementUpdates(
+      [{ token: `pv_${"c".repeat(32)}`, path: "/quiet", seq: 1, ts: T0 + 10 * 60_000, visibleMs: 1_000, maxDepth: 25, final: true }],
+      T0 + 10 * 60_000,
+      true,
+    );
+    const q = { name: "$engagement", key: "path", from: T0, to: T0 + 20 * 60_000, limit: 10 };
+    const auto = store.byPropAuto(q, rawScanBudget(), 0);
+    expect(auto.source).toBe("raw");
+    expect(auto.rows.map((row) => [row.key, row.total])).toEqual([["/quiet", 1]]);
+  });
+
   it("keeps hybrid exact scan refusals throwable unless collected", () => {
     const store = readyStore();
     store.setPropertyRollups("checkout", ["plan"], T0 - SLOT);

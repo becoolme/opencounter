@@ -504,20 +504,6 @@ export function evaluateFormula(node: FormulaNode, resolve: (id: string) => Form
 }
 
 /**
- * Whether a stat counts raw events: it has property filters, or is a formula with such a stat among
- * its transitive inputs. `seen` is shared by the whole walk, so each stat is visited once.
- */
-export function statUsesRaw(s: Stat, byId: Map<string, Stat>, seen = new Set<string>()): boolean {
-  if (!s.formula) return Object.keys(s.where).length > 0;
-  if (seen.has(s.id)) return false;
-  seen.add(s.id);
-  return s.inputs.some((id) => {
-    const input = byId.get(id);
-    return input ? statUsesRaw(input, byId, seen) : false;
-  });
-}
-
-/**
  * Why a formula cannot be saved against the stats of its bucket, or null when it can. References
  * must name existing stats of the same bucket and the graph they form must be acyclic.
  */
