@@ -1145,6 +1145,84 @@ describe("Store", () => {
     expect(store.countStatsExact([fillQuery], T0, T0 + 2 * HOUR)[0]).toMatchObject({ value: 10, samples: 2, complete: true });
   });
 
+  it("does not treat future-dated writes from before activation as aggregated", () => {
+    const store = readyStore();
+    // Client clock skew allows this event time, but the write still happened before activation.
+    store.insert([ev("checkout", T0 + 4 * 60_000, { props: { plan: "pro" }, type: "counter", value: 1 })], T0 - 1, true);
+    store.setPropertyRollups("checkout", ["plan"], T0);
+    store.insert(
+      [
+        ev("checkout", T0 + 6 * 60_000, { props: { plan: "pro" }, type: "counter", value: 2 }),
+        ev("checkout", T0 + 12 * 60_000, { props: { plan: "pro" }, type: "counter", value: 4 }),
+      ],
+      T0 + 6 * 60_000,
+      true,
+    );
+
+    const breakdownQuery = { name: "checkout", key: "plan", from: T0, to: T0 + 20 * 60_000, limit: 10 };
+    const breakdown = store.byPropAuto(breakdownQuery);
+    expect(breakdown.source).toBe("mixed");
+    expect(breakdown.rows).toEqual([{ key: "pro", total: 7, ok: 0, fail: 0, successRate: null, uniques: null }]);
+    expect(store.byProp(breakdownQuery).map((row) => [row.key, row.total])).toEqual([["pro", 7]]);
+
+    const stat = { name: "checkout", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([stat], T0, T0 + 20 * 60_000, 0)[0]).toMatchObject({ value: 7, complete: true });
+    // The first whole slot after the pre-activation write is already safe to use on its own.
+    expect(store.countStatsExact([stat], T0 + 5 * 60_000, T0 + 20 * 60_000, 0)[0]).toMatchObject({ value: 6, complete: true });
+  });
+
+  it("widens the exact-coverage start of an older bucket's settings conservatively on upgrade", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = memoryTransaction(db);
+    const first = new Store(sql, transaction);
+    expect(first.initialize("hash", T0, GEN_A)).toBe(true);
+    // Every write is after activation, so the rows really are complete; the upgrade cannot know that.
+    first.setPropertyRollups("checkout", ["plan"], T0);
+    first.insert(
+      [
+        ev("checkout", T0 + 2 * 60_000, { props: { plan: "pro" } }),
+        ev("checkout", T0 + 12 * 60_000, { props: { plan: "pro" } }),
+      ],
+      T0 + 2 * 60_000,
+      true,
+    );
+    db.exec(`ALTER TABLE property_rollup_configs DROP COLUMN complete_since`);
+
+    const upgraded = new Store(sql, transaction);
+    expect(upgraded.isReady()).toBe(true);
+    const stat = { name: "checkout", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const rawFrom = T0 + 5 * 60_000;
+    // Slots before activation + the future-write allowance cannot be trusted without write history,
+    // so the window stays incomplete where raw events no longer reach. Whole slots past it answer exactly.
+    expect(upgraded.countStatsExact([stat], T0, T0 + 20 * 60_000, rawFrom)[0]).toMatchObject({ complete: false });
+    const exactFrom = T0 + Math.ceil((LIMITS.maxFutureMs + 1) / SLOT) * SLOT;
+    expect(upgraded.countStatsExact([stat], exactFrom, T0 + 20 * 60_000, rawFrom)[0]).toMatchObject({ value: 1, complete: true });
+  });
+
+  it("keeps hybrid exact scan refusals throwable unless collected", () => {
+    const store = readyStore();
+    store.setPropertyRollups("checkout", ["plan"], T0 - SLOT);
+    store.insert(
+      [
+        ev("checkout", T0 + 1, { props: { plan: "pro" } }),
+        ev("checkout", T0 + 2, { props: { plan: "pro" } }),
+        ev("checkout", T0 + SLOT + 1, { props: { plan: "pro" } }),
+      ],
+      T0,
+      true,
+    );
+    const query = { name: "checkout", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const from = T0 + 1;
+    const to = T0 + 2 * SLOT;
+    expect(store.countStatsExact([query], from, to, 0, { scanBudget: rawScanBudget(10) })[0]).toMatchObject({ value: 3, complete: true });
+    expect(() => store.countStatsExact([query], from, to, 0, { scanBudget: rawScanBudget(1) })).toThrow(/scan budget/);
+    expect(store.countStatsExact([query], from, to, 0, { scanBudget: rawScanBudget(1), collectScanErrors: true })[0]).toMatchObject({
+      complete: false,
+      error: { code: "raw_scan_budget_exceeded" },
+    });
+  });
+
   it("fills a removed key's configuration gap only while raw events remain", () => {
     const store = readyStore();
     store.setPropertyRollups("export", ["format"], T0);

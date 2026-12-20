@@ -676,6 +676,7 @@ const PROPERTY_ROLLUP_SCHEMA = [
     name TEXT NOT NULL,
     key TEXT NOT NULL,
     since INTEGER NOT NULL,
+    complete_since INTEGER NOT NULL,
     PRIMARY KEY (name, key)
   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS property_rollup_values (
@@ -1002,6 +1003,9 @@ export function floorTo(t: number, size: number): number {
 
 /** One piece of an exact millisecond window: partial edge slots from raw events, whole slots from rollups. */
 type ExactWindowSegment = { kind: "raw" | "rollup"; lo: number; hi: number };
+
+/** A property-rollup setting with the event time from which its rows are known complete. */
+type StoredPropertyRollupSetting = PropertyRollupSetting & { completeSince: number };
 
 /**
  * Splits [from, to) at whole 5-minute slot boundaries. Rollup rows are whole slots, so only the
@@ -1437,7 +1441,7 @@ export class Store {
     this.ensureIdempotencyFingerprintV2();
     this.ensureEventKinds();
     this.ensureEventReasons();
-    for (const statement of PROPERTY_ROLLUP_SCHEMA) this.sql.exec(statement);
+    this.ensurePropertyRollupSchema();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
@@ -1592,6 +1596,18 @@ export class Store {
         PRIMARY KEY (name, kind)
       ) WITHOUT ROWID`,
     );
+  }
+
+  /** Creates chosen-property tables and adds the exact-coverage start to older settings rows. */
+  private ensurePropertyRollupSchema(): void {
+    for (const statement of PROPERTY_ROLLUP_SCHEMA) this.sql.exec(statement);
+    const columns = new Set(this.sql.exec<{ name: string }>(`PRAGMA table_info(property_rollup_configs)`).toArray().map((r) => r.name));
+    if (!columns.has("complete_since")) {
+      this.sql.exec(`ALTER TABLE property_rollup_configs ADD COLUMN complete_since INTEGER`);
+      this.sql.exec(
+        `UPDATE property_rollup_configs SET complete_since = CASE WHEN since = 0 THEN 0 ELSE since + ${LIMITS.maxFutureMs + 1} END WHERE complete_since IS NULL`,
+      );
+    }
   }
 
   /**
@@ -1865,17 +1881,29 @@ export class Store {
         this.sql.exec(`DELETE FROM property_rollup_configs WHERE name = ? AND key = ?`, row.name, row.key);
       }
       const existing = new Set(current.map((row) => row.key));
+      const latestBefore = this.latestStoredEventTime(name);
+      const completeSince = Math.max(now, latestBefore === null ? now : latestBefore + 1);
       for (const key of keys) {
-        if (!existing.has(key)) this.sql.exec(`INSERT INTO property_rollup_configs (name, key, since) VALUES (?, ?, ?)`, name, key, now);
+        if (!existing.has(key)) {
+          this.sql.exec(`INSERT INTO property_rollup_configs (name, key, since, complete_since) VALUES (?, ?, ?, ?)`, name, key, now, completeSince);
+        }
       }
       return this.propertyRollups(name);
     });
   }
 
+  /** The newest event time already stored for this name. Writes update this before activation can serialize after them. */
+  private latestStoredEventTime(name: string): number | null {
+    const ts = this.sql.exec<{ ts: number | null }>(`SELECT last_seen_at AS ts FROM event_monitoring WHERE name = ?`, name).toArray()[0]?.ts;
+    return ts === null || ts === undefined ? null : Number(ts);
+  }
+
   /** One property's aggregation setting, or null when it is not chosen. */
-  private propertyRollupConfig(name: string, key: string): PropertyRollupSetting | null {
-    const row = this.sql.exec<{ since: number }>(`SELECT since FROM property_rollup_configs WHERE name = ? AND key = ?`, name, key).toArray()[0];
-    return row ? { name, key, since: Number(row.since) } : null;
+  private propertyRollupConfig(name: string, key: string): StoredPropertyRollupSetting | null {
+    const row = this.sql
+      .exec<{ since: number; complete_since: number | null }>(`SELECT since, complete_since FROM property_rollup_configs WHERE name = ? AND key = ?`, name, key)
+      .toArray()[0];
+    return row ? { name, key, since: Number(row.since), completeSince: Number(row.complete_since ?? row.since) } : null;
   }
 
   /**
@@ -2153,7 +2181,7 @@ export class Store {
       this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ?`, name);
       // Keeping the owner's choice means the same name may be sent again. Every old row is gone,
       // so even a historical import after this point is new data and can aggregate safely.
-      this.sql.exec(`UPDATE property_rollup_configs SET since = 0 WHERE name = ?`, name);
+      this.sql.exec(`UPDATE property_rollup_configs SET since = 0, complete_since = 0 WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM active_events WHERE name = ?`, name);
@@ -2359,7 +2387,7 @@ export class Store {
     if (!setting || from >= to) return null;
     const spans = this.spans(from, to, grain, offset);
     for (const span of spans) {
-      const complete = Math.ceil(setting.since / span.t.size) * span.t.size;
+      const complete = Math.ceil(setting.completeSince / span.t.size) * span.t.size;
       if (span.lo < complete) return null;
       const tier = ROLLUP_TIERS.find((candidate) => TIER_TABLES[candidate].size === span.t.size);
       if (tier && span.lo < this.purgedBefore(tier)) return null;
@@ -2401,7 +2429,7 @@ export class Store {
     grain = DAY,
     offset = 0,
   ): {
-    setting: PropertyRollupSetting;
+    setting: StoredPropertyRollupSetting;
     segments: ExactWindowSegment[];
     rollupPieces: { lo: number; hi: number; spans: Span[] }[];
   } | null {
@@ -2411,7 +2439,7 @@ export class Store {
     const lastWholeEnd = Math.floor(to / SLOT) * SLOT;
     if (firstWhole >= lastWholeEnd) return null;
     const size = this.statSlotSize(firstWhole);
-    const rollupStart = Math.max(Math.ceil(firstWhole / size) * size, Math.ceil(setting.since / size) * size);
+    const rollupStart = Math.max(Math.ceil(firstWhole / size) * size, Math.ceil(setting.completeSince / size) * size);
     // The finest tier still available may be coarser than five minutes. Only whole rows of that
     // tier may end the rollup part; the rest of the exact range is a raw trailing edge.
     const rollupEnd = Math.floor(lastWholeEnd / size) * size;
@@ -4035,7 +4063,7 @@ export class Store {
              GROUP BY b, v, vt, before_activation`,
             offset,
             size,
-            exact.setting.since,
+            exact.setting.completeSince,
             spec.name,
             segment.lo,
             segment.hi,
@@ -4447,7 +4475,7 @@ export class Store {
           `$."${q.key}"`,
           `$."${q.key}"`,
           `$."${q.key}"`,
-          exact.setting.since,
+          exact.setting.completeSince,
           q.name,
           segment.lo,
           segment.hi,
@@ -4456,8 +4484,8 @@ export class Store {
         .toArray();
       for (const row of rows) {
         const canonical = encodePropertyValue(propertyJsonValue(row.v, row.vt) as PropFilter["value"]);
-        // Values written after activation use the same cardinality decision as the whole slots
-        // beside them. Older values were never part of that stream and stay exact in the raw fill.
+        // Values in the fully represented stream use the same cardinality decision as the whole
+        // slots beside them. Older values were never certainly part of it and stay exact in the fill.
         const storedKey =
           Number(row.before_activation) === 1 || this.propertyRollupValueKnown(q.name, q.key, canonical) ? canonical : OTHER_PROPERTY_VALUE;
         add(storedKey, Number(row.total), Number(row.ok ?? 0), Number(row.fail ?? 0));
@@ -5015,7 +5043,7 @@ export class Store {
           exact = exactPropertyWindow(q);
         } catch (err) {
           const scan = rawScanErrorInfo(err);
-          if (scan) return { ...incomplete(), error: scan };
+          if (scan && scanOptions.collectScanErrors) return { ...incomplete(), error: scan };
           throw err;
         }
         if (exact) return exact;

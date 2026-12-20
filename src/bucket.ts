@@ -136,7 +136,7 @@ export class Bucket extends DurableObject<Env> {
       typeOf: (name) => this.store.typeOf(name),
       countStats: (queries, from, to) => this.store.countStats(queries, from, to),
       rawCompleteFrom: (now) => this.store.rawCompleteFrom(now, this.retention().raw),
-      countStatsExact: (queries, from, to, rawCompleteFrom) => this.store.countStatsExact(queries, from, to, rawCompleteFrom),
+      countStatsExact: (queries, from, to, rawCompleteFrom) => this.store.countStatsExact(queries, from, to, rawCompleteFrom, { collectScanErrors: true }),
       statSlotSize: (from) => this.store.statSlotSize(from),
       propertyRollupCoversStat: (query, from, to, rawCompleteFrom) => this.store.propertyRollupCoversStat(query, from, to, rawCompleteFrom),
     };
