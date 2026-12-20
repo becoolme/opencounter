@@ -794,7 +794,7 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   const warn = (...parts: unknown[]) => {
     if (!consoleImpl) return;
     try {
-      if (config.debug) consoleImpl.warn("[opencounter]", ...parts);
+      consoleImpl.warn("[opencounter]", ...parts);
     } catch {
       // ignore
     }
@@ -852,9 +852,14 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
           mode: "cors",
           referrerPolicy: "no-referrer",
         } as unknown as RequestInit;
-        const pending = fetchFn(url, init);
-        if (pending && typeof (pending as Promise<unknown>).catch === "function") {
-          (pending as Promise<unknown>).catch((err) => warn("send failed", err));
+        const pending = fetchFn(url, init) as Promise<{ ok: boolean; status: number; headers?: { get(name: string): string | null } }>;
+        if (pending && typeof pending.then === "function") {
+          pending.then(
+            (res) => {
+              if (res && res.ok === false) warn("send refused", res.status, res.headers?.get("retry-after"));
+            },
+            (err) => warn("send failed", err),
+          );
         }
         return true;
       }

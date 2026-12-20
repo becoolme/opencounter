@@ -29,5 +29,6 @@
     // "ALERTS_EMAIL_FROM": "alerts@yourdomain.com"
   }
   // Secrets: ADMIN_TOKEN, optional ALERTS_SECRET_KEY (wrangler secret put …; .dev.vars for local dev).
-  // Optional var: PUBLIC_BASE_URL, the public origin used in alert notification links.
+  // Optional vars: PUBLIC_BASE_URL, the public origin used in alert notification links;
+  // SERVER_INGEST_RATE_LIMIT, combined per-minute requests plus events per server ingest key (default 60000; 0 turns it off).
 }

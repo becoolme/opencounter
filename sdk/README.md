@@ -115,6 +115,9 @@ Or load the same tracker with a deferred script tag; the snippet and options are
 [Browser tracker docs](https://opencounter.app/docs#tracker). For a self-hosted endpoint set `data-endpoint` (or
 `endpoint`), and allow the script and `connect-src` in your CSP.
 
+A failed send or a server refusal (including `429 rate_limited`) is reported with `console.warn`, never silently
+dropped.
+
 `tracker.track(name, options)` sends an ordinary counted custom event once. It validates the event name, uses only
 explicit scalar props, shares the tracker's consent state, exclusions, `beforeSend` route template and rolling event
 budget, and attaches the same sanitized current-page context unless `context: false`. It is meant for conversions
@@ -180,7 +183,7 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `maxQueueSize` | `10000` | Events beyond this many are dropped while the server is unreachable |
 | `maxAttempts` | `3` | Tries per event before it is dropped |
 | `disabled` | `false` | Turns the client into a no-op, for tests and local development |
-| `onError` | `console.warn` | Called with the error and the number of events dropped |
+| `onError` | `console.warn` | Called with the error and the number of events dropped, including refused (429) or unsent events at shutdown |
 | `fetch` | global `fetch` | A custom fetch |
 
 `gauge()` and `heartbeat()` accept an optional freshness monitor. `expectedInterval` and `grace` may be milliseconds or compact
@@ -189,7 +192,9 @@ wire. A manager's setting wins over later SDK declarations, and a monitor cleare
 manager sets it again. A heartbeat is an ordinary counted event with those monitor fields; repeated identical
 configuration does not rewrite the monitor.
 
-Events are batched and retried on network errors, 429 and 5xx. A 4xx (a wrong key, an invalid event) is not retried.
+Events are batched and retried on network errors, 429 and 5xx. A 429 response honors `Retry-After` before retrying,
+and events that still cannot be delivered (including on `shutdown()`) are reported to `onError`, never dropped
+silently. A 4xx (a wrong key, an invalid event) is not retried.
 
 Pass an optional `idempotencyKey` (an opaque string of 1 to 200 characters) in the options of `track`, `increment`,
 `heartbeat`, `success`, `failure`, `result` or `gauge` to make retries safe across timeouts and deploys. The server collapses identical

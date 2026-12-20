@@ -760,6 +760,46 @@ describe("browser tracker", () => {
     }
   });
 
+  it("reports refused and failed sends instead of dropping events silently", async () => {
+    const rejected = browserFixture({
+      url: "https://shop.example/start",
+      fetch: async () => ({
+        ok: false,
+        status: 429,
+        headers: { get: (name: string) => (name === "retry-after" ? "60" : null) },
+      }),
+    });
+    tracker(rejected);
+    await Promise.resolve();
+    expect(rejected.logs).toContainEqual(["[opencounter]", "send refused", 429, "60"]);
+
+    const failed = browserFixture({
+      url: "https://shop.example/start",
+      fetch: async () => {
+        throw new Error("offline");
+      },
+    });
+    tracker(failed);
+    await Promise.resolve();
+    expect(failed.logs.some((entry) => entry[0] === "[opencounter]" && entry[1] === "send failed")).toBe(true);
+
+    const warned = browserFixture({
+      url: "https://shop.example/start",
+      fetch: async () => ({ ok: false, status: 503, headers: { get: () => null } }),
+    });
+    tracker(warned);
+    await Promise.resolve();
+    expect(warned.logs).toContainEqual(["[opencounter]", "send refused", 503, null]);
+
+    const healthy = browserFixture({
+      url: "https://shop.example/start",
+      fetch: async () => ({ ok: true, status: 202, headers: { get: () => null } }),
+    });
+    tracker(healthy);
+    await Promise.resolve();
+    expect(healthy.logs).toEqual([]);
+  });
+
   it("rejects admin and read keys and bounds props and event rate", () => {
     for (const bad of ["", "admin-token", `ocr_shop_${"a".repeat(64)}`, `ocp_shop_${"a".repeat(64)}`, `ocg_${"a".repeat(64)}`]) {
       const f = browserFixture({ url: "https://shop.example/" });

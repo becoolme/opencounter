@@ -2776,8 +2776,11 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   const keyHash = await sha256Hex(key);
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const unauthorized = () => error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  const diagnosed = async (entries: { index: number; code: string }[], response: Response) =>
-    (await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"))) ? response : unauthorized();
+  const diagnosed = async (entries: { index: number; code: string }[], response: Response) => {
+    const recorded = await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"));
+    if (recorded === "rate_limited") return ingestRateLimited();
+    return recorded ? response : unauthorized();
+  };
 
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (declared > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
@@ -2804,9 +2807,7 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   if (result.kind === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result.kind === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   if (result.kind === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
-  if (result.kind === "rate_limited") {
-    return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
-  }
+  if (result.kind === "rate_limited") return ingestRateLimited();
   if (result.kind === "invalid") {
     return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: result.errors }, INGEST_CORS);
   }
@@ -2827,8 +2828,11 @@ async function ingestEngagement(req: Request, env: Env, url: URL): Promise<Respo
   const keyHash = await sha256Hex(key);
   const stub = env.BUCKET.get(env.BUCKET.idFromName(parsed.bucket));
   const unauthorized = () => error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
-  const diagnosed = async (entries: { index: number; code: string }[], response: Response) =>
-    (await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"))) ? response : unauthorized();
+  const diagnosed = async (entries: { index: number; code: string }[], response: Response) => {
+    const recorded = await stub.recordIngestRejection(keyHash, entries, req.headers.get("origin"), req.headers.get("cf-connecting-ip"));
+    if (recorded === "rate_limited") return ingestRateLimited();
+    return recorded ? response : unauthorized();
+  };
 
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (declared > LIMITS.maxBodyBytes) return diagnosed([{ index: -1, code: "body_too_large" }], tooLarge());
@@ -2848,9 +2852,7 @@ async function ingestEngagement(req: Request, env: Env, url: URL): Promise<Respo
   if (result.kind === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result.kind === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
   if (result.kind === "forbidden") return error(403, "forbidden", "This ingest key does not allow this request", {}, INGEST_CORS);
-  if (result.kind === "rate_limited") {
-    return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
-  }
+  if (result.kind === "rate_limited") return ingestRateLimited();
   if (result.kind === "invalid") {
     return error(400, "invalid_engagement", "Some engagement updates are invalid; nothing was stored", { details: result.errors }, INGEST_CORS);
   }
@@ -2859,6 +2861,10 @@ async function ingestEngagement(req: Request, env: Env, url: URL): Promise<Respo
 
 function tooLarge(): Response {
   return error(413, "too_large", `The body is larger than ${LIMITS.maxBodyBytes} bytes`, {}, INGEST_CORS);
+}
+
+function ingestRateLimited(): Response {
+  return error(429, "rate_limited", "Too many ingest requests; retry shortly", {}, { ...INGEST_CORS, "retry-after": "60" });
 }
 
 /** The visitor country Cloudflare supplies on the request, if any. */

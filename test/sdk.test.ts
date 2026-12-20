@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { createClient } from "../sdk/index";
 
-function fakeFetch(statuses: number[]) {
+type FakeStatus = number | { status: number; headers?: Record<string, string> };
+
+function fakeFetch(statuses: FakeStatus[]) {
   const calls: { url: string; headers: Record<string, string>; events: { name: string; idempotencyKey?: string; type?: string; histogram?: string; unit?: string; value?: number; ok?: boolean; reason?: string; ts?: number; props?: Record<string, unknown>; expectedIntervalMs?: number; graceMs?: number }[] }[] = [];
   const fn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), headers: init!.headers as Record<string, string>, events: JSON.parse(String(init!.body)).events });
-    const status = statuses.shift() ?? 202;
+    const next = statuses.shift() ?? 202;
+    const status = typeof next === "number" ? next : next.status;
     if (status === 0) throw new TypeError("network down");
-    return new Response("{}", { status });
+    return new Response("{}", { status, headers: typeof next === "number" ? undefined : next.headers });
   });
   return { fn: fn as unknown as typeof fetch, calls };
 }
@@ -280,6 +283,52 @@ describe("sdk", () => {
     expect(onError).toHaveBeenCalledWith(expect.any(Error), 1);
     await c.flush();
     expect(calls).toHaveLength(3);
+  });
+
+  it("keeps a 429 batch and retries with the same idempotency key after Retry-After", async () => {
+    vi.useFakeTimers();
+    try {
+      const onError = vi.fn();
+      const { fn, calls } = fakeFetch([{ status: 429, headers: { "retry-after": "120" } }, 202]);
+      const c = createClient({ ...base, fetch: fn, onError, maxAttempts: 3 });
+      c.track("signup", { idempotencyKey: "signup-1" });
+      await c.flush();
+      expect(calls).toHaveLength(1);
+      expect(onError).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(119_999);
+      expect(calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.events).toEqual(calls[0]!.events);
+      expect(calls[1]!.events[0]!.idempotencyKey).toBe("signup-1");
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports refused events with the refusal instead of dropping them silently", async () => {
+    const onError = vi.fn();
+    const { fn, calls } = fakeFetch([429, 429, 429]);
+    const c = createClient({ ...base, fetch: fn, onError, maxAttempts: 3 });
+    c.track("a");
+    await c.flush();
+    await c.flush();
+    expect(onError).not.toHaveBeenCalled();
+    await c.flush();
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("429") }), 1);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("reports events still queued when shutdown finishes after a refusal", async () => {
+    const onError = vi.fn();
+    const { fn, calls } = fakeFetch([{ status: 429, headers: { "retry-after": "60" } }]);
+    const c = createClient({ ...base, fetch: fn, onError, maxAttempts: 5 });
+    c.track("a");
+    await c.shutdown();
+    expect(calls).toHaveLength(1);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("429") }), 1);
   });
 
   it("drops a batch the server rejects with 4xx", async () => {
