@@ -3767,6 +3767,34 @@ function pct(a, b, vs) {
   return Math.abs(c) >= 10 ? "was " + fmt(b, "total") + " " + vs.replace("vs ", "in ") : signed(c * 100, 1, "% ") + vs;
 }
 
+const LIMIT_WARN_RATIO = 0.8;
+/** Dashboard warnings for buckets approaching their event-name or per-event failure-reason limit. */
+function limitWarnings(limits, reasons) {
+  const out = [];
+  if (limits && limits.eventNames) {
+    const { used, limit, bucket } = limits.eventNames;
+    if (limit > 0 && used >= limit * LIMIT_WARN_RATIO) {
+      const over = used >= limit;
+      out.push({
+        title: over ? "Event name limit reached" : "Event name limit",
+        text: (bucket ? "Bucket " + bucket + " holds " : "This bucket holds ") + used.toLocaleString() + " of " + limit.toLocaleString() + " event names." +
+          (over ? " Existing names still work; new names are rejected." : "") + " Move variable parts into props or delete unused event names.",
+      });
+    }
+  }
+  if (limits && limits.reasons && reasons && typeof reasons.used === "number") {
+    const limit = limits.reasons.limit;
+    const used = reasons.used;
+    if (limit > 0 && used >= limit * LIMIT_WARN_RATIO) {
+      out.push({
+        title: used >= limit ? "Failure reason limit reached" : "Failure reason limit",
+        text: "Event " + reasons.name + " has " + used.toLocaleString() + " of " + limit.toLocaleString() + " failure reasons. New reasons are counted as other.",
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Loads and draws the current view. A quiet load redraws in place; with keepLive it also keeps
  * the open sockets, for a refresh that live events asked for.
@@ -3816,6 +3844,7 @@ async function load(main, quiet, keepLive, preserveForms) {
   }
   const visitReport = await visitReportPromise;
   const { series, prev, perEvent, reasons, marks, stats } = o;
+  const limits = o.limits || null;
   const names = { names: o.names };
   const recent = o.recent || [];
   // Rolling active visitors: global to the view, independent of the chart range, refreshed while visible.
@@ -4050,8 +4079,14 @@ async function load(main, quiet, keepLive, preserveForms) {
   if (series.interval !== interval) {
     head.push(el("p", { class: "note", text: "Shown in " + series.interval + " points: finer counts for this range are no longer kept." }));
   }
+  if (!PUB) {
+    for (const w of limitWarnings(limits, d.reasons)) {
+      head.push(el("div", { class: "warn", role: "note" }, el("i", {}), el("div", {}, el("b", { text: w.title }), el("span", { text: w.text }))));
+    }
+  }
 
   /* Panels that keep their own state across live redraws. */
+  const reasonLabel = (r) => r.key === null ? "(no reason)" : r.other ? "other (grouped)" : String(r.key);
   const reasonsPanel = el("section", { class: "panel", "aria-label": "Failure reasons" },
     el("div", { class: "phead" }, el("span", { class: "t", text: "Failure reasons" }), el("span", { class: "s", text: d.reasons ? d.reasons.name : "by=reason" })),
     d.reasons && d.reasons.rows.length ? d.reasons.rows.map((r) => {
@@ -4059,7 +4094,7 @@ async function load(main, quiet, keepLive, preserveForms) {
       const bar = el("i", {});
       bar.style.width = (Math.min(1, share) * 100).toFixed(1) + "%";
       return el("div", { class: "rrow" },
-        el("span", { class: "k" }, el("span", { text: r.key === null ? "(no reason)" : String(r.key) }), el("span", { class: "track" }, bar)),
+        el("span", { class: "k" }, el("span", { text: reasonLabel(r), title: r.other ? "All failure reasons past the limit" : null }), el("span", { class: "track" }, bar)),
         el("span", { class: "c", text: fmt(r.total, "total") }),
         el("span", { class: "c m", text: Math.round(share * 100) + "%" }));
     }) : el("p", { class: "empty", text: d.series.summary.fail ? "These failures came without a reason." : v.event ? "No failures for " + v.event + " in this range." : "No failures in this range." }));
@@ -4165,7 +4200,7 @@ async function load(main, quiet, keepLive, preserveForms) {
         k(allEvents ? "Events" : "Total", countNode("k:total", sum), countDelta(), "", "", line(countKey)),
         k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad", "", rated ? line("successRate", "", null, true) : null),
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : "", sum.fail || (p && p.fail) ? line("fail", "var(--fail)") : null),
-        k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
+        k("Top failure reason", top ? reasonLabel(top) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
     }
     const livePanel = el("div", { class: "kpi live" },
@@ -4194,6 +4229,8 @@ async function load(main, quiet, keepLive, preserveForms) {
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
         el("span", { class: "name" }, el("span", { class: "nm", text: n.name }),
           n.mixed ? el("span", { class: "mixed", title: "Mixed kinds: this name receives both explicit counter increments and untyped measurements. Use the counter type for amounts or omit type for measurements, consistently.", text: "mixed" }) : null,
+          limits && limits.reasons && n.reasonCount >= limits.reasons.limit * LIMIT_WARN_RATIO
+            ? el("span", { class: "mixed", title: "Failure reasons: " + n.reasonCount + " of " + limits.reasons.limit + " distinct reasons used. New reasons are counted as other.", text: "reasons" }) : null,
           drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
         el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),
         el("span", { class: "r", title: g ? "Latest value" : tm && n.timing ? "Samples · P50 " + fmt(n.timing.p50, "valueAvg") + " · P95 " + fmt(n.timing.p95, "valueAvg") + " · P99 " + fmt(n.timing.p99, "valueAvg") + " ms" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
@@ -4545,6 +4582,8 @@ function alertsPage(v, main) {
   const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
   let rows = [];
   let destinations = [];
+  /* Until a destination list answers, email is treated as unavailable rather than as working. */
+  let emailAvailable = false;
   /** Buckets whose destinations have loaded at least once, so the form shows all there are to choose from. */
   const destinationsLoaded = new Set();
   let editing = null;
@@ -4595,11 +4634,12 @@ function alertsPage(v, main) {
   const destinationRowsBox = el("div", {});
   const dMsg = el("span", { class: "msg" });
   const dBucketSelect = el("select", { "aria-label": "Destination bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
+  const dEmailOption = el("option", { value: "email", text: "Email (not configured)", disabled: true });
   const dKindSel = el("select", {},
     el("option", { value: "webhook", text: "HTTPS webhook" }),
     el("option", { value: "telegram", text: "Telegram" }),
     el("option", { value: "slack", text: "Slack" }),
-    el("option", { value: "email", text: "Email" }));
+    dEmailOption);
   const dLabelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Operations" });
   const dUrlInput = el("input", { type: "url", placeholder: "https://hooks.example.com/opencounter" });
   const dSecretInput = el("input", { type: "password", autocomplete: "new-password", placeholder: "Signing secret" });
@@ -4613,7 +4653,9 @@ function alertsPage(v, main) {
   const dChatLabel = el("label", {}, "Chat or channel", dChatInput);
   const dSlackLabel = el("label", {}, "Slack webhook URL", dSlackInput);
   const dEmailLabel = el("label", {}, "Email recipient", dEmailInput);
+  const destinationHelp = el("span", { class: "msg" });
   const syncDestinationFields = () => {
+    if (!emailAvailable && !editingDestination && dKindSel.value === "email") dKindSel.value = "webhook";
     const kind = dKindSel.value;
     dUrlLabel.hidden = kind !== "webhook";
     dSecretLabel.hidden = kind !== "webhook";
@@ -4621,6 +4663,13 @@ function alertsPage(v, main) {
     dChatLabel.hidden = kind !== "telegram";
     dSlackLabel.hidden = kind !== "slack";
     dEmailLabel.hidden = kind !== "email";
+    dEmailOption.disabled = !emailAvailable;
+    dEmailOption.textContent = emailAvailable ? "Email" : "Email (not configured)";
+    dEmailOption.title = emailAvailable ? "" : "Email needs the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address.";
+    destinationHelp.textContent = "Webhook endpoints must be public HTTPS and redirects are not followed. Slack and email content is escaped. Targets are shown here only redacted. " +
+      (emailAvailable
+        ? "Email uses the deployment's configured provider."
+        : "Email is not configured: the deployment needs the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address. Existing email destinations can still be edited or deleted.");
   };
   dKindSel.addEventListener("change", syncDestinationFields);
   const buildDestinationBody = () => {
@@ -4646,6 +4695,7 @@ function alertsPage(v, main) {
       if (!url && !editingDestination) return "Enter the Slack incoming webhook URL.";
       return { bucket: dBucketSelect.value, body: { kind, label, ...(url ? { url } : {}) } };
     }
+    if (!emailAvailable && !editingDestination) return "Email is not configured: the deployment needs the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address.";
     const email = dEmailInput.value.trim();
     if (!email && !editingDestination) return "Enter the email recipient.";
     return { bucket: dBucketSelect.value, body: { kind, label, ...(email ? { email } : {}) } };
@@ -4703,10 +4753,12 @@ function alertsPage(v, main) {
     el("label", {}, "Label", dLabelInput),
     el("div", { class: "two" }, dUrlLabel, dSecretLabel, dTokenLabel, dChatLabel, dSlackLabel, dEmailLabel),
     el("div", { class: "row" }, saveDestinationBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeDestinationForm }), dMsg),
-    el("span", { class: "msg", text: "Webhook endpoints must be public HTTPS and redirects are not followed. Slack and email content is escaped. Email uses the deployment's optional email provider. Targets are shown here only redacted." }));
+    destinationHelp);
 
   const destinationRow = (d) => {
-    const state = d.status === "never_used" ? "not used" : d.status;
+    const unconfiguredEmail = d.kind === "email" && !emailAvailable;
+    const state = unconfiguredEmail ? "not configured" : d.status === "never_used" ? "not used" : d.status;
+    const stateClass = unconfiguredEmail ? "" : d.status === "failing" ? "firing" : d.status === "ok" ? "healthy" : "";
     const detail = [
       d.kind + " · " + d.target,
       d.lastSuccessAt ? "last success " + stamp(Date.parse(d.lastSuccessAt)) : null,
@@ -4714,7 +4766,7 @@ function alertsPage(v, main) {
     ].filter(Boolean).join(" · ");
     return el("div", { class: "arow" },
       el("div", { class: "an" }, el("b", { text: d.label }), el("span", { text: (buckets.length > 1 ? d.bucket + " · " : "") + detail })),
-      el("span", { class: "astate " + (d.status === "failing" ? "firing" : d.status === "ok" ? "healthy" : ""), text: state }),
+      el("span", { class: "astate " + stateClass, text: state }),
       el("div", { class: "ad" }, el("span", { text: d.lastDeliveryId ? "delivery " + d.lastDeliveryId : "no delivery yet" })),
       el("div", { class: "aacts" },
         el("button", { class: "btn small", type: "button", text: "Test", onclick: async (e) => {
@@ -4746,7 +4798,8 @@ function alertsPage(v, main) {
     ruleDestBox.replaceChildren(...(list.length ? list.map((d) => {
       const input = el("input", { type: "checkbox", value: d.id });
       input.checked = chosen.has(d.id);
-      return el("label", { class: "chk" }, input, el("span", { text: d.label + " · " + d.kind + " · " + d.target }));
+      const kind = d.kind === "email" && !emailAvailable ? "email (not configured)" : d.kind;
+      return el("label", { class: "chk" }, input, el("span", { text: d.label + " · " + kind + " · " + d.target }));
     }) : [el("small", { text: "No destinations on this bucket yet. Add one below; without a selection the alert only records history." })]));
   };
 
@@ -5016,14 +5069,20 @@ function alertsPage(v, main) {
         Promise.all(buckets.map((b) =>
           api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
         Promise.all(buckets.map((b) =>
-          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => r.destinations.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return null; }))),
+          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => ({
+            emailAvailable: r.emailAvailable === true,
+            items: r.destinations.map((x) => Object.assign({}, x, { bucket: b })),
+          }), (x) => { soft(x); return null; }))),
       ]);
       if (seq !== loadSeq) return;
       rows = lists.flat();
       // The open form only had a saved selection to show once its bucket's list is there.
       const firstList = editing && !destinationsLoaded.has(editing.bucket);
-      // A list that fails to refresh keeps what was shown before.
-      destinations = destinationLists.flatMap((list, i) => list || destinations.filter((d) => d.bucket === buckets[i]));
+      // A list that fails to refresh keeps what was shown before, but availability does not
+      // optimistically stay true: without a fresh answer the form must not offer email as working.
+      emailAvailable = destinationLists.some((list) => list && list.emailAvailable);
+      syncDestinationFields();
+      destinations = destinationLists.flatMap((list, i) => list ? list.items : destinations.filter((d) => d.bucket === buckets[i]));
       destinationLists.forEach((list, i) => { if (list) destinationsLoaded.add(buckets[i]); });
       rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       destinations.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));

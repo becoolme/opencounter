@@ -110,7 +110,7 @@ interface DeliveryCounts {
   retried: number;
 }
 
-export type DestinationWriteResult = AlertDestination | "full" | "not_configured" | { error: string };
+export type DestinationWriteResult = AlertDestination | "full" | "not_configured" | "email_not_configured" | { error: string };
 export type DestinationUpdateResult = AlertDestination | "not_configured" | { error: string } | null;
 
 interface DestinationRow {
@@ -778,6 +778,14 @@ async function sendEmailWithTimeout(provider: AlertEmailProvider, message: Email
   }
 }
 
+type AlertEmailConfiguration = Pick<AlertDeliveryContext, "emailProvider" | "emailFrom">;
+
+/** The one configuration test used both when creating email destinations and when sending to them. */
+function configuredAlertEmail(provider: AlertEmailProvider | undefined, emailFrom: unknown): { provider: AlertEmailProvider; from: string } | null {
+  const from = provider ? validEmailAddress(emailFrom) : null;
+  return provider && from ? { provider, from } : null;
+}
+
 function emailFailure(err: unknown): DeliveryAttemptOutcome {
   const timeout = typeof err === "object" && err !== null && "name" in err && /(abort|timeout)/i.test(String((err as { name?: unknown }).name));
   if (timeout) return { ok: false, responseStatus: null, error: "email_timeout", retryable: true, retryAfterMs: null };
@@ -809,10 +817,16 @@ export class AlertDeliveryStore {
     private readonly sql: SqlLike,
     private readonly transaction: Transaction,
     private readonly secretKeys: () => string[],
+    private readonly emailConfiguration: () => AlertEmailConfiguration = () => ({}),
   ) {}
 
   private destinationRow(id: string): DestinationRow | null {
     return this.sql.exec<DestinationRow>(`SELECT ${DESTINATION_COLUMNS} FROM alert_destinations WHERE id = ?`, id).toArray()[0] ?? null;
+  }
+
+  emailAvailable(): boolean {
+    const configured = this.emailConfiguration();
+    return configuredAlertEmail(configured.emailProvider, configured.emailFrom) !== null;
   }
 
   listDestinations(): AlertDestination[] {
@@ -830,6 +844,7 @@ export class AlertDeliveryStore {
   async createDestination(id: string, body: Record<string, unknown>, now: number): Promise<DestinationWriteResult> {
     const parsed = parseDestinationCreate(body);
     if ("error" in parsed) return parsed;
+    if (parsed.kind === "email" && !this.emailAvailable()) return "email_not_configured";
     const keys = this.secretKeys();
     if (parsed.secret && !keys.length) return "not_configured";
     const sealed = parsed.secret ? await encryptSecret(keys[0]!, parsed.secret) : "";
@@ -1134,13 +1149,13 @@ export class AlertDeliveryStore {
     if (kind === "email") {
       const recipient = validEmailAddress(destination.target);
       if (!recipient) return { ok: false, responseStatus: null, error: "blocked_destination", retryable: false, retryAfterMs: null };
-      const from = validEmailAddress(context.emailFrom);
-      if (!context.emailProvider || !from) return { ok: false, responseStatus: null, error: "email_not_configured", retryable: true, retryAfterMs: null };
+      const email = configuredAlertEmail(context.emailProvider, context.emailFrom);
+      if (!email) return { ok: false, responseStatus: null, error: "email_not_configured", retryable: true, retryAfterMs: null };
       // The pre-send check is the same cancellation boundary as the network channels: a recovery
       // or deletion that committed before this point must not produce a user-visible email.
       if (stillPending && !stillPending()) return { ok: false, responseStatus: null, error: "cancelled_before_send", retryable: false, retryAfterMs: null };
       try {
-        await sendEmailWithTimeout(context.emailProvider, { to: recipient, from, ...emailContent(wire) }, timeoutMs);
+        await sendEmailWithTimeout(email.provider, { to: recipient, from: email.from, ...emailContent(wire) }, timeoutMs);
       } catch (err) {
         return emailFailure(err);
       }

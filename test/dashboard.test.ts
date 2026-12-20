@@ -1211,6 +1211,34 @@ describe("dashboard", () => {
     expect(legacy.summary).not.toHaveProperty("coverage");
   });
 
+  it("warns before the event-name and failure-reason limits", () => {
+    const script = dashboardInlineScript();
+    const start = script.indexOf("const LIMIT_WARN_RATIO");
+    const end = script.indexOf("\n\n/**\n * Loads and draws", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const limitWarnings = new Function(`${script.slice(start, end)}; return limitWarnings;`)() as (
+      limits: { eventNames: { used: number; limit: number; bucket: string }; reasons: { limit: number } },
+      reasons: { name: string; used: number } | null,
+    ) => { title: string; text: string }[];
+    const limits = { eventNames: { used: 799, limit: 1000, bucket: "web" }, reasons: { limit: 100 } };
+    expect(limitWarnings(limits, null)).toEqual([]);
+    const nameWarn = limitWarnings({ ...limits, eventNames: { used: 800, limit: 1000, bucket: "web" } }, null);
+    expect(nameWarn).toHaveLength(1);
+    expect(nameWarn[0]!.title).toBe("Event name limit");
+    expect(nameWarn[0]!.text).toContain("Bucket web holds 800 of " + (1000).toLocaleString() + " event names.");
+    expect(nameWarn[0]!.text).toContain("props");
+    const over = limitWarnings({ ...limits, eventNames: { used: 1001, limit: 1000, bucket: "web" } }, null);
+    expect(over[0]!.title).toBe("Event name limit reached");
+    expect(over[0]!.text).toContain("Existing names still work");
+    const reasonWarn = limitWarnings(limits, { name: "export", used: 80 });
+    expect(reasonWarn).toEqual([{ title: "Failure reason limit", text: "Event export has 80 of 100 failure reasons. New reasons are counted as other." }]);
+    const both = limitWarnings({ ...limits, eventNames: { used: 800, limit: 1000, bucket: "web" } }, { name: "export", used: 100 });
+    expect(both.map((w) => w.title)).toEqual(["Event name limit", "Failure reason limit reached"]);
+    expect(script).toContain("limitWarnings(limits, d.reasons)");
+    expect(script).toContain("other (grouped)");
+  });
+
   it("requests submission counts for the overview and labels weighted totals neutrally", () => {
     const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
     expect(script).toContain('include: "submissionCount"');
@@ -1386,6 +1414,128 @@ describe("dashboard", () => {
     parts.button.click();
     await flushPromises();
     expect(parts.list.text()).toContain("export_run");
+  });
+
+  it("disables email destinations until availability loads, while keeping existing ones editable", async () => {
+    const existing = { id: "ad_email", label: "Ops email", kind: "email", target: "o…@example.com", status: "ok", bucket: "app" };
+    const rule = {
+      id: "al_rule",
+      label: "Silent",
+      name: "heartbeat",
+      condition: "noData",
+      metric: "total",
+      threshold: null,
+      windowMs: 900_000,
+      minSamples: 0,
+      consecutiveViolations: 1,
+      cooldownMs: 0,
+      where: {},
+      status: "all",
+      destinationIds: ["ad_email"],
+      paused: false,
+      state: "healthy",
+      lastEvaluatedAt: null,
+      bucket: "app",
+    };
+    const writes: { method?: string; path: string; body?: unknown }[] = [];
+    const main = makeAlertsPage(async (path, method, body) => {
+      if (method) writes.push({ method, path, body });
+      if (path.endsWith("/alerts/destinations")) return { destinations: [existing], emailAvailable: false };
+      if (path.endsWith("/alerts")) return { alerts: [rule] };
+      return { names: [] };
+    });
+    await flushPromises();
+    expect(main.text()).toContain("not configured");
+    const stateBadge = descendants(main).find((n) => n.text() === "not configured")!;
+    expect(stateBadge.className).not.toContain("healthy");
+
+    type Handler = { onclick?: () => void; onsubmit?: (e: unknown) => Promise<void> };
+    const button = (text: string, first = false) => (first ? descendants(main).filter((n) => n.tagName === "button" && n.text() === text)[0] : descendants(main).filter((n) => n.tagName === "button" && n.text() === text).at(-1)) as unknown as Handler;
+    const forms = () => descendants(main).filter((n) => n.tagName === "form");
+    const destinationForm = () => forms()[0]!;
+
+    button("Add destination", true).onclick!();
+    const selects = descendants(destinationForm()).filter((n) => n.tagName === "select");
+    const kind = selects[1]!;
+    const emailOption = kind.children.find((c): c is FakeElement => c instanceof FakeElement && c.attrs.value === "email")!;
+    expect((emailOption as unknown as { disabled: boolean }).disabled).toBe(true);
+    expect(emailOption.text()).toBe("Email (not configured)");
+    expect(destinationForm().text()).toContain("EMAIL binding");
+    expect(destinationForm().text()).toContain("valid ALERTS_EMAIL_FROM sender address");
+
+    // Even if a client-side DOM manipulation selects the disabled option, the form itself refuses it.
+    kind.value = "email";
+    const inputs = descendants(destinationForm()).filter((n) => n.tagName === "input");
+    inputs[0]!.value = "New email";
+    inputs.at(-1)!.value = "ops@example.com";
+    await (destinationForm() as unknown as Handler).onsubmit!({ preventDefault() {} });
+    expect(writes).toEqual([]);
+    expect(destinationForm().text()).toContain("Email is not configured");
+
+    // The rule editor marks the same destination instead of presenting it as a working channel.
+    const editButtons = descendants(main).filter((n) => n.tagName === "button" && n.text() === "Edit");
+    (editButtons.at(-1) as unknown as Handler).onclick!();
+    const ruleForm = forms().at(-1)!;
+    expect(ruleForm.text()).toContain("Ops email · email (not configured) · o…@example.com");
+
+    // An existing destination can still be opened and edited while email is unavailable.
+    button("Edit", true).onclick!();
+    expect(kind.value).toBe("email");
+    inputs[0]!.value = "Ops email edited";
+    inputs.at(-1)!.value = "alerts@example.org";
+    await (destinationForm() as unknown as Handler).onsubmit!({ preventDefault() {} });
+    expect(writes[0]).toMatchObject({
+      method: "PATCH",
+      path: "/v1/buckets/app/alerts/destinations/ad_email",
+      body: { kind: "email", label: "Ops email edited", email: "alerts@example.org" },
+    });
+  });
+
+  it("enables the email destination kind only when the API reports it available", async () => {
+    const writes: { method?: string; path: string; body?: unknown }[] = [];
+    const main = makeAlertsPage(async (path, method, body) => {
+      if (method) writes.push({ method, path, body });
+      if (path.endsWith("/alerts/destinations")) return { destinations: [], emailAvailable: true };
+      if (path.endsWith("/alerts")) return { alerts: [] };
+      return { names: [] };
+    });
+    await flushPromises();
+    type Handler = { onclick?: () => void; onsubmit?: (e: unknown) => Promise<void> };
+    const add = descendants(main).filter((n) => n.tagName === "button" && n.text() === "Add destination")[0] as unknown as Handler;
+    add.onclick!();
+    const form = descendants(main).filter((n) => n.tagName === "form")[0]!;
+    const kind = descendants(form).filter((n) => n.tagName === "select")[1]!;
+    const emailOption = kind.children.find((c): c is FakeElement => c instanceof FakeElement && c.attrs.value === "email")!;
+    expect((emailOption as unknown as { disabled: boolean }).disabled).toBe(false);
+    expect(emailOption.text()).toBe("Email");
+    expect(form.text()).toContain("configured provider");
+
+    kind.value = "email";
+    const inputs = descendants(form).filter((n) => n.tagName === "input");
+    inputs[0]!.value = "Ops email";
+    inputs.at(-1)!.value = "ops@example.com";
+    await (form as unknown as Handler).onsubmit!({ preventDefault() {} });
+    expect(writes[0]).toMatchObject({
+      method: "POST",
+      path: "/v1/buckets/app/alerts/destinations",
+      body: { kind: "email", label: "Ops email", email: "ops@example.com" },
+    });
+  });
+
+  it("does not offer email as working when the destination list cannot load", async () => {
+    const main = makeAlertsPage(async (path) => {
+      if (path.endsWith("/alerts/destinations")) throw new Error("unavailable");
+      if (path.endsWith("/alerts")) return { alerts: [] };
+      return { names: [] };
+    });
+    await flushPromises();
+    const add = descendants(main).filter((n) => n.tagName === "button" && n.text() === "Add destination")[0] as unknown as { onclick?: () => void };
+    add.onclick!();
+    const form = descendants(main).filter((n) => n.tagName === "form")[0]!;
+    const kind = descendants(form).filter((n) => n.tagName === "select")[1]!;
+    const emailOption = kind.children.find((c): c is FakeElement => c instanceof FakeElement && c.attrs.value === "email")!;
+    expect((emailOption as unknown as { disabled: boolean }).disabled).toBe(true);
+    expect(emailOption.text()).toBe("Email (not configured)");
   });
 
   it("shows the unavailable reason note on an alert rule", async () => {

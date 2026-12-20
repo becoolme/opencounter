@@ -128,7 +128,7 @@ export class Bucket extends DurableObject<Env> {
     this.marks = new MarkStore(sql);
     this.stats = new StatStore(sql);
     const secretKeys = () => [this.env.ALERTS_SECRET_KEY, this.env.ADMIN_TOKEN].filter((x): x is string => typeof x === "string" && x.length > 0);
-    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys);
+    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys, () => this.alertEmailConfiguration());
     const alertMetrics: AlertMetricSource = {
       monitoring: (name, now) => this.store.monitoring(name, now),
       typeOf: (name) => this.store.typeOf(name),
@@ -394,7 +394,7 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
     const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, {}, { generation, fingerprints, aliases });
-    if (!outcome.ok && outcome.typeConflict) {
+    if (!outcome.ok && (outcome.typeConflict || outcome.nameLimit)) {
       this.rememberStorageErrors(outcome.errors);
       return { errors: outcome.errors };
     }
@@ -511,7 +511,7 @@ export class Bucket extends DurableObject<Env> {
     if (this.store.isDeleting()) return "deleting";
     const generation = events.some((e) => e.idempotencyKey !== undefined) ? this.ensureGeneration() : undefined;
     const outcome = this.store.insertIdempotent(events, now, retention.raw !== 0, visitors, from, { generation, fingerprints, active: false });
-    if (!outcome.ok && outcome.typeConflict) {
+    if (!outcome.ok && (outcome.typeConflict || outcome.nameLimit)) {
       this.rememberStorageErrors(outcome.errors);
       return { errors: outcome.errors };
     }
@@ -669,6 +669,10 @@ export class Bucket extends DurableObject<Env> {
     }
   }
 
+  private alertEmailConfiguration() {
+    return { emailProvider: this.env.EMAIL, emailFrom: this.env.ALERTS_EMAIL_FROM };
+  }
+
   /** Project and link context added to every outbound notification. */
   private async alertDeliveryContext() {
     const id = this.ctx.id as unknown as { name?: string };
@@ -684,8 +688,7 @@ export class Bucket extends DurableObject<Env> {
       bucket,
       project,
       dashboardLink: (path: string) => this.absoluteDashboardLink(path),
-      emailProvider: this.env.EMAIL,
-      emailFrom: this.env.ALERTS_EMAIL_FROM,
+      ...this.alertEmailConfiguration(),
     };
   }
 
@@ -741,7 +744,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async listAlertDestinations() {
-    return this.store.isReady() ? this.deliveries.listDestinations() : null;
+    return this.store.isReady() ? { destinations: this.deliveries.listDestinations(), emailAvailable: this.deliveries.emailAvailable() } : null;
   }
 
   async createAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {
@@ -1258,7 +1261,8 @@ export class Bucket extends DurableObject<Env> {
       recent: a.recent ? s.recent(a.recent) : null,
       stats: a.stats ? this.statCounts(a.stats) : null,
       each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
-      reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons) } : null,
+      reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons), used: s.reasonCount(reasons.name) } : null,
+      limits: s.limits(),
     };
   }
 

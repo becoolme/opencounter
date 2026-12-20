@@ -194,6 +194,7 @@ export function mergeNames(list: NameSummary[][], limit: number): NameSummary[] 
       ...mergeFreshness(rows),
         uniques: sumNullable(rows.map((r) => r.uniques)),
         timing: timing && rows.some((r) => r.type !== "timing" && r.total > 0) ? degradeTiming(timing) : timing,
+        reasonCount: Math.max(0, ...rows.map((r) => r.reasonCount ?? 0)),
       };
     })
     .sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -205,9 +206,9 @@ export function mergeBreakdown(list: BreakdownRow[][], limit: number): Breakdown
   let hasUniques = false;
   for (const rows of list) {
     for (const row of rows) {
-      // JSON keeps "1", 1 and null apart.
-      const k = JSON.stringify(row.key);
-      const g = groups.get(k) ?? { key: row.key, total: 0, ok: 0, fail: 0, successRate: null, visitors: [] };
+      // JSON keeps "1", 1 and null apart; the grouped other row stays apart from a real "other".
+      const k = JSON.stringify([row.key, row.other === true]);
+      const g = groups.get(k) ?? { key: row.key, total: 0, ok: 0, fail: 0, successRate: null, visitors: [], ...(row.other ? { other: true as const } : {}) };
       g.total += row.total;
       g.ok += row.ok;
       g.fail += row.fail;
@@ -217,13 +218,19 @@ export function mergeBreakdown(list: BreakdownRow[][], limit: number): Breakdown
       groups.set(k, g);
     }
   }
+  const orderKey = (row: BreakdownRow) => JSON.stringify([row.key, row.other === true]);
   return [...groups.values()]
     .map(({ visitors, ...g }) => ({
       ...g,
       successRate: g.ok + g.fail === 0 ? null : g.ok / (g.ok + g.fail),
       ...(hasUniques ? { uniques: sumNullable(visitors) } : {}),
     }))
-    .sort((a, b) => b.total - a.total || (JSON.stringify(a.key) < JSON.stringify(b.key) ? -1 : 1))
+    .sort((a, b) => {
+      if (b.total !== a.total) return b.total - a.total;
+      const ka = orderKey(a);
+      const kb = orderKey(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    })
     .slice(0, limit);
 }
 

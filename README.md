@@ -30,7 +30,7 @@ pnpm deploy
 
 Locally: copy `.dev.vars.example` to `.dev.vars`, then `pnpm dev`.
 
-Optional email alert destinations use Cloudflare Email Service: onboard a sending domain (for example `pnpm wrangler email sending enable yourdomain.com`; the domain must use Cloudflare DNS), uncomment the `EMAIL` `send_email` binding in `wrangler.jsonc`, and set the `ALERTS_EMAIL_FROM` var to a sender on that domain. The binding can optionally restrict sender or recipient addresses. No additional API token is needed; without this optional setup the deployment and all other alert destinations work normally, and email deliveries report `email_not_configured`. See [Alert destinations and delivery](#alert-destinations-and-delivery).
+Optional email alert destinations use Cloudflare Email Service: onboard a sending domain (for example `pnpm wrangler email sending enable yourdomain.com`; the domain must use Cloudflare DNS), uncomment the `EMAIL` `send_email` binding in `wrangler.jsonc`, and set the `ALERTS_EMAIL_FROM` var to a sender on that domain. The binding can optionally restrict sender or recipient addresses. No additional API token is needed. Without this optional setup the deployment and all other alert destinations work normally: the dashboard disables the Email kind, creating an email destination answers `503 email_not_configured`, and email destinations already stored remain visible and editable but cannot deliver until email is configured. See [Alert destinations and delivery](#alert-destinations-and-delivery).
 
 The Worker serves a landing page at `/`, the API reference at `/docs` (with examples that use its own URL) and the
 dashboard at `/dashboard`. `GET /health` returns JSON.
@@ -179,6 +179,30 @@ rewritten blindly. A retry that still matches that old fingerprint adds the new 
 without extending its window, after which network or User-Agent changes collapse normally. If the first retry after
 that upgrade already arrives with different request-derived context, the old fingerprint cannot prove the content is
 the same and the key can still conflict until that acceptance expires, never longer than 24 hours from first acceptance.
+
+### Event name and failure reason limits
+
+A bucket holds at most 1,000 distinct event names and at most 100 distinct failure reasons per event name.
+Measured locally on an on-disk `node:sqlite` store, each extra distinct name added about 0.5 KB across the raw
+row, monitoring and rollup rows, and each extra distinct reason about 0.4 KB; 1,000 names added about 0.5 MB and
+100 reasons per event name about 40 KB, while 20,000 distinct names or reasons took roughly 8–10 MB in total.
+These limits keep a bucket's metadata bounded and its event list usable; the figures are a local trend, not a
+production measurement.
+
+- **Event names.** A new name past the limit is rejected with `400 invalid_events` and an indexed `details` entry
+  saying to move the variable part into `props`; nothing in that batch is stored. Names already stored keep
+  working, including in a bucket already over the limit after an upgrade. Deleting an event name's data with
+  `DELETE /v1/buckets/:bucket/events?name=…` frees its place. Renaming an event means sending a new name, which
+  counts as a new name; the old name keeps its place until deleted. Imports and restores of archived events follow
+  the same rules as live ingest.
+- **Failure reasons.** Each event name keeps its first 100 distinct reasons as their own rows; existing reasons
+  keep working even in a bucket already over the limit after an upgrade. A new reason past the limit is counted in
+  the rollups under a reserved `other` row instead of its own, while the raw event keeps its own reason. Totals,
+  `ok`, `fail` and `successRate` stay exact. `breakdown?by=reason` returns that grouped row with key `"other"` and
+  `"other": true`; a real reason literally named `other` stays a separate row without the flag, and the dashboard
+  shows the grouped row as `other (grouped)`.
+- **Dashboard.** The dashboard warns at 80% of either limit, and each event row shows a `reasons` warning when its
+  distinct failure reasons approach the limit.
 
 ### Counters and measurements
 
@@ -1311,7 +1335,7 @@ curl -X DELETE https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization
 
 A destination is a public HTTPS webhook, Telegram chat, Slack incoming webhook or email recipient. Webhook endpoints must use HTTPS without credentials in
 the URL; loopback, private, link-local, local and single-label internal hostnames are rejected, and redirects are
-never followed. Slack accepts only the exact incoming-webhook path on `hooks.slack.com` or `hooks.slack-gov.com`; the webhook URL is its credential and is write-only. Email recipients are validated as a single address. Create, test and inspect redacted status with a manage key:
+never followed. Slack accepts only the exact incoming-webhook path on `hooks.slack.com` or `hooks.slack-gov.com`; the webhook URL is its credential and is write-only. Email recipients are validated as a single address. Creating one also requires the deployment's `EMAIL` binding and a syntactically valid `ALERTS_EMAIL_FROM` sender; without either, the dashboard offers the kind only as `Email (not configured)` and the API answers `503 email_not_configured`. Existing email destinations remain visible, editable and deletable while email is unavailable. Create, test and inspect redacted status with a manage key:
 
 ```bash
 # Generic signed webhook; the secret is write-only and never appears in responses
@@ -1336,7 +1360,7 @@ curl -X PATCH https://<worker>/v1/buckets/myapp/alerts/al_… -H "authorization:
   -d "{\"destinationIds\":[\"$DESTINATION_ID\"]}"
 ```
 
-Destination responses show only a redacted target (the webhook or Slack origin, the end of the Telegram chat id, or a masked email address), status,
+The destination list includes the boolean `emailAvailable` (never the sender address). Destination responses show only a redacted target (the webhook or Slack origin, the end of the Telegram chat id, or a masked email address), status,
 last success, a sanitized failure code and last delivery ID. Secrets are sealed with `ALERTS_SECRET_KEY` when set,
 otherwise `ADMIN_TOKEN`; Slack's complete webhook URL is stored only in that sealed form. Read-only keys cannot list destinations or send tests. A bucket sends at most 10 tests per
 minute, then answers `429 rate_limited` with `retry-after`.

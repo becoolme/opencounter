@@ -14,7 +14,7 @@ import { monitorState, type Freshness, type MonitorState, type MonitorStatus } f
 import { ensureMarkIdempotency, MARKS_SCHEMA } from "./marks";
 import { ensureAlertSchema } from "./alerts";
 import { ensureStatDirection, ensureStatFormula, STATS_MIGRATIONS, STATS_SCHEMA, statMetricValue, type StatMetricParts, type StatQuery } from "./stats";
-import { ENGAGEMENT_EVENT, PAGE_VIEW, totalIncrement, eventFingerprintSet, type EventFingerprintSet, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
+import { ENGAGEMENT_EVENT, LIMITS, OTHER_REASON, PAGE_VIEW, totalIncrement, eventFingerprintSet, type EventFingerprintSet, type EventType, type NormalizedEvent, type PropValue, type ValidationError } from "./validate";
 import type { EngagementUpdate } from "./engagement";
 import {
   HISTOGRAM_UNIT,
@@ -227,6 +227,8 @@ export interface NameSummary extends Counts {
   uniques: number | null;
   /** Timing summaries for timing events; null for counters and gauges. */
   timing: TimingStats | null;
+  /** Distinct failure reasons recorded for this event name; normally at most the bucket's reason limit. */
+  reasonCount: number;
 }
 
 export interface SeriesPoint extends SeriesCounts {
@@ -303,6 +305,8 @@ export interface BreakdownRow {
   successRate: number | null;
   /** Distinct visitors with this value; only in property breakdowns, null when none were recorded. */
   uniques?: number | null;
+  /** True for the reserved failure-reason row that groups reasons past the per-event limit. */
+  other?: true;
 }
 
 /** What deleting one event removed, and how far into the raw-event ids the deletion reaches. */
@@ -961,7 +965,7 @@ export type InsertResult =
       /** The raw row id of each input event, or null for duplicates and events raw retention did not keep. */
       rawIds: (number | null)[];
     }
-  | { ok: false; typeConflict?: boolean; errors: ValidationError[] };
+  | { ok: false; typeConflict?: boolean; nameLimit?: boolean; errors: ValidationError[] };
 
 export interface InsertOptions extends ActiveInsertOptions {
   active?: boolean;
@@ -982,6 +986,14 @@ function fingerprintMatch(
     return row.fingerprint_v2 === candidate.current ? "current" : null;
   }
   return row.fingerprint === candidate.current || row.fingerprint === candidate.legacy ? "legacy" : null;
+}
+
+/** Thrown by `Store.insert` when a batch would exceed the bucket's distinct event name limit. */
+export class EventLimitError extends Error {
+  constructor(readonly errors: ValidationError[]) {
+    super(errors[0]?.message ?? "event name limit reached");
+    this.name = "EventLimitError";
+  }
 }
 
 /** Thrown by `insert` when a batch reuses an idempotency key with different content. */
@@ -1148,6 +1160,7 @@ export class Store {
     this.ensureIngestKeyInteractions();
     this.ensureIdempotencyFingerprintV2();
     this.ensureEventKinds();
+    this.ensureEventReasons();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
@@ -1157,6 +1170,7 @@ export class Store {
     this.ensureRawGap(now);
     if (archiveStateAdded) this.markLegacyArchiveUncertainty();
     for (const statement of VISIT_SCHEMA) this.sql.exec(statement);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS events_visitor_ts ON events (visitor, ts) WHERE visitor IS NOT NULL`);
     for (const statement of GOAL_SCHEMA) this.sql.exec(statement);
     // Visits are derived only for writes after this version first opened the bucket. Earlier raw
     // events are not backfilled. A bucket with no events or counts yet has no such gap at all.
@@ -1304,6 +1318,28 @@ export class Store {
   }
 
   /**
+   * The distinct failure reasons each event name has stored in its rollups, so the reason limit
+   * can be enforced without scanning the reason tables. Existing buckets backfill once on open.
+   */
+  private ensureEventReasons(): void {
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS event_reasons (
+        name TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY (name, reason)
+      ) WITHOUT ROWID`,
+    );
+    if (this.getMeta("event_reasons_schema") !== null) return;
+    for (const tier of ROLLUP_TIERS) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO event_reasons (name, reason)
+         SELECT DISTINCT name, reason FROM ${TIER_TABLES[tier].reasons}`,
+      );
+    }
+    this.setMeta("event_reasons_schema", "1");
+  }
+
+  /**
    * Unweighted submission counts and mergeable value extrema, added after earlier releases.
    * Existing rows keep nulls and stats_complete 0, so reads can mark their coverage unavailable.
    * Checked on every open like the marks column, so older buckets upgrade in place.
@@ -1342,16 +1378,32 @@ export class Store {
     );
   }
 
-  /** Typed event names (gauges and timings), with timing histogram metadata. */
-  private eventTypes(): Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }> {
+  /** Runs `query` with chunks of `names` bound under `MAX_BOUND_PARAMS`, returning their rows. */
+  private inNameChunks<T>(names: readonly string[], query: (placeholders: string) => string): T[] {
+    const rows: T[] = [];
+    for (let i = 0; i < names.length; i += MAX_BOUND_PARAMS) {
+      const chunk = names.slice(i, i + MAX_BOUND_PARAMS);
+      rows.push(...this.sql.exec<T>(query(chunk.map(() => "?").join(", ")), ...chunk).toArray());
+    }
+    return rows;
+  }
+
+  /** Typed event names (gauges and timings), with timing histogram metadata; all when `names` is omitted. */
+  private eventTypes(names?: readonly string[]): Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }> {
     const out = new Map<string, { type: "gauge" | "timing"; unit: string | null; histogram: string | null }>();
-    for (const row of this.sql
-      .exec<{ name: string; type: string; unit: string | null; histogram: string | null }>(
-        `SELECT e.name, e.type, m.unit, m.histogram FROM event_types e
-         LEFT JOIN timing_meta m ON m.name = e.name
-         WHERE e.type IN ('gauge', 'timing')`,
-      )
-      .toArray()) {
+    if (names !== undefined && names.length === 0) return out;
+    const query = (filter: string) =>
+      `SELECT e.name, e.type, m.unit, m.histogram FROM event_types e
+       LEFT JOIN timing_meta m ON m.name = e.name
+       WHERE e.type IN ('gauge', 'timing')${filter}`;
+    const rows =
+      names === undefined
+        ? this.sql.exec<{ name: string; type: string; unit: string | null; histogram: string | null }>(query("")).toArray()
+        : this.inNameChunks<{ name: string; type: string; unit: string | null; histogram: string | null }>(
+            names,
+            (placeholders) => query(` AND e.name IN (${placeholders})`),
+          );
+    for (const row of rows) {
       out.set(row.name, { type: row.type as "gauge" | "timing", unit: row.unit ?? null, histogram: row.histogram ?? null });
     }
     return out;
@@ -1388,12 +1440,15 @@ export class Store {
     return null;
   }
 
-  /** Recorded kinds per event name, in stable kind order. */
-  private kindsByName(): Map<string, EventKind[]> {
+  /** Recorded kinds per event name, in stable kind order; all names when `names` is omitted. */
+  private kindsByName(names?: readonly string[]): Map<string, EventKind[]> {
+    if (names !== undefined && names.length === 0) return new Map();
+    const rows =
+      names === undefined
+        ? this.sql.exec<{ name: string; kind: string }>(`SELECT name, kind FROM event_kinds`).toArray()
+        : this.inNameChunks<{ name: string; kind: string }>(names, (placeholders) => `SELECT name, kind FROM event_kinds WHERE name IN (${placeholders})`);
     const out = new Map<string, Set<EventKind>>();
-    for (const row of this.sql
-      .exec<{ name: string; kind: string }>(`SELECT name, kind FROM event_kinds`)
-      .toArray()) {
+    for (const row of rows) {
       const kinds = out.get(row.name) ?? new Set<EventKind>();
       kinds.add(row.kind as EventKind);
       out.set(row.name, kinds);
@@ -1467,6 +1522,116 @@ export class Store {
       }
     }
     return errors;
+  }
+
+  /** Distinct event names the bucket currently holds, counted from accepted events that still exist. */
+  eventNameCount(): number {
+    return Number(
+      this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM event_monitoring WHERE last_seen_at IS NOT NULL`).toArray()[0]?.n ?? 0,
+    );
+  }
+
+  /** The bucket's current event-name and failure-reason limits, with the name count for warnings. */
+  limits(): { eventNames: { used: number; limit: number }; reasons: { limit: number } } {
+    return {
+      eventNames: { used: this.eventNameCount(), limit: LIMITS.maxEventNamesPerBucket },
+      reasons: { limit: LIMITS.maxReasonsPerEventName },
+    };
+  }
+
+  /** Distinct failure reasons recorded for one event name, including rows past the current limit. */
+  reasonCount(name: string): number {
+    return Number(
+      this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM event_reasons WHERE name = ?`, name).toArray()[0]?.n ?? 0,
+    );
+  }
+
+  /** Distinct failure-reason counts for the given names, in chunks. */
+  private reasonCounts(names: readonly string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!names.length) return out;
+    for (const row of this.inNameChunks<{ name: string; n: number }>(
+      names,
+      (placeholders) => `SELECT name, COUNT(*) AS n FROM event_reasons WHERE name IN (${placeholders}) GROUP BY name`,
+    )) {
+      out.set(row.name, Number(row.n));
+    }
+    return out;
+  }
+
+  /**
+   * Events whose event name is not yet in the bucket and would exceed the distinct-name limit.
+   * Names already stored keep working, even in a bucket already over the limit after an upgrade;
+   * deleting an event name removes it from the stored names and frees its place.
+   */
+  nameLimitConflicts(events: NormalizedEvent[]): ValidationError[] {
+    const names = [...new Set(events.map((e) => e.name))];
+    if (!names.length) return [];
+    const existing = new Set(
+      this.inNameChunks<{ name: string }>(
+        names,
+        (placeholders) => `SELECT name FROM event_monitoring WHERE last_seen_at IS NOT NULL AND name IN (${placeholders})`,
+      ).map((r) => r.name),
+    );
+    let used = this.eventNameCount();
+    const accepted = new Set<string>();
+    const errors: ValidationError[] = [];
+    for (let index = 0; index < events.length; index++) {
+      const name = events[index]!.name;
+      if (existing.has(name) || accepted.has(name)) continue;
+      if (used < LIMITS.maxEventNamesPerBucket) {
+        accepted.add(name);
+        used += 1;
+      } else {
+        errors.push({
+          index,
+          message: `event name "${name}" would exceed the bucket limit of ${LIMITS.maxEventNamesPerBucket} distinct event names; move the variable part into props or delete an unused event name`,
+        });
+      }
+    }
+    return errors;
+  }
+
+  /**
+   * The rollup reason key for each event: a known reason keeps its own text, a new one is
+   * recorded while the event name has room, and anything past the limit is grouped as the
+   * reserved other key. Raw events always keep their own reason.
+   */
+  private rollupReasons(events: NormalizedEvent[]): (string | null)[] {
+    const counts = new Map<string, number>();
+    const decisions = new Map<string, string>();
+    return events.map((e) => {
+      if (e.reason === null) return null;
+      const key = `${e.name}\u0000${e.reason}`;
+      const decided = decisions.get(key);
+      if (decided !== undefined) return decided;
+      let reason: string;
+      const known =
+        this.sql.exec(`SELECT 1 AS x FROM event_reasons WHERE name = ? AND reason = ? LIMIT 1`, e.name, e.reason).toArray().length > 0;
+      if (known) {
+        reason = e.reason;
+      } else {
+        let used = counts.get(e.name);
+        if (used === undefined) {
+          // Stop at the limit: a bucket already over it need not count every stored reason.
+          used = Number(
+            this.sql
+              .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM event_reasons WHERE name = ? LIMIT ?)`, e.name, LIMITS.maxReasonsPerEventName)
+              .toArray()[0]?.n ?? 0,
+          );
+          counts.set(e.name, used);
+        }
+        if (used < LIMITS.maxReasonsPerEventName) {
+          this.sql.exec(`INSERT INTO event_reasons (name, reason) VALUES (?, ?)`, e.name, e.reason);
+          counts.set(e.name, used + 1);
+          reason = e.reason;
+        } else {
+          reason = OTHER_REASON;
+        }
+      }
+      decisions.set(key, reason);
+      return reason;
+    });
   }
 
   /** Archived rows hidden by event deletions: each name through the raw-event id it was deleted at. */
@@ -1557,6 +1722,7 @@ export class Store {
         for (const key of visitKeys) this.rebuildVisitKey(key.key, key.day, now);
       }
       this.sql.exec(`DELETE FROM event_kinds WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM event_reasons WHERE name = ?`, name);
 
       // The bucket-wide visitor count overlaps other events, so rebuild it while who was seen is
       // still known. Older days keep their count: only the daily numbers remain by design, and
@@ -2132,6 +2298,7 @@ export class Store {
   ): boolean {
     const result = this.insertIdempotent(events, receivedAt, keepRaw, visitors, from, options);
     if (!result.ok && result.typeConflict) throw new TypeConflictError(result.errors);
+    if (!result.ok && result.nameLimit) throw new EventLimitError(result.errors);
     if (!result.ok) throw new IdempotencyConflictError(result.errors);
     return result.counted;
   }
@@ -2151,8 +2318,17 @@ export class Store {
     options: InsertOptions = {},
   ): InsertResult {
     return this.transaction((): InsertResult => {
-      const invalid = this.typeConflicts(events);
-      if (invalid.length) return { ok: false, typeConflict: true, errors: invalid };
+      const typeErrors = this.typeConflicts(events);
+      const nameErrors = this.nameLimitConflicts(events);
+      if (typeErrors.length || nameErrors.length) {
+        const errors = [...typeErrors, ...nameErrors].sort((a, b) => a.index - b.index).slice(0, 20);
+        return {
+          ok: false,
+          ...(typeErrors.length ? { typeConflict: true } : {}),
+          ...(nameErrors.length ? { nameLimit: true } : {}),
+          errors,
+        };
+      }
       const generation = options.generation ?? this.getMeta("generation") ?? "";
       const conflict = "idempotencyKey was already used with different content";
       const batchKeys = new Map<string, EventFingerprintSet>();
@@ -2211,6 +2387,7 @@ export class Store {
 
       const storedEvents = stored.map((i) => events[i]!);
       const storedVisitors = stored.map((i) => visitors[i] ?? null);
+      const rollupReasons = this.rollupReasons(storedEvents);
       type Rollup = {
         bins: BinCounts;
         name: string;
@@ -2232,7 +2409,9 @@ export class Store {
       const timings = new Map<string, {unit:string; histogram:string}>();
       const latest = new Map<string, {ts: number; type: EventType}>();
       const declared = new Map<string, {expected:number; grace:number}>();
-      for (const e of storedEvents) {
+      for (let eventIndex = 0; eventIndex < storedEvents.length; eventIndex++) {
+        const e = storedEvents[eventIndex]!;
+        const rollupReason = rollupReasons[eventIndex]!;
         if (e.ts > (latest.get(e.name)?.ts ?? -Infinity)) latest.set(e.name, {ts:e.ts, type:e.type ?? "counter"});
         if (e.expectedIntervalMs !== undefined) declared.set(e.name, {expected:e.expectedIntervalMs, grace:e.graceMs ?? 0});
         if (e.type === "timing") timings.set(e.name, {unit: e.unit ?? HISTOGRAM_UNIT, histogram: e.histogram ?? HISTOGRAM_VERSION});
@@ -2275,11 +2454,11 @@ export class Store {
               r.lastTs = e.ts;
             }
           }
-          if (e.reason !== null) {
-            const rk = `${key}\u0000${e.reason}`;
+          if (rollupReason !== null) {
+            const rk = `${key}\u0000${rollupReason}`;
             const rr = t.reasonRows.get(rk);
             if (rr) rr.total += 1;
-            else t.reasonRows.set(rk, { name: e.name, slot, reason: e.reason, total: 1 });
+            else t.reasonRows.set(rk, { name: e.name, slot, reason: rollupReason, total: 1 });
           }
           if (e.type === "timing") {
             const bin = String(binOf(e.value!));
@@ -2660,7 +2839,18 @@ export class Store {
         q.limit,
       )
       .toArray();
-    const types = this.eventTypes();
+    const monitors = new Map<string, EventMonitorRow>(
+      this.sql
+        .exec<EventMonitorRow>(
+          `SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring
+           WHERE expected_interval_ms IS NOT NULL`,
+        )
+        .toArray()
+        .map((row) => [row.name, row]),
+    );
+    // Load type, kind and reason metadata only for the names this read returns.
+    const metaNames = [...new Set([...rows.map((r) => r.name), ...monitors.keys()])];
+    const types = this.eventTypes(metaNames);
     const timingNames = new Set(rows.filter((r) => types.get(r.name)?.type === "timing").map((r) => r.name));
     const binsByName = new Map<string, BinCounts>();
     if (timingNames.size) {
@@ -2694,16 +2884,8 @@ export class Store {
       }
     }
     const now = Date.now();
-    const kindsByName = this.kindsByName();
-    const monitors = new Map<string, EventMonitorRow>(
-      this.sql
-        .exec<EventMonitorRow>(
-          `SELECT name, type, expected_interval_ms, grace_ms, settings_source, last_seen_at FROM event_monitoring
-           WHERE expected_interval_ms IS NOT NULL`,
-        )
-        .toArray()
-        .map((row) => [row.name, row]),
-    );
+    const kindsByName = this.kindsByName(metaNames);
+    const reasonCounts = this.reasonCounts(metaNames);
     const out: NameSummary[] = rows.map((row) => {
       const meta = types.get(row.name);
       const type: EventType = meta?.type ?? "counter";
@@ -2744,6 +2926,7 @@ export class Store {
         graceMs: full.graceMs,
         uniques: gauge || uStart >= q.to ? null : (uniques.get(row.name) ?? 0),
         timing,
+        reasonCount: reasonCounts.get(row.name) ?? 0,
       };
     });
     const present = new Set(out.map((row) => row.name));
@@ -2765,6 +2948,7 @@ export class Store {
         expectedIntervalMs: status.expectedIntervalMs,
         graceMs: status.graceMs,
         uniques: null,
+        reasonCount: reasonCounts.get(row.name) ?? 0,
       });
     }
     return out.sort((a, b) => b.total - a.total || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, q.limit);
@@ -2790,7 +2974,7 @@ export class Store {
     const size = INTERVALS[interval];
     const offset = q.offsetMinutes * 60_000;
     const monitor = q.name === null ? null : this.monitoring(q.name);
-    const meta = q.name !== null ? this.eventTypes().get(q.name) : undefined;
+    const meta = q.name !== null ? this.eventTypes([q.name]).get(q.name) : undefined;
     const type: EventType = meta?.type ?? monitor?.type ?? "counter";
     const gauge = type === "gauge";
     const timingName = type === "timing" ? q.name : null;
@@ -3267,7 +3451,11 @@ export class Store {
         q.limit,
       )
       .toArray()
-      .map((row) => ({ key: row.reason, total: Number(row.total), ok: 0, fail: 0, successRate: null }));
+      .map((row) =>
+        row.reason === OTHER_REASON
+          ? { key: "other", total: Number(row.total), ok: 0, fail: 0, successRate: null, other: true as const }
+          : { key: row.reason, total: Number(row.total), ok: 0, fail: 0, successRate: null },
+      );
   }
 
   /**

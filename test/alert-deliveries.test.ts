@@ -65,13 +65,19 @@ function deliveryEvent(kind: "firing" | "recovered", destinationIds = ["ad_hook"
   };
 }
 
-function setup(keys = ["master-secret"]) {
+function setup(
+  keys = ["master-secret"],
+  emailConfiguration: { emailProvider?: AlertEmailProvider; emailFrom?: string } = {
+    emailProvider: { send: async () => ({ ok: true }) },
+    emailFrom: "alerts@example.com",
+  },
+) {
   const db = new DatabaseSync(":memory:");
   const sql = memorySql(db);
   const transaction = memoryTransaction(db);
   const store = new Store(sql, transaction);
   store.initialize("hash", T0, undefined, "oc_test_aaaaaaaa");
-  const deliveries = new AlertDeliveryStore(sql, transaction, () => keys);
+  const deliveries = new AlertDeliveryStore(sql, transaction, () => keys, () => emailConfiguration);
   return { db, sql, transaction, store, deliveries };
 }
 
@@ -224,6 +230,38 @@ describe("alert destination configuration", () => {
     const keyless = setup([]);
     expect(await keyless.deliveries.createDestination("ad_email", { kind: "email", label: "Email", email: "ops@example.com" }, T0)).toMatchObject({ kind: "email" });
     expect(await keyless.deliveries.createDestination("ad_hook", { kind: "webhook", label: "Hook", url: "https://hooks.example.com/x", secret: "webhook-secret" }, T0)).toBe("not_configured");
+  });
+
+  it("refuses new email destinations unless both the provider binding and a valid sender are configured", async () => {
+    const emailProvider: AlertEmailProvider = { send: async () => ({ ok: true }) };
+    for (const emailConfiguration of [
+      {},
+      { emailProvider },
+      { emailFrom: "alerts@example.com" },
+      { emailProvider, emailFrom: "not an address" },
+    ]) {
+      const { deliveries } = setup(["master-secret"], emailConfiguration);
+      expect(deliveries.emailAvailable()).toBe(false);
+      expect(await deliveries.createDestination("ad_email", { kind: "email", label: "Email", email: "ops@example.com" }, T0)).toBe("email_not_configured");
+      expect(await createWebhook(deliveries)).toMatchObject({ kind: "webhook" });
+    }
+
+    const configured: { emailProvider?: AlertEmailProvider; emailFrom?: string } = { emailProvider, emailFrom: "alerts@example.com" };
+    const existing = setup(["master-secret"], configured);
+    expect(existing.deliveries.emailAvailable()).toBe(true);
+    await createEmail(existing.deliveries);
+
+    // Configuration can disappear after a destination exists. It stays listed and editable, and
+    // deletion still works; only creating another email destination is refused.
+    configured.emailProvider = undefined;
+    expect(existing.deliveries.emailAvailable()).toBe(false);
+    expect(existing.deliveries.listDestinations()).toHaveLength(1);
+    expect(await existing.deliveries.updateDestination("ad_email", { label: "Still editable", email: "alerts@example.org" }, T0 + 1000)).toMatchObject({
+      label: "Still editable",
+      target: "a…@example.org",
+    });
+    expect(await existing.deliveries.createDestination("ad_second", { kind: "email", label: "Second", email: "ops@example.com" }, T0)).toBe("email_not_configured");
+    expect(existing.deliveries.deleteDestination("ad_email")).toBe(true);
   });
 
   it("updates destination metadata and rotates secrets without ever returning them", async () => {
