@@ -458,29 +458,24 @@ describe("worker", () => {
 
     const injected = await call(manageKey, "/v1/buckets/alertchannels/alerts/destinations", "POST", { kind: "email", label: "Injected", email: "ops@example.com\r\nBcc: attacker@example.com" });
     expect([injected.status, (await injected.json()).error.code]).toEqual([400, "invalid_destination"]);
-    const emailRes = await call(manageKey, "/v1/buckets/alertchannels/alerts/destinations", "POST", { kind: "email", label: "Email operations", email: "ops@example.com" });
-    expect(emailRes.status).toBe(201);
-    const email = (await emailRes.json()) as Record<string, unknown>;
-    expect(email).toMatchObject({ kind: "email", target: "o…@example.com", status: "never_used" });
-    expect(JSON.stringify(email)).not.toContain("ops@example.com");
 
-    const patched = await call(manageKey, `/v1/buckets/alertchannels/alerts/destinations/${email.id}`, "PATCH", { email: "alerts@example.org" });
-    expect(patched.status).toBe(200);
-    expect(await patched.json()).toMatchObject({ kind: "email", target: "a…@example.org" });
-    expect(JSON.stringify(await (await call(manageKey, "/v1/buckets/alertchannels/alerts/destinations", "GET")).json())).not.toContain("alerts@example.org");
+    // The default deployment has no email provider. The list reports only the boolean, and a new
+    // email destination is refused with the same sanitized code delivery would report.
+    const listed = (await call(manageKey, "/v1/buckets/alertchannels/alerts/destinations", "GET").then((r) => r.json())) as { destinations: Record<string, unknown>[]; emailAvailable: boolean };
+    expect(listed.emailAvailable).toBe(false);
+    const emailRes = await call(manageKey, "/v1/buckets/alertchannels/alerts/destinations", "POST", { kind: "email", label: "Email operations", email: "ops@example.com" });
+    expect(emailRes.status).toBe(503);
+    const emailError = await emailRes.json();
+    expect(emailError).toMatchObject({
+      error: {
+        code: "email_not_configured",
+        message: "Email alert destinations need the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address",
+      },
+    });
+    expect(JSON.stringify(emailError)).not.toContain("ops@example.com");
     expect(await call(readKey, "/v1/buckets/alertchannels/alerts/destinations", "GET").then((r) => r.status)).toBe(403);
 
-    // The default deployment has no email provider. Test sends stay local, report the sanitized
-    // configuration failure, and still use the same per-bucket rate limit as every other kind.
-    const sendEmailTest = () => call(manageKey, `/v1/buckets/alertchannels/alerts/destinations/${email.id}/test`, "POST");
-    const unconfigured = await Promise.all(Array.from({ length: 10 }, sendEmailTest));
-    expect(unconfigured.map((r) => r.status)).toEqual(Array(10).fill(200));
-    expect((await unconfigured[0]!.json()).error).toBe("email_not_configured");
-    const limited = await sendEmailTest();
-    expect([limited.status, (await limited.json()).error.code]).toEqual([429, "rate_limited"]);
-    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
-
-    for (const id of [slack.id, email.id]) expect(await call(manageKey, `/v1/buckets/alertchannels/alerts/destinations/${id}`, "DELETE").then((r) => r.status)).toBe(200);
+    expect(await call(manageKey, `/v1/buckets/alertchannels/alerts/destinations/${slack.id}`, "DELETE").then((r) => r.status)).toBe(200);
   });
 
   it("deduplicates retried event submissions by idempotencyKey", async () => {

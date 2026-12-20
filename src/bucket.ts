@@ -98,7 +98,7 @@ export class Bucket extends DurableObject<Env> {
     this.marks = new MarkStore(sql);
     this.stats = new StatStore(sql);
     const secretKeys = () => [this.env.ALERTS_SECRET_KEY, this.env.ADMIN_TOKEN].filter((x): x is string => typeof x === "string" && x.length > 0);
-    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys);
+    this.deliveries = new AlertDeliveryStore(sql, transaction, secretKeys, () => this.alertEmailConfiguration());
     const alertMetrics: AlertMetricSource = {
       monitoring: (name, now) => this.store.monitoring(name, now),
       typeOf: (name) => this.store.typeOf(name),
@@ -633,6 +633,10 @@ export class Bucket extends DurableObject<Env> {
     }
   }
 
+  private alertEmailConfiguration() {
+    return { emailProvider: this.env.EMAIL, emailFrom: this.env.ALERTS_EMAIL_FROM };
+  }
+
   /** Project and link context added to every outbound notification. */
   private async alertDeliveryContext() {
     const id = this.ctx.id as unknown as { name?: string };
@@ -648,8 +652,7 @@ export class Bucket extends DurableObject<Env> {
       bucket,
       project,
       dashboardLink: (path: string) => this.absoluteDashboardLink(path),
-      emailProvider: this.env.EMAIL,
-      emailFrom: this.env.ALERTS_EMAIL_FROM,
+      ...this.alertEmailConfiguration(),
     };
   }
 
@@ -705,7 +708,7 @@ export class Bucket extends DurableObject<Env> {
   }
 
   async listAlertDestinations() {
-    return this.store.isReady() ? this.deliveries.listDestinations() : null;
+    return this.store.isReady() ? { destinations: this.deliveries.listDestinations(), emailAvailable: this.deliveries.emailAvailable() } : null;
   }
 
   async createAlertDestination(id: string, body: Record<string, unknown>, origin?: string) {

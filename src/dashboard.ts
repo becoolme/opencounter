@@ -4582,6 +4582,8 @@ function alertsPage(v, main) {
   const wanted = new URLSearchParams((location.hash.split("?")[1] || "")).get("rule");
   let rows = [];
   let destinations = [];
+  /* Until a destination list answers, email is treated as unavailable rather than as working. */
+  let emailAvailable = false;
   /** Buckets whose destinations have loaded at least once, so the form shows all there are to choose from. */
   const destinationsLoaded = new Set();
   let editing = null;
@@ -4632,11 +4634,12 @@ function alertsPage(v, main) {
   const destinationRowsBox = el("div", {});
   const dMsg = el("span", { class: "msg" });
   const dBucketSelect = el("select", { "aria-label": "Destination bucket" }, buckets.map((b) => el("option", { value: b, text: b })));
+  const dEmailOption = el("option", { value: "email", text: "Email (not configured)", disabled: true });
   const dKindSel = el("select", {},
     el("option", { value: "webhook", text: "HTTPS webhook" }),
     el("option", { value: "telegram", text: "Telegram" }),
     el("option", { value: "slack", text: "Slack" }),
-    el("option", { value: "email", text: "Email" }));
+    dEmailOption);
   const dLabelInput = el("input", { type: "text", maxlength: "80", required: true, placeholder: "Operations" });
   const dUrlInput = el("input", { type: "url", placeholder: "https://hooks.example.com/opencounter" });
   const dSecretInput = el("input", { type: "password", autocomplete: "new-password", placeholder: "Signing secret" });
@@ -4650,7 +4653,9 @@ function alertsPage(v, main) {
   const dChatLabel = el("label", {}, "Chat or channel", dChatInput);
   const dSlackLabel = el("label", {}, "Slack webhook URL", dSlackInput);
   const dEmailLabel = el("label", {}, "Email recipient", dEmailInput);
+  const destinationHelp = el("span", { class: "msg" });
   const syncDestinationFields = () => {
+    if (!emailAvailable && !editingDestination && dKindSel.value === "email") dKindSel.value = "webhook";
     const kind = dKindSel.value;
     dUrlLabel.hidden = kind !== "webhook";
     dSecretLabel.hidden = kind !== "webhook";
@@ -4658,6 +4663,13 @@ function alertsPage(v, main) {
     dChatLabel.hidden = kind !== "telegram";
     dSlackLabel.hidden = kind !== "slack";
     dEmailLabel.hidden = kind !== "email";
+    dEmailOption.disabled = !emailAvailable;
+    dEmailOption.textContent = emailAvailable ? "Email" : "Email (not configured)";
+    dEmailOption.title = emailAvailable ? "" : "Email needs the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address.";
+    destinationHelp.textContent = "Webhook endpoints must be public HTTPS and redirects are not followed. Slack and email content is escaped. Targets are shown here only redacted. " +
+      (emailAvailable
+        ? "Email uses the deployment's configured provider."
+        : "Email is not configured: the deployment needs the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address. Existing email destinations can still be edited or deleted.");
   };
   dKindSel.addEventListener("change", syncDestinationFields);
   const buildDestinationBody = () => {
@@ -4683,6 +4695,7 @@ function alertsPage(v, main) {
       if (!url && !editingDestination) return "Enter the Slack incoming webhook URL.";
       return { bucket: dBucketSelect.value, body: { kind, label, ...(url ? { url } : {}) } };
     }
+    if (!emailAvailable && !editingDestination) return "Email is not configured: the deployment needs the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address.";
     const email = dEmailInput.value.trim();
     if (!email && !editingDestination) return "Enter the email recipient.";
     return { bucket: dBucketSelect.value, body: { kind, label, ...(email ? { email } : {}) } };
@@ -4740,10 +4753,11 @@ function alertsPage(v, main) {
     el("label", {}, "Label", dLabelInput),
     el("div", { class: "two" }, dUrlLabel, dSecretLabel, dTokenLabel, dChatLabel, dSlackLabel, dEmailLabel),
     el("div", { class: "row" }, saveDestinationBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: closeDestinationForm }), dMsg),
-    el("span", { class: "msg", text: "Webhook endpoints must be public HTTPS and redirects are not followed. Slack and email content is escaped. Email uses the deployment's optional email provider. Targets are shown here only redacted." }));
+    destinationHelp);
 
   const destinationRow = (d) => {
-    const state = d.status === "never_used" ? "not used" : d.status;
+    const unconfiguredEmail = d.kind === "email" && !emailAvailable;
+    const state = unconfiguredEmail ? "not configured" : d.status === "never_used" ? "not used" : d.status;
     const detail = [
       d.kind + " · " + d.target,
       d.lastSuccessAt ? "last success " + stamp(Date.parse(d.lastSuccessAt)) : null,
@@ -5053,14 +5067,20 @@ function alertsPage(v, main) {
         Promise.all(buckets.map((b) =>
           api("/v1/buckets/" + enc(b) + "/alerts").then((r) => r.alerts.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return []; }))),
         Promise.all(buckets.map((b) =>
-          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => r.destinations.map((x) => Object.assign({}, x, { bucket: b })), (x) => { soft(x); return null; }))),
+          api("/v1/buckets/" + enc(b) + "/alerts/destinations").then((r) => ({
+            emailAvailable: r.emailAvailable === true,
+            items: r.destinations.map((x) => Object.assign({}, x, { bucket: b })),
+          }), (x) => { soft(x); return null; }))),
       ]);
       if (seq !== loadSeq) return;
       rows = lists.flat();
       // The open form only had a saved selection to show once its bucket's list is there.
       const firstList = editing && !destinationsLoaded.has(editing.bucket);
-      // A list that fails to refresh keeps what was shown before.
-      destinations = destinationLists.flatMap((list, i) => list || destinations.filter((d) => d.bucket === buckets[i]));
+      // A list that fails to refresh keeps what was shown before, but availability does not
+      // optimistically stay true: without a fresh answer the form must not offer email as working.
+      emailAvailable = destinationLists.some((list) => list && list.emailAvailable);
+      syncDestinationFields();
+      destinations = destinationLists.flatMap((list, i) => list ? list.items : destinations.filter((d) => d.bucket === buckets[i]));
       destinationLists.forEach((list, i) => { if (list) destinationsLoaded.add(buckets[i]); });
       rows.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
       destinations.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
