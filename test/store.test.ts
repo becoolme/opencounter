@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
+import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
 import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -2631,6 +2631,159 @@ it("counts a keyed web visit once, uses the normalized route and forgets deleted
   expect(store.eventDeletions().$engagement).toBeGreaterThan(0);
   store.purge({raw:null,"5m":null,"1h":null,"1d":null}, T0+DAY, 100);
   expect(store.hasActiveState()).toBe(false);
+});
+
+describe("event name and failure reason limits", () => {
+  it("limits distinct event names, rejects new ones in a batch and frees a deleted name", () => {
+    const store = readyStore();
+    const limit = LIMITS.maxEventNamesPerBucket;
+    const names = Array.from({ length: limit }, (_, i) => `event_${i}`);
+    store.insert(names.map((name, i) => ev(name, T0 + i)), T0, false);
+    expect(store.eventNameCount()).toBe(limit);
+    expect(store.limits()).toEqual({ eventNames: { used: limit, limit }, reasons: { limit: LIMITS.maxReasonsPerEventName } });
+
+    // Existing names keep working at the limit.
+    expect(() => store.insert([ev("event_0", T0 + limit)], T0, false)).not.toThrow();
+
+    // A batch with a new name over the limit reports that event and stores nothing from the batch.
+    const attempt = () => store.insert([ev("event_0", T0 + limit + 1), ev("brand_new", T0 + limit + 2)], T0, false);
+    let caught: unknown;
+    try {
+      attempt();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(EventLimitError);
+    expect((caught as EventLimitError).errors).toEqual([
+      { index: 1, message: expect.stringContaining("props") },
+    ]);
+    expect((caught as EventLimitError).errors[0]!.message).toContain(String(limit));
+    expect(store.series({ name: "event_0", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(2);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 }).some((n) => n.name === "brand_new")).toBe(false);
+
+    // Deleting one name frees its place, and a batch may add only as many new names as fit.
+    store.deleteEvent("event_1", T0 + limit + 3);
+    expect(store.eventNameCount()).toBe(limit - 1);
+    expect(() => store.insert([ev("new_a", T0 + limit + 4), ev("new_a", T0 + limit + 5), ev("new_b", T0 + limit + 6)], T0, false)).toThrow(EventLimitError);
+    expect(store.eventNameCount()).toBe(limit - 1);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 1000 }).some((n) => n.name === "new_a")).toBe(false);
+    store.insert([ev("new_a", T0 + limit + 7), ev("new_a", T0 + limit + 8)], T0, false);
+    expect(store.eventNameCount()).toBe(limit);
+    expect(store.series({ name: "new_a", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary.total).toBe(2);
+  });
+
+  it("keeps accepting existing names in a bucket already over the limit after an upgrade", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = memoryTransaction(db);
+    const store = new Store(sql, transaction);
+    store.initialize("hash", T0);
+    const limit = LIMITS.maxEventNamesPerBucket;
+    for (let i = 0; i < limit + 2; i++) {
+      db.prepare(`INSERT INTO event_monitoring (name, type, last_seen_at) VALUES (?, 'counter', ?)`).run(`legacy_${i}`, T0);
+    }
+    const reopened = new Store(sql, transaction);
+    expect(reopened.isReady()).toBe(true);
+    expect(reopened.eventNameCount()).toBe(limit + 2);
+    expect(() => reopened.insert([ev("legacy_0", T0 + 1)], T0, false)).not.toThrow();
+    expect(() => reopened.insert([ev("fresh", T0 + 2)], T0, false)).toThrow(EventLimitError);
+    expect(reopened.eventNameCount()).toBe(limit + 2);
+  });
+
+  it("groups failure reasons past the per-event limit as other without colliding with a real other reason", () => {
+    const store = readyStore();
+    const limit = LIMITS.maxReasonsPerEventName;
+    const reasons = ["other", ...Array.from({ length: limit - 1 }, (_, i) => `reason_${i}`)];
+    store.insert(
+      reasons.map((reason, i) => ev("export", T0 + i, { ok: i % 2 === 0, reason })),
+      T0,
+      true,
+    );
+    expect(store.reasonCount("export")).toBe(limit);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 })[0]).toMatchObject({ name: "export", reasonCount: limit });
+
+    let rows = store.reasons({ name: "export", from: T0, to: T0 + DAY, limit: limit + 10 });
+    expect(rows).toHaveLength(limit);
+    expect(rows.find((r) => r.key === "other")).toEqual({ key: "other", total: 1, ok: 0, fail: 0, successRate: null });
+
+    // A new reason past the limit is grouped as the reserved other row; the raw event keeps its reason.
+    store.insert([ev("export", T0 + 1000, { ok: false, reason: "overflow_one" })], T0, true);
+    expect(store.recent({ name: "export", before: null, limit: 1 })[0]!.reason).toBe("overflow_one");
+    rows = store.reasons({ name: "export", from: T0, to: T0 + DAY, limit: limit + 10 });
+    expect(rows.filter((r) => r.other === true)).toEqual([
+      { key: "other", total: 1, ok: 0, fail: 0, successRate: null, other: true },
+    ]);
+    expect(rows.filter((r) => r.key === "other" && !r.other)).toEqual([
+      { key: "other", total: 1, ok: 0, fail: 0, successRate: null },
+    ]);
+
+    // Existing reasons still get their own rows; another overflow joins the grouped row.
+    store.insert(
+      [
+        ev("export", T0 + 1001, { ok: true, reason: "reason_0" }),
+        ev("export", T0 + 1002, { ok: false, reason: "overflow_two" }),
+      ],
+      T0,
+      true,
+    );
+    rows = store.reasons({ name: "export", from: T0, to: T0 + DAY, limit: limit + 10 });
+    expect(rows.find((r) => r.key === "reason_0")!.total).toBe(2);
+    expect(rows.find((r) => r.other)!.total).toBe(2);
+    expect(rows.reduce((n, r) => n + r.total, 0)).toBe(limit + 3);
+    expect(store.reasonCount("export")).toBe(limit);
+    const summary = store.series({ name: "export", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary;
+    expect(summary).toMatchObject({ total: limit + 3, ok: 51, fail: 52 });
+    expect(summary.successRate).toBeCloseTo(51 / 103);
+
+    // Deleting the event clears its reason table so it can start fresh.
+    store.deleteEvent("export", T0 + 2000);
+    expect(store.reasonCount("export")).toBe(0);
+  });
+
+  it("caps new reasons within one batch at the limit and keeps totals exact", () => {
+    const store = readyStore();
+    const limit = LIMITS.maxReasonsPerEventName;
+    const events = Array.from({ length: limit + 25 }, (_, i) =>
+      ev("batchy", T0 + i, { ok: i % 2 === 0, reason: `batch_reason_${i}` }),
+    );
+    store.insert(events, T0, true);
+    const rows = store.reasons({ name: "batchy", from: T0, to: T0 + DAY, limit: limit + 25 });
+    expect(rows).toHaveLength(limit + 1);
+    expect(rows.filter((r) => r.other)).toEqual([
+      { key: "other", total: 25, ok: 0, fail: 0, successRate: null, other: true },
+    ]);
+    expect(store.reasonCount("batchy")).toBe(limit);
+    const summary = store.series({ name: "batchy", from: T0, to: T0 + DAY, interval: "1d", offsetMinutes: 0 }).summary;
+    expect(summary).toMatchObject({ total: limit + 25, ok: 63, fail: 62 });
+    expect(summary.successRate).toBeCloseTo(63 / 125);
+    expect(store.names({ from: T0, to: T0 + DAY, limit: 10 })[0]).toMatchObject({ name: "batchy", reasonCount: limit });
+  });
+
+  it("keeps existing reasons working when an older bucket is already over the reason limit", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = memoryTransaction(db);
+    const store = new Store(sql, transaction);
+    store.initialize("hash", T0);
+    const limit = LIMITS.maxReasonsPerEventName;
+    for (let i = 0; i < limit + 5; i++) {
+      db.prepare(`INSERT INTO reason_rollups (name, slot, reason, total) VALUES ('legacy', ?, ?, 1)`).run(T0, `old_${i}`);
+    }
+    db.prepare(`INSERT INTO rollups (name, slot, total, ok, fail, value_sum, value_count) VALUES ('legacy', ?, 1, 0, 0, 0, 0)`).run(T0);
+    db.prepare(`INSERT INTO event_monitoring (name, type, last_seen_at) VALUES ('legacy', 'counter', ?)`).run(T0);
+    db.exec(`DROP TABLE event_reasons; DELETE FROM meta WHERE k = 'event_reasons_schema'`);
+
+    const reopened = new Store(sql, transaction);
+    expect(reopened.isReady()).toBe(true);
+    expect(reopened.reasonCount("legacy")).toBe(limit + 5);
+    expect(() => reopened.insert([ev("legacy", T0 + 1, { reason: "old_104" })], T0, true)).not.toThrow();
+    let rows = reopened.reasons({ name: "legacy", from: T0, to: T0 + DAY, limit: limit + 20 });
+    expect(rows.find((r) => r.key === "old_104")).toMatchObject({ total: 2 });
+    reopened.insert([ev("legacy", T0 + 2, { reason: "new_after_upgrade" })], T0, true);
+    rows = reopened.reasons({ name: "legacy", from: T0, to: T0 + DAY, limit: limit + 20 });
+    expect(rows.find((r) => r.other)).toMatchObject({ key: "other", total: 1, other: true });
+    expect(rows.some((r) => r.key === "new_after_upgrade")).toBe(false);
+  });
 });
 
 describe("raw gap of a bucket from before it was recorded", () => {

@@ -1211,6 +1211,34 @@ describe("dashboard", () => {
     expect(legacy.summary).not.toHaveProperty("coverage");
   });
 
+  it("warns before the event-name and failure-reason limits", () => {
+    const script = dashboardInlineScript();
+    const start = script.indexOf("const LIMIT_WARN_RATIO");
+    const end = script.indexOf("\n\n/**\n * Loads and draws", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const limitWarnings = new Function(`${script.slice(start, end)}; return limitWarnings;`)() as (
+      limits: { eventNames: { used: number; limit: number; bucket: string }; reasons: { limit: number } },
+      reasons: { name: string; used: number } | null,
+    ) => { title: string; text: string }[];
+    const limits = { eventNames: { used: 799, limit: 1000, bucket: "web" }, reasons: { limit: 100 } };
+    expect(limitWarnings(limits, null)).toEqual([]);
+    const nameWarn = limitWarnings({ ...limits, eventNames: { used: 800, limit: 1000, bucket: "web" } }, null);
+    expect(nameWarn).toHaveLength(1);
+    expect(nameWarn[0]!.title).toBe("Event name limit");
+    expect(nameWarn[0]!.text).toContain("Bucket web holds 800 of " + (1000).toLocaleString() + " event names.");
+    expect(nameWarn[0]!.text).toContain("props");
+    const over = limitWarnings({ ...limits, eventNames: { used: 1001, limit: 1000, bucket: "web" } }, null);
+    expect(over[0]!.title).toBe("Event name limit reached");
+    expect(over[0]!.text).toContain("Existing names still work");
+    const reasonWarn = limitWarnings(limits, { name: "export", used: 80 });
+    expect(reasonWarn).toEqual([{ title: "Failure reason limit", text: "Event export has 80 of 100 failure reasons. New reasons are counted as other." }]);
+    const both = limitWarnings({ ...limits, eventNames: { used: 800, limit: 1000, bucket: "web" } }, { name: "export", used: 100 });
+    expect(both.map((w) => w.title)).toEqual(["Event name limit", "Failure reason limit reached"]);
+    expect(script).toContain("limitWarnings(limits, d.reasons)");
+    expect(script).toContain("other (grouped)");
+  });
+
   it("requests submission counts for the overview and labels weighted totals neutrally", () => {
     const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
     expect(script).toContain('include: "submissionCount"');

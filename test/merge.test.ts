@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { aggregateSeriesPoints, mergeNames, mergeSeries, pearsonCorrelation, sameWithinNoise } from "../src/merge";
+import { aggregateSeriesPoints, mergeBreakdown, mergeNames, mergeSeries, pearsonCorrelation, sameWithinNoise } from "../src/merge";
 import { DAY, HOUR, Store, type SeriesResult } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction, memoryStore } from "./memory-store";
@@ -175,6 +175,18 @@ describe("merge timing distributions", () => {
       10,
     );
     expect(names[0]!.timing).toMatchObject({ count: 5, p50: null, incompatible: true, approximate: false });
+  });
+});
+
+describe("merging failure reasons", () => {
+  it("keeps a grouped other row apart from a real reason named other", () => {
+    const real = { key: "other", total: 1, ok: 0, fail: 0, successRate: null };
+    const grouped = { key: "other", total: 5, ok: 0, fail: 0, successRate: null, other: true as const };
+    const merged = mergeBreakdown([[real, grouped], [{ ...grouped, total: 2 }]], 10);
+    expect(merged).toEqual([
+      { key: "other", total: 7, ok: 0, fail: 0, successRate: null, other: true },
+      { key: "other", total: 1, ok: 0, fail: 0, successRate: null },
+    ]);
   });
 });
 

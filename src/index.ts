@@ -1889,7 +1889,7 @@ async function bucketAction(
       if (!result) return missing();
       if (result === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted");
       if ("errors" in result) {
-        return error(400, "invalid_events", "Some events conflict with this bucket's event types; nothing was stored", { details: result.errors });
+        return error(400, "invalid_events", "Some events conflict with this bucket's event types or limits; nothing was stored", { details: result.errors });
       }
       if ("tooOld" in result) {
         return error(400, "invalid_events", "Some events are older than this bucket keeps; nothing was stored", { details: result.tooOld });
@@ -2648,9 +2648,28 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
       found.forEach((p, i) => (p.series = second[i]?.series ?? null));
     }
     perEvent = charted.map((n, i) => ({ name: n, series: seriesOf(again.map((p) => p.each[i]?.series ?? null), base) }));
-    reasons = failing ? { name: failing.name, rows: mergeBreakdown(again.map((p) => p.reasons?.rows ?? []), OVERVIEW_REASONS) } : null;
+    reasons = failing
+      ? {
+          name: failing.name,
+          rows: mergeBreakdown(again.map((p) => p.reasons?.rows ?? []), OVERVIEW_REASONS),
+          used: Math.max(0, ...again.map((p) => p.reasons?.used ?? 0)),
+        }
+      : null;
   }
   const failing = reasons ? names.find((n) => n.name === reasons!.name) : null;
+  const limitParts = found.map((p) => ({ bucket: p.bucket, ...p.limits }));
+  const mostNames = limitParts.reduce<(typeof limitParts)[number] | null>(
+    (best, p) => (best === null || p.eventNames.used > best.eventNames.used ? p : best),
+    null,
+  );
+  const limits = {
+    eventNames: {
+      used: mostNames?.eventNames.used ?? 0,
+      limit: mostNames?.eventNames.limit ?? LIMITS.maxEventNamesPerBucket,
+      bucket: mostNames?.bucket ?? null,
+    },
+    reasons: { limit: mostNames?.reasons.limit ?? LIMITS.maxReasonsPerEventName },
+  };
   const marks = [...pinned, ...found.flatMap((p) => (p.marks ?? []).map((m) => (one ? m : { ...m, bucket: p.bucket })))];
   marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
   const statParts = found.filter((p) => p.stats);
@@ -2665,7 +2684,8 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     names,
     active: mergeActiveSummaries(found.map((p) => p.active).filter((a): a is NonNullable<typeof a> => a !== null)),
     perEvent,
-    reasons: reasons && failing ? { name: reasons.name, fail: failing.fail, rows: reasons.rows } : null,
+    reasons: reasons && failing ? { name: reasons.name, fail: failing.fail, rows: reasons.rows, used: reasons.used } : null,
+    limits,
     marks: marks.slice(-OVERVIEW_MARKS),
     recent:
       mode === "full"
@@ -2810,7 +2830,7 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
   if (result.kind === "invalid") {
     return error(400, "invalid_events", "Some events are invalid; nothing was stored", { details: result.errors }, INGEST_CORS);
   }
-  if (result.kind === "type_conflict") return error(400, "invalid_events", "Event type conflict", { details: result.errors }, INGEST_CORS);
+  if (result.kind === "type_conflict") return error(400, "invalid_events", "Some events conflict with this bucket; nothing was stored", { details: result.errors }, INGEST_CORS);
   if (result.kind === "idempotency_conflict") {
     return error(400, "invalid_events", "Some events reuse an idempotencyKey with different content; nothing was stored", { details: result.errors }, INGEST_CORS);
   }

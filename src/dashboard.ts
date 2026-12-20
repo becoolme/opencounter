@@ -3767,6 +3767,34 @@ function pct(a, b, vs) {
   return Math.abs(c) >= 10 ? "was " + fmt(b, "total") + " " + vs.replace("vs ", "in ") : signed(c * 100, 1, "% ") + vs;
 }
 
+const LIMIT_WARN_RATIO = 0.8;
+/** Dashboard warnings for buckets approaching their event-name or per-event failure-reason limit. */
+function limitWarnings(limits, reasons) {
+  const out = [];
+  if (limits && limits.eventNames) {
+    const { used, limit, bucket } = limits.eventNames;
+    if (limit > 0 && used >= limit * LIMIT_WARN_RATIO) {
+      const over = used >= limit;
+      out.push({
+        title: over ? "Event name limit reached" : "Event name limit",
+        text: (bucket ? "Bucket " + bucket + " holds " : "This bucket holds ") + used.toLocaleString() + " of " + limit.toLocaleString() + " event names." +
+          (over ? " Existing names still work; new names are rejected." : "") + " Move variable parts into props or delete unused event names.",
+      });
+    }
+  }
+  if (limits && limits.reasons && reasons && typeof reasons.used === "number") {
+    const limit = limits.reasons.limit;
+    const used = reasons.used;
+    if (limit > 0 && used >= limit * LIMIT_WARN_RATIO) {
+      out.push({
+        title: used >= limit ? "Failure reason limit reached" : "Failure reason limit",
+        text: "Event " + reasons.name + " has " + used.toLocaleString() + " of " + limit.toLocaleString() + " failure reasons. New reasons are counted as other.",
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Loads and draws the current view. A quiet load redraws in place; with keepLive it also keeps
  * the open sockets, for a refresh that live events asked for.
@@ -3816,6 +3844,7 @@ async function load(main, quiet, keepLive, preserveForms) {
   }
   const visitReport = await visitReportPromise;
   const { series, prev, perEvent, reasons, marks, stats } = o;
+  const limits = o.limits || null;
   const names = { names: o.names };
   const recent = o.recent || [];
   // Rolling active visitors: global to the view, independent of the chart range, refreshed while visible.
@@ -4050,8 +4079,14 @@ async function load(main, quiet, keepLive, preserveForms) {
   if (series.interval !== interval) {
     head.push(el("p", { class: "note", text: "Shown in " + series.interval + " points: finer counts for this range are no longer kept." }));
   }
+  if (!PUB) {
+    for (const w of limitWarnings(limits, d.reasons)) {
+      head.push(el("div", { class: "warn", role: "note" }, el("i", {}), el("div", {}, el("b", { text: w.title }), el("span", { text: w.text }))));
+    }
+  }
 
   /* Panels that keep their own state across live redraws. */
+  const reasonLabel = (r) => r.key === null ? "(no reason)" : r.other ? "other (grouped)" : String(r.key);
   const reasonsPanel = el("section", { class: "panel", "aria-label": "Failure reasons" },
     el("div", { class: "phead" }, el("span", { class: "t", text: "Failure reasons" }), el("span", { class: "s", text: d.reasons ? d.reasons.name : "by=reason" })),
     d.reasons && d.reasons.rows.length ? d.reasons.rows.map((r) => {
@@ -4059,7 +4094,7 @@ async function load(main, quiet, keepLive, preserveForms) {
       const bar = el("i", {});
       bar.style.width = (Math.min(1, share) * 100).toFixed(1) + "%";
       return el("div", { class: "rrow" },
-        el("span", { class: "k" }, el("span", { text: r.key === null ? "(no reason)" : String(r.key) }), el("span", { class: "track" }, bar)),
+        el("span", { class: "k" }, el("span", { text: reasonLabel(r), title: r.other ? "All failure reasons past the limit" : null }), el("span", { class: "track" }, bar)),
         el("span", { class: "c", text: fmt(r.total, "total") }),
         el("span", { class: "c m", text: Math.round(share * 100) + "%" }));
     }) : el("p", { class: "empty", text: d.series.summary.fail ? "These failures came without a reason." : v.event ? "No failures for " + v.event + " in this range." : "No failures in this range." }));
@@ -4165,7 +4200,7 @@ async function load(main, quiet, keepLive, preserveForms) {
         k(allEvents ? "Events" : "Total", countNode("k:total", sum), countDelta(), "", "", line(countKey)),
         k("Success rate", rated ? num("k:rate", sum.successRate, "successRate") : "—", dr === null ? (rated ? " " : "no ok/fail reported") : signed(dr, 2, " pt ") + vs, dr === null || Math.abs(dr) < 0.005 ? "" : dr > 0 ? "good" : "bad", "", rated ? line("successRate", "", null, true) : null),
         k("Failures", num("k:fail", sum.fail, "fail"), cf === null ? (p && sum.fail ? "none in previous " + prefs.range : " ") : pct(sum.fail, p.fail, vs), cf === null || cf === 0 ? "" : cf > 0 ? "bad" : "good", sum.fail ? "bad" : "", sum.fail || (p && p.fail) ? line("fail", "var(--fail)") : null),
-        k("Top failure reason", top ? (top.key === null ? "(no reason)" : String(top.key)) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
+        k("Top failure reason", top ? reasonLabel(top) : "—", top ? "× " + fmt(top.total, "total") + " in " + d.reasons.name : sum.fail ? "no reasons sent" : "no failures in range", "", "word"),
       ];
     }
     const livePanel = el("div", { class: "kpi live" },
@@ -4194,6 +4229,8 @@ async function load(main, quiet, keepLive, preserveForms) {
         onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
         el("span", { class: "name" }, el("span", { class: "nm", text: n.name }),
           n.mixed ? el("span", { class: "mixed", title: "Mixed kinds: this name receives both explicit counter increments and untyped measurements. Use the counter type for amounts or omit type for measurements, consistently.", text: "mixed" }) : null,
+          limits && limits.reasons && n.reasonCount >= limits.reasons.limit * LIMIT_WARN_RATIO
+            ? el("span", { class: "mixed", title: "Failure reasons: " + n.reasonCount + " of " + limits.reasons.limit + " distinct reasons used. New reasons are counted as other.", text: "reasons" }) : null,
           drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
         el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),
         el("span", { class: "r", title: g ? "Latest value" : tm && n.timing ? "Samples · P50 " + fmt(n.timing.p50, "valueAvg") + " · P95 " + fmt(n.timing.p95, "valueAvg") + " · P99 " + fmt(n.timing.p99, "valueAvg") + " ms" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
