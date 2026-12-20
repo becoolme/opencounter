@@ -2688,7 +2688,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     ? {
         code: uvRangeScanError.code,
         message: uvRangeScanError.message,
-        buckets: uvErrors.map((e) => e.bucket),
+        ...(one ? {} : { buckets: uvErrors.map((e) => e.bucket) }),
       }
     : null;
   return json(200, {

@@ -1197,6 +1197,35 @@ describe("Store", () => {
     expect(rows).toMatchObject([{ key: "pro", total: RAW_SCAN_QUERY_ROWS }]);
   });
 
+  it("counts non-matching rows toward a sparse gauge's backward scan limit", () => {
+    const gaugeStore = (nonMatching: number) => {
+      const db = new DatabaseSync(":memory:");
+      const store = new Store(memorySql(db), memoryTransaction(db));
+      expect(store.initialize("hash", T0)).toBe(true);
+      db.prepare(`INSERT INTO event_types (name, type) VALUES ('queue_depth', 'gauge')`).run();
+      db.prepare(
+        `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         VALUES (?, ?, 'queue_depth', NULL, NULL, 42, NULL, NULL, '{"plan":"pro"}', 1, NULL)`,
+      ).run(T0, T0);
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ? + x, ?, 'queue_depth', NULL, NULL, NULL, NULL, NULL, '{"plan":"free"}', 1, NULL FROM seq`,
+      ).run(nonMatching, T0, T0);
+      return store;
+    };
+    const query = { name: "queue_depth", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "lastValue" as const };
+    const from = T0 + RAW_SCAN_QUERY_ROWS + HOUR;
+    expect(gaugeStore(RAW_SCAN_QUERY_ROWS - 1).countStats([query], from, from + HOUR)[0]).toMatchObject({ value: 42 });
+    let caught: unknown;
+    try {
+      gaugeStore(RAW_SCAN_QUERY_ROWS).countStats([query], from, from + HOUR);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: "raw_scan_limit_exceeded" });
+  });
+
   it("charges a refused scan's bounded probe against the request budget", () => {
     const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
     const budget = rawScanBudget();
@@ -1250,7 +1279,7 @@ describe("Store", () => {
       true,
     );
     const filtered = (name: string) => ({ name, where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const });
-    const reads = store.countStats([filtered("scan-a"), filtered("scan-b"), { name: "plain", where: [], status: "all", metric: "total" }], T0, T0 + HOUR, {
+    const reads = store.countStats([filtered("scan-a"), filtered("scan-b"), filtered("missing"), { name: "plain", where: [], status: "all", metric: "total" }], T0, T0 + HOUR, {
       scanBudget: rawScanBudget(3),
       collectScanErrors: true,
     });
@@ -1258,8 +1287,28 @@ describe("Store", () => {
     expect(reads[0]).not.toHaveProperty("error");
     expect(reads[1]).toMatchObject({ error: { code: "raw_scan_budget_exceeded" } });
     expect(reads[1]!.error!.message).toMatch(/shorter range|split the request/);
-    expect(reads[2]).toMatchObject({ value: 1 });
+    expect(reads[2]).toMatchObject({ value: 0 });
     expect(reads[2]).not.toHaveProperty("error");
+    expect(reads[3]).toMatchObject({ value: 1 });
+    expect(reads[3]).not.toHaveProperty("error");
+  });
+
+  it("counts the repeated in-range scan of a filtered gauge stat against the budget", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("queue", T0 + 1, { type: "gauge", value: 4, props: { plan: "pro" } }),
+        ev("queue", T0 + 2, { type: "gauge", value: 5, props: { plan: "pro" } }),
+      ],
+      T0,
+      true,
+    );
+    const query = { name: "queue", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "lastValue" as const };
+    const refused = store.countStats([query], T0, T0 + HOUR, { scanBudget: rawScanBudget(3), collectScanErrors: true })[0]!;
+    expect(refused).toMatchObject({ value: null, error: { code: "raw_scan_budget_exceeded" } });
+    const enough = store.countStats([query], T0, T0 + HOUR, { scanBudget: rawScanBudget(4), collectScanErrors: true })[0]!;
+    expect(enough).toMatchObject({ value: 5 });
+    expect(enough).not.toHaveProperty("error");
   });
 
   it("pages raw events and purges old ones", () => {
@@ -1601,6 +1650,25 @@ describe("Store", () => {
     expect(none!.value).toBe(5);
     const [missing] = store.countStats([{ name: "queue", where: [{ key: "region", value: "nowhere" }], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
     expect(missing!.value).toBeNull();
+  });
+
+  it("matches boolean and missing properties when carrying a filtered gauge reading", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("flagged", T0 + 1, { type: "gauge", value: 1, props: { beta: true } }),
+        ev("flagged", T0 + 2, { type: "gauge", value: 2, props: { beta: false } }),
+        ev("flagged", T0 + 3, { type: "gauge", value: 3, props: { beta: null } }),
+        ev("flagged", T0 + 4, { type: "gauge", value: 4 }),
+      ],
+      T0,
+      true,
+    );
+    const read = (value: string | number | boolean | null) =>
+      store.countStats([{ name: "flagged", where: [{ key: "beta", value }], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR)[0]!;
+    expect(read(true).value).toBe(1);
+    expect(read(false).value).toBe(2);
+    expect(read(null).value).toBe(4);
   });
 
   it("computes filtered raw stat metrics with the same semantics", () => {

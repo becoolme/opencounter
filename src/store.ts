@@ -51,9 +51,19 @@ export const MAX_BOUND_PARAMS = 100;
 /** Visits whose evidence one statement reads: two parameters for each, two for the window and one row cap. */
 const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 3) / 2);
 
+type SqlCursor<T> = Iterable<T> & { toArray(): T[]; close?(): void };
+
 /** The slice of Durable Object `ctx.storage.sql` the store uses, so tests can run it on node:sqlite. */
 export interface SqlLike {
-  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): Iterable<T> & { toArray(): T[] };
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlCursor<T>;
+}
+
+function withCursor<T, R>(cursor: SqlCursor<T>, read: (rows: Iterable<T>) => R): R {
+  try {
+    return read(cursor);
+  } finally {
+    cursor.close?.();
+  }
 }
 export type Transaction = <T>(fn: () => T) => T;
 
@@ -195,7 +205,7 @@ export class RawScanError extends Error {
 
 function rawScanMessage(code: RawScanCode, limit: number): string {
   return code === "raw_scan_limit_exceeded"
-    ? `This read would scan more than ${limit.toLocaleString("en-US")} raw events. Use a shorter range or narrower filters`
+    ? `This read would scan more than ${limit.toLocaleString("en-US")} raw events. Use a shorter range`
     : `This request's raw-event scan budget of ${limit.toLocaleString("en-US")} rows is exhausted. Use a shorter range or split the request`;
 }
 
@@ -363,6 +373,21 @@ function propWhere(where: PropFilter[]): { sql: string; bindings: unknown[] } {
     }
   }
   return { sql, bindings };
+}
+
+function propsMatch(propsJson: string | null, where: PropFilter[]): boolean {
+  if (!where.length) return true;
+  let props: Record<string, PropFilter["value"]> | null = null;
+  try {
+    const parsed = propsJson ? JSON.parse(propsJson) : null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) props = parsed as Record<string, PropFilter["value"]>;
+  } catch {
+    props = null;
+  }
+  return where.every((w) => {
+    const actual = props && Object.prototype.hasOwnProperty.call(props, w.key) ? props[w.key] : undefined;
+    return w.value === null ? actual === null || actual === undefined : actual === w.value;
+  });
 }
 
 export interface BreakdownRow {
@@ -1111,9 +1136,8 @@ export class Store {
    * row beyond what could still be allowed. Property filters cannot use an index, so these are the
    * rows SQLite would have to inspect, whether or not they match the filter.
    */
-  private prepareRawScan(name: string | null, from: number, to: number, budget: RawScanBudget): void {
-    if (from >= to) return;
-    if (budget.remaining <= 0) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
+  private prepareRawScan(name: string | null, from: number, to: number, budget: RawScanBudget): number {
+    if (from >= to) return 0;
     const allowed = Math.min(RAW_SCAN_QUERY_ROWS, budget.remaining);
     const probe = allowed + 1;
     const rows = name === null
@@ -1137,6 +1161,14 @@ export class Store {
     budget.remaining = Math.max(0, remaining - rows);
     if (rows > RAW_SCAN_QUERY_ROWS) throw this.scanError("raw_scan_limit_exceeded", RAW_SCAN_QUERY_ROWS);
     if (rows > remaining) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
+    return rows;
+  }
+
+  /** Reserves rows a further pass over the same bounded scan is about to read. */
+  private reserveScanRows(budget: RawScanBudget, rows: number): void {
+    if (rows <= 0) return;
+    if (rows > budget.remaining) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
+    budget.remaining -= rows;
   }
 
   /** Charges one row of a bounded iterative scan as it is read. */
@@ -3385,7 +3417,7 @@ export class Store {
       const whereSql = ` FROM events WHERE name = ? AND ts >= ? AND ts < ?${f.sql}${status}`;
       const whereBindings = [spec.name, from, q.to, ...f.bindings];
       const noRows = from >= q.to;
-      if (!noRows) this.prepareRawScan(spec.name, from, q.to, scanBudget);
+      const candidates = noRows ? 0 : this.prepareRawScan(spec.name, from, q.to, scanBudget);
       const groupPath = spec.groupBy ? `$."${spec.groupBy}"` : null;
       const groupValueSql = groupPath ? `json_extract(props, '${groupPath}')` : "NULL";
       // SQLite extracts true/false as 1/0. Keep those separate from numeric groups.
@@ -3401,21 +3433,17 @@ export class Store {
       };
 
       let groups: { value: string | number | boolean | null; total: number }[] = [{ value: null as string | number | boolean | null, total: 0 }];
-      let distinct = 1;
+      let truncated = false;
       if (spec.groupBy && !noRows) {
-        groups = this.sql
+        const ranked = this.sql
           .exec<{ v: string | number | null; vt: string | null; total: number }>(
             `SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt, SUM(increment) AS total${whereSql} GROUP BY v, vt ORDER BY total DESC, vt, v LIMIT ?`,
             ...whereBindings,
-            spec.topN,
+            spec.topN + 1,
           )
-          .toArray()
-          .map((r) => ({ value: convert(r.v, r.vt), total: Number(r.total) }));
-        distinct = Number(
-          this.sql
-            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT ${groupValueSql} AS v, ${groupTypeSql} AS vt${whereSql} GROUP BY v, vt)`, ...whereBindings)
-            .toArray()[0]?.n ?? 0,
-        );
+          .toArray();
+        truncated = ranked.length > spec.topN;
+        groups = ranked.slice(0, spec.topN).map((r) => ({ value: convert(r.v, r.vt), total: Number(r.total) }));
       }
 
       const byGroup = new Map<string, { value: string | number | boolean | null; slots: Map<number, { total: number; rows: number; ok: number; fail: number; value_sum: number; value_count: number; last: number | null }> }>();
@@ -3434,6 +3462,8 @@ export class Store {
         groupCondition = ` AND (${parts.join(" OR ")})`;
       }
       const wantLast = type === "gauge" && spec.metric === "lastValue" && !noRows && groups.length > 0;
+      const extraPasses = groups.length ? (spec.groupBy ? 1 : 0) + (wantLast ? 1 : 0) : 0;
+      this.reserveScanRows(scanBudget, candidates * extraPasses);
       const lastRows = !wantLast
         ? []
         : this.sql
@@ -3528,7 +3558,7 @@ export class Store {
           type,
           source: "raw" as const,
           ...(spec.groupBy ? { group: group.value } : {}),
-          truncated: distinct > groups.length,
+          truncated,
           limitedFrom,
           points,
           summary: { value: summaryValue, total: sum.total },
@@ -3693,7 +3723,8 @@ export class Store {
       if (q.where.length) {
         const f = propWhere(q.where);
         try {
-          this.prepareRawScan(q.name, from, to, scanBudget);
+          const candidates = this.prepareRawScan(q.name, from, to, scanBudget);
+          if (wantLast) this.reserveScanRows(scanBudget, candidates);
           const rows = this.sql
             .exec<{ i: number; submissions: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
               `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
@@ -3743,20 +3774,24 @@ export class Store {
             // A sparse gauge's previous reading can be far back. Read newest rows lazily and stop at
             // the row cap rather than letting one value-less scan walk the whole raw history.
             let scanned = 0;
-            for (const row of this.sql.exec<{ value: number | null }>(
-              `SELECT value FROM events WHERE events.name = ? AND events.ts < ?${f.sql}
-               ORDER BY events.ts DESC, events.id DESC`,
-              q.name,
-              from,
-              ...f.bindings,
-            )) {
-              scanned += 1;
-              this.chargeIteratedRow(scanBudget, scanned);
-              if (row.value !== null) {
-                before = Number(row.value);
-                break;
-              }
-            }
+            withCursor(
+              this.sql.exec<{ value: number | null; props: string | null }>(
+                `SELECT value, props FROM events WHERE events.name = ? AND events.ts < ?
+                 ORDER BY events.ts DESC, events.id DESC`,
+                q.name,
+                from,
+              ),
+              (cursor) => {
+                for (const row of cursor) {
+                  scanned += 1;
+                  this.chargeIteratedRow(scanBudget, scanned);
+                  if (row.value !== null && propsMatch(row.props, q.where)) {
+                    before = Number(row.value);
+                    break;
+                  }
+                }
+              },
+            );
           }
         } catch (err) {
           if (!options.collectScanErrors || !isRawScanError(err)) throw err;
@@ -4094,28 +4129,30 @@ export class Store {
     const events: WebReportEventRow[] = [];
     let bytes = 0;
     // Read row by row: a full result could be more than the object can hold.
-    for (const r of this.sql.exec(webReportScanSql(q.fields), ...paths, q.name ?? PAGE_VIEW, q.from, q.to, q.limit + 1)) {
-      const eventType = r.event_type;
-      const event: WebReportEventRow = {
-        id: Number(r.id),
-        ts: Number(r.ts),
-        distinctId: (r.distinct_id as string | null | undefined) ?? null,
-        visitor: (r.visitor as string | null | undefined) ?? null,
-        props: props.length ? (read(r, "p", props) as Record<string, PropValue>) : null,
-        web: web.length ? (read(r, "w", web) as Partial<WebContext>) : null,
-        ...(q.fields.eventMeta
-          ? {
-              name: String(r.name),
-              type: eventType === "gauge" || eventType === "timing" || eventType === "counter" ? (eventType as "counter" | "gauge" | "timing") : null,
-              expectedIntervalMs: r.expected_interval_ms === null || r.expected_interval_ms === undefined ? null : Number(r.expected_interval_ms),
-            }
-          : {}),
-      };
-      bytes += webReportRowBytes(event);
-      if (events.length >= q.limit || bytes > q.maxBytes) return { events, bytes, truncated: true };
-      events.push(event);
-    }
-    return { events, bytes, truncated: false };
+    return withCursor(this.sql.exec(webReportScanSql(q.fields), ...paths, q.name ?? PAGE_VIEW, q.from, q.to, q.limit + 1), (rows) => {
+      for (const r of rows) {
+        const eventType = r.event_type;
+        const event: WebReportEventRow = {
+          id: Number(r.id),
+          ts: Number(r.ts),
+          distinctId: (r.distinct_id as string | null | undefined) ?? null,
+          visitor: (r.visitor as string | null | undefined) ?? null,
+          props: props.length ? (read(r, "p", props) as Record<string, PropValue>) : null,
+          web: web.length ? (read(r, "w", web) as Partial<WebContext>) : null,
+          ...(q.fields.eventMeta
+            ? {
+                name: String(r.name),
+                type: eventType === "gauge" || eventType === "timing" || eventType === "counter" ? (eventType as "counter" | "gauge" | "timing") : null,
+                expectedIntervalMs: r.expected_interval_ms === null || r.expected_interval_ms === undefined ? null : Number(r.expected_interval_ms),
+              }
+            : {}),
+        };
+        bytes += webReportRowBytes(event);
+        if (events.length >= q.limit || bytes > q.maxBytes) return { events, bytes, truncated: true };
+        events.push(event);
+      }
+      return { events, bytes, truncated: false };
+    });
   }
 
   /**
@@ -4161,22 +4198,27 @@ export class Store {
     const kept: SessionRow[] = [];
     let bytes = 0;
     let truncated = false;
-    for (const row of this.sql.exec<SessionRow>(
-      `SELECT * FROM visit_sessions
-       WHERE start_ts >= ? AND start_ts < ?
-       ORDER BY start_ts, visitor_key, id LIMIT ?`,
-      q.from,
-      q.to,
-      q.limit + 1,
-    )) {
-      const cost = rowBytes(row);
-      if (kept.length >= q.limit || bytes + cost > q.maxBytes) {
-        truncated = true;
-        break;
-      }
-      bytes += cost;
-      kept.push(row);
-    }
+    withCursor(
+      this.sql.exec<SessionRow>(
+        `SELECT * FROM visit_sessions
+         WHERE start_ts >= ? AND start_ts < ?
+         ORDER BY start_ts, visitor_key, id LIMIT ?`,
+        q.from,
+        q.to,
+        q.limit + 1,
+      ),
+      (rows) => {
+        for (const row of rows) {
+          const cost = rowBytes(row);
+          if (kept.length >= q.limit || bytes + cost > q.maxBytes) {
+            truncated = true;
+            break;
+          }
+          bytes += cost;
+          kept.push(row);
+        }
+      },
+    );
     const sessions = new Map<string, StoredVisitSession>();
     const keyOf = (visitorKey: string, id: number) => `${visitorKey}\u0000${id}`;
     for (const row of kept) {
@@ -4212,21 +4254,26 @@ export class Store {
       const chunk = pairs.slice(at, at + VISIT_LINK_PAIRS);
       const where = chunk.map(() => `(visitor_key = ? AND session_id = ?)`).join(" OR ");
       const bindings = chunk.flatMap(([visitorKey, id]) => [visitorKey, id]);
-      for (const link of this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
-        `SELECT visitor_key, session_id, event_id FROM visit_links
-         WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
-        q.from,
-        q.to,
-        ...bindings,
-      )) {
-        if (bytes + 16 > q.maxBytes) {
-          truncated = true;
-          evidenceTruncated = true;
-          break;
-        }
-        bytes += 16;
-        sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
-      }
+      withCursor(
+        this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
+          `SELECT visitor_key, session_id, event_id FROM visit_links
+           WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
+          q.from,
+          q.to,
+          ...bindings,
+        ),
+        (links) => {
+          for (const link of links) {
+            if (bytes + 16 > q.maxBytes) {
+              truncated = true;
+              evidenceTruncated = true;
+              break;
+            }
+            bytes += 16;
+            sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
+          }
+        },
+      );
     }
     for (const session of sessions.values()) session.eventIds.sort((a, b) => a - b);
 

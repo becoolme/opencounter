@@ -467,7 +467,8 @@ counts back from `to`.
 breakdown or property-key list, a stat, chart series, comparison or alert window with property filters, and a range-wide
 unique count may scan at most 25,000 candidate raw rows in one scan. Candidates are counted through the `(name, ts)` or
 `(ts)` index before the scan; property filters do not reduce the count because properties are not indexed. The raw scans
-of one stats, charts-data, compare or overview request share a 50,000-row budget per bucket. Over either bound the answer
+of one stats, charts-data, compare or overview request share a 50,000-row budget per bucket; a read that inspects the
+same candidate set in several aggregation passes charges each pass against that budget. Over either bound the answer
 is explicit and suggests a shorter range rather than returning partial numbers as complete: breakdowns, property lists
 and ad-hoc comparisons return `400` with `raw_scan_limit_exceeded` or `raw_scan_budget_exceeded`; stats mark only the
 affected cards unavailable with `scanError`; chart data carries a per-chart `error`; overview range visitors return

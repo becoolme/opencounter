@@ -4089,6 +4089,9 @@ async function load(main, quiet, keepLive, preserveForms) {
   if (series.interval !== interval) {
     head.push(el("p", { class: "note", text: "Shown in " + series.interval + " points: finer counts for this range are no longer kept." }));
   }
+  if (uvError) {
+    head.push(el("div", { class: "warn", role: "note" }, el("i", {}), el("div", {}, el("b", { text: "Range visitors unavailable" }), el("span", { text: uvError.message }))));
+  }
   if (!PUB) {
     for (const w of limitWarnings(limits, d.reasons)) {
       head.push(el("div", { class: "warn", role: "note" }, el("i", {}), el("div", {}, el("b", { text: w.title }), el("span", { text: w.text }))));
@@ -4843,7 +4846,7 @@ function alertsPage(v, main) {
     return fmt(value, r.metric || "total");
   };
   const alertReason = (reason) =>
-    reason === "raw_scan_limit_exceeded" || reason === "raw_scan_budget_exceeded" ? reason + "; use a shorter window or narrower filters" : reason;
+    reason === "raw_scan_limit_exceeded" || reason === "raw_scan_budget_exceeded" ? reason + "; use a shorter window" : reason;
   const ruleSummary = (r) => {
     let text = r.name + " · ";
     if (r.condition === "noData") text += "no data for " + durationText(r.windowMs);

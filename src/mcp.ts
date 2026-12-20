@@ -1134,7 +1134,7 @@ const TOOLS: Tool[] = [
     name: "breakdown",
     chart: true,
     description:
-      'Splits one event by failure reason (by: "reason") or by a property (by: "prop:<key>", read from raw events, so only as far back as they are kept; rawFrom says where they start). Reason rows give how many times each reason was sent; reasons past the per-event limit are grouped in a reserved row with key "other" and other: true, separate from a real reason named other. Property rows also give ok, fail and success rate, and a null key counts events without the property. Property rows also give uniques, the distinct visitors with that value (a distinctId counts once in the range, an anonymous visitor once per UTC day; null when the bucket recorded none, and only since uniquesFrom), so per-person conversion is uniques of a where={\"variant\":...} success event over uniques of the exposure event. With a property, where narrows to events with given property values, so you can split several levels deep. source: \"archive\" reads raw events archived to R2 past retention instead (a single bucket only, and only when the deployment archives). Use list_properties to see which properties an event has.',
+      'Splits one event by failure reason (by: "reason") or by a property (by: "prop:<key>", read from raw events, so only as far back as they are kept; rawFrom says where they start). Reason rows give how many times each reason was sent; reasons past the per-event limit are grouped in a reserved row with key "other" and other: true, separate from a real reason named other. Property rows also give ok, fail and success rate, and a null key counts events without the property. Property rows also give uniques, the distinct visitors with that value (a distinctId counts once in the range, an anonymous visitor once per UTC day; null when the bucket recorded none, and only since uniquesFrom), so per-person conversion is uniques of a where={\"variant\":...} success event over uniques of the exposure event. With a property, where narrows to events with given property values, so you can split several levels deep. source: \"archive\" reads raw events archived to R2 past retention instead (a single bucket only, and only when the deployment archives). Raw property scans are row-bounded; an over-limit error says to use a shorter range. Use list_properties to see which properties an event has.',
     inputSchema: {
       type: "object",
       properties: {
@@ -1437,7 +1437,7 @@ const TOOLS: Tool[] = [
   {
     name: "list_properties",
     description:
-      "The property keys sent with one event in the range, with how many events carried each, most used first. Read from raw events, so only as far back as they are kept (rawFrom). Pass where to see what is left to split by after narrowing, then use breakdown with by: \"prop:<key>\".",
+      "The property keys sent with one event in the range, with how many events carried each, most used first. Read from raw events, so only as far back as they are kept (rawFrom). Raw scans are row-bounded; an over-limit error says to use a shorter range. Pass where to see what is left to split by after narrowing, then use breakdown with by: \"prop:<key>\".",
     inputSchema: {
       type: "object",
       properties: { name: NAME, where: WHERE, range: { ...RANGE, default: "7d" }, limit: { ...LIMIT(100), default: 25 } },

@@ -158,6 +158,25 @@ describe("chart data", () => {
     expect(rollup.series[0]!.summary.value).toBe(2);
   });
 
+  it("counts repeated aggregation passes of a grouped raw scan against the budget", () => {
+    const store = readyStore();
+    store.insert(
+      [ev("scan", T0 + 1, { props: { plan: "pro" } }), ev("scan", T0 + 2, { props: { plan: "pro" } })],
+      T0,
+      true,
+    );
+    const q = { from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const where = { plan: "pro" };
+    const ungrouped = store.chartData([spec({ name: "scan", where })], q, T0, rawScanBudget(2));
+    expect(ungrouped.error).toBeUndefined();
+    const refused = store.chartData([spec({ name: "scan", where, groupBy: "plan" })], q, T0, rawScanBudget(3));
+    expect(refused.series).toEqual([]);
+    expect(refused.error).toMatchObject({ code: "raw_scan_budget_exceeded" });
+    const enough = store.chartData([spec({ name: "scan", where, groupBy: "plan" })], q, T0, rawScanBudget(4));
+    expect(enough.error).toBeUndefined();
+    expect(enough.series[0]!.summary.value).toBe(2);
+  });
+
   it("leaves filtered slots before raw retention empty and reports the limit", () => {
     const store = readyStore();
     store.insert([ev("fetch", T0 + 70 * 60_000, { props: { provider: "webshare" } })], T0, true);
