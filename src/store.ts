@@ -183,11 +183,12 @@ export const RAW_EDGE_MS = 10_000;
 
 /**
  * Raw-event rows one property-filtered or unique-count read may scan, and the rows all such reads
- * in one request may scan together. The first bound matches the per-bucket web-report budget; the
- * second matches the whole-report one.
+ * in one request may scan together. These are higher than the web-report bounds because the reads
+ * aggregate inside SQLite instead of passing rows on: 250,000 rows take a fraction of a second,
+ * where millions would block the bucket for several.
  */
-export const RAW_SCAN_QUERY_ROWS = 25_000;
-export const RAW_SCAN_REQUEST_ROWS = 50_000;
+export const RAW_SCAN_QUERY_ROWS = 250_000;
+export const RAW_SCAN_REQUEST_ROWS = 500_000;
 
 export type RawScanCode = "raw_scan_limit_exceeded" | "raw_scan_budget_exceeded";
 
@@ -4089,27 +4090,16 @@ export class Store {
    * is meant for short ranges; longer ones add up the daily counts.
    */
   rangeUniques(from: number, to: number, scanBudget = rawScanBudget()): { total: number; names: { name: string; uniques: number }[] } {
-    this.prepareRawScan(null, from, to, scanBudget);
-    const rows = this.sql
-      .exec<{ name: string; vkey: string | null }>(
-        `SELECT name, ${VISITOR_KEY} AS vkey FROM events
-         WHERE ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')
-         GROUP BY name, vkey`,
-        from,
-        to,
-        ENGAGEMENT_EVENT,
-      )
-      .toArray();
-    const all = new Set<string>();
-    const byName = new Map<string, Set<string>>();
-    for (const row of rows) {
-      const seen = byName.get(row.name) ?? new Set<string>();
-      byName.set(row.name, seen);
-      if (row.vkey === null) continue;
-      all.add(row.vkey);
-      seen.add(row.vkey);
-    }
-    return { total: all.size, names: [...byName.entries()].map(([name, seen]) => ({ name, uniques: seen.size })) };
+    const candidates = this.prepareRawScan(null, from, to, scanBudget);
+    // Both counts stay inside SQLite: a visitor key per row would not fit in memory at the row limit.
+    this.reserveScanRows(scanBudget, candidates);
+    const where = `ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
+    const names = this.sql
+      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to, ENGAGEMENT_EVENT)
+      .toArray()
+      .map((r) => ({ name: r.name, uniques: Number(r.n) }));
+    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to, ENGAGEMENT_EVENT).toArray()[0]?.n ?? 0);
+    return { total, names };
   }
 
   /** From when raw events in [from, to) carry who sent them, or null when none do. */

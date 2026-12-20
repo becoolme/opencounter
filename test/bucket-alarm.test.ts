@@ -122,7 +122,7 @@ type BucketLike = {
   deleteEvent(name: string): Promise<unknown>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
-  overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null; uvRangeError?: { code: string; message: string } | null } | null>;
+  overview(a: { uvRange?: { from: number; to: number }; stats?: { from: number; to: number } }): Promise<{ stats?: { stats: { value: number | null }[] } | null; uvRange: { total: number; names: unknown[] } | null; uvRangeError?: { code: string; message: string } | null } | null>;
   addStat(id: string, body: Record<string, unknown>): Promise<Record<string, unknown> | "full" | { error: string } | null>;
   listStats(q: { from: number; to: number; comparison?: { mode: "previous" | "yesterday" | "lastWeek" | "weekAverage"; timeZone: string } }): Promise<{ stats: Record<string, unknown>[] } | null>;
   compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
@@ -1236,6 +1236,35 @@ describe("raw scan limits", () => {
       expect(overview?.uvRange).toBeNull();
       expect(overview?.uvRangeError).toMatchObject({ code: "raw_scan_limit_exceeded" });
       expect(overview?.uvRangeError?.message).toMatch(/shorter range/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps filtered cards and range visitors on a busy day", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * 60 * MIN);
+      const { db, bucket } = await bucketHarness("90");
+      // Visitors alone use 2 x 200,000 rows and the two cards another 2 x 200,000: more than one
+      // 500,000-row budget would allow if they shared it.
+      const rows = 200_000;
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'fetch', NULL, NULL, NULL, NULL, 'v' || (x % 7000), CASE WHEN x % 8 = 0 THEN '{"provider":"b"}' ELSE '{"provider":"a"}' END, 1, NULL FROM seq`,
+      ).run(rows, T0 + 1, T0);
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('raw_visitors_since', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run(String(T0));
+      for (const provider of ["a", "b"]) {
+        const added = await bucket.addStat(`st_${provider}`, { label: provider, name: "fetch", where: [{ key: "provider", value: provider }] });
+        expect(added).not.toMatchObject({ error: expect.any(String) });
+      }
+
+      const range = { from: T0, to: T0 + 60 * MIN };
+      const overview = await bucket.overview({ uvRange: range, stats: range });
+      expect(overview?.uvRangeError).toBeNull();
+      expect(overview?.uvRange).toEqual({ total: 7000, names: [{ name: "fetch", uniques: 7000 }] });
+      expect(overview?.stats?.stats.map((s) => s.value)).toEqual([rows - rows / 8, rows / 8]);
     } finally {
       vi.useRealTimers();
     }

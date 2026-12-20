@@ -465,10 +465,11 @@ counts back from `to`.
 
 **Raw scan limits.** Reads that inspect raw events are bounded so one read cannot monopolize a bucket: a property
 breakdown or property-key list, a stat, chart series, comparison or alert window with property filters, and a range-wide
-unique count may scan at most 25,000 candidate raw rows in one scan. Candidates are counted through the `(name, ts)` or
+unique count may scan at most 250,000 candidate raw rows in one scan. Candidates are counted through the `(name, ts)` or
 `(ts)` index before the scan; property filters do not reduce the count because properties are not indexed. The raw scans
-of one stats, charts-data, compare or overview request share a 50,000-row budget per bucket; a read that inspects the
-same candidate set in several aggregation passes charges each pass against that budget. Over either bound the answer
+of one stats, charts-data, compare or overview request share a 500,000-row budget per bucket; a read that inspects the
+same candidate set in several aggregation passes charges each pass against that budget. Overview range visitors have a
+separate budget of the same size, so they never use up that of the stats. Over either bound the answer
 is explicit and suggests a shorter range rather than returning partial numbers as complete: breakdowns, property lists
 and ad-hoc comparisons return `400` with `raw_scan_limit_exceeded` or `raw_scan_budget_exceeded`; stats mark only the
 affected cards unavailable with `scanError`; chart data carries a per-chart `error`; overview range visitors return

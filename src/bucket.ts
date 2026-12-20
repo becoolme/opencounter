@@ -891,10 +891,10 @@ export class Bucket extends DurableObject<Env> {
    * Visitors over exactly [from, to), or null when raw events do not cover the whole range. None
    * when no raw event ever recorded who sent it, as the daily counts would also have none.
    */
-  private rangeUniques(from: number, to: number, scanBudget = rawScanBudget()) {
+  private rangeUniques(from: number, to: number) {
     if (this.rawCoverageFrom(from, to) > from) return null;
     if (this.store.rawUniquesFrom(from, to) === null) return { total: 0, names: [] };
-    return this.store.rangeUniques(from, to, scanBudget);
+    return this.store.rangeUniques(from, to);
   }
 
   /** From when raw events are kept, for a query that starts at `from`; `to` when none are kept. */
@@ -1174,12 +1174,12 @@ export class Bucket extends DurableObject<Env> {
     return stats.map((s) => evalOne(s.id, []));
   }
 
-  private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }, sharedScanBudget?: RawScanBudget) {
+  private statCounts(q: { from: number; to: number; comparison?: { mode: StatComparisonMode; timeZone: string } }) {
     const stats = this.stats.list();
     const byId = new Map(stats.map((s) => [s.id, s]));
     const rawFrom = this.rawCoverageFrom(q.from, q.to);
     const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
-    const scanBudget = sharedScanBudget ?? rawScanBudget();
+    const scanBudget = rawScanBudget();
     const counts = this.evaluateStats(stats, q.from, q.to, rawFrom, { exactCompleteFrom: rawCompleteFrom, scanBudget });
     const mode = q.comparison?.mode ?? "off";
     // Every stat in a baseline window is read in one batch; the week average reuses the same batch
@@ -1274,12 +1274,12 @@ export class Bucket extends DurableObject<Env> {
       const failing = failingName(names, a.series.name);
       reasons = failing ? { name: failing.name, from: a.series.from, to: a.series.to, limit: a.top.reasons } : null;
     }
-    const scanBudget = rawScanBudget();
     let uvRange: { total: number; names: { name: string; uniques: number }[] } | null = null;
     let uvRangeError: RawScanErrorInfo | null = null;
     if (a.uvRange) {
       try {
-        uvRange = this.rangeUniques(a.uvRange.from, a.uvRange.to, scanBudget);
+        // Has its own budget, so a busy bucket's visitor count leaves the stat cards all of theirs.
+        uvRange = this.rangeUniques(a.uvRange.from, a.uvRange.to);
       } catch (err) {
         uvRangeError = rawScanErrorInfo(err);
         if (!uvRangeError) throw err;
@@ -1297,7 +1297,7 @@ export class Bucket extends DurableObject<Env> {
       uvRangeError,
       marks: a.marks ? this.marks.list("", a.marks) : null,
       recent: a.recent ? s.recent(a.recent) : null,
-      stats: a.stats ? this.statCounts(a.stats, scanBudget) : null,
+      stats: a.stats ? this.statCounts(a.stats) : null,
       each: each ? each.names.map((name) => ({ name, series: s.series({ ...each.base, name }) })) : [],
       reasons: reasons ? { name: reasons.name, rows: s.reasons(reasons), used: s.reasonCount(reasons.name) } : null,
       limits: s.limits(),
