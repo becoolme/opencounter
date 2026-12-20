@@ -5,6 +5,17 @@ export function normalizeOrigin(raw: string): string {
   return raw.trim().toLowerCase().replace(/\/+$/, "");
 }
 
+/** A key's allowed origins, normalized and without repeats; null when it takes any, or an `error` for a bad list. */
+export function parseOrigins(raw: unknown): { origins: string[] | null } | { error: string } {
+  if (raw === undefined || raw === null) return { origins: null };
+  if (!Array.isArray(raw) || raw.length > 10) return { error: "origins must be a list of at most 10 origins" };
+  const origins = raw.map((o) => (typeof o === "string" ? normalizeOrigin(o) : ""));
+  for (const o of origins) {
+    if (!ORIGIN_RE.test(o)) return { error: `"${o}" is not an origin like https://example.com or https://*.example.com` };
+  }
+  return { origins: origins.length ? [...new Set(origins)] : null };
+}
+
 function effectivePort(protocol: string, port: string): string {
   if (port) return port;
   return protocol === "https:" ? "443" : "80";

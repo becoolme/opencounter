@@ -10,7 +10,7 @@ const { allKey, createCore, multiKey, ownerAdmin, ownerTenancy, systemAdmin } = 
 type Principal = entry.Principal;
 
 /** Bindings over canned objects: bucket `web` and project `team` belong to `u1`. `calls` lists every RPC made. */
-function fake() {
+function fake(more: Record<string, () => unknown> = {}) {
   const calls: string[] = [];
   const object = (kind: string, methods: Record<string, () => unknown>) =>
     new Proxy({}, {
@@ -30,6 +30,7 @@ function fake() {
     propKeys: () => ({ keys: [], rawFrom: 0 }),
     ingestEngagement: () => ({ accepted: 1, raw: 1 }),
     recordIngestRejection: () => true,
+    ...more,
   };
   const registry = {
     getProject: () => ({ name: "team", buckets: ["web"], generation: 1 }),
@@ -94,6 +95,65 @@ describe("read-only callers", () => {
       expect([path, (await rest(who, path)).status]).toEqual([path, 200]);
       expect([path, (await call()).ok]).toEqual([path, true]);
     }
+  });
+});
+
+describe("ingest key management", () => {
+  const saved = { id: "ing_1", label: null, prefix: "oc_web_", origins: null, interactions: false, createdAt: "", lastUsedAt: null };
+
+  it("is refused to read-only callers before the bucket is asked", async () => {
+    const { env, calls } = fake();
+    const core = createCore(env);
+    const reader: Principal = { kind: "bucket", name: "web", access: "read" };
+    for (const result of [
+      await core.manage.listIngestKeys(reader, "web"),
+      await core.manage.createIngestKey(reader, "web"),
+      await core.manage.deleteIngestKey(reader, "web", "ing_1"),
+      await core.manage.rotateIngestKeys(reader, "web"),
+    ]) expect(result).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(calls).toEqual([]);
+  });
+
+  it("allows a bucket's manage key on its own bucket only", async () => {
+    const core = createCore(fake({ listIngestKeys: () => [saved], rotateKey: () => saved }).env);
+    const manager: Principal = { kind: "bucket", name: "web", access: "manage" };
+    expect(await core.manage.listIngestKeys(manager, "web")).toEqual({ ok: true, value: [saved] });
+    expect(await core.manage.rotateIngestKeys(manager, "web")).toMatchObject({ ok: true, value: { bucket: "web", ingestKey: expect.stringMatching(/^oc_web_/) } });
+    expect((await core.manage.rotateIngestKeys(manager, "other")).ok).toBe(false);
+  });
+
+  it("refuses bad settings the way REST does, without touching the bucket's keys", async () => {
+    const bad: [unknown, string][] = [
+      [{ label: "x".repeat(101) }, "label must be a string of at most 100 characters"],
+      [{ label: 1 }, "label must be a string of at most 100 characters"],
+      [{ origins: "https://a.example" }, "origins must be a list of at most 10 origins"],
+      [{ origins: ["javascript:alert(1)"] }, '"javascript:alert(1)" is not an origin like https://example.com or https://*.example.com'],
+      [{ origins: ["https://a.example"], interactions: "yes" }, "interactions must be true or false"],
+      [{ interactions: true }, "interactions are for browser keys with origins"],
+    ];
+    for (const [input, message] of bad) {
+      const { env, calls } = fake();
+      const core = createCore(env);
+      const error = { code: "invalid_input", message };
+      expect(await core.manage.createIngestKey(systemAdmin(), "web", input as entry.CoreIngestKeyInput)).toEqual({ ok: false, error });
+      expect(await core.manage.rotateIngestKeys(systemAdmin(), "web", input as entry.CoreIngestKeyInput)).toEqual({ ok: false, error });
+      for (const path of ["ingest-keys", "rotate-key"]) {
+        const res = await handleRequest(new Request(`https://x/v1/buckets/web/${path}`, { method: "POST", body: JSON.stringify(input) }), env, systemAdmin());
+        expect([res.status, await res.json()]).toEqual([400, { error: { code: "invalid_query", message } }]);
+      }
+      expect(calls.filter((c) => c.startsWith("bucket."))).toEqual([]);
+    }
+    const nothing = await createCore(fake().env).manage.createIngestKey(systemAdmin(), "web", null as unknown as entry.CoreIngestKeyInput);
+    expect(nothing).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+  });
+
+  it("tells a missing bucket from a full one", async () => {
+    const core = createCore(fake().env);
+    expect(await core.manage.createIngestKey(systemAdmin(), "web")).toMatchObject({ ok: false, error: { code: "too_many_keys" } });
+    expect(await core.manage.createIngestKey(systemAdmin(), "gone")).toMatchObject({ ok: false, error: { code: "bucket_not_found" } });
+    expect(await core.manage.listIngestKeys(systemAdmin(), "gone")).toMatchObject({ ok: false, error: { code: "bucket_not_found" } });
+    expect(await core.manage.rotateIngestKeys(systemAdmin(), "gone")).toMatchObject({ ok: false, error: { code: "bucket_not_found" } });
+    expect(await core.manage.deleteIngestKey(systemAdmin(), "web", "ing_0")).toMatchObject({ ok: false, error: { code: "key_not_found" } });
   });
 });
 

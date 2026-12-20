@@ -40,6 +40,12 @@ export default {
       return json(await core.manage.setBucketRetention(who, retention[1]!, await body(request)));
     }
 
+    const keys = /^\/core\/buckets\/([a-z0-9][a-z0-9-]{0,62})\/ingest-keys(?:\/([a-z0-9_]+))?$/.exec(path);
+    if (keys && request.method === "GET") return json(await core.manage.listIngestKeys(who, keys[1]!));
+    if (keys && keys[2] === "rotate" && request.method === "POST") return json(await core.manage.rotateIngestKeys(who, keys[1]!, await body(request)));
+    if (keys && !keys[2] && request.method === "POST") return json(await core.manage.createIngestKey(who, keys[1]!, await body(request)));
+    if (keys?.[2] && request.method === "DELETE") return json(await core.manage.deleteIngestKey(who, keys[1]!, keys[2]));
+
     const projectWrite = /^\/core\/projects\/([a-z0-9][a-z0-9-]{0,62})$/.exec(path);
     if (projectWrite && request.method === "PUT") {
       const input = await body(request);

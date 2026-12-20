@@ -22,14 +22,13 @@ import {
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
 import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
-import { ORIGIN_RE, normalizeOrigin } from "./origins";
+import { parseOrigins } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
 import { MAX_QUERY_TIME, METRICS, autoInterval, parseRange, renderEmbed, renderEmbedError, type EmbedOptions, type Metric } from "./embed";
 import {
   generateAllKey,
   generateApiKey,
-  generateIngestKey,
   keyPrefix,
   generateProjectKey,
   isAllKey,
@@ -186,7 +185,6 @@ const SHARE_PREFIX = "ocs_";
 const SHARE_TOKEN_RE = /^ocs_([0-9a-f]{32})$/;
 const MAX_POINTS = 2000;
 const MAX_API_KEYS = 100;
-const MAX_INGEST_KEYS = 20;
 const MAX_ALL_KEYS = 100;
 /** At most this many projects, and this many buckets, in one limited key's scope. */
 const MAX_KEY_SCOPE = 100;
@@ -257,11 +255,14 @@ function coreFailure(err: CoreError, headers?: Record<string, string>): Response
   const status =
     err.code === "unauthorized" ? 401
     : err.code === "forbidden" ? 403
-    : err.code === "bucket_not_found" || err.code === "project_not_found" || err.code === "monitoring_not_found" ? 404
-    : err.code === "bucket_taken" || err.code === "project_taken" || err.code === "project_full" || err.code === "bucket_exists" || err.code === "buckets_need_project" || err.code === "project_has_buckets" ? 409
+    : err.code === "bucket_not_found" || err.code === "project_not_found" || err.code === "monitoring_not_found" || err.code === "key_not_found" ? 404
+    : err.code === "bucket_taken" || err.code === "project_taken" || err.code === "project_full" || err.code === "bucket_exists" || err.code === "buckets_need_project" || err.code === "project_has_buckets" || err.code === "too_many_keys" ? 409
     : 400;
   return error(status, err.code, err.message, { ...(err.details ? { details: err.details } : {}), ...(err.buckets ? { buckets: err.buckets } : {}) }, headers);
 }
+
+/** The ingest-key endpoints have always answered bad settings with `invalid_query`. */
+const ingestKeyFailure = (err: CoreError) => coreFailure(err.code === "invalid_input" ? { ...err, code: "invalid_query" } : err);
 
 async function route(req: Request, env: Env, as?: Principal, options: HandleOptions = {}): Promise<Response> {
   const url = new URL(req.url);
@@ -1550,7 +1551,8 @@ async function bucketAction(
 
   const ingestMatch = /^DELETE \/ingest-keys\/([a-z0-9_]+)$/.exec(action);
   if (ingestMatch) {
-    return (await stub.deleteIngestKey(ingestMatch[1]!)) ? json(200, { deleted: ingestMatch[1] }) : error(404, "key_not_found", "No such ingest key");
+    const deleted = await core.manage.deleteIngestKey(who!, bucket, ingestMatch[1]!);
+    return deleted.ok ? json(200, deleted.value) : coreFailure(deleted.error);
   }
   const keyMatch = /^DELETE \/keys\/([a-z0-9_]+)$/.exec(action);
   if (keyMatch) {
@@ -1697,22 +1699,16 @@ async function bucketAction(
     }
     case "POST /rotate-key": {
       // Revokes every ingest key of the bucket; POST /ingest-keys adds one beside the others.
-      const key = generateIngestKey(bucket);
-      const made = await stub.rotateKey(await ingestKeyRequest(req, key));
-      return made ? json(200, { bucket, ...made, ingestKey: key }) : missing();
+      const made = await core.manage.rotateIngestKeys(who!, bucket, await readJson(req));
+      return made.ok ? json(200, made.value) : ingestKeyFailure(made.error);
     }
     case "GET /ingest-keys": {
-      const keys = await stub.listIngestKeys();
-      return keys ? json(200, { bucket, keys }) : missing();
+      const keys = await core.manage.listIngestKeys(who!, bucket);
+      return keys.ok ? json(200, { bucket, keys: keys.value }) : coreFailure(keys.error);
     }
     case "POST /ingest-keys": {
-      const key = generateIngestKey(bucket);
-      const made = await stub.createIngestKey({ ...(await ingestKeyRequest(req, key)), max: MAX_INGEST_KEYS });
-      if (!made) {
-        if (!(await stub.info())) return missing();
-        return error(409, "too_many_keys", `A bucket can have at most ${MAX_INGEST_KEYS} ingest keys`);
-      }
-      return json(201, { bucket, ...made, ingestKey: key });
+      const made = await core.manage.createIngestKey(who!, bucket, await readJson(req));
+      return made.ok ? json(201, made.value) : ingestKeyFailure(made.error);
     }
     case "GET /keys": {
       const keys = await stub.listApiKeys();
@@ -2073,32 +2069,13 @@ async function bucketAction(
 }
 
 /** The fields of a new key, from a `POST …/keys` body. `access` is "read" (the default) or "manage". */
-/** A new ingest key's stored fields; the body may name it with `label` and allowed browser `origins`. */
-async function ingestKeyRequest(req: Request, key: string) {
-  const body = await readJson(req);
-  const label = body.label ?? null;
-  if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
-  const origins = parseOrigins(body.origins);
-  if (body.interactions !== undefined && typeof body.interactions !== "boolean") throw bad("interactions must be true or false");
-  const interactions = body.interactions === true;
-  if (interactions && !origins) throw bad("interactions are for browser keys with origins");
-  return {
-    id: `ing_${randomHex(8)}`,
-    hash: await sha256Hex(key),
-    prefix: keyPrefix(key),
-    label: label === null ? null : (label as string).trim() || null,
-    origins,
-    interactions,
-  };
-}
-
 async function keyRequest(req: Request, key: string, scoped = false) {
   const body = await readJson(req);
   const label = body.label ?? null;
   if (label !== null && (typeof label !== "string" || label.length > 100)) throw bad("label must be a string of at most 100 characters");
   const access = body.access ?? "read";
   if (access !== "read" && access !== "manage") throw bad('access must be "read" or "manage"');
-  const origins = parseOrigins(body.origins);
+  const origins = embedOrigins(body.origins);
   // Embeds carry their key in the page, so only read-only keys go there.
   if (origins && access === "manage") throw bad("origins are for embedding, which takes read-only keys only");
   const scope = parseKeyScope(body);
@@ -3225,14 +3202,10 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 }
 
 /** Sites allowed to embed charts, e.g. `https://example.com` or `https://*.example.com`. */
-function parseOrigins(raw: unknown): string[] | null {
-  if (raw === undefined || raw === null) return null;
-  if (!Array.isArray(raw) || raw.length > 10) throw bad("origins must be a list of at most 10 origins");
-  const origins = raw.map((o) => (typeof o === "string" ? normalizeOrigin(o) : ""));
-  for (const o of origins) {
-    if (!ORIGIN_RE.test(o)) throw bad(`"${o}" is not an origin like https://example.com or https://*.example.com`);
-  }
-  return origins.length ? [...new Set(origins)] : null;
+function embedOrigins(raw: unknown): string[] | null {
+  const parsed = parseOrigins(raw);
+  if ("error" in parsed) throw bad(parsed.error);
+  return parsed.origins;
 }
 
 const EMBED_THEMES = ["auto", "light", "dark"] as const;

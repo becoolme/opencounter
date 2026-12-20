@@ -1967,9 +1967,15 @@ the same ISO strings as the standalone API. Ingest uses its own result union bec
 
 | Group | Methods |
 | --- | --- |
-| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
+| `core.manage` | `createBucket`, `listBuckets`, `getBucket`, `deleteBucket`; `createIngestKey`, `listIngestKeys`, `deleteIngestKey`, `rotateIngestKeys`; `get`/`setBucketRetention`; `list`/`get`/`set`/`clearMonitoring`; `putProject`, `listProjects`, `getProject`, `deleteProject`, `setProjectPublic`; `get`/`setProjectRetention`; `get`/`setGlobalRetention` |
 | `core.ingest` | `record(key, event, context?)`, `recordBatch(key, eventOrBatch, context?)`, `recordEngagement(key, updateOrBatch, context?)` |
 | `core.query` | `summaries`, `series`, `recent`, `breakdown`, `properties` |
+
+The ingest-key methods need an admin or manage caller. `createIngestKey(caller, bucket, { label, origins, interactions })`
+adds a key beside the bucket's others (at most 20, then `too_many_keys`), and `rotateIngestKeys`, with the same optional
+settings, revokes every key and returns one new one. Both return the key's record plus `ingestKey`, the secret itself,
+which is shown only then: `listIngestKeys` never returns it. `deleteIngestKey(caller, bucket, id)` revokes one key at
+once, or answers `key_not_found`. The settings mean the same as in [Ingest keys](#ingest-keys).
 
 `recordBatch` accepts one event, an array or `{ events: [...] }` and applies the same validation, type checks, batch limits,
 public-key origin rules, rate controls and 24-hour idempotency window as `POST /v1/events`. Ingest methods take parsed
@@ -1999,7 +2005,7 @@ start reported as the start because the request and bucket clocks are read momen
 Retention settings are hierarchical (global, project, bucket), never let a coarser tier expire before a finer one, and are
 pushed to existing buckets when changed.
 
-The standalone service uses this same Core implementation for ingest, bucket and project lifecycle, retention,
+The standalone service uses this same Core implementation for ingest, ingest keys, bucket and project lifecycle, retention,
 monitoring, project visibility, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
 live sockets, charts, alerts, archive reads and other transport-specific features remain outside the Core contract.
 
