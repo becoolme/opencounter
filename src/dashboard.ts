@@ -668,13 +668,13 @@ button.ev:hover{background:var(--sel)}
 .mrow .x{border:0;background:none;color:var(--fail-ink);font-size:12px;padding:0}
 .mrow .x:hover,.krow .x:hover{text-decoration:underline}
 .mrow .x:hover{color:var(--fail-ink)}
-.mform{display:grid;gap:10px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg)}
+.mform{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg)}
 .mform[hidden]{display:none}
 .mform label[hidden]{display:none}
 .mform label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
 .mform input,.mform textarea{width:100%;padding:6px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:13px;color:var(--ink)}
 .mform textarea{min-height:56px;resize:vertical}
-.mform .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mform .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .mform .chk{flex-direction:row;align-items:center;gap:8px;color:var(--ink2);font-size:12.5px}
 .mform .chk input{width:auto}
 .mform .row{display:flex;gap:10px;align-items:center}
@@ -745,13 +745,15 @@ button.ev:hover{background:var(--sel)}
 .chlegend .tr{color:var(--mark);font-size:11px;text-decoration:none}
 .chmeta{padding:0 18px 12px;color:var(--muted);font-size:12px}
 .chmeta span+span::before{content:" · "}
-.chform .cser{display:grid;grid-template-columns:minmax(120px,1.25fr) 112px 88px minmax(100px,1fr) 78px 74px 96px 60px minmax(150px,1.4fr) auto;gap:8px;align-items:end;padding:10px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}
+.chform{container-type:inline-size}
+.chform .cser{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px 8px;align-items:end;padding:10px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}
 .chform .cser+.cser{margin-top:8px}
 .chform input[type=text],.chform input[type=number],.chform select{height:32px;padding:4px 7px}
-.chform .x{align-self:center;height:28px}
-.chform .hint{grid-column:1/-1;margin-top:-4px;color:var(--faint);font-size:11.5px}
-@media (max-width:1100px){.chform .cser{grid-template-columns:repeat(5,minmax(0,1fr))}.chform .x{grid-column:5}}
-@media (max-width:760px){.chform .cser{grid-template-columns:1fr 1fr}.chform .x{grid-column:2}.chsvg{height:220px}.chlegend{gap:5px 10px;font-size:12px}}
+.chform .cser .w2{grid-column:span 2}
+.chform .x{justify-self:end;height:32px}
+.chform .hint{grid-column:1/-1;margin-top:-2px;color:var(--faint);font-size:11.5px}
+@container (max-width:620px){.chform .cser{grid-template-columns:repeat(2,minmax(0,1fr))}.chform .x{grid-column:2}.chform .cser .w2.wh1{grid-column:auto}}
+@media (max-width:760px){.chsvg{height:220px}.chlegend{gap:5px 10px;font-size:12px}}
 
 .active-pages{border-top:1px solid var(--line);padding:12px 18px 14px;background:var(--sel)}
 .active-pages[hidden]{display:none}
@@ -5360,7 +5362,7 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
       where.addEventListener("input", () => { r.where = where.value.trim(); });
       const drop = el("button", { type: "button", class: "btn small x", text: "Remove", disabled: rows.length === 1, onclick: () => { rows.splice(i, 1); renderRows(); } });
       return el("div", { class: "cser" },
-        el("label", {}, "Event", name),
+        el("label", { class: "w2" }, "Event", name),
         el("label", {}, "Metric", metricPick(r.metric, (v) => { r.metric = v; })),
         el("label", {}, "Outcome", smallPick([["all", "all"], ["ok", "ok"], ["fail", "fail"], ["none", "no status"]], r.status, (v) => { r.status = v; })),
         el("label", {}, "Label", label),
@@ -5368,7 +5370,7 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
         el("label", {}, "Axis", smallPick([["left", "left"], ["right", "right"]], r.axis, (v) => { r.axis = v; })),
         el("label", {}, "Group by", group),
         el("label", {}, "Top N", topN),
-        el("label", {}, "Filters JSON", where),
+        el("label", { class: "w2 wh1" }, "Filters JSON", where),
         drop,
         el("span", { class: "hint", text: "Color is optional hex such as 12a36e. Filters are a JSON object of exact property values. Group by splits a series into its top property values." }));
     }));
