@@ -172,6 +172,18 @@ function freshness(options: FreshnessOptions): { expectedIntervalMs?: number; gr
 
 /** Matches the server's per-request limit. */
 const MAX_BATCH = 500;
+/** Longest Retry-After wait honored, so a bad header cannot overflow a timer. */
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
+
+function retryAfterMs(res: Response, now = Date.now()): number | null {
+  const raw = res.headers?.get?.("retry-after");
+  if (!raw) return null;
+  const value = raw.trim();
+  if (/^\d+$/.test(value)) return Math.min(Number(value) * 1000, MAX_RETRY_AFTER_MS);
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) return null;
+  return Math.min(Math.max(0, at - now), MAX_RETRY_AFTER_MS);
+}
 
 export function createClient(options: ClientOptions): OpenCounter {
   return new OpenCounter(options);
@@ -188,6 +200,9 @@ export class OpenCounter {
   private readonly maxAttempts: number;
   private readonly fetchImpl: typeof fetch;
   private readonly onError: (error: Error, dropped: number) => void;
+  private lastError: Error | null = null;
+  /** Automatic sends wait until then, as the last refusal's Retry-After asked. */
+  private notBefore = 0;
 
   constructor(private readonly options: ClientOptions) {
     if (!options.disabled && !options.key) throw new Error("[opencounter] key is required: the bucket's ingest key, oc_<bucket>_…");
@@ -223,7 +238,7 @@ export class OpenCounter {
     const time = ts === undefined ? Date.now() : ts instanceof Date ? ts.getTime() : typeof ts === "string" ? Date.parse(ts) : ts;
     this.queue.push({ event: { ...rest, ts: time }, attempts: 0 });
 
-    if (this.queue.length >= this.flushAt) void this.flush();
+    if (this.queue.length >= this.flushAt && Date.now() >= this.notBefore) void this.enqueueDrain(true);
     else this.schedule();
   }
 
@@ -292,47 +307,71 @@ export class OpenCounter {
     this.track(name, { ...options, ok });
   }
 
-  /** Sends everything queued. Never rejects; failures go to `onError`. */
+  /**
+   * Sends everything queued, without waiting out an earlier `Retry-After`. Never rejects; failures
+   * go to `onError`.
+   */
   flush(): Promise<void> {
+    return this.enqueueDrain(false);
+  }
+
+  private enqueueDrain(automatic: boolean): Promise<void> {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.chain = this.chain.then(() => this.drain());
+    this.chain = this.chain.then(() => this.drain(automatic));
     return this.chain;
   }
 
-  /** Flushes and stops the timer. Call before the process exits. */
+  /** Flushes and stops the timer. Call before the process exits; undelivered events are reported. */
   async shutdown(): Promise<void> {
     await this.flush();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-  }
-
-  private schedule(): void {
-    if (this.timer || this.flushIntervalMs <= 0) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.flush();
-    }, this.flushIntervalMs);
-    (this.timer as { unref?: () => void }).unref?.();
-  }
-
-  private async drain(): Promise<void> {
-    while (this.queue.length > 0) {
-      const batch = this.queue.splice(0, MAX_BATCH);
-      const outcome = await this.send(batch);
-      if (outcome === "retry") {
-        const keep = batch.filter((q) => ++q.attempts < this.maxAttempts);
-        if (keep.length < batch.length) this.onError(new Error("server unreachable"), batch.length - keep.length);
-        this.queue.unshift(...keep);
-        if (keep.length) this.schedule();
-        return;
-      }
+    if (this.queue.length > 0) {
+      const dropped = this.queue.splice(0).length;
+      this.onError(this.lastError ?? new Error("events were not delivered before shutdown"), dropped);
     }
   }
 
-  private async send(batch: Queued[]): Promise<"done" | "retry"> {
+  private schedule(): void {
+    const delayMs = Math.max(this.flushIntervalMs, this.notBefore - Date.now());
+    if (this.timer || delayMs <= 0) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.enqueueDrain(true);
+    }, delayMs);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  private async drain(automatic: boolean): Promise<void> {
+    // Checked here rather than when queued: a send ahead of this one may have just been refused.
+    if (automatic && this.queue.length > 0 && Date.now() < this.notBefore) {
+      this.schedule();
+      return;
+    }
+    while (this.queue.length > 0) {
+      const batch = this.queue.splice(0, MAX_BATCH);
+      const outcome = await this.send(batch);
+      if (outcome.kind === "retry") {
+        this.lastError = outcome.error;
+        const keep = batch.filter((q) => ++q.attempts < this.maxAttempts);
+        if (keep.length < batch.length) this.onError(outcome.error, batch.length - keep.length);
+        this.queue.unshift(...keep);
+        this.notBefore = outcome.retryAfterMs === null ? 0 : Date.now() + outcome.retryAfterMs;
+        // Events queued during the send may have set a timer that is now too early.
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = null;
+        if (this.queue.length) this.schedule();
+        return;
+      }
+      this.lastError = null;
+      this.notBefore = 0;
+    }
+  }
+
+  private async send(batch: Queued[]): Promise<{ kind: "done" } | { kind: "retry"; error: Error; retryAfterMs: number | null }> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.url, {
@@ -340,14 +379,20 @@ export class OpenCounter {
         headers: { authorization: `Bearer ${this.options.key}`, "content-type": "application/json" },
         body: JSON.stringify({ events: batch.map((q) => q.event) }),
       });
-    } catch {
-      return "retry";
+    } catch (err) {
+      return { kind: "retry", error: err instanceof Error ? err : new Error("network error"), retryAfterMs: null };
     }
-    if (res.ok) return "done";
-    if (res.status === 429 || res.status >= 500) return "retry";
-    // A 4xx will not succeed on retry: wrong key or invalid events.
+    if (res.ok) return { kind: "done" };
     const detail = await res.text().catch(() => "");
-    this.onError(new Error(`HTTP ${res.status} ${detail}`.trim()), batch.length);
-    return "done";
+    const message = `HTTP ${res.status} ${detail}`.trim();
+    if (res.status === 429) {
+      const delay = retryAfterMs(res);
+      const suffix = delay !== null ? `; retry after ${Math.ceil(delay / 1000)}s` : "";
+      return { kind: "retry", error: new Error(`${message}${suffix}`), retryAfterMs: delay };
+    }
+    if (res.status >= 500) return { kind: "retry", error: new Error(message), retryAfterMs: null };
+    // A 4xx will not succeed on retry: wrong key or invalid events.
+    this.onError(new Error(message), batch.length);
+    return { kind: "done" };
   }
 }

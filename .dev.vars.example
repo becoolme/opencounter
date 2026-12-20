@@ -4,3 +4,5 @@ ADMIN_TOKEN=change-me
 # ALERTS_SECRET_KEY=change-me-too
 # Optional sender address for email alert destinations. Also uncomment the EMAIL binding in wrangler.jsonc.
 # ALERTS_EMAIL_FROM=alerts@yourdomain.com
+# Optional combined per-minute requests plus events for each server ingest key (default 60000; 0 turns it off).
+# SERVER_INGEST_RATE_LIMIT=60000

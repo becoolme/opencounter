@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { retentionDays, type Env } from "./env";
+import { serverIngestRateLimit } from "./ingest-rate";
 import { MarkStore, type MarkInput } from "./marks";
 import { ALERT_EVALUATION_BATCH, AlertStore, type AlertIncidentQuery, type AlertMetricSource, type AlertTransitionQuery } from "./alerts";
 import { ALERT_DELIVERY_BACKSTOP_MS, ALERT_DELIVERY_BATCH, ALERT_TESTS_PER_WINDOW, ALERT_TEST_WINDOW_MS, AlertDeliveryStore } from "./alert-deliveries";
@@ -48,7 +49,7 @@ const LIVE_TAG = "live";
 const SHARED_TAG = "shared";
 /** Set by the worker, never by the browser, on a socket a share link opens. */
 export const SHARED_LIVE_HEADER = "x-opencounter-shared-live";
-/** Soft rate controls for a bucket's public ingest keys. */
+/** Soft rate controls for a bucket's ingest keys. */
 export const INGEST_RATE_WINDOW_MS = 60_000;
 export const INGEST_RATE_PER_IP = 120;
 export const INGEST_RATE_PER_KEY = 6_000;
@@ -68,14 +69,26 @@ export class Bucket extends DurableObject<Env> {
   private readonly live = new LiveBuffer();
   private readonly rejections = new RejectionDiagnostics();
   private liveTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Fixed-window request counters for ingest rate controls, keyed by key and visitor address. */
+  /**
+   * Fixed-window request and event counters for ingest rate controls, keyed by key and visitor
+   * address. They live in memory only and start again when the bucket restarts.
+   */
   private readonly ingestRate = new Map<string, { windowStart: number; count: number }>();
 
-  private allowIngest(keyId: string, clientIp: string | null, now: number): boolean {
+  /** The same counters for server keys, one entry per key. */
+  private readonly serverIngestRate = new Map<string, { windowStart: number; count: number }>();
+
+  private pruneIngestRate(now: number): boolean {
     if (this.ingestRate.size > 10_000) {
       for (const [k, v] of this.ingestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.ingestRate.delete(k);
       if (this.ingestRate.size > 10_000) return false;
     }
+    return true;
+  }
+
+  /** Browser keys keep their fixed per-visitor-IP and per-key request limits. */
+  private allowBrowserIngest(keyId: string, clientIp: string | null, now: number): boolean {
+    if (!this.pruneIngestRate(now)) return false;
     const check = (id: string, limit: number): boolean => {
       const current = this.ingestRate.get(id);
       if (!current || now - current.windowStart >= INGEST_RATE_WINDOW_MS) {
@@ -88,6 +101,26 @@ export class Bucket extends DurableObject<Env> {
     };
     if (clientIp && !check(`ip:${keyId}:${clientIp}`, INGEST_RATE_PER_IP)) return false;
     return check(`key:${keyId}`, INGEST_RATE_PER_KEY);
+  }
+
+  /**
+   * Unrestricted server keys get one combined per-key budget, counting one unit per request plus
+   * one per event (or engagement update), with no per-IP limit. A limit of 0 turns it off.
+   */
+  private allowServerIngest(keyId: string, now: number, units: number): boolean {
+    const limit = serverIngestRateLimit(this.env);
+    if (limit === 0) return true;
+    const current = this.serverIngestRate.get(keyId);
+    if (!current || now - current.windowStart >= INGEST_RATE_WINDOW_MS) {
+      if (units > limit) return false;
+      // One entry per active key; a new window also drops the entries of keys no longer in use.
+      for (const [k, v] of this.serverIngestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.serverIngestRate.delete(k);
+      this.serverIngestRate.set(keyId, { windowStart: now, count: units });
+      return true;
+    }
+    if (current.count + units > limit) return false;
+    current.count += units;
+    return true;
   }
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -351,7 +384,9 @@ export class Bucket extends DurableObject<Env> {
     if (key.origins) {
       const pageviewOnly = (e: NormalizedEvent) => e.name !== "$pv" && !(key.interactions && e.type === undefined && e.expectedIntervalMs === undefined);
       if (events.some((e) => pageviewOnly(e) || e.expectedIntervalMs !== undefined)) return "forbidden";
-      if (!this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+      if (!this.allowBrowserIngest(key.id, clientIp, now)) return "rate_limited";
+    } else if (!this.allowServerIngest(key.id, now, 1 + events.length)) {
+      return "rate_limited";
     }
     if (name !== null) this.rememberName(name);
     const retention = this.retention();
@@ -400,7 +435,11 @@ export class Bucket extends DurableObject<Env> {
     const key = this.store.useIngestKeyInfo(keyHash, now);
     if (!key) return "unauthorized";
     if (!originAllowed(key.origins, origin)) return "forbidden";
-    if (key.origins && !this.allowIngest(key.id, clientIp, now)) return "rate_limited";
+    if (key.origins) {
+      if (!this.allowBrowserIngest(key.id, clientIp, now)) return "rate_limited";
+    } else if (!this.allowServerIngest(key.id, now, 1 + updates.length)) {
+      return "rate_limited";
+    }
     const retention = this.retention();
     if (this.store.isDeleting()) return "deleting";
     const raw = this.store.insertEngagementUpdates(updates, now, retention.raw !== 0, this.store.keptFrom(retention, now).raw);
@@ -892,12 +931,16 @@ export class Bucket extends DurableObject<Env> {
    * Authenticates an ingest key and remembers its rejected entries in the same call. A wrong or
    * revoked key leaves no diagnostic anywhere, and never one in another bucket.
    */
-  async recordIngestRejection(keyHash: string, entries: RejectionInput[], origin: string | null, ip: string | null): Promise<boolean> {
+  async recordIngestRejection(keyHash: string, entries: RejectionInput[], origin: string | null, ip: string | null): Promise<boolean | "rate_limited"> {
     if (!this.store.isReady()) return false;
     const now = Date.now();
     const key = this.store.useIngestKeyInfo(keyHash, now);
     if (!key || !originAllowed(key.origins, origin)) return false;
-    if (key.origins && !this.allowIngest(key.id, ip, now)) return false;
+    if (key.origins) {
+      if (!this.allowBrowserIngest(key.id, ip, now)) return false;
+    } else if (!this.allowServerIngest(key.id, now, 1)) {
+      return "rate_limited";
+    }
     this.rememberRejections(entries);
     return true;
   }

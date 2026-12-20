@@ -16,6 +16,11 @@ export interface Env {
   PUBLIC_BASE_URL?: string;
   /** Days to keep raw events; hourly counts are kept forever. "0" keeps no raw events. */
   RAW_RETENTION_DAYS?: string;
+  /**
+   * Combined requests and events per minute allowed for each unrestricted server ingest key.
+   * Default 60,000; "0" turns the limit off. Browser keys keep their fixed limits.
+   */
+  SERVER_INGEST_RATE_LIMIT?: string;
   /** Optional R2 bucket: raw events are written here before retention removes them. */
   ARCHIVE?: R2Bucket;
 }

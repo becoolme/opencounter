@@ -783,22 +783,21 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   let sentAny = false;
   const sentAt: number[] = [];
 
-  const log = (...parts: unknown[]) => {
-    if (!config.debug || !consoleImpl) return;
+  const print = (level: "debug" | "warn", parts: unknown[]) => {
     try {
-      consoleImpl.debug("[opencounter]", ...parts);
+      consoleImpl?.[level]("[opencounter]", ...parts);
     } catch {
       // logging must never break the page
     }
   };
-  const warn = (...parts: unknown[]) => {
-    if (!consoleImpl) return;
-    try {
-      if (config.debug) consoleImpl.warn("[opencounter]", ...parts);
-    } catch {
-      // ignore
-    }
+  const log = (...parts: unknown[]) => {
+    if (config.debug) print("debug", parts);
   };
+  const warn = (...parts: unknown[]) => {
+    if (config.debug) print("warn", parts);
+  };
+  /** Reports lost events, with or without debug. */
+  const reportSend = (...parts: unknown[]) => print("warn", parts);
   if (!keyValid) {
     warn("not starting: expected a bucket ingest key");
     enabled = false;
@@ -852,14 +851,17 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
           mode: "cors",
           referrerPolicy: "no-referrer",
         } as unknown as RequestInit;
-        const pending = fetchFn(url, init);
-        if (pending && typeof (pending as Promise<unknown>).catch === "function") {
-          (pending as Promise<unknown>).catch((err) => warn("send failed", err));
-        }
+        // Promise.resolve also covers fetch replacements that return a thenable or nothing.
+        Promise.resolve(fetchFn(url, init) as Promise<{ ok: boolean; status: number; headers?: { get(name: string): string | null } } | undefined>).then(
+          (res) => {
+            if (res?.ok === false) reportSend("send refused", res.status, res.headers?.get("retry-after"));
+          },
+          (err) => reportSend("send failed", err),
+        );
         return true;
       }
     } catch (err) {
-      warn("send failed", err);
+      reportSend("send failed", err);
     }
     return false;
   };

@@ -878,6 +878,7 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
       if (!batch.ok) {
         const entries = batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) }));
         const recorded = await bucketStub(parsedKey.bucket).recordIngestRejection(keyHash, entries, context.origin ?? null, ip);
+        if (recorded === "rate_limited") return { kind: "rate_limited" };
         return recorded ? { kind: "invalid", errors: batch.errors } : { kind: "unauthorized" };
       }
       const anons = batch.ips.map((named) => (isBrowser ? `${ip}\n${context.userAgent ?? ""}` : named !== null ? `ip:${named}` : null));
@@ -905,6 +906,7 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
       if (!batch.ok) {
         const entries = batch.errors.map((e) => ({ index: e.index, code: engagementErrorCode(e.message) }));
         const recorded = await bucketStub(parsedKey.bucket).recordIngestRejection(keyHash, entries, context.origin ?? null, ip);
+        if (recorded === "rate_limited") return { kind: "rate_limited" };
         return recorded ? { kind: "invalid", errors: batch.errors } : { kind: "unauthorized" };
       }
       const result = await bucketStub(parsedKey.bucket).ingestEngagement(keyHash, batch.updates, context.origin ?? null, ip);
