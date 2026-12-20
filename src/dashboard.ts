@@ -1458,14 +1458,18 @@ function flushNums() {
 const STEP_MS = { "5m": 300000, "15m": 900000, "1h": 3600000, "1d": 86400000 };
 
 /**
- * A small line of one value over the range; it stretches to its box. A relative line spans its own
- * lowest to highest value, for numbers such as a success rate that move little against zero. Any
- * other line has zero in its span, at the bottom unless a value is negative.
+ * A small line of one value; it stretches to its box. It runs from the first known value at the left
+ * edge to the last at the right, where the dot is: points missing at either end of the range take no
+ * width, so two lines need not share a time scale. A relative line spans its own lowest to highest
+ * value, for numbers such as a success rate that move little against zero. Any other line has zero
+ * in its span, at the bottom unless a value is negative.
  */
 function spark(points, key, color, relative) {
-  const vals = points.map((p) => p[key] ?? null);
-  const real = vals.filter((v) => v !== null);
+  const all = points.map((p) => p[key] ?? null);
+  const known = (v) => v !== null;
+  const real = all.filter(known);
   if (real.length < 2) return el("span", { class: "spark" });
+  const vals = all.slice(all.findIndex(known), all.findLastIndex(known) + 1);
   const low = relative ? Math.min(...real) : Math.min(...real, 0);
   const span = Math.max(...real, 0) - low;
   const n = vals.length;

@@ -1733,6 +1733,34 @@ describe("Stat card drawing", () => {
     expect(ys(-5, 0, 5)).toEqual([22, 12, 2]);
     expect(ys(-5, -5)).toEqual([22, 22]);
   });
+
+  it("spreads a trend line from its first to its last known value over the full width", () => {
+    const svg = (tag: string, attrs: Record<string, unknown>) => fakeEl(tag, attrs);
+    const el = (tag: string, attrs: Record<string, unknown>, ...children: FakeElement[]) => Object.assign(fakeEl(tag, attrs, ...children), { style: {} as Record<string, string> });
+    const spark = new Function("el", "svg", cut("function spark(", "/**") + "; return spark;")(el, svg) as (points: { v?: number | null }[], key: string, color: string, relative?: boolean) => FakeElement;
+    const draw = (...values: (number | null | undefined)[]) => {
+      const nodes = descendants(spark(values.map((v) => ({ v })), "v", "red"));
+      const dot = nodes.find((n) => n.className === "dot") as (FakeElement & { style: Record<string, string> }) | undefined;
+      return {
+        lines: nodes.filter((n) => n.tagName === "polyline").map((n) => n.attrs.points),
+        alone: nodes.filter((n) => n.tagName === "circle").map((n) => n.attrs.cx + "," + n.attrs.cy),
+        dot: dot?.style.top,
+      };
+    };
+    const complete = { lines: ["0.0,22.0 60.0,12.0 120.0,2.0"], alone: [], dot: "8.3%" };
+    expect(draw(0, 5, 10)).toEqual(complete);
+    expect(draw(null, undefined, null, 0, 5, 10)).toEqual(complete);
+    // The dot is pinned to the right edge, so the last known value has to be there too.
+    expect(draw(0, 5, 10, null, null)).toEqual(complete);
+    expect(draw(null, 0, 5, 10, null)).toEqual(complete);
+    // A gap between known values keeps its width and stays a break.
+    expect(draw(null, 0, 10, null, 10, 0, null)).toEqual({ lines: ["0.0,22.0 30.0,2.0", "90.0,2.0 120.0,22.0"], alone: [], dot: "91.7%" });
+    expect(draw(null, 10, null, 0, 10)).toEqual({ lines: ["80.0,22.0 120.0,2.0"], alone: ["0.0,2.0"], dot: "8.3%" });
+    expect(draw(null, 0, 10)).toEqual({ lines: ["0.0,22.0 120.0,2.0"], alone: [], dot: "8.3%" });
+    // Zeros are known values, and one value is no line.
+    expect(draw(0, 0, 10).lines).toEqual(["0.0,22.0 60.0,22.0 120.0,2.0"]);
+    expect(draw(null, 5, null)).toEqual({ lines: [], alone: [], dot: undefined });
+  });
 });
 
 describe("Live stat cards", () => {
