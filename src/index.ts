@@ -2683,10 +2683,11 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
   const statParts = found.filter((p) => p.stats);
   const uvErrors = found.flatMap((p) => (p.uvRangeError ? [{ bucket: p.bucket, ...p.uvRangeError }] : []));
-  const uvRangeError = uvErrors.length
+  const uvRangeScanError = uvErrors.find((e) => e.code === "raw_scan_budget_exceeded") ?? uvErrors[0];
+  const uvRangeError = uvRangeScanError
     ? {
-        code: uvErrors.some((e) => e.code === "raw_scan_budget_exceeded") ? "raw_scan_budget_exceeded" : uvErrors[0]!.code,
-        message: uvErrors[0]!.message,
+        code: uvRangeScanError.code,
+        message: uvRangeScanError.message,
         buckets: uvErrors.map((e) => e.bucket),
       }
     : null;

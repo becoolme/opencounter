@@ -467,7 +467,7 @@ export interface FormulaResolution {
 export interface FormulaResult {
   value: number | null;
   unavailable: FormulaUnavailable | null;
-  /** The input behind `missing_input` or `input_unavailable`, when there is one. */
+  /** The input behind an unavailable result, when there is one. */
   input?: string;
 }
 

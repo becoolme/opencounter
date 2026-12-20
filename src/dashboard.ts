@@ -104,6 +104,9 @@ var STAT_COMPARE_VS = {
 function statDelta(value, comparison, metric, direction) {
   if (!comparison) return null;
   var vs = STAT_COMPARE_VS[comparison.mode] || "the baseline";
+  if (comparison.scanError) {
+    return { cls: "none", text: "— scan limit; use shorter range", title: comparison.scanError.message };
+  }
   if (value === null || value === undefined) {
     return { cls: "none", text: "— no data", title: "Nothing is counted in the current range, so there is nothing to compare with " + vs + "." };
   }
@@ -261,6 +264,7 @@ function evalStatFormula(node, resolve, seconds) {
     if (n.type === "input") {
       const input = resolve(n.id);
       if (!input.found) return bad("missing_input", n.id);
+      if (input.unavailable === "raw_scan_limit_exceeded" || input.unavailable === "raw_scan_budget_exceeded") return bad(input.unavailable, n.id);
       if (input.unavailable || input.value === null || input.value === undefined || !Number.isFinite(input.value)) return bad("input_unavailable", n.id);
       return { ok: true, value: input.value };
     }
@@ -306,8 +310,12 @@ function evaluateStatFormula(source, stats, bucket, selfId, seconds, point) {
     if (!st) return { found: false, value: null };
     if (!st.formula) {
       return point === null || point === undefined
-        ? { found: true, value: st.value === undefined ? null : st.value, unavailable: statInputPartial(st) ? "input_unavailable" : null }
-        : { found: true, value: st.trend && point < st.trend.length ? st.trend[point] : null, unavailable: st.pointUnavailable && st.pointUnavailable[point] };
+        ? { found: true, value: st.value === undefined ? null : st.value, unavailable: st.unavailable ?? (statInputPartial(st) ? "input_unavailable" : null) }
+        : {
+            found: true,
+            value: st.trend && point < st.trend.length ? st.trend[point] : null,
+            unavailable: st.pointUnavailable && point < st.pointUnavailable.length ? st.pointUnavailable[point] : (st.unavailable ?? null),
+          };
     }
     if (id === selfId || stack.includes(id)) return { found: true, value: null, unavailable: "cycle" };
     const key = id + ":" + (point === null || point === undefined ? "h" : point);
@@ -4834,6 +4842,8 @@ function alertsPage(v, main) {
     if (r.condition === "noData" || r.condition === "staleGauge") return durationText(Math.max(0, Math.round(value)));
     return fmt(value, r.metric || "total");
   };
+  const alertReason = (reason) =>
+    reason === "raw_scan_limit_exceeded" || reason === "raw_scan_budget_exceeded" ? reason + "; use a shorter window or narrower filters" : reason;
   const ruleSummary = (r) => {
     let text = r.name + " · ";
     if (r.condition === "noData") text += "no data for " + durationText(r.windowMs);
@@ -4953,7 +4963,7 @@ function alertsPage(v, main) {
       const word = e.outcome === "violation" ? "would violate" : e.outcome === "ok" ? "healthy" : "cannot decide";
       let line = "Preview: " + word + " · observed " + fmtAlert(r.rule, e.observedValue) + " · threshold " + fmtAlert(r.rule, e.threshold);
       if (e.sampleCount !== null && e.sampleCount !== undefined) line += " · samples " + e.sampleCount;
-      if (e.reason) line += " · " + e.reason;
+      if (e.reason) line += " · " + alertReason(e.reason);
       previewBox.textContent = line;
       previewBox.hidden = false;
       msg.textContent = "";
@@ -5043,7 +5053,7 @@ function alertsPage(v, main) {
     const row = el("div", { class: "arow" },
       el("div", { class: "an" }, el("b", { text: r.label }), el("span", { text: (buckets.length > 1 ? r.bucket + " · " : "") + summary })),
       el("span", { class: "astate " + stateClass, text: r.paused ? "paused" : r.state }),
-      el("div", { class: "ad" }, el("span", { text: previous }), r.incidentId ? el("span", { text: "incident " + r.incidentId }) : null, r.lastError ? el("span", { text: "last note: " + r.lastError }) : null),
+      el("div", { class: "ad" }, el("span", { text: previous }), r.incidentId ? el("span", { text: "incident " + r.incidentId }) : null, r.lastError ? el("span", { text: "last note: " + alertReason(r.lastError) }) : null),
       el("div", { class: "aacts" },
         el("button", { class: "btn small", type: "button", text: "Edit", onclick: () => openEdit(r) }),
         el("button", { class: "btn small", type: "button", text: r.paused ? "Resume" : "Pause", onclick: async () => {
@@ -5835,7 +5845,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
         onclick: () => readOnly ? (project && !PUB ? (location.hash = bucketHash(st.bucket)) : null) : same(editing, st) ? close() : open(st) },
         el("span", { class: "l", text: st.label }),
         el("span", { class: "v" + (bad && st.value ? " bad" : "") }, num("st:" + (project ? st.bucket + ":" : "") + st.id, st.value, metric), st.unit ? el("span", { class: "u", text: st.unit }) : null),
-        unavailable ? el("span", { class: "cmp none", title: "This formula is unavailable in the selected range: " + unavailable, text: "— " + unavailable }) : null,
+        unavailable ? el("span", { class: "cmp none", title: "This stat is unavailable in the selected range: " + unavailable, text: "— " + unavailable }) : null,
         delta ? el("span", { class: "cmp " + delta.cls, title: delta.title, text: delta.text }) : null,
         st.trend ? spark(st.trend.map((v) => ({ value: v })), "value", color, metric === "successRate") : null,
         el("span", { class: "q" }, project ? [el("b", { text: st.bucket }), " · "] : null, query(st) + (st.since ? " · since " + stamp(Date.parse(st.since)) : ""))) });

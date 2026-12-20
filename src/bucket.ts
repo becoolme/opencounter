@@ -1206,6 +1206,14 @@ export class Bucket extends DurableObject<Env> {
             const covered = w.to > w.from && read?.complete === true;
             return { ...w, value: covered ? (read?.value ?? null) : null, complete: covered };
           });
+          let comparisonScanError: RawScanErrorInfo | undefined;
+          for (const read of baseline) {
+            const scanError = read?.[i]?.scanError;
+            if (scanError) {
+              comparisonScanError = scanError;
+              break;
+            }
+          }
           const compared = compareStatMetric({
             mode,
             // Formula values are plain numbers in whatever unit the owner wrote; the API does
@@ -1219,6 +1227,7 @@ export class Bucket extends DurableObject<Env> {
           comparison = {
             mode,
             ...compared,
+            ...(comparisonScanError ? { scanError: comparisonScanError } : {}),
             windows: values.map((w) => ({
               from: new Date(w.from).toISOString(),
               to: new Date(w.to).toISOString(),

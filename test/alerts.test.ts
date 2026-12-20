@@ -617,7 +617,13 @@ describe("AlertStore evaluation", () => {
         where: { plan: "pro" },
       };
       expect(alerts.preview(input, T0)).toMatchObject({
-        evaluation: { outcome: "unavailable", reason: "raw_scan_limit_exceeded", violated: null, observedValue: null },
+        evaluation: {
+          outcome: "unavailable",
+          reason: "raw_scan_limit_exceeded",
+          violated: null,
+          observedValue: null,
+          scanError: { code: "raw_scan_limit_exceeded", message: expect.stringMatching(/shorter range/) },
+        },
       });
 
       alerts.create("al_scan", input, T0);

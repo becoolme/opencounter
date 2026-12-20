@@ -193,6 +193,12 @@ export class RawScanError extends Error {
   }
 }
 
+function rawScanMessage(code: RawScanCode, limit: number): string {
+  return code === "raw_scan_limit_exceeded"
+    ? `This read would scan more than ${limit.toLocaleString("en-US")} raw events. Use a shorter range or narrower filters`
+    : `This request's raw-event scan budget of ${limit.toLocaleString("en-US")} rows is exhausted. Use a shorter range or split the request`;
+}
+
 /** A scan error as structured response data, safe to pass across Durable Object RPC. */
 export interface RawScanErrorInfo {
   code: RawScanCode;
@@ -208,10 +214,13 @@ export function isRawScanError(err: unknown): err is RawScanError {
 
 export function rawScanErrorInfo(err: unknown): RawScanErrorInfo | null {
   if (!isRawScanError(err)) return null;
-  const e = err as { code?: unknown; message?: unknown };
+  const e = err as { code?: unknown; message?: unknown; limit?: unknown };
+  const code = e.code as RawScanCode;
+  const fallbackLimit = code === "raw_scan_limit_exceeded" ? RAW_SCAN_QUERY_ROWS : RAW_SCAN_REQUEST_ROWS;
+  const limit = typeof e.limit === "number" && Number.isFinite(e.limit) && e.limit > 0 ? e.limit : fallbackLimit;
   return {
-    code: e.code as RawScanCode,
-    message: typeof e.message === "string" ? e.message : "The raw-event scan limit was exceeded",
+    code,
+    message: typeof e.message === "string" && e.message ? e.message : rawScanMessage(code, limit),
   };
 }
 
@@ -1086,11 +1095,7 @@ export class Store {
   ) {}
 
   private scanError(code: RawScanCode, limit: number): RawScanError {
-    const message =
-      code === "raw_scan_limit_exceeded"
-        ? `This read would scan more than ${limit.toLocaleString("en-US")} raw events. Use a shorter range or narrower filters`
-        : `This request's raw-event scan budget of ${limit.toLocaleString("en-US")} rows is exhausted. Use a shorter range or split the request`;
-    return new RawScanError(code, message, limit);
+    return new RawScanError(code, rawScanMessage(code, limit), limit);
   }
 
   /** Charges rows already scanned, or rows a bounded index count says a scan would read. */
@@ -1128,9 +1133,10 @@ export class Store {
             )
             .toArray()[0]?.n ?? 0,
         );
+    const remaining = budget.remaining;
+    budget.remaining = Math.max(0, remaining - rows);
     if (rows > RAW_SCAN_QUERY_ROWS) throw this.scanError("raw_scan_limit_exceeded", RAW_SCAN_QUERY_ROWS);
-    if (rows > budget.remaining) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
-    budget.remaining -= rows;
+    if (rows > remaining) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
   }
 
   /** Charges one row of a bounded iterative scan as it is read. */

@@ -1,7 +1,7 @@
 import { mergeTiming, type TimingStats } from "./histogram";
 import { ROLLUP_TIERS } from "./retention";
 import type { Freshness } from "./monitor";
-import { combineSeriesCoverage, counts, mixedKinds, normalizeKinds, type BreakdownRow, type Counts, type NameSummary, type PropKey, type SeriesCoverage, type SeriesInclude, type SeriesOptionalStats, type SeriesResult, type SeriesPoint } from "./store";
+import { combineSeriesCoverage, counts, mixedKinds, normalizeKinds, type BreakdownRow, type Counts, type NameSummary, type PropKey, type RawScanErrorInfo, type SeriesCoverage, type SeriesInclude, type SeriesOptionalStats, type SeriesResult, type SeriesPoint } from "./store";
 import { statMetricValue, type StatComparisonMode, type StatDirection, type StatMetric, type StatMetricParts } from "./stats";
 
 /**
@@ -588,6 +588,7 @@ export interface StatComparisonWindow {
 export interface StatComparison extends MetricComparison {
   mode: StatComparisonMode;
   windows: StatComparisonWindow[];
+  scanError?: RawScanErrorInfo;
 }
 
 interface WallClock {

@@ -124,7 +124,7 @@ type BucketLike = {
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
   overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null; uvRangeError?: { code: string; message: string } | null } | null>;
   addStat(id: string, body: Record<string, unknown>): Promise<Record<string, unknown> | "full" | { error: string } | null>;
-  listStats(q: { from: number; to: number }): Promise<{ stats: Record<string, unknown>[] } | null>;
+  listStats(q: { from: number; to: number; comparison?: { mode: "previous" | "yesterday" | "lastWeek" | "weekAverage"; timeZone: string } }): Promise<{ stats: Record<string, unknown>[] } | null>;
   compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
   byProp(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
   propKeys(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
@@ -1236,6 +1236,33 @@ describe("raw scan limits", () => {
       expect(overview?.uvRange).toBeNull();
       expect(overview?.uvRangeError).toMatchObject({ code: "raw_scan_limit_exceeded" });
       expect(overview?.uvRangeError?.message).toMatch(/shorter range/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a comparison whose baseline scan is refused without hiding the current value", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * 60 * MIN);
+      const { db, bucket } = await bucketHarness("90");
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'cmp_scan', NULL, NULL, NULL, NULL, 'v' || x, '{"plan":"pro"}', 1, NULL FROM seq`,
+      ).run(RAW_SCAN_QUERY_ROWS + 1, T0 + 1, T0);
+      db.prepare(
+        `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         VALUES (?, ?, 'cmp_scan', NULL, NULL, NULL, NULL, 'current-v', '{"plan":"pro"}', 1, NULL)`,
+      ).run(T0 + 60 * MIN + 1, T0);
+      const added = await bucket.addStat("st_cmp_scan", { label: "Compared scan", name: "cmp_scan", where: [{ key: "plan", value: "pro" }] });
+      expect(added).not.toMatchObject({ error: expect.any(String) });
+
+      const out = await bucket.listStats({ from: T0 + 60 * MIN, to: T0 + 120 * MIN, comparison: { mode: "previous", timeZone: "UTC" } });
+      const stat = out?.stats[0] as { value?: unknown; comparison?: { baseline?: unknown; incomplete?: boolean; scanError?: { code?: string; message?: string } } } | undefined;
+      expect(stat?.value).toBe(1);
+      expect(stat?.comparison).toMatchObject({ baseline: null, incomplete: true, scanError: { code: "raw_scan_limit_exceeded" } });
+      expect(stat?.comparison?.scanError?.message).toMatch(/shorter range/);
     } finally {
       vi.useRealTimers();
     }

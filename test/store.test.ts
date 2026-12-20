@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, RAW_SCAN_QUERY_ROWS, Store, TypeConflictError, rawScanBudget, usageMonth } from "../src/store";
+import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, RAW_SCAN_QUERY_ROWS, RAW_SCAN_REQUEST_ROWS, Store, TypeConflictError, rawScanBudget, rawScanErrorInfo, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
 import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -1195,6 +1195,31 @@ describe("Store", () => {
     const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS);
     const rows = store.byProp({ name: "scan", key: "plan", from: T0, to: T0 + HOUR, limit: 10 });
     expect(rows).toMatchObject([{ key: "pro", total: RAW_SCAN_QUERY_ROWS }]);
+  });
+
+  it("charges a refused scan's bounded probe against the request budget", () => {
+    const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
+    const budget = rawScanBudget();
+    const filtered = { name: "scan", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    let caught: unknown;
+    try {
+      store.countStats([filtered], T0, T0 + HOUR, { scanBudget: budget });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: "raw_scan_limit_exceeded" });
+    expect(budget.remaining).toBe(RAW_SCAN_REQUEST_ROWS - RAW_SCAN_QUERY_ROWS - 1);
+  });
+
+  it("keeps serialized scan errors actionable when the message does not cross RPC", () => {
+    expect(rawScanErrorInfo({ name: "RawScanError", code: "raw_scan_limit_exceeded" })).toMatchObject({
+      code: "raw_scan_limit_exceeded",
+      message: expect.stringMatching(/shorter range/),
+    });
+    expect(rawScanErrorInfo({ name: "RawScanError", code: "raw_scan_budget_exceeded" })).toMatchObject({
+      code: "raw_scan_budget_exceeded",
+      message: expect.stringMatching(/shorter range|split the request/),
+    });
   });
 
   it("keeps other filtered stats available when one is over the row limit", () => {
