@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { HOUR, Store, type SqlLike } from "../src/store";
 import { aggregateWebReportEvents, mergeWebReportParts, parseWebReportQuery, type WebReportEventRow, type WebReportQuery } from "../src/report";
-import { qualifyingInteraction, reconstructVisits, VISIT_TIMEOUT_MS, type StoredVisitSession, type VisitEventRow } from "../src/sessions";
+import { qualifyingInteraction, reconstructVisits, VISIT_REBUILD_MAX_EVENTS, VISIT_TIMEOUT_MS, type StoredVisitSession, type VisitEventRow } from "../src/sessions";
 import type { NormalizedEvent } from "../src/validate";
 import type { WebContext } from "../src/web";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -134,6 +134,57 @@ describe("stored visit derivation and report metrics", () => {
     const visits = store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: 100, maxBytes: 1024 * 1024 });
     return { q, part: aggregateWebReportEvents(scan.events, q, visits.sessions), stored: visits.sessions };
   }
+
+  it("uses the visitor/time index for the evidence query the store really runs", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    let evidenceQuery: string | undefined;
+    const store = new Store(
+      {
+        exec: (query: string, ...bindings: unknown[]) => {
+          if (query.includes("WHERE events.visitor = ?")) evidenceQuery = query;
+          return sql.exec(query, ...bindings);
+        },
+      } as SqlLike,
+      memoryTransaction(db),
+    );
+    store.initialize("hash", T0 - HOUR);
+    store.insert([ev("$pv", T0, { web: web("/offer") })], T0, true, ["visitor"]);
+    if (!evidenceQuery) throw new Error("visit evidence query was not run");
+
+    const plan = db
+      .prepare(`EXPLAIN QUERY PLAN ${evidenceQuery}`)
+      .all("visitor", T0, T0 + 24 * HOUR, "$pv", VISIT_REBUILD_MAX_EVENTS + 1) as { detail: string }[];
+    const details = plan.map((row) => row.detail).join("\n");
+    expect(details).toMatch(/SEARCH events USING INDEX events_visitor_ts \(visitor=\? AND ts>\? AND ts<\?\)/);
+    expect(details).not.toMatch(/SEARCH events USING INDEX events_ts/);
+  });
+
+  it("adds the visitor index to an existing bucket without losing raw events or visits", () => {
+    const db = new DatabaseSync(":memory:");
+    const transaction = memoryTransaction(db);
+    const first = new Store(memorySql(db), transaction);
+    first.initialize("hash", T0 - HOUR);
+    first.insert(
+      [ev("$pv", T0, { web: web("/offer") }), ev("$pv", T0 + MIN, { web: web("/buy") })],
+      T0 + MIN,
+      true,
+      ["visitor", "visitor"],
+    );
+    const read = (store: Store) => ({
+      events: store.webReportEvents({ from: T0 - 1, to: T0 + HOUR, limit: 10, maxBytes: 1024 * 1024, fields: { web: ["path"], props: [], visitors: true } }).events,
+      visits: store.webReportVisits({ from: T0 - 1, to: T0 + HOUR, asOf: T0 + 2 * HOUR, limit: 10, maxBytes: 1024 * 1024 }).sessions,
+    });
+    const before = read(first);
+
+    db.exec(`DROP INDEX events_visitor_ts`);
+    const upgraded = new Store(memorySql(db), transaction);
+    expect(upgraded.isReady()).toBe(true);
+
+    const index = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'events_visitor_ts'`).get() as { sql: string } | undefined;
+    expect(index?.sql).toContain("WHERE visitor IS NOT NULL");
+    expect(read(upgraded)).toEqual(before);
+  });
 
   it("stops reading session evidence at the byte cap", () => {
     const store = seedAcceptance();

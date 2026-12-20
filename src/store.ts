@@ -1157,6 +1157,7 @@ export class Store {
     this.ensureRawGap(now);
     if (archiveStateAdded) this.markLegacyArchiveUncertainty();
     for (const statement of VISIT_SCHEMA) this.sql.exec(statement);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS events_visitor_ts ON events (visitor, ts) WHERE visitor IS NOT NULL`);
     for (const statement of GOAL_SCHEMA) this.sql.exec(statement);
     // Visits are derived only for writes after this version first opened the bucket. Earlier raw
     // events are not backfilled. A bucket with no events or counts yet has no such gap at all.
