@@ -632,28 +632,31 @@ button.ev:hover{background:var(--sel)}
 .rc .o{text-align:right;color:var(--muted)}
 .rc .o.ok{color:var(--green-ink)}
 .rc .o.bad{color:var(--fail-ink)}
-.insp-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
-.insp-controls input{flex:1 1 120px;min-width:0;height:30px;padding:5px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
-.insp-controls select{height:30px;padding:4px 6px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
+.insp-controls{display:flex;gap:8px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
+.insp-controls input{flex:1 1 60px;min-width:0;height:30px;padding:5px 8px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
+.insp-controls select{flex:0 1 112px;min-width:0;height:30px;padding:4px 6px;border:1px solid var(--field);border-radius:4px;background:var(--panel);font-size:12.5px;color:var(--ink)}
 .insp-note{padding:0 18px 10px;color:var(--muted);font-size:12px}
-.insp-list{padding:4px 0 8px;font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.45}
-.ix{padding:8px 18px;border-top:1px solid var(--line2)}
+.insp-list{height:340px;overflow-y:auto;overflow-anchor:none;border-top:1px solid var(--line2);font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.45}
+.insp-about{border-top:1px solid var(--line2);padding:8px 18px;color:var(--muted);font-size:12px}
+.insp-about summary{cursor:pointer;color:var(--faint)}
+.insp-about p{margin:6px 0 2px}
+.ix{border-top:1px solid var(--line2)}
 .ix:first-child{border-top:0}
-.ix .xh{display:flex;align-items:center;gap:7px;min-width:0}
-.ix .xn{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ix .xr{margin-left:auto;color:var(--faint);font-size:11px;white-space:nowrap}
-.xtag{flex:none;padding:1px 5px;border-radius:3px;background:var(--chip);color:var(--green-ink);font-size:10.5px}
-.xtag.g{background:var(--track);color:var(--gauge)}
-.xtag.neutral{background:var(--track);color:var(--muted)}
+.ix summary{display:flex;align-items:center;gap:8px;min-width:0;height:30px;padding:0 18px;cursor:pointer;list-style:none}
+.ix summary::-webkit-details-marker{display:none}
+.ix summary:hover,.ix[open] summary{background:var(--sel)}
+.ix summary:focus-visible{outline:2px solid var(--green);outline-offset:-2px}
+.ix .xt{flex:none;color:var(--faint)}
+.ix .xn{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ix .xr{flex:0 1 auto;min-width:40px;color:var(--faint);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ix .xv{flex:none;max-width:40%;margin-left:auto;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.xtag{flex:none;padding:1px 5px;border-radius:3px;background:var(--track);color:var(--muted);font-size:10.5px}
 .xtag.bad{background:var(--warn-bg);color:var(--fail-ink)}
 .xtag.late{background:var(--warn-bg);color:var(--mark)}
-.ix .xt{margin-top:4px;color:var(--muted);overflow-wrap:anywhere}
-.ix .xc{margin-top:4px;color:var(--ink2)}
-.ix .xc b{font-weight:500;color:var(--green-ink)}
-.ix.bad .xc b{color:var(--fail-ink)}
-.ix details{margin-top:5px;color:var(--muted)}
-.ix summary{cursor:pointer;color:var(--faint)}
-.ix pre{margin:5px 0 0;max-height:180px;overflow:auto;padding:7px 8px;border:1px solid var(--line2);border-radius:4px;background:var(--sel);white-space:pre-wrap;overflow-wrap:anywhere;font-size:11.5px}
+.ix dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;margin:0;padding:6px 18px 10px;background:var(--sel);font-size:11.5px}
+.ix dt{color:var(--faint)}
+.ix dd{margin:0;color:var(--ink2);overflow-wrap:anywhere}
+.ix pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 .mrow{display:grid;grid-template-columns:76px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 18px;border-top:1px solid var(--line2)}
 .mrow:first-child{border-top:0}
 .mrow .t{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--faint);padding-top:1px}
@@ -3485,10 +3488,12 @@ function liveInspector(buckets, seq) {
     el("option", { value: "ok", text: "Succeeded" }),
     el("option", { value: "fail", text: "Failed" }),
     el("option", { value: "none", text: "No status" }),
-    el("option", { value: "rejected", text: "Rejected / deduplicated" }));
+    el("option", { value: "rejected", text: "Rejected" }));
   const pauseBtn = el("button", { class: "btn small", type: "button", text: "Pause", "aria-pressed": "false" });
   const note = el("div", { class: "insp-note", text: "Loading inspection rows…" });
   const dropped = el("div", { class: "insp-note", hidden: true });
+  const aboutText = el("p");
+  const about = el("details", { class: "insp-about", hidden: true }, el("summary", { text: "Newest " + INSPECTOR_ROWS + " rows · about these rows" }), aboutText);
   const list = el("div", { class: "insp-list" });
 
   const keyOf = (r) => {
@@ -3546,46 +3551,75 @@ function liveInspector(buckets, seq) {
     if (c.valueCount) parts.push((c.valueSum < 0 ? "" : "+") + exactNum(c.valueSum) + " value sum");
     if (gauge) parts.push("reading " + exactNum(c.gaugeReading) + " (latest wins)");
     if (c.timing) parts.push("timing bin ≥ " + exactNum(c.timing.edge) + " ms");
-    return parts.join(" · ") + " · slot " + utcFull(c.slot);
+    return parts.join(" · ");
   };
-  const payloadDetails = (r) => {
+  const payloadText = (r) => {
     // fromEntries keeps even a valid property literally named "__proto__" as data.
     const clean = Object.fromEntries(Object.entries(r.payload || {}).filter(([, v]) => v !== null && v !== undefined));
-    if (!Object.keys(clean).length) return null;
-    return el("details", {}, el("summary", { text: "sanitized payload" }), el("pre", { text: JSON.stringify(clean, null, 2) }));
+    return Object.keys(clean).length ? JSON.stringify(clean, null, 2) : null;
   };
+  /** One line per row, with only what is unusual tagged; everything else is in the part that opens. */
   const rowEl = (r) => {
+    const fact = (label, value) => value === null ? null : [el("dt", { text: label }), el("dd", {}, value)];
+    const where = buckets.length > 1 ? el("span", { class: "xr", title: r.bucket, text: r.bucket }) : null;
+    const time = el("span", { class: "xt", text: hms(r.receivedAt) });
     if (r.kind === "rejected") {
       const duplicate = r.code === "deduplicated";
-      return el("div", { class: "ix bad" },
-        el("div", { class: "xh" },
-          el("span", { class: "xn", text: duplicate ? "deduplicated input" : "rejected input" }),
-          el("span", { class: "xtag bad", text: duplicate ? "deduplicated" : "rejected" }),
-          buckets.length > 1 ? el("span", { class: "xr", text: r.bucket }) : null),
-        el("div", { class: "xt", text: "received " + utcFull(r.receivedAt) + " · batch " + r.batch + " · index " + (r.index < 0 ? "whole batch" : r.index) }),
-        el("div", { class: "xc" }, el("b", { text: "Contribution" }), duplicate ? " 0 · an identical keyed event was already stored" : " 0 · nothing stored"),
-        el("div", { class: "xt", text: (duplicate ? "code " : "error ") + r.code + " · no request body, key, IP address or invalid payload kept" }));
+      return el("details", { class: "ix" },
+        el("summary", {}, time,
+          el("span", { class: "xn", title: r.code, text: duplicate ? "duplicate input" : r.code }),
+          el("span", { class: "xtag" + (duplicate ? "" : " bad"), text: duplicate ? "deduplicated" : "rejected" }),
+          where),
+        el("dl", {},
+          fact("received", utcFull(r.receivedAt)),
+          fact("batch", r.batch + " · " + (r.index < 0 ? "whole batch" : "index " + r.index)),
+          fact("code", r.code),
+          fact("added", duplicate ? "nothing: an identical keyed event was already stored" : "nothing: not stored, and the input itself is not kept")));
     }
     const late = r.receivedAt - r.eventAt > 300000;
-    const type = r.type || "unknown";
-    return el("div", { class: "ix" },
-      el("div", { class: "xh" },
-        el("span", { class: "xn", text: r.name }),
-        el("span", { class: "xtag" + (r.type === "gauge" ? " g" : ""), title: r.type ? null : "Stored before event types were kept", text: type }),
-        r.status === "ok" ? el("span", { class: "xtag", text: "succeeded" }) : r.status === "fail" ? el("span", { class: "xtag bad", text: "failed" }) : el("span", { class: "xtag neutral", text: "no status" }),
+    const payload = payloadText(r);
+    return el("details", { class: "ix" },
+      el("summary", {}, time,
+        el("span", { class: "xn", title: r.name, text: r.name }),
+        r.status === "fail" ? el("span", { class: "xtag bad", text: "failed" }) : null,
         late ? el("span", { class: "xtag late", title: "The event time is more than five minutes before its receipt time", text: "late" }) : null,
-        buckets.length > 1 ? el("span", { class: "xr", text: r.bucket }) : null),
-      el("div", { class: "xt", text: "event " + utcFull(r.eventAt) + " · received " + utcFull(r.receivedAt) + " · submitted value " + exactNum(r.value) }),
-      el("div", { class: "xc" }, el("b", { text: "Contribution" }), " " + contributionText(r)),
-      payloadDetails(r));
+        where,
+        r.value === null ? null : el("span", { class: "xv", title: exactNum(r.value), text: exactNum(r.value) })),
+      el("dl", {},
+        fact("event", utcFull(r.eventAt)),
+        fact("received", utcFull(r.receivedAt)),
+        fact("type", r.type || "unknown (stored before event types were kept)"),
+        fact("status", r.status === "ok" ? "succeeded" : r.status === "fail" ? "failed" : "no status"),
+        fact("value", r.value === null ? null : exactNum(r.value)),
+        fact("added", contributionText(r)),
+        fact("slot", utcFull((r.contribution || {}).slot)),
+        fact("payload", payload === null ? null : el("pre", { text: payload }))));
   };
   const drawDropped = () => {
     dropped.hidden = !droppedEvents && !droppedRejections;
     dropped.textContent = dropped.hidden ? "" : "Live detail cap reached: " + droppedEvents + " accepted and " + droppedRejections + " rejected rows were omitted. Some rows may be unavailable.";
   };
+  /**
+   * Rows keep their elements between draws, so an open row stays open and keeps the focus. When the
+   * reader has scrolled down or opened a row, new rows at the top do not move what they are reading.
+   */
+  const syncList = (wanted) => {
+    const keep = new Set(wanted);
+    const old = [...list.children];
+    const top = list.scrollTop || 0;
+    const anchor = top > 0 || old.some((n) => n.open)
+      ? old.find((n) => keep.has(n) && n.offsetTop - list.offsetTop + n.offsetHeight > top)
+      : null;
+    const from = anchor ? anchor.offsetTop : 0;
+    for (const n of old) if (!keep.has(n)) n.remove();
+    wanted.forEach((n, i) => { if (list.children[i] !== n) list.insertBefore(n, list.children[i] || null); });
+    if (anchor) list.scrollTop = top + anchor.offsetTop - from;
+  };
   const draw = () => {
     const matching = shown();
-    list.replaceChildren(...(matching.length ? matching.map(rowEl) : [el("p", { class: "empty", style: "padding:12px 18px", text: rows.length ? "No rows match these filters." : "No inspection rows yet." })]));
+    syncList(matching.length
+      ? matching.map((r) => r.node || (r.node = rowEl(r)))
+      : [el("p", { class: "empty", style: "padding:12px 18px", text: rows.length ? "No rows match these filters." : "No inspection rows yet." })]);
     drawDropped();
   };
   const addRows = (incoming) => {
@@ -3605,6 +3639,7 @@ function liveInspector(buckets, seq) {
     return added;
   };
   const drawMeta = (parts) => {
+    note.hidden = parts.length > 0;
     if (!parts.length) {
       note.textContent = "Inspector unavailable: no bucket answered. It retries with the next refresh.";
       return;
@@ -3626,7 +3661,8 @@ function liveInspector(buckets, seq) {
     const since = Math.min(...hs.map((h) => timeValue(h.diagnosticsSince)).filter(Number.isFinite));
     const ttl = Math.round(((hs[0] && hs[0].diagnosticsTtlMs) || 900000) / 60000);
     const cap = (hs[0] && hs[0].diagnosticsMaxEntries) || 100;
-    note.textContent = "At most " + INSPECTOR_ROWS + " rows are shown. " + raw + " Rejection diagnostics are in memory only, up to " + cap + " entries for at most " + ttl + " minutes" + (Number.isFinite(since) ? ", available since " + utcFull(since) : "") + "; older, evicted or pre-restart diagnostics are unavailable. Contribution is what each row added, not the current aggregate.";
+    about.hidden = false;
+    aboutText.textContent = raw + " Rejection diagnostics are in memory only, up to " + cap + " entries for at most " + ttl + " minutes" + (Number.isFinite(since) ? ", available since " + utcFull(since) : "") + "; older, evicted or pre-restart diagnostics are unavailable. “Added” is what each row contributed, not the current aggregate.";
   };
   const holdRows = (incoming) => {
     pending.push(...incoming);
@@ -3677,11 +3713,12 @@ function liveInspector(buckets, seq) {
   statusInput.addEventListener("change", draw);
 
   const panel = el("section", { class: "panel", "aria-label": "Live Inspector" },
-    el("div", { class: "phead" }, el("span", { class: "t", text: "Live Inspector" }), el("span", { class: "s", text: "accepted rows + rejected input" })),
+    el("div", { class: "phead" }, el("span", { class: "t", text: "Live Inspector" })),
     el("div", { class: "insp-controls" }, pauseBtn, nameInput, statusInput),
     note,
     dropped,
-    list);
+    list,
+    about);
 
   const saw = (bucket, push) => {
     if (seq !== loadSeq) return;
@@ -3695,8 +3732,24 @@ function liveInspector(buckets, seq) {
     draw();
   };
 
+  /**
+   * Every redraw of the page takes the panel out and puts it back, which resets its scroll position
+   * and drops the focus. Call before; the function it returns restores both after.
+   */
+  const hold = () => {
+    const top = list.scrollTop;
+    const focused = document.activeElement && panel.contains(document.activeElement) ? document.activeElement : null;
+    const caret = focused === nameInput ? [nameInput.selectionStart, nameInput.selectionEnd] : null;
+    return () => {
+      list.scrollTop = top;
+      if (!focused || !focused.isConnected || document.activeElement === focused) return;
+      focused.focus({ preventScroll: true });
+      if (caret) nameInput.setSelectionRange(caret[0], caret[1]);
+    };
+  };
+
   refresh();
-  return { panel, saw, refresh };
+  return { panel, saw, refresh, hold };
 }
 
 function change(a, b) { return b ? (a - b) / b : null; }
@@ -4178,7 +4231,9 @@ async function load(main, quiet, keepLive, preserveForms) {
           spark(b.points, gauge ? "lastValue" : countKey, gauge ? "var(--gauge)" : "var(--green)")))));
     }
     if (statsUi) statsUi.draw();
+    const putBack = inspectorUi ? inspectorUi.hold() : null;
     box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
+    if (putBack) putBack();
     drawPulse();
     if (box.isConnected) flushNums();
   };
