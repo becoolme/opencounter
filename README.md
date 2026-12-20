@@ -463,6 +463,17 @@ counts back from `to`.
 | `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
 
+**Raw scan limits.** Reads that inspect raw events are bounded so one read cannot monopolize a bucket: a property
+breakdown or property-key list, a stat, chart series, comparison or alert window with property filters, and a range-wide
+unique count may scan at most 25,000 candidate raw rows in one scan. Candidates are counted through the `(name, ts)` or
+`(ts)` index before the scan; property filters do not reduce the count because properties are not indexed. The raw scans
+of one stats, charts-data, compare or overview request share a 50,000-row budget per bucket. Over either bound the answer
+is explicit and suggests a shorter range rather than returning partial numbers as complete: breakdowns, property lists
+and ad-hoc comparisons return `400` with `raw_scan_limit_exceeded` or `raw_scan_budget_exceeded`; stats mark only the
+affected cards unavailable with `scanError`; chart data carries a per-chart `error`; overview range visitors return
+`uvRange: null` with `uvRangeError`; filtered alert evaluations become `unavailable` and neither fire nor recover.
+Unfiltered names, series and stats still read stored rollups and are unaffected.
+
 `series`:
 
 - `interval`: `5m`, `15m`, `30m`, `1h` (default, alias `hour`) or `1d` (alias `day`). At most 2000 points per request.
@@ -803,6 +814,8 @@ gauges.
 - `breakdown` rows with `by=prop:<key>`: `uniques` is the visitors who sent events with that value, from raw events. A
   `distinctId` counts once over the range; a visitor without one counts once per UTC day, since their hash changes
   daily. `uniquesFrom` says from when visitors are known (null, with `uniques` null, for older events).
+- `overview` range visitors (`uvRange`, for a range of a day or less) scan raw events over all names. Over the row
+  limit `uvRange` is null and `uvRangeError` carries the stable code and message; the rest of the overview still loads.
 - Days before the first counted visitor, or whose daily counts retention removed, are null. Events up to 7 days late
   still count once.
 
@@ -1207,8 +1220,9 @@ Useful formulas include `st_inserted + st_updated`, `100 * st_successes / st_att
 headline evaluates the input aggregates for the whole selected range, so a ratio is the ratio of totals rather than the mean
 of the trend-point ratios. Each trend point evaluates the aligned input points with that point's own `seconds`. Division by
 zero, a missing input or an input without a value makes that headline or point explicitly unavailable: the value is `null`,
-`unavailable` says `division_by_zero`, `missing_input`, `input_unavailable`, `invalid_formula`, `cycle` or `non_finite`,
-`unavailableInput` names the input when there is one, and `pointUnavailable` is parallel to `trend`. A filtered input whose raw
+`unavailable` says `division_by_zero`, `missing_input`, `input_unavailable`, `invalid_formula`, `cycle`, `non_finite`,
+`raw_scan_limit_exceeded` or `raw_scan_budget_exceeded`, `unavailableInput` names the input when there is one, and
+`pointUnavailable` is parallel to `trend`. A filtered input whose raw
 events do not reach back over the whole range (or trend point, or comparison window) is `input_unavailable` too, with `since`
 saying when they start: the filtered stat still shows its partial count, but a formula would set it against inputs and `seconds`
 of the full span. A latest gauge reading is used whenever there is one. A real zero input or result remains zero. The dashboard
@@ -1248,7 +1262,9 @@ counts; missing values are `null`, distinct from zero, and a `where` stat's step
 `null`. The project endpoint lists the stats of each of the project's buckets, marked with their bucket, and the MCP tool
 `list_stats` reads them. A stat without
 `where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
-raw events are kept, and its `since` says from when when that is later than `from`. With the admin token,
+raw events are kept, and its `since` says from when when that is later than `from`. If that filtered scan crosses the row
+limit or the request budget, the stat's value and trend are null, `unavailable` is the scan code and `scanError` carries
+`code` and a message suggesting a shorter range; other stats in the same response still load. With the admin token,
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
 the order, and `DELETE /v1/buckets/:b/stats/:id` removes one. Up to 24 stats per bucket.
 
@@ -1281,8 +1297,9 @@ A preview of a `noData` draft measures from the last sample, so it shows how lon
 rule still waits a full window from its baseline.
 A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
-`unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. A window exactly as long
-as raw retention counts as covered; raw retention `0` never covers a filtered window.
+`unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. If the bounded raw
+scan refuses the window, the reason is `raw_scan_limit_exceeded` instead; that refusal likewise neither fires nor recovers
+a rule. A window exactly as long as raw retention counts as covered; raw retention `0` never covers a filtered window.
 `minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and submissions for the
 others. Rollup rows written before accepted-entry counting, or only partly covered since (see the `coverage` notes for
 `series` under [Query](#query)), use `total` as the sample-count estimate; `total` is the sum of increments and can
@@ -1427,7 +1444,9 @@ curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer 
 with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
 `ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
 series with property filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so
-in `limitedFrom`; one without reads the stored counts, whose `countsFrom` says from when they are complete.
+in `limitedFrom`; one without reads the stored counts, whose `countsFrom` says from when they are complete. If a raw-backed
+scan crosses the row limit or the batch budget, that chart's data has an `error` object with the stable code and a message
+suggesting a shorter range, and no partial series; the other charts in the response still draw.
 
 ## Key access
 

@@ -3880,8 +3880,9 @@ async function load(main, quiet, keepLive, preserveForms) {
   // A range of a day or less comes with its own visitors, counted from its raw events, since the
   // daily counts would cover the whole UTC day instead.
   const exact = o.uvRange || null;
+  const uvError = o.uvRangeError || null;
   const dailyNames = new Map(o.uvNames.map((n) => [n.name, n.uniques]));
-  const uvNames = exact ? new Map([...o.names.map((n) => [n.name, 0]), ...exact.names.map((n) => [n.name, n.uniques])]) : dailyNames;
+  const uvNames = exact ? new Map([...o.names.map((n) => [n.name, 0]), ...exact.names.map((n) => [n.name, n.uniques])]) : uvError ? new Map() : dailyNames;
   // Unique visitors are counted per UTC day: the last uvDays whole UTC days, today included.
   const uvDays = Math.max(1, Math.round(RANGE_DAYS[prefs.range]));
   if (seq !== loadSeq) return;
@@ -3912,6 +3913,7 @@ async function load(main, quiet, keepLive, preserveForms) {
     return {
       pv: n.total,
       uv: uvNames.has("$pv") ? uvNames.get("$pv") : null,
+      uvError: uvError ? uvError.message : null,
       daily: !exact,
       points: s ? s.series.points : null,
       days,
@@ -5574,6 +5576,10 @@ function chartsSection(root, eventNames, current, initiallyReadOnly, marks) {
       if (ch.data.capped) notes.push("only the first series are drawn");
       meta.replaceChildren(...notes.filter(Boolean).map((x) => el("span", { text: x })));
       const draw = () => {
+        if (ch.data.error) {
+          plot.replaceChildren(el("p", { class: "empty err", text: ch.data.error.message }));
+          return;
+        }
         drawSavedChart(plot, ch, hidden, marks);
         entries.forEach((b, i) => {
           const sr = ch.data.series[i];
@@ -5719,6 +5725,8 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
   };
   const unavailableText = (st) => {
     if (!st.unavailable) return null;
+    if (st.unavailable === "raw_scan_limit_exceeded") return st.scanError?.message ?? "over the raw-event row limit; use a shorter range";
+    if (st.unavailable === "raw_scan_budget_exceeded") return st.scanError?.message ?? "over this view's raw-event scan budget; use a shorter range";
     if (st.unavailable === "missing_input") return "missing input " + inputName(st, st.unavailableInput);
     if (st.unavailable === "input_unavailable") {
       const input = list.find((x) => x.id === st.unavailableInput && (x.bucket || "") === (st.bucket || ""));
@@ -5746,6 +5754,7 @@ function statsSection(root, data, eventNames, current, multi, readOnly, gauges, 
       // "/ uv" moves to a second line as one piece when both numbers do not fit.
       el("span", { class: "v pvuv" }, el("span", {}, num("pv:pv", p.pv, "total")), el("span", {}, el("span", { class: "sep", text: "/" }), p.uv === null ? "—" : num("pv:uv", p.uv, "total"))),
       two ? spark2(p.days) : p.points ? spark(p.points, "total", "var(--green)") : null,
+      p.uvError ? el("span", { class: "cmp none", title: p.uvError, text: "uv: over the row limit; use a shorter range" }) : null,
       // Names the two numbers, and the line colors where both lines are drawn.
       el("span", { class: "q" }, two ? el("i", { class: "key pv" }) : null, "pv", " / ", two ? el("i", { class: "key uv" }) : null, "uv")) };
   };

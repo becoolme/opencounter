@@ -1,7 +1,7 @@
 import { randomHex } from "./keys";
 import { durationField, type MonitorStatus } from "./monitor";
 import { parseWhere, type StatMetric, type StatQuery, type StatStatus } from "./stats";
-import { RAW_EDGE_MS, type PropFilter, type SqlLike, type Transaction } from "./store";
+import { RAW_EDGE_MS, rawScanErrorInfo, type PropFilter, type SqlLike, type Transaction } from "./store";
 import { NAME_RE, type EventType, type PropValue } from "./validate";
 
 /**
@@ -1168,8 +1168,8 @@ export class AlertStore {
     let evaluation: AlertEvaluation;
     try {
       evaluation = evaluateAlert(rule, this.metrics, now);
-    } catch {
-      evaluation = unavailable("evaluation_failed", now - rule.windowMs, now, rule.threshold, null);
+    } catch (err) {
+      evaluation = unavailable(rawScanErrorInfo(err)?.code ?? "evaluation_failed", now - rule.windowMs, now, rule.threshold, null);
     }
     const errorCode = evaluation.outcome === "unavailable" ? evaluation.reason : null;
     let status = rule.state;
@@ -1376,8 +1376,8 @@ export class AlertStore {
       // A saved rule waits a full window from its baseline; a preview reports the silence so far.
       if (parsed.condition === "noData") draft.silenceFrom = this.metrics.monitoring(parsed.name, now)?.lastSeenAt ?? draft.silenceFrom;
       evaluation = evaluateAlert(draft, this.metrics, now);
-    } catch {
-      evaluation = unavailable("evaluation_failed", now - parsed.windowMs, now, parsed.threshold, null);
+    } catch (err) {
+      evaluation = unavailable(rawScanErrorInfo(err)?.code ?? "evaluation_failed", now - parsed.windowMs, now, parsed.threshold, null);
     }
     const { id: _id, state: _s, consecutive: _c, incidentId: _i, incidentStartedAt: _is, cooldownUntil: _cu, lastEvaluatedAt: _le, lastTransitionAt: _lt, lastObservedValue: _lo, lastError: _err, nextEvaluationAt: _ne, silenceFrom: _sf, createdAt: _cr, updatedAt: _up, ...input } = draft;
     return { rule: input, evaluation };

@@ -171,6 +171,65 @@ export function rawCutoff(raw: number, now: number): number {
 /** How far past the start of a range the raw cutoff may land and still count as covering it. */
 export const RAW_EDGE_MS = 10_000;
 
+/**
+ * Raw-event rows one property-filtered or unique-count read may scan, and the rows all such reads
+ * in one request may scan together. The first bound matches the per-bucket web-report budget; the
+ * second matches the whole-report one.
+ */
+export const RAW_SCAN_QUERY_ROWS = 25_000;
+export const RAW_SCAN_REQUEST_ROWS = 50_000;
+
+export type RawScanCode = "raw_scan_limit_exceeded" | "raw_scan_budget_exceeded";
+
+/** A refusal to scan raw events beyond a documented cost bound. */
+export class RawScanError extends Error {
+  constructor(
+    readonly code: RawScanCode,
+    message: string,
+    readonly limit: number,
+  ) {
+    super(message);
+    this.name = "RawScanError";
+  }
+}
+
+/** A scan error as structured response data, safe to pass across Durable Object RPC. */
+export interface RawScanErrorInfo {
+  code: RawScanCode;
+  message: string;
+}
+
+/** Whether an error is a raw-scan refusal, including one serialized across Durable Object RPC. */
+export function isRawScanError(err: unknown): err is RawScanError {
+  if (err instanceof RawScanError) return true;
+  const e = err as { name?: unknown; code?: unknown } | null;
+  return e?.name === "RawScanError" && (e.code === "raw_scan_limit_exceeded" || e.code === "raw_scan_budget_exceeded");
+}
+
+export function rawScanErrorInfo(err: unknown): RawScanErrorInfo | null {
+  if (!isRawScanError(err)) return null;
+  const e = err as { code?: unknown; message?: unknown };
+  return {
+    code: e.code as RawScanCode,
+    message: typeof e.message === "string" ? e.message : "The raw-event scan limit was exceeded",
+  };
+}
+
+/** The remaining raw-row scan budget shared by the reads of one request. */
+export interface RawScanBudget {
+  remaining: number;
+}
+
+export function rawScanBudget(rows = RAW_SCAN_REQUEST_ROWS): RawScanBudget {
+  return { remaining: rows };
+}
+
+export interface RawScanOptions {
+  scanBudget?: RawScanBudget;
+  /** Return per-query scan errors instead of throwing, for fan-out reads that can refuse one stat. */
+  collectScanErrors?: boolean;
+}
+
 /** Optional series metrics selected with `include=`. `valueAvg` and `valueCount` are always returned. */
 export const SERIES_INCLUDES = ["submissionCount", "valueMin", "valueMax", "valueAvg"] as const;
 export type SeriesInclude = (typeof SERIES_INCLUDES)[number];
@@ -463,12 +522,22 @@ export interface CountRow {
   value_count: number | null;
 }
 
+export interface StatCount {
+  value: number | null;
+  trend: (number | null)[];
+  step: number;
+  samples: number;
+  parts: StatMetricParts;
+  error?: RawScanErrorInfo;
+}
+
 /** One stat over an exact [from, to) window; `complete` is false when partial edges lack raw events. */
 export interface StatWindowCount {
   value: number | null;
   samples: number;
   parts: StatMetricParts;
   complete: boolean;
+  error?: RawScanErrorInfo;
 }
 
 /** Each tier of counts: its slot length and tables. The 5-minute tables keep their first names. */
@@ -1015,6 +1084,60 @@ export class Store {
     private readonly sql: SqlLike,
     private readonly transaction: Transaction,
   ) {}
+
+  private scanError(code: RawScanCode, limit: number): RawScanError {
+    const message =
+      code === "raw_scan_limit_exceeded"
+        ? `This read would scan more than ${limit.toLocaleString("en-US")} raw events. Use a shorter range or narrower filters`
+        : `This request's raw-event scan budget of ${limit.toLocaleString("en-US")} rows is exhausted. Use a shorter range or split the request`;
+    return new RawScanError(code, message, limit);
+  }
+
+  /** Charges rows already scanned, or rows a bounded index count says a scan would read. */
+  private chargeScanRows(budget: RawScanBudget, rows: number): void {
+    if (rows <= 0) return;
+    const remaining = budget.remaining;
+    budget.remaining = Math.max(0, remaining - rows);
+    if (rows > remaining) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
+  }
+
+  /**
+   * Counts the candidate rows of a name/time scan through its covering index, reading at most one
+   * row beyond what could still be allowed. Property filters cannot use an index, so these are the
+   * rows SQLite would have to inspect, whether or not they match the filter.
+   */
+  private prepareRawScan(name: string | null, from: number, to: number, budget: RawScanBudget): void {
+    if (from >= to) return;
+    if (budget.remaining <= 0) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
+    const allowed = Math.min(RAW_SCAN_QUERY_ROWS, budget.remaining);
+    const probe = allowed + 1;
+    const rows = name === null
+      ? Number(
+          this.sql
+            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 AS x FROM events INDEXED BY events_ts WHERE ts >= ? AND ts < ? LIMIT ?)`, from, to, probe)
+            .toArray()[0]?.n ?? 0,
+        )
+      : Number(
+          this.sql
+            .exec<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM (SELECT 1 AS x FROM events INDEXED BY events_name_ts WHERE name = ? AND ts >= ? AND ts < ? LIMIT ?)`,
+              name,
+              from,
+              to,
+              probe,
+            )
+            .toArray()[0]?.n ?? 0,
+        );
+    if (rows > RAW_SCAN_QUERY_ROWS) throw this.scanError("raw_scan_limit_exceeded", RAW_SCAN_QUERY_ROWS);
+    if (rows > budget.remaining) throw this.scanError("raw_scan_budget_exceeded", RAW_SCAN_REQUEST_ROWS);
+    budget.remaining -= rows;
+  }
+
+  /** Charges one row of a bounded iterative scan as it is read. */
+  private chargeIteratedRow(budget: RawScanBudget, scanned: number): void {
+    this.chargeScanRows(budget, 1);
+    if (scanned > RAW_SCAN_QUERY_ROWS) throw this.scanError("raw_scan_limit_exceeded", RAW_SCAN_QUERY_ROWS);
+  }
 
   isReady(): boolean {
     if (!this.ready) {
@@ -3178,6 +3301,34 @@ export class Store {
     specs: ChartSeriesConfig[],
     q: { from: number; to: number; interval: Interval; offsetMinutes: number },
     rawFrom: number,
+    scanBudget = rawScanBudget(),
+  ): ChartData {
+    try {
+      return this.chartDataScan(specs, q, rawFrom, scanBudget);
+    } catch (err) {
+      const error = rawScanErrorInfo(err);
+      if (!error) throw err;
+      const resolution = this.tierFor(q.from);
+      const t = TIER_TABLES[resolution];
+      return {
+        interval: INTERVALS[q.interval] < t.size ? resolution : q.interval,
+        resolution,
+        countsFrom: this.rollupCoverageFrom() ? iso(this.rollupCoverageFrom()) : null,
+        from: iso(q.from),
+        to: iso(q.to),
+        rawFrom: iso(rawFrom),
+        series: [],
+        capped: false,
+        error,
+      };
+    }
+  }
+
+  private chartDataScan(
+    specs: ChartSeriesConfig[],
+    q: { from: number; to: number; interval: Interval; offsetMinutes: number },
+    rawFrom: number,
+    scanBudget: RawScanBudget,
   ): ChartData {
     const resolution = this.tierFor(q.from);
     const t = TIER_TABLES[resolution];
@@ -3228,6 +3379,7 @@ export class Store {
       const whereSql = ` FROM events WHERE name = ? AND ts >= ? AND ts < ?${f.sql}${status}`;
       const whereBindings = [spec.name, from, q.to, ...f.bindings];
       const noRows = from >= q.to;
+      if (!noRows) this.prepareRawScan(spec.name, from, q.to, scanBudget);
       const groupPath = spec.groupBy ? `$."${spec.groupBy}"` : null;
       const groupValueSql = groupPath ? `json_extract(props, '${groupPath}')` : "NULL";
       // SQLite extracts true/false as 1/0. Keep those separate from numeric groups.
@@ -3462,8 +3614,9 @@ export class Store {
    * Counts grouped by one property, from raw events, so only within the retention period. `uniques`
    * counts each distinctId once over the whole range and each anonymous visitor once per UTC day.
    */
-  byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }): BreakdownRow[] {
+  byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }, scanBudget = rawScanBudget()): BreakdownRow[] {
     const f = propWhere(q.where ?? []);
+    this.prepareRawScan(q.name, q.from, q.to, scanBudget);
     const counted = this.rawUniquesFrom(q.from, q.to) !== null;
     return this.sql
       .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null; uniques: number }>(
@@ -3505,12 +3658,18 @@ export class Store {
    * estimate for them. It is the sum of increments, which can differ from the number of
    * submissions for typed counters with explicit amounts. Fully recorded rows use `submissions`.
    */
-  countStats(queries: StatQuery[], from: number, to: number): { value: number | null; trend: (number | null)[]; step: number; samples: number; parts: StatMetricParts }[] {
+  countStats(
+    queries: StatQuery[],
+    from: number,
+    to: number,
+    options: RawScanOptions = {},
+  ): StatCount[] {
     const t = TIER_TABLES[this.tierFor(from)];
     const { step, points: n } = this.statTrendShape(from, to);
+    const scanBudget = options.scanBudget ?? rawScanBudget();
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
     type Bin = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
-    type Base = { bins: Bin[]; before: number | null };
+    type Base = { bins: Bin[]; before: number | null; error: RawScanErrorInfo | null };
     const list: Query[] = queries.map((q) => ({ ...q, metric: q.metric ?? "total" }));
     const keyOf = (q: Query) => JSON.stringify([q.name, q.where]);
     const gaugeLast = (q: Query) => q.metric === "lastValue" && this.typeOf(q.name) === "gauge";
@@ -3524,42 +3683,16 @@ export class Store {
       const bins = Array.from({ length: n }, emptyBin);
       const wantLast = needLast.has(key);
       let before: number | null = null;
+      let error: RawScanErrorInfo | null = null;
       if (q.where.length) {
         const f = propWhere(q.where);
-        const rows = this.sql
-          .exec<{ i: number; submissions: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
-            `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
-               SUM(value) AS value_sum, COUNT(value) AS value_count
-             FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
-            from,
-            step,
-            q.name,
-            from,
-            to,
-            ...f.bindings,
-          )
-          .toArray();
-        for (const r of rows) {
-          const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
-          const b = bins[i]!;
-          b.submissions += Number(r.submissions ?? 0);
-          b.total += Number(r.total ?? 0);
-          b.ok += Number(r.ok ?? 0);
-          b.fail += Number(r.fail ?? 0);
-          b.valueSum = clampFinite(b.valueSum + clampFinite(Number(r.value_sum ?? 0)));
-          b.valueCount += Number(r.value_count ?? 0);
-        }
-        if (wantLast) {
-          const last = this.sql
-            .exec<{ i: number; value: number }>(
-              `SELECT i, value FROM (
-                 SELECT i, value, ROW_NUMBER() OVER (PARTITION BY i ORDER BY ts DESC, id DESC) AS rn
-                 FROM (
-                   SELECT (events.ts - ?) / ? AS i, events.value AS value, events.ts AS ts, events.id AS id
-                   FROM events
-                   WHERE events.name = ? AND events.ts >= ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
-                 )
-               ) WHERE rn = 1`,
+        try {
+          this.prepareRawScan(q.name, from, to, scanBudget);
+          const rows = this.sql
+            .exec<{ i: number; submissions: number; total: number; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
+              `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+                 SUM(value) AS value_sum, COUNT(value) AS value_count
+               FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
               from,
               step,
               q.name,
@@ -3568,20 +3701,60 @@ export class Store {
               ...f.bindings,
             )
             .toArray();
-          for (const r of last) {
+          for (const r of rows) {
             const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
-            bins[i]!.lastValue = Number(r.value);
+            const b = bins[i]!;
+            b.submissions += Number(r.submissions ?? 0);
+            b.total += Number(r.total ?? 0);
+            b.ok += Number(r.ok ?? 0);
+            b.fail += Number(r.fail ?? 0);
+            b.valueSum = clampFinite(b.valueSum + clampFinite(Number(r.value_sum ?? 0)));
+            b.valueCount += Number(r.value_count ?? 0);
           }
-          const prev = this.sql
-            .exec<{ value: number }>(
-              `SELECT value FROM events WHERE events.name = ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
-               ORDER BY events.ts DESC, events.id DESC LIMIT 1`,
+          if (wantLast) {
+            const last = this.sql
+              .exec<{ i: number; value: number }>(
+                `SELECT i, value FROM (
+                   SELECT i, value, ROW_NUMBER() OVER (PARTITION BY i ORDER BY ts DESC, id DESC) AS rn
+                   FROM (
+                     SELECT (events.ts - ?) / ? AS i, events.value AS value, events.ts AS ts, events.id AS id
+                     FROM events
+                     WHERE events.name = ? AND events.ts >= ? AND events.ts < ? AND events.value IS NOT NULL${f.sql}
+                   )
+                 ) WHERE rn = 1`,
+                from,
+                step,
+                q.name,
+                from,
+                to,
+                ...f.bindings,
+              )
+              .toArray();
+            for (const r of last) {
+              const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
+              bins[i]!.lastValue = Number(r.value);
+            }
+            // A sparse gauge's previous reading can be far back. Read newest rows lazily and stop at
+            // the row cap rather than letting one value-less scan walk the whole raw history.
+            let scanned = 0;
+            for (const row of this.sql.exec<{ value: number | null }>(
+              `SELECT value FROM events WHERE events.name = ? AND events.ts < ?${f.sql}
+               ORDER BY events.ts DESC, events.id DESC`,
               q.name,
               from,
               ...f.bindings,
-            )
-            .toArray()[0];
-          if (prev) before = Number(prev.value);
+            )) {
+              scanned += 1;
+              this.chargeIteratedRow(scanBudget, scanned);
+              if (row.value !== null) {
+                before = Number(row.value);
+                break;
+              }
+            }
+          }
+        } catch (err) {
+          if (!options.collectScanErrors || !isRawScanError(err)) throw err;
+          error = rawScanErrorInfo(err);
         }
       } else {
         // Hourly or daily rows in the middle of a long range; a step that is not whole hours
@@ -3622,11 +3795,11 @@ export class Store {
         }
         if (wantLast) before = this.latestBefore(q.name, floorTo(from, t.size));
       }
-      const value = { bins, before };
+      const value = { bins, before, error };
       done.set(key, value);
       return value;
     };
-    return list.map((q) => {
+    const results = list.map((q) => {
       const { bins, before } = base(q);
       let submissions = 0;
       let total = 0;
@@ -3675,6 +3848,10 @@ export class Store {
       const trend = bins.map((b) => (q.status === "ok" ? b.ok : q.status === "fail" ? b.fail : b.total));
       return { value, trend, step, samples, parts };
     });
+    return results.map((result, i) => {
+      const error = base(list[i]!).error;
+      return error ? { ...result, error } : result;
+    });
   }
 
   /** The slot length of the finest rollup tier that still covers `from`. */
@@ -3689,7 +3866,14 @@ export class Store {
    * itself was purged; callers can then fall back to aligned rollup windows. Filtered queries
    * already read raw events, and are complete only when raw events cover the whole window.
    */
-  countStatsExact(queries: StatQuery[], from: number, to: number, rawCompleteFrom = this.rawCompleteFrom(to)): StatWindowCount[] {
+  countStatsExact(
+    queries: StatQuery[],
+    from: number,
+    to: number,
+    rawCompleteFrom = this.rawCompleteFrom(to),
+    options: RawScanOptions & { counted?: StatCount[] | null } = {},
+  ): StatWindowCount[] {
+    const scanOptions: RawScanOptions = { ...options, scanBudget: options.scanBudget ?? rawScanBudget() };
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
     type Segment = { kind: "raw" | "rollup"; lo: number; hi: number };
     type Totals = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number };
@@ -3786,9 +3970,10 @@ export class Store {
       parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
       complete: false,
     });
-    return queries.map((rawQuery) => {
+    return queries.map((rawQuery, index) => {
       if (rawQuery.where.length) {
-        const counted = this.countStats([rawQuery], from, to)[0]!;
+        const counted = options.counted?.[index] ?? this.countStats([rawQuery], from, to, scanOptions)[0]!;
+        if (counted.error) return { ...incomplete(), error: counted.error };
         return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: from < to ? rawCovered(from, to) : true };
       }
       const q = { ...rawQuery, metric: rawQuery.metric ?? "total" } as Query;
@@ -3855,14 +4040,28 @@ export class Store {
    * their hash changes daily. Gauges are not counted. It reads every raw event in the range, so it
    * is meant for short ranges; longer ones add up the daily counts.
    */
-  rangeUniques(from: number, to: number): { total: number; names: { name: string; uniques: number }[] } {
-    const where = `ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')`;
-    const names = this.sql
-      .exec<{ name: string; n: number }>(`SELECT name, COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where} GROUP BY name`, from, to, ENGAGEMENT_EVENT)
-      .toArray()
-      .map((r) => ({ name: r.name, uniques: Number(r.n) }));
-    const total = Number(this.sql.exec<{ n: number }>(`SELECT COUNT(DISTINCT ${VISITOR_KEY}) AS n FROM events WHERE ${where}`, from, to, ENGAGEMENT_EVENT).toArray()[0]?.n ?? 0);
-    return { total, names };
+  rangeUniques(from: number, to: number, scanBudget = rawScanBudget()): { total: number; names: { name: string; uniques: number }[] } {
+    this.prepareRawScan(null, from, to, scanBudget);
+    const rows = this.sql
+      .exec<{ name: string; vkey: string | null }>(
+        `SELECT name, ${VISITOR_KEY} AS vkey FROM events
+         WHERE ts >= ? AND ts < ? AND name != ? AND name NOT IN (SELECT name FROM event_types WHERE type = 'gauge')
+         GROUP BY name, vkey`,
+        from,
+        to,
+        ENGAGEMENT_EVENT,
+      )
+      .toArray();
+    const all = new Set<string>();
+    const byName = new Map<string, Set<string>>();
+    for (const row of rows) {
+      const seen = byName.get(row.name) ?? new Set<string>();
+      byName.set(row.name, seen);
+      if (row.vkey === null) continue;
+      all.add(row.vkey);
+      seen.add(row.vkey);
+    }
+    return { total: all.size, names: [...byName.entries()].map(([name, seen]) => ({ name, uniques: seen.size })) };
   }
 
   /** From when raw events in [from, to) carry who sent them, or null when none do. */
@@ -4177,8 +4376,9 @@ export class Store {
   }
 
   /** The property keys an event was sent with, most used first, from raw events. */
-  propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }): PropKey[] {
+  propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }, scanBudget = rawScanBudget()): PropKey[] {
     const f = propWhere(q.where ?? []);
+    this.prepareRawScan(q.name, q.from, q.to, scanBudget);
     return this.sql
       .exec<{ key: string; total: number }>(
         `SELECT j.key AS key, COUNT(*) AS total FROM events, json_each(events.props) AS j

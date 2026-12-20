@@ -62,6 +62,11 @@ export interface ChartSeriesData {
   summary: { value: number | null; total: number | null };
 }
 
+export interface ChartError {
+  code: "raw_scan_limit_exceeded" | "raw_scan_budget_exceeded";
+  message: string;
+}
+
 export interface ChartData {
   interval: "5m" | "15m" | "30m" | "1h" | "1d";
   resolution: "5m" | "1h" | "1d";
@@ -72,6 +77,7 @@ export interface ChartData {
   rawFrom: string;
   series: ChartSeriesData[];
   capped: boolean;
+  error?: ChartError;
 }
 
 export interface ExecutedChart extends ChartConfig {

@@ -4,6 +4,7 @@ import type { AlertIncident, AlertRule, AlertTransition } from "../src/alerts";
 import type { AlertDestination } from "../src/alert-deliveries";
 import { archiveKey, archivedNdjson, gzipLines, listArchive, type ArchiveBucket } from "../src/archive";
 import type { NormalizedEvent } from "../src/validate";
+import { RAW_SCAN_QUERY_ROWS } from "../src/store";
 import { memorySql, memoryTransaction } from "./memory-store";
 
 vi.mock("cloudflare:workers", () => ({
@@ -121,7 +122,9 @@ type BucketLike = {
   deleteEvent(name: string): Promise<unknown>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
-  overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null } | null>;
+  overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null; uvRangeError?: { code: string; message: string } | null } | null>;
+  addStat(id: string, body: Record<string, unknown>): Promise<Record<string, unknown> | "full" | { error: string } | null>;
+  listStats(q: { from: number; to: number }): Promise<{ stats: Record<string, unknown>[] } | null>;
   compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
   byProp(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
   propKeys(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
@@ -1184,6 +1187,55 @@ describe("raw coverage at the retention edge", () => {
         comparison: { mode: "previous", timeZone: "UTC" },
       });
       expect(out?.current.complete).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("raw scan limits", () => {
+  it("degrades over-limit stats and range uniques while other stats keep loading", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * 60 * MIN);
+      const { db, bucket } = await bucketHarness("90");
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'scan', NULL, NULL, NULL, NULL, 'v' || x, '{"plan":"pro"}', 1, NULL FROM seq`,
+      ).run(RAW_SCAN_QUERY_ROWS + 1, T0 + 1, T0);
+      db.prepare(
+        `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         VALUES (?, ?, 'small', NULL, NULL, NULL, NULL, 'small-v', '{"plan":"pro"}', 1, NULL)`,
+      ).run(T0 + 2, T0);
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('raw_visitors_since', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run(String(T0));
+
+      const addedScan = await bucket.addStat("st_scan", { label: "Scan", name: "scan", where: [{ key: "plan", value: "pro" }] });
+      const addedSmall = await bucket.addStat("st_small", { label: "Small", name: "small", where: [{ key: "plan", value: "pro" }] });
+      const addedFormula = await bucket.addStat("st_formula", { label: "Formula", formula: "st_scan * 2" });
+      for (const added of [addedScan, addedSmall, addedFormula]) expect(added).not.toMatchObject({ error: expect.any(String) });
+
+      const out = await bucket.listStats({ from: T0, to: T0 + 60 * MIN });
+      const stats = new Map((out?.stats ?? []).map((s) => [s.id, s]));
+      expect(stats.get("st_scan")).toMatchObject({
+        value: null,
+        unavailable: "raw_scan_limit_exceeded",
+        scanError: { code: "raw_scan_limit_exceeded" },
+      });
+      expect(String((stats.get("st_scan")?.scanError as { message?: string } | undefined)?.message)).toMatch(/shorter range/);
+      expect(stats.get("st_formula")).toMatchObject({
+        value: null,
+        unavailable: "raw_scan_limit_exceeded",
+        scanError: { code: "raw_scan_limit_exceeded" },
+      });
+      expect(stats.get("st_small")).toMatchObject({ value: 1 });
+      expect(stats.get("st_small")).not.toHaveProperty("unavailable");
+      expect(stats.get("st_small")).not.toHaveProperty("scanError");
+
+      const overview = await bucket.overview({ uvRange: { from: T0, to: T0 + 60 * MIN } });
+      expect(overview?.uvRange).toBeNull();
+      expect(overview?.uvRangeError).toMatchObject({ code: "raw_scan_limit_exceeded" });
+      expect(overview?.uvRangeError?.message).toMatch(/shorter range/);
     } finally {
       vi.useRealTimers();
     }

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
+import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, RAW_SCAN_QUERY_ROWS, Store, TypeConflictError, rawScanBudget, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
 import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -25,6 +25,19 @@ function readyStore() {
   expect(store.initialize("other", T0)).toBe(false);
   expect(store.useIngestKey("hash", T0)).toBe(true);
   return store;
+}
+
+/** A store with many raw rows of one event, written directly so the test does not pay ingest's cost. */
+function rawVolumeStore(rows: number, name = "scan") {
+  const db = new DatabaseSync(":memory:");
+  const store = new Store(memorySql(db), memoryTransaction(db));
+  expect(store.initialize("hash", T0)).toBe(true);
+  db.prepare(
+    `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+     INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+     SELECT ? + (x % 1000), ?, ?, NULL, NULL, NULL, NULL, 'v' || x, '{"plan":"pro"}', 1, NULL FROM seq`,
+  ).run(rows, T0, T0, name);
+  return { db, store };
 }
 
 describe("Store", () => {
@@ -1139,6 +1152,89 @@ describe("Store", () => {
       ["free", 1],
       [null, 1],
     ]);
+  });
+
+  it("refuses property and unique raw scans over the row limit before returning partial numbers", () => {
+    const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
+    const from = T0;
+    const to = T0 + HOUR;
+    const failure = (read: () => unknown) => {
+      try {
+        read();
+      } catch (err) {
+        return err as { code?: string; message?: string };
+      }
+      throw new Error("read unexpectedly succeeded");
+    };
+    const filtered = { name: "scan", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const failures = [
+      failure(() => store.byProp({ name: "scan", key: "plan", from, to, limit: 10 })),
+      failure(() => store.propKeys({ name: "scan", from, to, limit: 10 })),
+      failure(() => store.countStats([filtered], from, to)),
+      failure(() => store.countStatsExact([filtered], from, to, from)),
+      failure(() => store.rangeUniques(from, to)),
+    ];
+    for (const err of failures) expect(err).toMatchObject({ code: "raw_scan_limit_exceeded" });
+    expect(failures[0]!.message).toMatch(/shorter range/);
+
+    const chart = store.chartData(
+      [{ name: "scan", metric: "total", where: { plan: "pro" }, status: "all", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+      { from, to, interval: "1h", offsetMinutes: 0 },
+      from,
+    );
+    expect(chart.series).toEqual([]);
+    expect(chart.error).toMatchObject({ code: "raw_scan_limit_exceeded" });
+    expect(chart.error!.message).toMatch(/shorter range/);
+
+    // Unfiltered reads still come from rollups and are not refused because raw events are large.
+    expect(() => store.countStats([{ ...filtered, where: [] }], from, to)).not.toThrow();
+    expect(store.countStats([{ ...filtered, where: [] }], from, to)[0]).not.toHaveProperty("error");
+  });
+
+  it("allows a raw scan exactly at the row limit", () => {
+    const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS);
+    const rows = store.byProp({ name: "scan", key: "plan", from: T0, to: T0 + HOUR, limit: 10 });
+    expect(rows).toMatchObject([{ key: "pro", total: RAW_SCAN_QUERY_ROWS }]);
+  });
+
+  it("keeps other filtered stats available when one is over the row limit", () => {
+    const { db, store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
+    db.prepare(
+      `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+       VALUES (?, ?, 'small', NULL, NULL, NULL, NULL, 'small-v', '{"plan":"pro"}', 1, NULL)`,
+    ).run(T0 + 1, T0);
+    const filtered = (name: string) => ({ name, where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const });
+    const reads = store.countStats([filtered("scan"), filtered("small")], T0, T0 + HOUR, { collectScanErrors: true });
+    expect(reads[0]).toMatchObject({ error: { code: "raw_scan_limit_exceeded" } });
+    expect(reads[0]!.error!.message).toMatch(/shorter range/);
+    expect(reads[1]).toMatchObject({ value: 1 });
+    expect(reads[1]).not.toHaveProperty("error");
+  });
+
+  it("shares the raw-scan budget across filtered stats in one read", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("scan-a", T0 + 1, { props: { plan: "pro" } }),
+        ev("scan-a", T0 + 2, { props: { plan: "pro" } }),
+        ev("scan-b", T0 + 3, { props: { plan: "pro" } }),
+        ev("scan-b", T0 + 4, { props: { plan: "pro" } }),
+        ev("plain", T0 + 5),
+      ],
+      T0,
+      true,
+    );
+    const filtered = (name: string) => ({ name, where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const });
+    const reads = store.countStats([filtered("scan-a"), filtered("scan-b"), { name: "plain", where: [], status: "all", metric: "total" }], T0, T0 + HOUR, {
+      scanBudget: rawScanBudget(3),
+      collectScanErrors: true,
+    });
+    expect(reads[0]).toMatchObject({ value: 2 });
+    expect(reads[0]).not.toHaveProperty("error");
+    expect(reads[1]).toMatchObject({ error: { code: "raw_scan_budget_exceeded" } });
+    expect(reads[1]!.error!.message).toMatch(/shorter range|split the request/);
+    expect(reads[2]).toMatchObject({ value: 1 });
+    expect(reads[2]).not.toHaveProperty("error");
   });
 
   it("pages raw events and purges old ones", () => {

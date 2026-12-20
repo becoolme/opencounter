@@ -709,7 +709,9 @@ async function filteredCorrelationSeries(specs: CorrelationSpec[], ctx: Ctx, fro
       ],
     },
   );
-  const rows = body?.charts?.[0]?.data?.series;
+  const data = body?.charts?.[0]?.data;
+  if (data?.error?.message) throw new ToolError(String(data.error.message));
+  const rows = data?.series;
   if (!Array.isArray(rows) || rows.length < specs.length) throw new ToolError("The aligned series endpoint did not return every selected series");
   return specs.map((spec, index) => {
     const row = rows[index]!;
