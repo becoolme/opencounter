@@ -63,6 +63,7 @@ import {
 import { aggregateMetricComparison, comparisonCaveats, type MetricComparisonRead } from "./compare";
 import { MAX_ALERT_DESTINATIONS } from "./alert-deliveries";
 import { MAX_CHART_BATCH, MAX_CHARTS, parseChart, parseChartList, type ChartConfig } from "./charts";
+import { MAX_PROPERTY_ROLLUP_KEYS, MAX_PROPERTY_ROLLUP_VALUES, parsePropertyRollupKeys, type PropertyRollupSetting } from "./property-rollups";
 import {
   authorizationServerMetadata,
   exchangeToken,
@@ -1534,6 +1535,20 @@ async function parseMonitorWrite(req: Request, url: URL): Promise<{ name: string
   return { name, expectedIntervalMs: expected, graceMs: grace ?? 0, ...(body.type ? { type: body.type as "counter" | "gauge" } : {}) };
 }
 
+function propertyRollupSettingsJson(bucket: string, rows: PropertyRollupSetting[]) {
+  const events = new Map<string, { key: string; since: string }[]>();
+  for (const row of rows) {
+    const list = events.get(row.name) ?? [];
+    list.push({ key: row.key, since: iso(row.since) });
+    events.set(row.name, list);
+  }
+  return {
+    bucket,
+    limits: { propertiesPerEvent: MAX_PROPERTY_ROLLUP_KEYS, valuesPerProperty: MAX_PROPERTY_ROLLUP_VALUES },
+    events: [...events.entries()].map(([name, properties]) => ({ name, properties })),
+  };
+}
+
 async function bucketAction(
   req: Request,
   stub: BucketStub,
@@ -1725,6 +1740,25 @@ async function bucketAction(
         return error(409, "too_many_keys", `A bucket can have at most ${MAX_API_KEYS} API keys`);
       }
       return json(201, { ...created, key });
+    }
+    case "GET /property-rollups": {
+      const name = q.get("name");
+      if (name !== null && !NAME_RE.test(name)) throw bad("name is not a valid event name");
+      const rows = await stub.propertyRollups();
+      if (!rows) return missing();
+      return json(200, propertyRollupSettingsJson(bucket, rows.filter((row) => name === null || row.name === name)));
+    }
+    case "PUT /property-rollups": {
+      const body = await readJson(req);
+      for (const key of Object.keys(body)) {
+        if (key !== "name" && key !== "properties") throw bad(`Unknown field "${key}"`);
+      }
+      if (typeof body.name !== "string" || !NAME_RE.test(body.name)) throw bad("name is required and must be a valid event name");
+      const keys = parsePropertyRollupKeys(body.properties);
+      if (typeof keys === "string") throw bad(keys);
+      const rows = await stub.setPropertyRollups(body.name, keys);
+      if (!rows) return missing();
+      return json(200, propertyRollupSettingsJson(bucket, rows));
     }
     case "GET /names": {
       const { from, to } = range(q, now, 7 * DAY);
@@ -2405,13 +2439,17 @@ async function shareBody(req: Request): Promise<ShareChange> {
   return out;
 }
 
-/** Stats as the API gives them. One with property filters counts raw events, which are kept for a while only; `since` says from when. */
-function statRows<T extends { where: Record<string, unknown>; since?: string | null }>(r: { stats: T[]; rawFrom: number }, from: number) {
-  return r.stats.map((st) => ({
-    ...st,
-    // Formula stats already carry `since` when any transitive input is filtered; metric stats derive it from their own filter.
-    since: st.since !== undefined ? st.since : Object.keys(st.where).length && r.rawFrom > from ? iso(r.rawFrom) : null,
-  }));
+/** Stats as the API gives them. One still counted from raw events is kept for a while only; `since` says from when. */
+function statRows<T extends { where: Record<string, unknown>; since?: string | null; readsRaw?: boolean }>(r: { stats: T[]; rawFrom: number }, from: number) {
+  return r.stats.map((st) => {
+    const { readsRaw, ...row } = st;
+    return {
+      ...row,
+      // Formula stats already carry `since` when any transitive input reads raw; metric stats derive
+      // it from their own filter. A filter answered by its property rollup is not raw-limited.
+      since: st.since !== undefined ? st.since : readsRaw && r.rawFrom > from ? iso(r.rawFrom) : null,
+    };
+  });
 }
 
 /**
@@ -2500,10 +2538,16 @@ async function projectRead(env: Env, inProject: string[], action: string, url: U
       const where = whereParam(q);
       if ((q.get("source") ?? "raw") !== "raw") throw bad("source=archive works on a single bucket");
       const parts = await all((s) => s.byProp({ name, key, where, from, to, limit: 500 }));
-      const rows = mergeBreakdown(parts.map((r) => r.rows), limit);
-      const since = parts.map((r) => r.uniquesFrom).filter((t): t is number => t !== null);
+      const merged = mergeBreakdown(parts.map((r) => r.rows), limit);
+      const source = parts.every((r) => r.source === "rollup") ? "rollup" : parts.some((r) => r.source === "rollup" || r.source === "mixed") ? "mixed" : "raw";
+      // Visitor identities cannot be reconstructed from property rows. One rollup-backed bucket makes
+      // the merged per-value visitor count unavailable, rather than a partial sum of the raw buckets.
+      const rows = source === "raw" ? merged : merged.map((row) => ({ ...row, uniques: null }));
+      const since = source === "raw" ? parts.map((r) => r.uniquesFrom).filter((t): t is number => t !== null) : [];
       const uniquesFrom = since.length ? iso(Math.max(...since)) : null;
-      return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source: "raw", rawFrom: iso(latestRawFrom(parts, from)), uniquesFrom, buckets, rows });
+      const configured = parts.map((r) => r.rollupFrom).filter((t): t is number => t !== null);
+      const rollupFrom = configured.length === parts.length ? iso(Math.max(...configured)) : null;
+      return json(200, { name, by, where: whereJson(where), from: iso(from), to: iso(to), source, rawFrom: iso(latestRawFrom(parts, from)), uniquesFrom, rollupFrom, buckets, rows });
     }
     case "GET /props": {
       const name = nameParam(q, true)!;

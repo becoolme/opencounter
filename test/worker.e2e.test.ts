@@ -989,6 +989,153 @@ describe("worker", () => {
     expect(list.buckets.find((b) => b.name === "myapp")).not.toHaveProperty("generation");
   });
 
+  it("manages chosen-property rollups and serves exact breakdowns, stats and charts from them", async () => {
+    const created = await admin("/v1/buckets/proproll", { method: "PUT" });
+    expect(created.status).toBe(201);
+    const { ingestKey } = (await created.json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/proproll/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const manageKey = ((await (await admin("/v1/buckets/proproll/keys", { method: "POST", body: JSON.stringify({ access: "manage" }) })).json()) as { key: string }).key;
+    const as = (key: string) => (path: string, init: RequestInit = {}) =>
+      fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const reader = as(readKey);
+    const manager = as(manageKey);
+
+    for (const body of [
+      { name: "checkout", properties: ["plan"], extra: true },
+      { name: "bad name", properties: ["plan"] },
+      { name: "checkout", properties: "plan" },
+      { name: "checkout", properties: ["plan", "plan"] },
+      { name: "checkout", properties: ["bad key"] },
+      { name: "checkout", properties: ["a", "b", "c", "d", "e", "f"] },
+    ]) {
+      expect((await manager("/v1/buckets/proproll/property-rollups", { method: "PUT", body: JSON.stringify(body) })).status, JSON.stringify(body)).toBe(400);
+    }
+    expect((await reader("/v1/buckets/proproll/property-rollups", { method: "PUT", body: JSON.stringify({ name: "checkout", properties: ["plan"] }) })).status).toBe(403);
+
+    const configured = await manager("/v1/buckets/proproll/property-rollups", { method: "PUT", body: JSON.stringify({ name: "checkout", properties: ["plan"] }) });
+    expect(configured.status).toBe(200);
+    const settings = (await configured.json()) as {
+      limits: { propertiesPerEvent: number; valuesPerProperty: number };
+      events: { name: string; properties: { key: string; since: string }[] }[];
+    };
+    expect(settings.limits).toEqual({ propertiesPerEvent: 5, valuesPerProperty: 100 });
+    expect(settings.events).toEqual([{ name: "checkout", properties: [{ key: "plan", since: expect.any(String) }] }]);
+    const planSince = settings.events[0]!.properties[0]!.since;
+
+    // Replacing the list keeps an existing key's original start and deletes a removed key's rows.
+    expect((await manager("/v1/buckets/proproll/property-rollups", { method: "PUT", body: JSON.stringify({ name: "checkout", properties: ["plan", "country"] }) })).status).toBe(200);
+    const replaced = (await (await manager("/v1/buckets/proproll/property-rollups", { method: "PUT", body: JSON.stringify({ name: "checkout", properties: ["plan"] }) })).json()) as typeof settings;
+    expect(replaced.events[0]!.properties).toEqual([{ key: "plan", since: planSince }]);
+    const filteredSettings = (await (await reader("/v1/buckets/proproll/property-rollups?name=checkout")).json()) as typeof settings;
+    expect(filteredSettings.events).toEqual(replaced.events);
+    expect(((await (await reader("/v1/buckets/proproll/property-rollups?name=other")).json()) as typeof settings).events).toEqual([]);
+
+    // Configure before the first write. The next whole slot is at most the allowed five minutes
+    // of client clock skew away, so the write and the exact aligned reads can use it immediately.
+    const slot = 300_000;
+    const start = Math.ceil(Date.now() / slot) * slot;
+    const end = start + slot;
+    const ingest = await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ingestKey}` },
+      body: JSON.stringify([
+        { name: "checkout", ts: start, ok: true, type: "counter", value: 2, props: { plan: "pro" } },
+        { name: "checkout", ts: start + 1000, ok: false, type: "counter", value: 3, props: { plan: "pro" } },
+        { name: "checkout", ts: start + 2000, ok: true, type: "counter", value: 7, props: { plan: "free" } },
+      ]),
+    });
+    expect(ingest.status).toBe(202);
+
+    const breakdown = (await (await reader(`/v1/buckets/proproll/breakdown?name=checkout&by=prop:plan&from=${start}&to=${end}`)).json()) as {
+      source: string;
+      rollupFrom: string | null;
+      rows: { key: string; total: number; ok: number; fail: number; successRate: number | null; uniques: number | null }[];
+    };
+    expect(breakdown.source).toBe("rollup");
+    expect(breakdown.rollupFrom).toBe(planSince);
+    expect(breakdown.rows).toEqual([
+      { key: "free", total: 7, ok: 1, fail: 0, successRate: 1, uniques: null },
+      { key: "pro", total: 5, ok: 1, fail: 1, successRate: 0.5, uniques: null },
+    ]);
+    const drilled = (await (await reader(`/v1/buckets/proproll/breakdown?name=checkout&by=prop:plan&where=${encodeURIComponent('{"plan":"pro"}')}&from=${start}&to=${end}`)).json()) as typeof breakdown;
+    expect(drilled.rows).toEqual([{ key: "pro", total: 5, ok: 1, fail: 1, successRate: 0.5, uniques: null }]);
+
+    const added = await manager("/v1/buckets/proproll/stats", { method: "POST", body: JSON.stringify({ label: "Pro checkouts", name: "checkout", where: { plan: "pro" } }) });
+    expect(added.status).toBe(201);
+    const stats = (await (await reader(`/v1/buckets/proproll/stats?from=${start}&to=${end}`)).json()) as {
+      stats: { label: string; value: number; since: string | null; trend: (number | null)[] }[];
+    };
+    expect(stats.stats).toHaveLength(1);
+    expect(stats.stats[0]).toMatchObject({ label: "Pro checkouts", value: 5, since: null });
+    expect(stats.stats[0]!.trend.reduce<number>((sum, value) => sum + (value ?? 0), 0)).toBe(5);
+
+    // A project merges the same typed values across buckets and reports rollup provenance.
+    const secondCreated = await admin("/v1/buckets/proproll-b", { method: "PUT" });
+    expect(secondCreated.status).toBe(201);
+    const second = (await secondCreated.json()) as { ingestKey: string };
+    expect((await admin("/v1/buckets/proproll-b/property-rollups", { method: "PUT", body: JSON.stringify({ name: "checkout", properties: ["plan"] }) })).status).toBe(200);
+    expect((await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${second.ingestKey}` },
+      body: JSON.stringify([{ name: "checkout", ts: start + 3000, ok: true, type: "counter", value: 11, props: { plan: "pro" } }]),
+    })).status).toBe(202);
+    expect((await admin("/v1/projects/propp", { method: "PUT", body: JSON.stringify({ buckets: ["proproll", "proproll-b"] }) })).status).toBeLessThan(300);
+    const projectBreakdown = (await (await admin(`/v1/projects/propp/breakdown?name=checkout&by=prop:plan&from=${start}&to=${end}`)).json()) as {
+      source: string;
+      rollupFrom: string | null;
+      rows: { key: string; total: number; ok: number; fail: number }[];
+    };
+    expect(projectBreakdown.source).toBe("rollup");
+    expect(projectBreakdown.rollupFrom).toEqual(expect.any(String));
+    expect(projectBreakdown.rows).toEqual([
+      { key: "pro", total: 16, ok: 2, fail: 1, successRate: 2 / 3, uniques: null },
+      { key: "free", total: 7, ok: 1, fail: 0, successRate: 1, uniques: null },
+    ]);
+
+    // Once one project bucket can only use raw events, merged visitor counts are unavailable
+    // rather than a partial sum of the other buckets.
+    const thirdCreated = await admin("/v1/buckets/proproll-c", { method: "PUT" });
+    expect(thirdCreated.status).toBe(201);
+    const third = (await thirdCreated.json()) as { ingestKey: string };
+    expect((await fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${third.ingestKey}` },
+      body: JSON.stringify([{ name: "checkout", ts: start + 3000, ok: true, type: "counter", value: 2, props: { plan: "pro" } }]),
+    })).status).toBe(202);
+    expect((await admin("/v1/projects/propp", { method: "PUT", body: JSON.stringify({ buckets: ["proproll", "proproll-b", "proproll-c"] }) })).status).toBeLessThan(300);
+    const mixedProject = (await (await admin(`/v1/projects/propp/breakdown?name=checkout&by=prop:plan&from=${start}&to=${end}`)).json()) as {
+      source: string;
+      rollupFrom: string | null;
+      uniquesFrom: string | null;
+      rows: { key: string; total: number; uniques: number | null }[];
+    };
+    expect(mixedProject.source).toBe("mixed");
+    expect(mixedProject.rollupFrom).toBeNull();
+    expect(mixedProject.uniquesFrom).toBeNull();
+    expect(mixedProject.rows.find((row) => row.key === "pro")).toMatchObject({ total: 18, uniques: null });
+    const chart = await reader(`/v1/buckets/proproll/charts/data?from=${start}&to=${end}&interval=5m`, {
+      method: "POST",
+      body: JSON.stringify({
+        charts: [
+          {
+            title: "Plan checkouts",
+            series: [
+              { name: "checkout", metric: "total", where: { plan: "pro" } },
+              { name: "checkout", metric: "total", groupBy: "plan", topN: 2 },
+            ],
+          },
+        ],
+      }),
+    });
+    expect(chart.status).toBe(200);
+    const chartData = (await chart.json()) as { charts: { data: { series: { source: string; group?: string; summary: { value: number }; points: { value: number | null }[] }[] } }[] };
+    expect(chartData.charts[0]!.data.series.map((s) => [s.source, s.group, s.summary.value, s.points.map((p) => p.value)])).toEqual([
+      ["rollup", undefined, 5, [5]],
+      ["rollup", "free", 7, [7]],
+      ["rollup", "pro", 5, [5]],
+    ]);
+  });
+
   it("records timing distributions, merges project bins and rejects type conflicts", async () => {
     const make = async (bucket: string) => {
       const res = await admin(`/v1/buckets/${bucket}`, { method: "PUT" });

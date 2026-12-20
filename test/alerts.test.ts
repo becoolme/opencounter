@@ -457,6 +457,32 @@ describe("AlertStore evaluation", () => {
     }
   });
 
+  it("uses a configured property rollup for filtered alerts after raw events expire", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { store, alerts } = setup(T0);
+      store.setPropertyRollups("signup", ["plan"], T0 - 31 * DAY);
+      store.insert(dailyPlanEvents(T0, "signup"), T0, true);
+      const kept = setRetention(store, 0);
+      store.purge(kept, T0, 1000);
+      const rule = {
+        label: "Few pro signups",
+        name: "signup",
+        condition: "below",
+        metric: "total",
+        threshold: 50,
+        window: "7d",
+        where: { plan: "pro" },
+      };
+      expect(alerts.preview(rule, T0)).toMatchObject({
+        evaluation: { outcome: "ok", observedValue: 70 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts a filtered window exactly as long as raw retention as covered", () => {
     vi.useFakeTimers();
     try {

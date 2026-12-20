@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, RAW_SCAN_QUERY_ROWS, RAW_SCAN_REQUEST_ROWS, Store, TypeConflictError, rawScanBudget, rawScanErrorInfo, usageMonth } from "../src/store";
+import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, SLOT, EventLimitError, IdempotencyConflictError, RAW_SCAN_QUERY_ROWS, RAW_SCAN_REQUEST_ROWS, Store, TypeConflictError, rawScanBudget, rawScanErrorInfo, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
 import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -655,7 +655,7 @@ describe("Store", () => {
         // A late event turns the second legacy row into a partial row (stats_complete 2).
         ev("jobs", T0 + FIVE_MIN + 1000),
         ...Array.from({ length: 30 }, (_, i) => ev("jobs", T0 + 10 * MIN + i)),
-        ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * MIN + i)),
+        ...Array.from({ length: 50 }, (_, i) => ev("jobs", T0 + 15 * 60_000 + i)),
         ev("typed", T0 + 16 * MIN, { type: "counter", value: 100 }),
       ],
       now,
@@ -885,7 +885,7 @@ describe("Store", () => {
     expect(at("30m")).toEqual([6, 1]);
     expect(at("1h")).toEqual([7]);
 
-    const fifteen = store.series({ name: "a", from: T0, to: T0 + 15 * MIN, interval: "15m", offsetMinutes: 0 });
+    const fifteen = store.series({ name: "a", from: T0, to: T0 + 15 * 60_000, interval: "15m", offsetMinutes: 0 });
     expect(fifteen.points[0]).toMatchObject({ start: "2026-12-09T00:00:00.000Z", total: 4, ok: 3, fail: 1 });
   });
 
@@ -930,6 +930,247 @@ describe("Store", () => {
       { key: "pdf", total: 3, ok: 1, fail: 2, successRate: 1 / 3, uniques: null },
       { key: "png", total: 1, ok: 0, fail: 1, successRate: 0, uniques: null },
     ]);
+  });
+
+  it("aggregates chosen property values at write time without mixing JSON types", () => {
+    const store = readyStore();
+    store.setPropertyRollups("export", ["format"], T0);
+    store.insert(
+      [
+        ev("export", T0 + 1, { ok: true, props: { format: true } }),
+        ev("export", T0 + 2, { ok: false, props: { format: 1 }, type: "counter", value: 2 }),
+        ev("export", T0 + 3, { props: { format: "1" }, type: "counter", value: 3 }),
+        ev("export", T0 + 4, { props: { format: null }, type: "counter", value: 4 }),
+        ev("export", T0 + 5, { props: {}, type: "counter", value: 5 }),
+        ev("export", T0 + 6, { props: { format: "other" } }),
+      ],
+      T0,
+      true,
+    );
+
+    const q = { name: "export", key: "format", from: T0, to: T0 + DAY, limit: 20 };
+    const rolled = store.byPropAuto(q);
+    expect(rolled.source).toBe("rollup");
+    const shape = (rows: typeof rolled.rows) =>
+      rows
+        .map((row) => [JSON.stringify([row.key, row.other === true]), row.total, row.ok, row.fail, row.uniques] as const)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    expect(shape(rolled.rows)).toEqual(shape(store.byProp(q)));
+    expect(Object.fromEntries(rolled.rows.map((row) => [JSON.stringify([row.key, row.other === true]), row]))).toMatchObject({
+      "[1,false]": { total: 2, ok: 0, fail: 1, uniques: null },
+      "[null,false]": { total: 9, ok: 0, fail: 0, uniques: null },
+      "[\"1\",false]": { total: 3, ok: 0, fail: 0, uniques: null },
+      "[\"other\",false]": { total: 1, ok: 0, fail: 0, uniques: null },
+      "[true,false]": { total: 1, ok: 1, fail: 0, uniques: null },
+    });
+    expect(rolled.rows.reduce((sum, row) => sum + row.total, 0)).toBe(16);
+  });
+
+  it("fills partial edge slots from raw events so unaligned breakdowns equal the raw query", () => {
+    const store = readyStore();
+    store.setPropertyRollups("export", ["format"], T0);
+    store.insert(
+      [
+        ev("export", T0 + 10_000, { props: { format: "pdf" }, type: "counter", value: 100 }),
+        ev("export", T0 + 100_000, { ok: true, props: { format: "pdf" }, type: "counter", value: 2 }),
+        ev("export", T0 + SLOT + 1, { ok: false, props: { format: "pdf" }, type: "counter", value: 3 }),
+        ev("export", T0 + SLOT + 2, { props: { format: "png" }, type: "counter", value: 7 }),
+        ev("export", T0 + 2 * HOUR + 30, { props: { format: "pdf" }, type: "counter", value: 5 }),
+        ev("export", T0 + 2 * HOUR + 41_000, { props: { format: "pdf" }, type: "counter", value: 1000 }),
+      ],
+      T0,
+      true,
+    );
+    const q = { name: "export", key: "format", from: T0 + 37_000, to: T0 + 2 * HOUR + 41_000, limit: 20 };
+    const rolled = store.byPropAuto(q);
+    expect(rolled.source).toBe("mixed");
+    expect(rolled.rows).toEqual([
+      { key: "pdf", total: 10, ok: 1, fail: 1, successRate: 0.5, uniques: null },
+      { key: "png", total: 7, ok: 0, fail: 0, successRate: null, uniques: null },
+    ]);
+    expect(rolled.rows.map((row) => [row.key, row.total, row.ok, row.fail])).toEqual(
+      store.byProp(q).map((row) => [row.key, row.total, row.ok, row.fail]),
+    );
+
+    // Once those partial edges are gone the same unaligned range is not exact; an aligned one is.
+    const later = T0 + 10 * DAY;
+    store.purge({ raw: 0, "5m": null, "1h": null, "1d": null }, later, 1000);
+    const completeFrom = store.rawCompleteFrom(later, 0);
+    expect(store.byPropAuto(q, rawScanBudget(), completeFrom).source).toBe("raw");
+    const aligned = store.byPropAuto({ ...q, from: T0 + SLOT, to: T0 + 2 * HOUR }, rawScanBudget(), completeFrom);
+    expect(aligned).toMatchObject({ source: "rollup" });
+    expect(aligned.rows).toEqual([
+      { key: "png", total: 7, ok: 0, fail: 0, successRate: null, uniques: null },
+      { key: "pdf", total: 3, ok: 0, fail: 1, successRate: 0, uniques: null },
+    ]);
+  });
+
+  it("does not let a coarse property row spill past the exact range end", () => {
+    const store = readyStore();
+    const base = Math.floor(T0 / HOUR) * HOUR;
+    store.setPropertyRollups("checkout", ["plan"], base);
+    store.insert(
+      [
+        ev("checkout", base + 5 * 60_000, { props: { plan: "pro" }, type: "counter", value: 1 }),
+        ev("checkout", base + 65 * 60_000, { props: { plan: "pro" }, type: "counter", value: 2 }),
+        ev("checkout", base + 125 * 60_000, { props: { plan: "pro" }, type: "counter", value: 4 }),
+        ev("checkout", base + 160 * 60_000, { props: { plan: "pro" }, type: "counter", value: 8 }),
+      ],
+      base,
+      true,
+    );
+    const later = base + 3 * HOUR;
+    store.purge({ raw: null, "5m": 0, "1h": null, "1d": null }, later, 1000);
+    const q = { name: "checkout", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const to = base + 2 * HOUR + 30 * 60_000 + 10_000;
+    expect(store.countStatsExact([q], base, to)[0]).toMatchObject({ value: 7, complete: true });
+    expect(store.countStats([q], base, to)[0]).toMatchObject({ value: 7 });
+    expect(store.countStats([q], base, to)[0]!.trend.reduce((sum, n) => (sum ?? 0) + (n ?? 0), 0)).toBe(7);
+    expect(store.byPropAuto({ name: "checkout", key: "plan", from: base, to, limit: 10 }).rows).toEqual([
+      { key: "pro", total: 7, ok: 0, fail: 0, successRate: null, uniques: null },
+    ]);
+
+    // Once the raw tail inside the last hourly row is gone, that unaligned end is honestly
+    // incomplete; an end exactly on the hourly boundary still uses the rows alone.
+    store.purge({ raw: 0, "5m": null, "1h": null, "1d": null }, later, 1000);
+    const completeFrom = store.rawCompleteFrom(later, 0);
+    expect(store.countStatsExact([q], base, to, completeFrom)[0]).toMatchObject({ complete: false });
+    expect(store.countStatsExact([q], base, base + 2 * HOUR, completeFrom)[0]).toMatchObject({ value: 3, complete: true });
+  });
+
+  it("starts property aggregation when enabled and groups excess values as other", () => {
+    const store = readyStore();
+    store.insert([ev("export", T0 + 1, { props: { format: "before" } })], T0, true);
+    store.setPropertyRollups("export", ["format"], T0 + 100);
+    store.insert([ev("export", T0 + SLOT + 1, { props: { format: "after" } })], T0 + SLOT, true);
+
+    const whole = { name: "export", key: "format", from: T0, to: T0 + DAY, limit: 20 };
+    const filled = store.byPropAuto(whole);
+    expect(filled.source).toBe("mixed");
+    expect(filled.rows).toEqual([
+      { key: "after", total: 1, ok: 0, fail: 0, successRate: null, uniques: null },
+      { key: "before", total: 1, ok: 0, fail: 0, successRate: null, uniques: null },
+    ]);
+    const covered = store.byPropAuto({ ...whole, from: T0 + SLOT });
+    expect(covered.source).toBe("rollup");
+    expect(covered.rows).toEqual([{ key: "after", total: 1, ok: 0, fail: 0, successRate: null, uniques: null }]);
+
+    const many = [ev("export", T0 + SLOT + 2, { props: { format: "other" } })];
+    for (let i = 0; i <= 100; i++) many.push(ev("export", T0 + SLOT + 3 + i, { props: { format: `v${i}` } }));
+    store.insert(many, T0 + SLOT + 2, true);
+    const rows = store.byPropAuto({ ...whole, from: T0 + SLOT, limit: 200 }).rows;
+    const exactOther = rows.find((row) => row.key === "other" && row.other !== true);
+    const grouped = rows.find((row) => row.other === true);
+    expect(exactOther).toMatchObject({ total: 1 });
+    // "after", "other" and v0 through v97 are the first 100 distinct typed values; v98 through v100 group together.
+    expect(grouped).toMatchObject({ key: "other", total: 3, other: true });
+    expect(rows.filter((row) => row.other !== true)).toHaveLength(100);
+    expect(rows.reduce((sum, row) => sum + row.total, 0)).toBe(store.names({ from: T0 + SLOT, to: T0 + DAY, limit: 10 }).find((n) => n.name === "export")!.total);
+  });
+
+  it("uses chosen-property rollups for filtered stats after raw events expire", () => {
+    const store = readyStore();
+    store.setPropertyRollups("checkout", ["plan"], T0);
+    store.insert(
+      [
+        ev("checkout", T0 + 1, { ok: true, props: { plan: "pro", country: "DE" }, type: "counter", value: 2 }),
+        ev("checkout", T0 + 2, { ok: false, props: { plan: "pro", country: "US" }, type: "counter", value: 3 }),
+        ev("checkout", T0 + 3, { ok: true, props: { plan: "free", country: "DE" }, type: "counter", value: 7 }),
+      ],
+      T0,
+      true,
+    );
+    const q = { name: "checkout", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const before = store.countStats([q], T0, T0 + DAY)[0]!;
+    expect(before).toMatchObject({ value: 5, samples: 2, parts: { total: 5, ok: 1, fail: 1 } });
+
+    store.purge({ raw: 0, "5m": null, "1h": null, "1d": null }, T0 + 2 * DAY, 1000);
+    const after = store.countStats([q], T0, T0 + DAY)[0]!;
+    expect(after).toMatchObject({ value: 5, samples: 2, parts: { total: 5, ok: 1, fail: 1 } });
+    expect(after.trend.reduce((sum, n) => (sum ?? 0) + (n ?? 0), 0)).toBe(5);
+    expect(store.countStatsExact([q], T0, T0 + DAY)[0]).toMatchObject({ value: 5, complete: true });
+    expect(store.countStatsExact([q], T0 + 20_000, T0 + DAY, store.rawCompleteFrom(T0 + 2 * DAY, 0))[0]).toMatchObject({ complete: false });
+
+    // Two independent one-property rollups cannot reconstruct their intersection, so this query
+    // keeps the raw path and correctly has nothing left once raw events expired.
+    const intersection = store.countStats(
+      [{ ...q, where: [
+        { key: "plan", value: "pro" },
+        { key: "country", value: "DE" },
+      ] }],
+      T0,
+      T0 + DAY,
+    )[0]!;
+    expect(intersection.value).toBe(0);
+  });
+
+  it("answers unaligned one-property stats exactly from raw edges and whole rollup slots", () => {
+    const store = readyStore();
+    store.setPropertyRollups("checkout", ["plan"], T0);
+    store.insert(
+      [
+        ev("checkout", T0 + 10_000, { props: { plan: "pro" }, type: "counter", value: 100 }),
+        ev("checkout", T0 + 100_000, { ok: true, props: { plan: "pro" }, type: "counter", value: 2 }),
+        ev("checkout", T0 + SLOT + 1, { ok: false, props: { plan: "pro" }, type: "counter", value: 3 }),
+        ev("checkout", T0 + SLOT + 2, { props: { plan: "free" }, type: "counter", value: 50 }),
+        ev("checkout", T0 + 2 * HOUR + 30_000, { props: { plan: "pro" }, type: "counter", value: 5 }),
+        ev("checkout", T0 + 2 * HOUR + 41_000, { props: { plan: "pro" }, type: "counter", value: 1000 }),
+      ],
+      T0,
+      true,
+    );
+    const q = { name: "checkout", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const exact = store.countStatsExact([q], T0 + 37_000, T0 + 2 * HOUR + 41_000)[0]!;
+    expect(exact).toMatchObject({ value: 10, samples: 3, complete: true, parts: { total: 10, ok: 1, fail: 1 } });
+    const hybrid = store.countStats([q], T0 + 37_000, T0 + 2 * HOUR + 41_000)[0]!;
+    expect(hybrid).toMatchObject({ value: 10, samples: 3, parts: { total: 10, ok: 1, fail: 1 } });
+    expect(hybrid.trend.reduce((sum, n) => (sum ?? 0) + (n ?? 0), 0)).toBe(10);
+    expect(store.countStatsExact([{ ...q, metric: "successRate" as const }], T0 + 37_000, T0 + 2 * HOUR + 41_000)[0]).toMatchObject({
+      value: 0.5,
+      samples: 2,
+      complete: true,
+    });
+
+    // The same fill covers the gap before aggregation starts, while older writes stay included.
+    store.setPropertyRollups("fill_start", ["plan"], T0 + HOUR);
+    store.insert(
+      [
+        ev("fill_start", T0 + 20_000, { props: { plan: "pro" }, type: "counter", value: 4 }),
+        ev("fill_start", T0 + HOUR + SLOT + 1, { props: { plan: "pro" }, type: "counter", value: 6 }),
+      ],
+      T0,
+      true,
+    );
+    const fillQuery = { name: "fill_start", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([fillQuery], T0, T0 + 2 * HOUR)[0]).toMatchObject({ value: 10, samples: 2, complete: true });
+  });
+
+  it("keeps chosen-property rollups correct through late writes, retention and deletion", () => {
+    const store = readyStore();
+    store.setPropertyRollups("export", ["format"], T0);
+    store.insert([ev("export", T0 + 1, { props: { format: "pdf" }, type: "counter", value: 2 })], T0, true);
+    // A late write for the same event time updates every tier still responsible for that slot.
+    store.insert([ev("export", T0 + 2, { props: { format: "pdf" }, type: "counter", value: 3 })], T0 + 2 * SLOT, true);
+    const q = { name: "export", key: "format", from: T0, to: T0 + DAY, limit: 20 };
+    expect(store.byPropAuto(q)).toMatchObject({ source: "rollup" });
+    expect(store.byPropAuto(q).rows).toEqual([{ key: "pdf", total: 5, ok: 0, fail: 0, successRate: null, uniques: null }]);
+
+    // Fine rows may expire while daily rows still answer the same total exactly.
+    const later = T0 + 100 * DAY;
+    store.purge({ raw: 0, "5m": 2, "1h": 2, "1d": null }, later, 1_000_000);
+    const kept = store.byPropAuto(q);
+    expect(kept).toMatchObject({ source: "rollup" });
+    expect(kept.rows).toEqual([{ key: "pdf", total: 5, ok: 0, fail: 0, successRate: null, uniques: null }]);
+
+    // Deleting the event removes its property rows too. The owner's setting remains, and because
+    // no old rows survive, even a historical import written afterwards starts a correct new series.
+    const deleted = store.deleteEvent("export", later);
+    expect(deleted.propertyRollups).toBeGreaterThan(0);
+    expect(store.byPropAuto(q).rows).toEqual([]);
+    expect(store.propertyRollups("export")).toEqual([{ name: "export", key: "format", since: 0 }]);
+    store.insert([ev("export", T0 + 3, { props: { format: "pdf" }, type: "counter", value: 7 })], later, true);
+    expect(store.byPropAuto(q)).toMatchObject({ source: "rollup" });
+    expect(store.byPropAuto(q).rows).toEqual([{ key: "pdf", total: 7, ok: 0, fail: 0, successRate: null, uniques: null }]);
   });
 
   it("deletes exactly one event's stored data and lets the name start fresh", () => {
@@ -1492,7 +1733,7 @@ describe("Store", () => {
     const store = readyStore();
     const MIN = 60_000;
     const now = T0 + 10 * DAY;
-    store.insert([ev("a", T0 + 10 * MIN), ev("a", T0 + 20 * MIN), ev("a", now - HOUR + 5 * MIN)], T0, false);
+    store.insert([ev("a", T0 + 10 * MIN), ev("a", T0 + 20 * MIN), ev("a", now - HOUR + 5 * 60_000)], T0, false);
     store.purge({ raw: 0, "5m": 2, "1h": 30, "1d": null }, now, 100);
 
     // The last day is still in 5-minute counts.
@@ -1518,7 +1759,7 @@ describe("Store", () => {
     for (let at = T0 - DAY + 3 * MIN; at < T0 + 3 * DAY; at += 7 * MIN) times.push(at);
     store.insert(times.map((at) => ev("a", at, { ok: at % 2 === 0 })), T0, false);
     // On 5-minute boundaries, the finest counts kept, but not on hours or days.
-    const from = T0 + 15 * MIN;
+    const from = T0 + 15 * 60_000;
     const to = T0 + 2 * DAY + 40 * MIN;
     const expected = (lo: number, hi: number) => times.filter((t) => t >= lo && t < hi).length;
 
@@ -1547,7 +1788,7 @@ describe("Store", () => {
     const MIN = 60_000;
     const slotStart = T0 + 12 * HOUR;
     const events: NormalizedEvent[] = [];
-    for (let t = slotStart - 8 * DAY + 15_000; t <= slotStart + 5 * MIN; t += MIN) events.push(ev("hit", t));
+    for (let t = slotStart - 8 * DAY + 15_000; t <= slotStart + 5 * 60_000; t += MIN) events.push(ev("hit", t));
     store.insert(events, slotStart, true);
     const query = { name: "hit", where: [], status: "all" as const, metric: "total" as const };
     for (const offset of [0, 75_000, 150_000, 225_000, 290_000]) {
@@ -1705,7 +1946,7 @@ describe("Store", () => {
     expect(read(null).value).toBe(4);
   });
 
-  it("collapses booleans with 1 and 0 in a carried gauge reading the way the SQL filters do", () => {
+  it("keeps booleans, numbers and strings apart in a carried gauge reading", () => {
     const store = readyStore();
     store.insert(
       [
@@ -1719,12 +1960,11 @@ describe("Store", () => {
     );
     const read = (value: string | number | boolean | null) =>
       store.countStats([{ name: "flagged", where: [{ key: "beta", value }], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR)[0]!;
-    // json_extract compares numerically: true, 1 and 1.0 are one value, as are false and 0.
-    expect(read(true).value).toBe(3);
+    // Property filters keep JSON types apart: true, 1 and "1" are three values, as are false and 0.
+    expect(read(true).value).toBe(1);
     expect(read(1).value).toBe(3);
-    expect(read(false).value).toBe(2);
+    expect(read(false).value).toBeNull();
     expect(read(0).value).toBe(2);
-    // Strings never collapse with numbers.
     expect(read("1").value).toBe(4);
   });
 
@@ -1790,7 +2030,7 @@ describe("Store", () => {
       `CREATE TABLE event_types (name TEXT PRIMARY KEY, type TEXT NOT NULL) WITHOUT ROWID`,
       `INSERT INTO event_types VALUES ('users', 'gauge')`,
       // A later reading in an earlier slot can't happen; the second slot's reading is the latest.
-      `INSERT INTO rollups VALUES ('users', ${T0}, 1, 0, 0, 5, 1, 5, ${T0 + MIN}), ('users', ${T0 + 30 * MIN}, 1, 0, 0, 8, 1, 8, ${T0 + 31 * MIN})`,
+      `INSERT INTO rollups VALUES ('users', ${T0}, 1, 0, 0, 5, 1, 5, ${T0 + MIN}), ('users', ${T0 + 30 * 60_000}, 1, 0, 0, 8, 1, 8, ${T0 + 31 * MIN})`,
       `INSERT INTO rollups VALUES ('a', ${T0}, 2, 1, 1, 0, 0, NULL, NULL), ('a', ${T0 + 2 * HOUR}, 3, 0, 0, 0, 0, NULL, NULL)`,
       `INSERT INTO reason_rollups VALUES ('a', ${T0}, 'x', 1), ('a', ${T0 + 2 * HOUR}, 'x', 2)`,
     ]) db.exec(sql);

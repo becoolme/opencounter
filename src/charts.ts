@@ -54,8 +54,10 @@ export interface ChartSeriesData {
   metric: ChartMetric;
   unit: ChartUnit;
   type: EventType;
-  source: "rollup" | "raw";
+  source: "rollup" | "raw" | "mixed";
   group?: PropValue;
+  /** This group holds every value past the property's cardinality limit, not one literal value. */
+  other?: true;
   truncated: boolean;
   limitedFrom: string | null;
   points: ChartPoint[];

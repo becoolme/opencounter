@@ -19,7 +19,6 @@ import {
   type StatComparisonMode,
   type StatInput,
   type StatQuery,
-  statUsesRaw,
 } from "./stats";
 import { compareStatMetric, comparisonWindows, type StatComparison } from "./merge";
 import { ChartStore, type ChartConfig, type ChartData, type ExecutedChart, type SavedChart } from "./charts";
@@ -139,6 +138,7 @@ export class Bucket extends DurableObject<Env> {
       rawCompleteFrom: (now) => this.store.rawCompleteFrom(now, this.retention().raw),
       countStatsExact: (queries, from, to, rawCompleteFrom) => this.store.countStatsExact(queries, from, to, rawCompleteFrom),
       statSlotSize: (from) => this.store.statSlotSize(from),
+      propertyRollupCoversStat: (query, from, to, rawCompleteFrom) => this.store.propertyRollupCoversStat(query, from, to, rawCompleteFrom),
     };
     this.alerts = new AlertStore(
       sql,
@@ -844,12 +844,29 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.reasons(q) : null;
   }
 
-  /** Rows from raw events, with the time those start for this bucket: see `rawFrom`. */
+  /** Breakdown rows and where they came from, with the time raw events start for this bucket: see `rawFrom`. */
   async byProp(q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
     if (!this.store.isReady()) return null;
     const rawFrom = this.rawCoverageFrom(q.from, q.to);
-    const since = this.store.rawUniquesFrom(q.from, q.to);
-    return { rows: this.store.byProp(q), rawFrom, uniquesFrom: since === null ? null : Math.max(since, rawFrom) };
+    const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
+    const result = this.store.byPropAuto(q, rawScanBudget(), rawCompleteFrom);
+    const since = result.source === "raw" ? this.store.rawUniquesFrom(q.from, q.to) : null;
+    return {
+      rows: result.rows,
+      source: result.source,
+      rawFrom,
+      uniquesFrom: since === null ? null : Math.max(since, rawFrom),
+      rollupFrom: result.rollupFrom,
+    };
+  }
+
+  async propertyRollups() {
+    return this.store.isReady() ? this.store.propertyRollups() : null;
+  }
+
+  async setPropertyRollups(name: string, keys: string[]) {
+    if (!this.store.isReady()) return null;
+    return this.store.setPropertyRollups(name, keys, Date.now());
   }
 
   async propKeys(q: { name: string; where?: PropFilter[]; from: number; to: number; limit: number }) {
@@ -1035,6 +1052,7 @@ export class Bucket extends DurableObject<Env> {
     pointUnavailable: (FormulaUnavailable | null)[];
     complete: boolean;
     scanError?: RawScanErrorInfo;
+    readsRaw: boolean;
   }[] {
     type Evaluated = {
       value: number | null;
@@ -1046,6 +1064,7 @@ export class Bucket extends DurableObject<Env> {
       pointUnavailable: (FormulaUnavailable | null)[];
       complete: boolean;
       scanError?: RawScanErrorInfo;
+      readsRaw: boolean;
     };
     const failed = (unavailable: FormulaUnavailable, input?: string): Evaluated => ({
       value: null,
@@ -1056,12 +1075,34 @@ export class Bucket extends DurableObject<Env> {
       ...(input ? { input } : {}),
       pointUnavailable: [],
       complete: true,
+      readsRaw: true,
     });
     const byId = new Map(stats.map((s) => [s.id, s]));
     const parsed = new Map<string, FormulaNode | string>();
     const parseCached = (s: Stat): FormulaNode | string => {
       if (!parsed.has(s.id)) parsed.set(s.id, s.formula ? parseFormula(s.formula) : "formula is required");
       return parsed.get(s.id)!;
+    };
+    const rawMemo = new Map<string, boolean>();
+    const readsRaw = (s: Stat, stack: string[] = []): boolean => {
+      const cached = rawMemo.get(s.id);
+      if (cached !== undefined) return cached;
+      if (stack.includes(s.id)) return true;
+      const raw = (() => {
+        if (!s.formula) {
+          const query = statQuery(s);
+          const completeFrom = options.exactCompleteFrom ?? this.store.rawCompleteFrom(Date.now(), this.retention().raw);
+          return query.where.length > 0 && !this.store.propertyRollupCoversStat(query, from, to, completeFrom);
+        }
+        const ast = parseCached(s);
+        if (typeof ast === "string") return true;
+        return formulaInputs(ast).some((input) => {
+          const child = byId.get(input);
+          return child ? readsRaw(child, [...stack, s.id]) : true;
+        });
+      })();
+      rawMemo.set(s.id, raw);
+      return raw;
     };
 
     const queries: StatQuery[] = [];
@@ -1085,7 +1126,7 @@ export class Bucket extends DurableObject<Env> {
 
     const shape = this.store.statTrendShape(from, to);
     const scanBudget = options.scanBudget ?? rawScanBudget();
-    const scanOptions = { scanBudget, collectScanErrors: true };
+    const scanOptions = { scanBudget, collectScanErrors: true, ...(options.exactCompleteFrom === undefined ? {} : { rawCompleteFrom: options.exactCompleteFrom }) };
     const counted = options.headlineOnly ? null : this.store.countStats(queries, from, to, scanOptions);
     const exact =
       options.exactCompleteFrom === undefined ? null : this.store.countStatsExact(queries, from, to, options.exactCompleteFrom, { ...scanOptions, counted });
@@ -1097,7 +1138,7 @@ export class Bucket extends DurableObject<Env> {
       const useExact = x?.complete === true;
       const trend = c?.trend ?? [];
       const step = c?.step ?? 0;
-      const raw = Object.keys(s.where).length > 0;
+      const raw = readsRaw(s);
       // A filtered stat itself keeps its partial count, marked by `since`. Within formulas, a headline
       // or point that raw events cover only in part is unavailable, because it would be combined with
       // inputs and a duration of the whole span. A latest reading stands for itself whenever there is one.
@@ -1112,6 +1153,7 @@ export class Bucket extends DurableObject<Env> {
         unavailable: scanError?.code ?? covered(from),
         pointUnavailable: trend.map((_, j) => scanError?.code ?? covered(from + j * step)),
         complete: scanError ? false : x ? x.complete : true,
+        readsRaw: raw,
         ...(scanError ? { scanError } : {}),
       });
     });
@@ -1166,6 +1208,7 @@ export class Bucket extends DurableObject<Env> {
         ...(headline.input ? { input: headline.input } : {}),
         pointUnavailable,
         complete,
+        readsRaw: inputIds.some((input, index) => inputStates[index]?.readsRaw !== false),
         ...(scanError ? { scanError } : {}),
       };
       memo.set(id, out);
@@ -1198,7 +1241,7 @@ export class Bucket extends DurableObject<Env> {
         const { value, trend, step, unavailable, input, pointUnavailable, complete, scanError } = counts[i]!;
         // A stat with property filters, or a formula using one, has no input for steps that end
         // before raw events start.
-        const raw = statUsesRaw(s, byId);
+        const raw = counts[i]!.readsRaw;
         let comparison: StatComparison | null = null;
         if (mode !== "off") {
           const values = windows.map((w, j) => {
@@ -1242,6 +1285,7 @@ export class Bucket extends DurableObject<Env> {
           value,
           trend,
           trendStep: step,
+          readsRaw: raw,
           ...(s.formula
             ? {
                 unavailable,
@@ -1340,7 +1384,7 @@ export class Bucket extends DurableObject<Env> {
     return {
       missing,
       charts: chosen.map((c) => {
-        const data: ChartData = this.store.chartData(c.series, q, rawFrom, scanBudget);
+        const data: ChartData = this.store.chartData(c.series, q, rawFrom, scanBudget, this.store.rawCompleteFrom(Date.now(), this.retention().raw));
         const out: ExecutedChart = { title: c.title, kind: c.kind, series: c.series, data };
         if ("id" in c) {
           out.id = c.id;

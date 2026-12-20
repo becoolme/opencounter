@@ -322,9 +322,10 @@ export type CoreBreakdownResult =
   | (CoreBreakdownBase & {
       by: `prop:${string}`;
       where: Record<string, PropFilter["value"]>;
-      source: "raw";
+      source: "raw" | "rollup" | "mixed";
       rawFrom: string;
       uniquesFrom: string | null;
+      rollupFrom: string | null;
     });
 
 export interface CorePropertiesQuery {
@@ -992,9 +993,10 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
               where: whereJson(q.by.where),
               from: iso(q.from),
               to: iso(q.to),
-              source: "raw",
+              source: result.source,
               rawFrom: iso(result.rawFrom),
               uniquesFrom: result.uniquesFrom === null ? null : iso(result.uniquesFrom),
+              rollupFrom: result.rollupFrom === null ? null : iso(result.rollupFrom),
               rows: result.rows,
             })
           : fail("bucket_not_found", `Bucket "${q.bucket}" does not exist`);

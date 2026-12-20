@@ -315,9 +315,11 @@ export interface AlertMetricSource {
   /** From when raw events are complete under the current retention and earlier purges; 0 when always kept. */
   rawCompleteFrom(now: number): number;
   /** Exact-window counts for rollup-backed metrics; optional for simple test sources. */
-  countStatsExact?(queries: StatQuery[], from: number, to: number, rawCompleteFrom?: number): { value: number | null; samples: number; complete: boolean }[];
+  countStatsExact?(queries: StatQuery[], from: number, to: number, rawCompleteFrom?: number): { value: number | null; samples: number; complete: boolean; error?: RawScanErrorInfo }[];
   /** Length of one whole rollup slot covering `from`. */
   statSlotSize?(from: number): number;
+  /** Whether one exact property filter is answered from write-time rows over this range. */
+  propertyRollupCoversStat?(query: StatQuery, from: number, to: number, rawCompleteFrom?: number): boolean;
 }
 
 const INPUT_FIELDS = new Set([
@@ -607,19 +609,11 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
     };
   }
 
-  // A rule with a property filter counts raw events. Missing history before the window or drop
-  // baseline would otherwise count as zero, so refuse to decide when raw events do not reach back.
+  // A filtered rule can decide only from an exact window: raw edges plus whole property-rollup
+  // slots when one is configured, or raw events alone. Otherwise missing history would read as zero.
   const completeFrom = source.rawCompleteFrom(now);
-  if (Object.keys(rule.where).length > 0) {
-    const covered = (start: number, end: number) =>
-      completeFrom <= start || (completeFrom < end && completeFrom - start <= RAW_EDGE_MS);
-    if (!covered(from, to) || (rule.condition === "drop" && !covered(from - windowMs, from))) {
-      return unavailable("incomplete_data", from, to, rule.threshold, null);
-    }
-  }
-
   const query: StatQuery = { name: rule.name, where: whereFilters(rule.where), status: rule.status, metric: rule.metric as StatMetric };
-  type Reading = { value: number | null; samples?: number };
+  type Reading = { value: number | null; samples?: number; error?: RawScanErrorInfo };
   const readExact = (start: number, end: number): Reading & { complete: boolean } => {
     if (source.countStatsExact) {
       const read = source.countStatsExact([query], start, end, completeFrom)[0];
@@ -636,23 +630,39 @@ export function evaluateAlert(rule: AlertRule, source: AlertMetricSource, now: n
   if (currentExact.complete && (!previousExact || previousExact.complete)) {
     current = currentExact;
     previous = previousExact ?? undefined;
-  } else if (query.where.length === 0 && source.statSlotSize) {
+  } else if ((query.where.length === 0 || query.where.length === 1) && source.statSlotSize) {
     // Whole rollup slots cannot split the requested window: use equal, adjacent aligned windows
-    // that end at the last completed slot boundary and report those bounds.
+    // that end at the last completed slot boundary and report those bounds. For one exact property
+    // filter the same windows can come from that property's rollup; exactness still proves coverage,
+    // so an unconfigured filter never falls back to partial raw events.
     const oldest = rule.condition === "drop" ? from - windowMs : from;
     const slot = source.statSlotSize(oldest);
     const slots = Math.floor(windowMs / slot);
     if (slots < 1) return unavailable("window_too_short", from, to, rule.threshold, null);
     currentTo = Math.floor(now / slot) * slot;
     currentFrom = currentTo - slots * slot;
-    current = source.countStats([query], currentFrom, currentTo)[0];
-    if (rule.condition === "drop") {
-      const previousFrom = currentFrom - slots * slot;
-      previous = source.countStats([query], previousFrom, currentFrom)[0];
+    const filteredCovered = query.where.length === 0 || source.propertyRollupCoversStat?.(query, currentFrom, currentTo, completeFrom) === true;
+    const alignedCurrent = filteredCovered ? readExact(currentFrom, currentTo) : { value: null, samples: 0, complete: false };
+    const alignedPrevious = filteredCovered && rule.condition === "drop" ? readExact(currentFrom - slots * slot, currentFrom) : null;
+    if (!alignedCurrent.complete || (alignedPrevious && !alignedPrevious.complete)) {
+      const scan = alignedCurrent.error ?? alignedPrevious?.error ?? currentExact.error ?? previousExact?.error;
+      if (scan) {
+        const evaluation = unavailable(scan.code, currentFrom, currentTo, rule.threshold, null);
+        evaluation.scanError = scan;
+        return evaluation;
+      }
+      return unavailable("incomplete_data", currentFrom, currentTo, rule.threshold, null);
     }
+    current = alignedCurrent;
+    previous = alignedPrevious ?? undefined;
   } else {
-    current = currentExact;
-    previous = previousExact ?? undefined;
+    const scan = currentExact.error ?? previousExact?.error;
+    if (scan) {
+      const evaluation = unavailable(scan.code, currentFrom, currentTo, rule.threshold, null);
+      evaluation.scanError = scan;
+      return evaluation;
+    }
+    return unavailable("incomplete_data", currentFrom, currentTo, rule.threshold, null);
   }
   const sampleCount = current?.samples ?? 0;
   if (!current || current.value === null) {
