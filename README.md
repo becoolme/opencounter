@@ -1769,9 +1769,10 @@ incident history; alert dashboard links open the selected rule's history. The sa
 
 The dashboard is live: new events show up in the tiles and the table about a second after they are stored. It opens
 one WebSocket per bucket on screen and reconnects on its own, reloading the counts it may have missed. Its manager-only
-**Live Inspector** can pause and resume the ingestion stream and filter it by event name or status. Rows show UTC event
-and receipt times, type, submitted value, the contribution that row made (distinct from the current aggregate) and a
-sanitized payload, alongside bounded rejection diagnostics.
+**Live Inspector** can pause and resume the ingestion stream and filter it by event name or status. It
+lists the newest 100 rows in a fixed-height, scrolling panel, one line each: receipt time, name and submitted value, with a
+tag when the event failed, arrived late or was rejected. Opening a row shows its UTC event and receipt times, type, the
+contribution it made (distinct from the current aggregate) and a sanitized payload. Rejection diagnostics are bounded.
 
 The signed-in **Web** tab is the web analytics view for the selected project or buckets. It combines rolling active
 visitors, visitors and page views for the chosen range, a comparison with the previous equal-length window and a time

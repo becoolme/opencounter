@@ -18,6 +18,20 @@ class FakeElement {
     this.children = children.flat(Infinity).filter((c): c is FakeElement | string => typeof c === "string" || c instanceof FakeElement) as (FakeElement | string)[];
   }
 
+  parent: FakeElement | null = null;
+
+  insertBefore(node: FakeElement, before: FakeElement | string | null): void {
+    node.remove();
+    const at = before === null ? -1 : this.children.indexOf(before);
+    this.children.splice(at < 0 ? this.children.length : at, 0, node);
+    node.parent = this;
+  }
+
+  remove(): void {
+    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+
   append(...children: FakeChild[]): void {
     this.children.push(...children.flat(Infinity).filter((c): c is FakeElement | string => typeof c === "string" || c instanceof FakeElement) as (FakeElement | string)[]);
   }
@@ -73,6 +87,7 @@ interface InspectorHarness {
   panel: FakeElement;
   saw: (bucket: string, push: Record<string, unknown>) => void;
   refresh: () => Promise<void>;
+  hold: () => () => void;
 }
 
 function dashboardInlineScript(): string {
@@ -272,6 +287,7 @@ function makeInspector(api: (path: string) => Promise<unknown>): InspectorHarnes
     "soft",
     "fail",
     "loadSeq",
+    "hms",
     `${inspectorSource()}; return liveInspector;`,
   ) as (
     el: typeof fakeEl,
@@ -279,8 +295,9 @@ function makeInspector(api: (path: string) => Promise<unknown>): InspectorHarnes
     soft: () => null,
     fail: () => boolean,
     loadSeq: number,
+    hms: (t: number) => string,
   ) => (buckets: string[], seq: number) => InspectorHarness;
-  return factory(fakeEl, api, () => null, () => false, 0)(["app"], 0);
+  return factory(fakeEl, api, () => null, () => false, 0, (t) => new Date(t).toISOString().slice(11, 19))(["app"], 0);
 }
 
 function inspectorParts(panel: FakeElement) {
@@ -1239,7 +1256,7 @@ describe("dashboard", () => {
 
   it("ships the manager-only inspector controls and keeps share links on the recent panel", () => {
     const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
-    for (const text of ["Live Inspector", "Filter event name", "Filter by status", "Pause", "sanitized payload", "not the current aggregate"]) {
+    for (const text of ["Live Inspector", "Filter event name", "Filter by status", "Pause", "not the current aggregate"]) {
       expect(script).toContain(text);
     }
     expect(script).toContain("inspectorUi ? inspectorUi.panel : recentPanel");
@@ -1278,6 +1295,83 @@ describe("dashboard", () => {
     parts.status.dispatch("change");
     expect(parts.list.text()).toContain("invalid_name");
     expect(parts.list.text()).not.toContain("export_run");
+  });
+
+  it("keeps each inspection row to one line and moves the rest into the part that opens", async () => {
+    const failed = { ...storedInspectionRow(9, 42), status: "fail" };
+    const ui = makeInspector(async () => inspectionResponse([storedInspectionRow(), failed]));
+    await flushPromises();
+    const rows = inspectorParts(ui.panel).list.children as FakeElement[];
+    const line = (row: FakeElement) => row.children[0] as FakeElement;
+    const time = new Date(INSPECT_AT + 1000).toISOString().slice(11, 19);
+    expect(rows.map((r) => r.tagName)).toEqual(["details", "details"]);
+    expect(line(rows[0]!).text()).toBe(time + "export_run" + "failed" + "42");
+    // A row that succeeded on time carries no tags.
+    expect(line(rows[1]!).text()).toBe(time + "export_run" + "0.123456");
+    const opened = (rows[1]!.children[1] as FakeElement).text();
+    for (const text of ["event", "received", "counter", "succeeded", "+1 event · +1 ok", "slot", "\"plan\": \"pro\""]) expect(opened).toContain(text);
+  });
+
+  it("keeps row elements across draws and holds the reading position when rows arrive above", async () => {
+    const ui = makeInspector(async () => inspectionResponse());
+    await flushPromises();
+    const { list, name } = inspectorParts(ui.panel);
+    const first = list.children[0] as FakeElement;
+    const geometry = list as FakeElement & { scrollTop: number; offsetTop: number };
+    geometry.offsetTop = 0;
+    geometry.scrollTop = 0;
+    const measure = (node: FakeElement) => {
+      Object.defineProperty(node, "offsetTop", { get: () => list.children.indexOf(node) * 30 });
+      Object.assign(node, { offsetHeight: 30 });
+    };
+    measure(first);
+    const push = (id: number) => ui.saw("app", { events: [{ ...liveInspectionRow(storedInspectionRow(id)), receivedAt: INSPECT_AT + id * 1000 }], rejections: [] });
+
+    // At the top with nothing open, the newest row simply appears.
+    push(8);
+    expect(list.children[1]).toBe(first);
+    expect(geometry.scrollTop).toBe(0);
+
+    measure(list.children[0] as FakeElement);
+    geometry.scrollTop = 30;
+    push(9);
+    expect(list.children[2]).toBe(first);
+    expect(geometry.scrollTop).toBe(60);
+
+    name.value = "nothing";
+    name.dispatch("input");
+    expect(list.text()).toContain("No rows match these filters.");
+    name.value = "";
+    name.dispatch("input");
+    expect(list.children[2]).toBe(first);
+  });
+
+  it("puts the scroll position and the filter's focus back after the page redraws around it", async () => {
+    const script = renderDashboard("n");
+    // The redraw that detaches the panel must be wrapped by the hold.
+    expect(script).toMatch(/inspectorUi\.hold\(\) : null;\s+box\.replaceChildren\(.*\s+if \(putBack\) putBack\(\);/);
+
+    const ui = makeInspector(async () => inspectionResponse());
+    await flushPromises();
+    const { list, name } = inspectorParts(ui.panel);
+    const page = { activeElement: name as unknown };
+    const carets: number[][] = [];
+    Object.assign(ui.panel, { contains: (n: unknown) => n === name });
+    Object.assign(name, { isConnected: true, selectionStart: 2, selectionEnd: 4, focus: () => { page.activeElement = name; }, setSelectionRange: (a: number, b: number) => carets.push([a, b]) });
+    const scroller = list as FakeElement & { scrollTop: number };
+    scroller.scrollTop = 90;
+    vi.stubGlobal("document", page);
+    try {
+      const putBack = ui.hold();
+      scroller.scrollTop = 0;
+      page.activeElement = null;
+      putBack();
+      expect(scroller.scrollTop).toBe(90);
+      expect(page.activeElement).toBe(name);
+      expect(carets).toEqual([[2, 4]]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps an in-flight inspection refresh paused instead of moving the rows", async () => {
