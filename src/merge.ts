@@ -218,13 +218,19 @@ export function mergeBreakdown(list: BreakdownRow[][], limit: number): Breakdown
       groups.set(k, g);
     }
   }
+  const orderKey = (row: BreakdownRow) => JSON.stringify([row.key, row.other === true]);
   return [...groups.values()]
     .map(({ visitors, ...g }) => ({
       ...g,
       successRate: g.ok + g.fail === 0 ? null : g.ok / (g.ok + g.fail),
       ...(hasUniques ? { uniques: sumNullable(visitors) } : {}),
     }))
-    .sort((a, b) => b.total - a.total || (JSON.stringify(a.key) < JSON.stringify(b.key) ? -1 : 1))
+    .sort((a, b) => {
+      if (b.total !== a.total) return b.total - a.total;
+      const ka = orderKey(a);
+      const kb = orderKey(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    })
     .slice(0, limit);
 }
 

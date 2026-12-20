@@ -227,7 +227,7 @@ export interface NameSummary extends Counts {
   uniques: number | null;
   /** Timing summaries for timing events; null for counters and gauges. */
   timing: TimingStats | null;
-  /** Distinct failure reasons recorded for this event name; bounded by the bucket's reason limit. */
+  /** Distinct failure reasons recorded for this event name; normally at most the bucket's reason limit. */
   reasonCount: number;
 }
 

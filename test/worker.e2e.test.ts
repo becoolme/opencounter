@@ -5575,6 +5575,18 @@ describe("event name and failure reason limits", () => {
     const second = (await (await admin("/v1/buckets/limits/overview?range=24h")).json()) as typeof first;
     expect(second.limits.eventNames.used).toBe(limit);
 
+    // Imports follow the same name rule: an existing name is accepted, a new one over the limit is rejected.
+    const importBody = (events: unknown[]) =>
+      admin("/v1/buckets/limits/import", { method: "POST", body: JSON.stringify(events) });
+    const oldTs = new Date(Date.now() - 60_000).toISOString();
+    const importOver = await importBody([{ name: "e_2", ts: oldTs, ok: true }, { name: "import_new", ts: oldTs, ok: true }]);
+    expect(importOver.status).toBe(400);
+    expect(((await importOver.json()) as { error: { code: string; details: { index: number; message: string }[] } }).error).toMatchObject({
+      code: "invalid_events",
+      details: [{ index: 1, message: expect.stringContaining("props") }],
+    });
+    expect((await importBody([{ name: "e_2", ts: oldTs, ok: true }])).status).toBe(200);
+
     // Failure reasons on one existing name: the first limit stay separate, a new one joins the grouped other row.
     const reasonLimit = LIMITS.maxReasonsPerEventName;
     const reasons = ["other", ...Array.from({ length: reasonLimit - 1 }, (_, i) => `r_${i}`)];
