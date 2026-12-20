@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import type { AlertIncident, AlertRule, AlertTransition } from "../src/alerts";
+import type { AlertDestination } from "../src/alert-deliveries";
 import { archiveKey, archivedNdjson, gzipLines, listArchive, type ArchiveBucket } from "../src/archive";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction } from "./memory-store";
@@ -112,7 +113,8 @@ type BucketLike = {
   setRetention(r: Record<string, number | null>): Promise<boolean>;
   setMonitoring(name: string, settings: Record<string, unknown>): Promise<unknown>;
   createAlert(id: string, body: Record<string, unknown>): Promise<AlertRule | "full" | { error: string } | null>;
-  createAlertDestination(id: string, body: Record<string, unknown>, origin?: string): Promise<Record<string, unknown> | "full" | "not_configured" | { error: string } | null>;
+  listAlertDestinations(): Promise<{ destinations: AlertDestination[]; emailAvailable: boolean } | null>;
+  createAlertDestination(id: string, body: Record<string, unknown>, origin?: string): Promise<Record<string, unknown> | "full" | "not_configured" | "email_not_configured" | { error: string } | null>;
   testAlertDestination(id: string, origin?: string): Promise<Record<string, unknown> | null>;
   listAlerts(): Promise<AlertRule[] | null>;
   setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;
@@ -162,7 +164,7 @@ async function bucketHarness(rawRetention = "90", archive?: ReturnType<typeof fa
       tasks.push(task);
     },
   };
-  const env = {
+  const env: Record<string, unknown> = {
     RAW_RETENTION_DAYS: rawRetention,
     ADMIN_TOKEN: "test-admin-token",
     ALERTS_SECRET_KEY: "test-alert-secret",
@@ -179,7 +181,7 @@ async function bucketHarness(rawRetention = "90", archive?: ReturnType<typeof fa
   const make = () => new Bucket(ctx as never, env as never);
   const bucket = make();
   await bucket.create("hash", "test-bucket");
-  return { db, bucket, tasks, reopen: make, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
+  return { db, bucket, tasks, env, reopen: make, alarmNow: () => alarmAt, setAlarmNow: (at: number | null) => (alarmAt = at) };
 }
 
 describe("bucket alarm archiving", () => {
@@ -334,6 +336,58 @@ describe("bucket alarm archiving", () => {
 });
 
 describe("bucket alarm with alerts", () => {
+  it("reports email availability and refuses only new email destinations when it is missing", async () => {
+    const { bucket, env } = await bucketHarness();
+    env.EMAIL = { send: async () => ({ ok: true }) };
+    env.ALERTS_EMAIL_FROM = "alerts@example.com";
+    const workerEnv = {
+      ADMIN_TOKEN: "unused",
+      BUCKET: { idFromName: (name: string) => name, get: () => bucket },
+      REGISTRY: { idFromName: () => "registry", get: () => ({ ensureArchiveGeneration: async () => true }) },
+    };
+    const handleRequest = await loadHandleRequest();
+    const as = { kind: "admin", tenancy: { kind: "system" } };
+    const call = (method: string, path: string, body?: unknown) =>
+      handleRequest(new Request(`http://test${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), workerEnv, as);
+    const destinationBody = { kind: "email", label: "Operations email", email: "ops@example.com" };
+
+    const available = await call("GET", "/v1/buckets/test-bucket/alerts/destinations");
+    expect(available.status).toBe(200);
+    expect(await available.json()).toMatchObject({ emailAvailable: true, destinations: [] });
+    const created = await call("POST", "/v1/buckets/test-bucket/alerts/destinations", destinationBody);
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as { id: string };
+    expect(JSON.stringify(createdBody)).not.toContain("alerts@example.com");
+
+    // Losing either half of the configuration afterwards does not hide or freeze the row.
+    env.ALERTS_EMAIL_FROM = "not an address";
+    const unavailable = await call("GET", "/v1/buckets/test-bucket/alerts/destinations");
+    expect(unavailable.status).toBe(200);
+    const unavailableBody = await unavailable.json();
+    expect(unavailableBody).toMatchObject({ emailAvailable: false, destinations: [{ id: createdBody.id, kind: "email" }] });
+    expect(JSON.stringify(unavailableBody)).not.toContain("not an address");
+
+    const refused = await call("POST", "/v1/buckets/test-bucket/alerts/destinations", { ...destinationBody, label: "Another" });
+    expect(refused.status).toBe(503);
+    const refusedBody = await refused.json();
+    expect(refusedBody).toMatchObject({
+      error: {
+        code: "email_not_configured",
+        message: "Email alert destinations need the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address",
+      },
+    });
+    expect(JSON.stringify(refusedBody)).not.toContain("not an address");
+
+    const tested = await call("POST", `/v1/buckets/test-bucket/alerts/destinations/${createdBody.id}/test`);
+    expect(tested.status).toBe(200);
+    expect(await tested.json()).toMatchObject({ ok: false, error: "email_not_configured", retryable: true });
+
+    const patched = await call("PATCH", `/v1/buckets/test-bucket/alerts/destinations/${createdBody.id}`, { label: "Still editable", email: "alerts@example.org" });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ label: "Still editable", target: "a…@example.org" });
+    expect((await call("DELETE", `/v1/buckets/test-bucket/alerts/destinations/${createdBody.id}`)).status).toBe(200);
+  });
+
   it("wakes an idle bucket at the earliest alert deadline and fires once", async () => {
     vi.useFakeTimers();
     try {

@@ -1924,14 +1924,17 @@ async function bucketAction(
       return json(200, { marks: marks.slice(-mq.limit) });
     }
     case "GET /alerts/destinations": {
-      const destinations = await stub.listAlertDestinations();
-      return destinations ? json(200, { bucket, destinations }) : missing();
+      const result = await stub.listAlertDestinations();
+      return result ? json(200, { bucket, ...result }) : missing();
     }
     case "POST /alerts/destinations": {
       const result = await stub.createAlertDestination(`ad_${randomHex(8)}`, await readJson(req), url.origin);
       if (result === null) return missing();
       if (result === "full") return error(409, "too_many_destinations", `A bucket can have at most ${MAX_ALERT_DESTINATIONS} alert destinations`);
       if (result === "not_configured") return error(503, "alerts_not_configured", "ADMIN_TOKEN or ALERTS_SECRET_KEY must be set before destination secrets can be stored");
+      if (result === "email_not_configured") {
+        return error(503, "email_not_configured", "Email alert destinations need the EMAIL binding and a valid ALERTS_EMAIL_FROM sender address");
+      }
       if ("error" in result) throw new HttpError(400, "invalid_destination", result.error);
       return json(201, { bucket, ...result });
     }
