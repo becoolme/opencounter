@@ -1197,6 +1197,19 @@ describe("Store", () => {
     expect(rows).toMatchObject([{ key: "pro", total: RAW_SCAN_QUERY_ROWS }]);
   });
 
+  it("counts rows rather than weighted counter increments toward the scan limit", () => {
+    const store = readyStore();
+    // 100 rows totaling 100,000 jobs: far over the row limit if increments were counted instead.
+    store.insert(
+      Array.from({ length: 100 }, (_, i) => ev("jobs", T0 + i + 1, { type: "counter", value: 1000, props: { plan: "pro" } })),
+      T0,
+      true,
+    );
+    const filtered = { name: "jobs", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStats([filtered], T0, T0 + HOUR)[0]).toMatchObject({ value: 100_000 });
+    expect(store.byProp({ name: "jobs", key: "plan", from: T0, to: T0 + HOUR, limit: 10 })).toMatchObject([{ key: "pro", total: 100_000 }]);
+  });
+
   it("counts non-matching rows toward a sparse gauge's backward scan limit", () => {
     const gaugeStore = (nonMatching: number) => {
       const db = new DatabaseSync(":memory:");
@@ -1669,6 +1682,29 @@ describe("Store", () => {
     expect(read(true).value).toBe(1);
     expect(read(false).value).toBe(2);
     expect(read(null).value).toBe(4);
+  });
+
+  it("collapses booleans with 1 and 0 in a carried gauge reading the way the SQL filters do", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("flagged", T0 + 1, { type: "gauge", value: 1, props: { beta: true } }),
+        ev("flagged", T0 + 2, { type: "gauge", value: 2, props: { beta: 0 } }),
+        ev("flagged", T0 + 3, { type: "gauge", value: 3, props: { beta: 1 } }),
+        ev("flagged", T0 + 4, { type: "gauge", value: 4, props: { beta: "1" } }),
+      ],
+      T0,
+      true,
+    );
+    const read = (value: string | number | boolean | null) =>
+      store.countStats([{ name: "flagged", where: [{ key: "beta", value }], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR)[0]!;
+    // json_extract compares numerically: true, 1 and 1.0 are one value, as are false and 0.
+    expect(read(true).value).toBe(3);
+    expect(read(1).value).toBe(3);
+    expect(read(false).value).toBe(2);
+    expect(read(0).value).toBe(2);
+    // Strings never collapse with numbers.
+    expect(read("1").value).toBe(4);
   });
 
   it("computes filtered raw stat metrics with the same semantics", () => {

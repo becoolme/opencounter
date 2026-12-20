@@ -386,7 +386,12 @@ function propsMatch(propsJson: string | null, where: PropFilter[]): boolean {
   }
   return where.every((w) => {
     const actual = props && Object.prototype.hasOwnProperty.call(props, w.key) ? props[w.key] : undefined;
-    return w.value === null ? actual === null || actual === undefined : actual === w.value;
+    if (w.value === null) return actual === null || actual === undefined;
+    // The SQL filters compare json_extract numerically, where booleans come back as 1/0 and
+    // collapse with the numbers 1/0. Strings never collapse; match that exactly.
+    const numeric = (v: unknown) => typeof v === "number" || typeof v === "boolean";
+    if (numeric(w.value) && numeric(actual)) return Number(w.value) === Number(actual);
+    return actual === w.value;
   });
 }
 

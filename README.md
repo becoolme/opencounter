@@ -1300,7 +1300,7 @@ rule still waits a full window from its baseline.
 A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
 window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. If the bounded raw
-scan refuses the window, the reason is `raw_scan_limit_exceeded` instead; that refusal likewise neither fires nor recovers
+scan refuses the window, the reason is `raw_scan_limit_exceeded` or `raw_scan_budget_exceeded` instead; that refusal likewise neither fires nor recovers
 a rule. A window exactly as long as raw retention counts as covered; raw retention `0` never covers a filtered window.
 `minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and submissions for the
 others. Rollup rows written before accepted-entry counting, or only partly covered since (see the `coverage` notes for
