@@ -4758,6 +4758,7 @@ function alertsPage(v, main) {
   const destinationRow = (d) => {
     const unconfiguredEmail = d.kind === "email" && !emailAvailable;
     const state = unconfiguredEmail ? "not configured" : d.status === "never_used" ? "not used" : d.status;
+    const stateClass = unconfiguredEmail ? "" : d.status === "failing" ? "firing" : d.status === "ok" ? "healthy" : "";
     const detail = [
       d.kind + " · " + d.target,
       d.lastSuccessAt ? "last success " + stamp(Date.parse(d.lastSuccessAt)) : null,
@@ -4765,7 +4766,7 @@ function alertsPage(v, main) {
     ].filter(Boolean).join(" · ");
     return el("div", { class: "arow" },
       el("div", { class: "an" }, el("b", { text: d.label }), el("span", { text: (buckets.length > 1 ? d.bucket + " · " : "") + detail })),
-      el("span", { class: "astate " + (d.status === "failing" ? "firing" : d.status === "ok" ? "healthy" : ""), text: state }),
+      el("span", { class: "astate " + stateClass, text: state }),
       el("div", { class: "ad" }, el("span", { text: d.lastDeliveryId ? "delivery " + d.lastDeliveryId : "no delivery yet" })),
       el("div", { class: "aacts" },
         el("button", { class: "btn small", type: "button", text: "Test", onclick: async (e) => {

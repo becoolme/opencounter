@@ -376,6 +376,10 @@ describe("bucket alarm with alerts", () => {
     });
     expect(JSON.stringify(refusedBody)).not.toContain("not an address");
 
+    const tested = await call("POST", `/v1/buckets/test-bucket/alerts/destinations/${createdBody.id}/test`);
+    expect(tested.status).toBe(200);
+    expect(await tested.json()).toMatchObject({ ok: false, error: "email_not_configured", retryable: true });
+
     const patched = await call("PATCH", `/v1/buckets/test-bucket/alerts/destinations/${createdBody.id}`, { label: "Still editable", email: "alerts@example.org" });
     expect(patched.status).toBe(200);
     expect(await patched.json()).toMatchObject({ label: "Still editable", target: "a…@example.org" });

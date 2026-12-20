@@ -1427,6 +1427,8 @@ describe("dashboard", () => {
     });
     await flushPromises();
     expect(main.text()).toContain("not configured");
+    const stateBadge = descendants(main).find((n) => n.text() === "not configured")!;
+    expect(stateBadge.className).not.toContain("healthy");
 
     type Handler = { onclick?: () => void; onsubmit?: (e: unknown) => Promise<void> };
     const button = (text: string, first = false) => (first ? descendants(main).filter((n) => n.tagName === "button" && n.text() === text)[0] : descendants(main).filter((n) => n.tagName === "button" && n.text() === text).at(-1)) as unknown as Handler;
