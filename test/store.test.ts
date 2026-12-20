@@ -1145,6 +1145,34 @@ describe("Store", () => {
     expect(store.countStatsExact([fillQuery], T0, T0 + 2 * HOUR)[0]).toMatchObject({ value: 10, samples: 2, complete: true });
   });
 
+  it("fills a removed key's configuration gap only while raw events remain", () => {
+    const store = readyStore();
+    store.setPropertyRollups("export", ["format"], T0);
+    store.insert([ev("export", T0 + 1, { props: { format: "pdf" }, type: "counter", value: 1 })], T0, true);
+    store.setPropertyRollups("export", [], T0 + SLOT);
+    store.insert([ev("export", T0 + SLOT + 1, { props: { format: "pdf" }, type: "counter", value: 2 })], T0 + SLOT, true);
+    const again = store.setPropertyRollups("export", ["format"], T0 + 2 * SLOT);
+    expect(again).toEqual([{ name: "export", key: "format", since: T0 + 2 * SLOT }]);
+    store.insert([ev("export", T0 + 2 * SLOT + 1, { props: { format: "pdf" }, type: "counter", value: 4 })], T0 + 2 * SLOT, true);
+
+    const q = { name: "export", key: "format", from: T0, to: T0 + 3 * SLOT, limit: 10 };
+    const filled = store.byPropAuto(q);
+    expect(filled).toMatchObject({ source: "mixed", rollupFrom: T0 + 2 * SLOT });
+    expect(filled.rows).toEqual([{ key: "pdf", total: 7, ok: 0, fail: 0, successRate: null, uniques: null }]);
+
+    // After raw events expire, the gap must not silently turn into zero. The post-reactivation
+    // aligned part remains exactly readable from its new rows.
+    const later = T0 + DAY;
+    store.purge({ raw: 0, "5m": null, "1h": null, "1d": null }, later, 1000);
+    const completeFrom = store.rawCompleteFrom(later, 0);
+    expect(store.byPropAuto(q, rawScanBudget(), completeFrom).rows).toEqual([]);
+    const stat = { name: "export", where: [{ key: "format", value: "pdf" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStatsExact([stat], q.from, q.to, completeFrom)[0]).toMatchObject({ complete: false });
+    expect(store.byPropAuto({ ...q, from: T0 + 2 * SLOT }, rawScanBudget(), completeFrom).rows).toEqual([
+      { key: "pdf", total: 4, ok: 0, fail: 0, successRate: null, uniques: null },
+    ]);
+  });
+
   it("keeps chosen-property rollups correct through late writes, retention and deletion", () => {
     const store = readyStore();
     store.setPropertyRollups("export", ["format"], T0);

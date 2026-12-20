@@ -686,6 +686,12 @@ const PROPERTY_ROLLUP_SCHEMA = [
     PRIMARY KEY (name, key, value_key)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS property_rollup_values_last_slot ON property_rollup_values (last_slot)`,
+  `CREATE TABLE IF NOT EXISTS property_rollup_overflow (
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    last INTEGER NOT NULL,
+    PRIMARY KEY (name, key)
+  ) WITHOUT ROWID`,
   propertyRollupTable("property_rollups"),
   `CREATE INDEX IF NOT EXISTS property_rollups_slot ON property_rollups (slot)`,
   propertyRollupTable("property_rollups_1h"),
@@ -1842,6 +1848,7 @@ export class Store {
   private clearPropertyRollup(name: string, key: string): void {
     for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].props} WHERE name = ? AND key = ?`, name, key);
     this.sql.exec(`DELETE FROM property_rollup_values WHERE name = ? AND key = ?`, name, key);
+    this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ? AND key = ?`, name, key);
   }
 
   /**
@@ -1947,6 +1954,23 @@ export class Store {
   }
 
   /**
+   * Whether new distinct values must still group as other. Once a property has overflowed, an old
+   * overflow row may contain any value that was not in the exact inventory then. A purged exact
+   * inventory therefore cannot make room again until the newest overflow write is beyond even the
+   * daily rows; otherwise a reappearing value would be exact in new rows while its older total was
+   * hidden in other, making a merged exact range unequal to the raw breakdown.
+   */
+  private propertyRollupOverflowClosed(name: string, key: string): boolean {
+    const row = this.sql.exec<{ last: number }>(`SELECT last FROM property_rollup_overflow WHERE name = ? AND key = ?`, name, key).toArray()[0];
+    if (!row) return false;
+    if (Number(row.last) < this.purgedBefore("1d")) {
+      this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ? AND key = ?`, name, key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * The canonical value key each stored event uses for each configured property. The first
    * MAX_PROPERTY_ROLLUP_VALUES typed values keep their own rows; later distinct values use the
    * reserved other key. The inventory is batch-aware, so a burst of new values cannot race itself,
@@ -1966,6 +1990,7 @@ export class Store {
     if (!configs.size) return { configs, values };
 
     const counts = new Map<string, number>();
+    const overflowClosed = new Map<string, boolean>();
     const decisions = new Map<string, string>();
     const touched = new Map<string, { name: string; key: string; valueKey: string; lastSlot: number }>();
     const touch = (name: string, key: string, valueKey: string, ts: number) => {
@@ -2003,7 +2028,12 @@ export class Store {
               );
               counts.set(countId, used);
             }
-            if (used < MAX_PROPERTY_ROLLUP_VALUES) {
+            let closed = overflowClosed.get(countId);
+            if (closed === undefined) {
+              closed = this.propertyRollupOverflowClosed(e.name, setting.key);
+              overflowClosed.set(countId, closed);
+            }
+            if (used < MAX_PROPERTY_ROLLUP_VALUES && !closed) {
               this.sql.exec(
                 `INSERT INTO property_rollup_values (name, key, value_key, last_slot) VALUES (?, ?, ?, ?) ON CONFLICT (name, key, value_key) DO NOTHING`,
                 e.name,
@@ -2014,6 +2044,14 @@ export class Store {
               counts.set(countId, used + 1);
               valueKey = canonical;
             } else {
+              overflowClosed.set(countId, true);
+              this.sql.exec(
+                `INSERT INTO property_rollup_overflow (name, key, last) VALUES (?, ?, ?)
+                 ON CONFLICT (name, key) DO UPDATE SET last = MAX(last, excluded.last)`,
+                e.name,
+                setting.key,
+                e.ts,
+              );
               valueKey = OTHER_PROPERTY_VALUE;
             }
           }
@@ -2112,6 +2150,7 @@ export class Store {
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].props} WHERE name = ?`, name);
       }
       this.sql.exec(`DELETE FROM property_rollup_values WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ?`, name);
       // Keeping the owner's choice means the same name may be sent again. Every old row is gone,
       // so even a historical import after this point is new data and can aggregate safely.
       this.sql.exec(`UPDATE property_rollup_configs SET since = 0 WHERE name = ?`, name);
