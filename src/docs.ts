@@ -1010,6 +1010,7 @@ curl -X POST ${o}/v1/buckets/myapp/alerts -H "authorization: Bearer $ADMIN_TOKEN
 <tr><td>409</td><td><code>bucket_exists</code>, <code>bucket_taken</code>, <code>bucket_deleting</code>, <code>project_full</code>, <code>project_taken</code>, <code>project_has_buckets</code>, <code>buckets_need_project</code>, <code>too_many_keys</code>, <code>too_many_marks</code>, <code>mark_conflict</code>, <code>too_many_stats</code>, <code>too_many_alerts</code>, <code>too_many_shares</code>, <code>goal_exists</code>, <code>too_many_goals</code></td></tr>
 <tr><td>413</td><td><code>too_large</code>: body over ${kb} KB</td></tr>
 <tr><td>426</td><td><code>upgrade_required</code>: a <a href="#live">live</a> URL opened without a WebSocket</td></tr>
+<tr><td>429</td><td><code>rate_limited</code>: an ingest key or alert test is over its rate budget; retry after <code>Retry-After</code> seconds</td></tr>
 <tr><td>500</td><td><code>internal_error</code></td></tr>
 <tr><td>501</td><td><code>archive_not_configured</code>: no <a href="#archive">archive</a> bound</td></tr>
 <tr><td>503</td><td><code>not_configured</code>: the server lacks a setting this needs; <code>too_many_sockets</code></td></tr>
