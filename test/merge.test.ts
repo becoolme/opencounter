@@ -179,6 +179,19 @@ describe("merge timing distributions", () => {
 });
 
 describe("merging failure reasons", () => {
+  it("keeps boolean, numeric, string and missing property keys apart when projects merge", () => {
+    const row = (key: string | number | boolean | null, total: number) => ({ key, total, ok: 0, fail: 0, successRate: null });
+    const merged = mergeBreakdown([[row(true, 1), row(1, 2), row("1", 3), row(null, 4), row(false, 5), row(0, 6)]], 10);
+    expect(merged.map((r) => [r.key, r.total])).toEqual([
+      [0, 6],
+      [false, 5],
+      [null, 4],
+      ["1", 3],
+      [1, 2],
+      [true, 1],
+    ]);
+  });
+
   it("keeps a grouped other row apart from a real reason named other", () => {
     const real = { key: "other", total: 1, ok: 0, fail: 0, successRate: null };
     const grouped = { key: "other", total: 5, ok: 0, fail: 0, successRate: null, other: true as const };

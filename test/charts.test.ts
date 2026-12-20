@@ -132,6 +132,101 @@ describe("chart data", () => {
     expect(data.series[0]!.summary).toEqual({ value: 2, total: 2 });
   });
 
+  it("uses chosen-property rollups for exact filters and groups after raw events expire", () => {
+    const store = readyStore();
+    store.setPropertyRollups("fetch", ["plan", "status"], T0);
+    store.insert(
+      [
+        ev("fetch", T0 + 5 * 60_000, { ok: false, props: { plan: "pro", status: 403 } }),
+        ev("fetch", T0 + 10 * 60_000, { ok: false, props: { plan: "pro", status: 403 } }),
+        ev("fetch", T0 + 20 * 60_000, { ok: false, props: { plan: "pro", status: 500 } }),
+        ev("fetch", T0 + 30 * 60_000, { ok: true, props: { plan: "free", status: 200 } }),
+      ],
+      T0,
+      true,
+    );
+    const q = { from: T0, to: T0 + HOUR, interval: "15m" as const, offsetMinutes: 0 };
+    const before = store.chartData(
+      [spec({ where: { plan: "pro" }, status: "fail" }), spec({ groupBy: "status", topN: 2 })],
+      q,
+      T0,
+    );
+    expect(before.series.map((s) => [s.source, s.summary.value])).toEqual([
+      ["rollup", 3],
+      ["rollup", 2],
+      ["rollup", 1],
+    ]);
+    // Rollup value columns are not split by outcome, so this shape stays on the raw path.
+    expect(store.chartData([spec({ where: { plan: "pro" }, status: "fail", metric: "valueSum" })], q, T0).series[0]!.source).toBe("raw");
+
+    store.purge({ raw: 0, "5m": null, "1h": null, "1d": null }, T0 + DAY, 1000);
+    const after = store.chartData(
+      [spec({ where: { plan: "pro" }, status: "fail" }), spec({ groupBy: "status", topN: 2 })],
+      q,
+      T0,
+    );
+    expect(after.error).toBeUndefined();
+    expect(after.series.map((s) => [s.source, s.group, s.summary.value])).toEqual([
+      ["rollup", undefined, 3],
+      ["rollup", 403, 2],
+      ["rollup", 200, 1],
+    ]);
+    expect(after.series[0]!.points.map((p) => p.value)).toEqual([2, 1, 0, 0]);
+
+    // An intersection with another property cannot be reconstructed from one-property rows.
+    const intersection = store.chartData([spec({ where: { plan: "pro", status: 403 } })], q, T0);
+    expect(intersection.series).toHaveLength(1);
+    expect(intersection.series[0]).toMatchObject({ source: "raw", summary: { value: 0, total: 0 } });
+    expect(intersection.error).toBeUndefined();
+  });
+
+  it("fills aligned chart edges from raw events and refuses a grid that splits rollup slots", () => {
+    const store = readyStore();
+    store.setPropertyRollups("fetch", ["plan", "status"], T0);
+    store.insert(
+      [
+        ev("fetch", T0 + 5 * 60_000, { ok: false, props: { plan: "pro", status: 403 } }),
+        ev("fetch", T0 + 16 * 60_000, { ok: false, props: { plan: "pro", status: 403 } }),
+        ev("fetch", T0 + 50 * 60_000 + 10_000, { ok: false, props: { plan: "pro", status: 503 } }),
+        ev("fetch", T0 + 50 * 60_000 + 37_000, { ok: false, props: { plan: "pro", status: 500 } }),
+      ],
+      T0,
+      true,
+    );
+    const unalignedEnd = T0 + 50 * 60_000 + 37_000;
+    const q = { from: T0, to: unalignedEnd, interval: "15m" as const, offsetMinutes: 0 };
+    const data = store.chartData(
+      [spec({ where: { plan: "pro" }, status: "fail" }), spec({ where: { plan: "pro" }, status: "fail", groupBy: "status", topN: 2 })],
+      q,
+      T0,
+    );
+    // The event exactly at `to` is outside the range; the 503 event is in the raw trailing edge.
+    expect(data.series[0]).toMatchObject({ source: "mixed", summary: { value: 3, total: 3 } });
+    expect(data.series[0]!.points.map((p) => p.value)).toEqual([1, 1, 0, 1]);
+    expect(data.series.slice(1).map((s) => [s.group, s.summary.value])).toEqual([
+      [403, 2],
+      [503, 1],
+    ]);
+
+    // Starting inside the first slot fills that edge from raw events too; the grid itself is aligned.
+    const shifted = store.chartData([spec({ where: { plan: "pro" }, status: "fail" })], { ...q, from: T0 + 1000 }, T0);
+    expect(shifted.series[0]).toMatchObject({ source: "mixed", summary: { value: 3, total: 3 } });
+
+    // Once the trailing raw edge is gone the unaligned end is incomplete, but an aligned end remains exact.
+    store.purge({ raw: 0, "5m": null, "1h": null, "1d": null }, T0 + DAY, 1000);
+    const expired = store.chartData([spec({ where: { plan: "pro" }, status: "fail" })], q, T0);
+    expect(expired.series[0]).toMatchObject({ source: "raw", summary: { value: 0, total: 0 } });
+    const aligned = store.chartData([spec({ where: { plan: "pro" }, status: "fail" })], { ...q, to: T0 + 50 * 60_000 }, T0);
+    expect(aligned.series[0]).toMatchObject({ source: "rollup", summary: { value: 2, total: 2 } });
+
+    // Once only hourly property rows remain, a half-hour-shifted hourly grid would split them and
+    // therefore stays raw; the unshifted grid can use the same rows exactly.
+    store.purge({ raw: 0, "5m": 1, "1h": null, "1d": null }, T0 + 2 * DAY, 1000);
+    const hourQuery = { from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    expect(store.chartData([spec({ where: { plan: "pro" }, status: "fail" })], hourQuery, T0).series[0]).toMatchObject({ source: "rollup", summary: { value: 4, total: 4 } });
+    expect(store.chartData([spec({ where: { plan: "pro" }, status: "fail" })], { ...hourQuery, offsetMinutes: 30 }, T0).series[0]).toMatchObject({ source: "raw", summary: { value: 0, total: 0 } });
+  });
+
   it("shares the raw-scan budget across charts while leaving rollup charts unaffected", () => {
     const store = readyStore();
     store.insert(

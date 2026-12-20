@@ -29,6 +29,13 @@ import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoin
 import type { WebReportEventRow, WebReportFields } from "./report";
 import { GOAL_LIMITS, type ConversionGoal, type ConversionGoalInput } from "./goal-types";
 import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
+import {
+  MAX_PROPERTY_ROLLUP_VALUES,
+  OTHER_PROPERTY_VALUE,
+  decodePropertyValue,
+  encodePropertyValue,
+  type PropertyRollupSetting,
+} from "./property-rollups";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
@@ -248,6 +255,8 @@ export interface RawScanOptions {
   scanBudget?: RawScanBudget;
   /** Return per-query scan errors instead of throwing, for fan-out reads that can refuse one stat. */
   collectScanErrors?: boolean;
+  /** From when raw events are complete, for hybrid exact windows that fill only their edges from raw. */
+  rawCompleteFrom?: number;
 }
 
 /** Optional series metrics selected with `include=`. `valueAvg` and `valueCount` are always returned. */
@@ -367,13 +376,28 @@ function propWhere(where: PropFilter[]): { sql: string; bindings: unknown[] } {
     if (w.value === null) {
       sql += ` AND json_extract(events.props, ?) IS NULL`;
       bindings.push(`$."${w.key}"`);
+    } else if (typeof w.value === "string") {
+      sql += ` AND json_type(events.props, ?) = 'text' AND json_extract(events.props, ?) = ?`;
+      bindings.push(`$."${w.key}"`, `$."${w.key}"`, w.value);
+    } else if (typeof w.value === "number") {
+      // json_extract gives booleans back as 1 and 0; the JSON type keeps them apart from numbers.
+      sql += ` AND json_type(events.props, ?) IN ('integer', 'real') AND json_extract(events.props, ?) = ?`;
+      bindings.push(`$."${w.key}"`, `$."${w.key}"`, w.value);
     } else {
-      // json_extract gives booleans back as 1 and 0.
-      sql += ` AND json_extract(events.props, ?) = ?`;
-      bindings.push(`$."${w.key}"`, typeof w.value === "boolean" ? (w.value ? 1 : 0) : w.value);
+      sql += ` AND json_type(events.props, ?) = ?`;
+      bindings.push(`$."${w.key}"`, w.value ? "true" : "false");
     }
   }
   return { sql, bindings };
+}
+
+/** The scalar a raw property group represents, with SQLite's JSON boolean extraction corrected. */
+function propertyJsonValue(v: string | number | null, vt: string | null): string | number | boolean | null {
+  if (vt === "true") return Number(v) !== 0;
+  if (vt === "false") return false;
+  if (vt === "integer" || vt === "real") return Number(v);
+  if (vt === "text") return String(v);
+  return null;
 }
 
 function propsMatch(propsJson: string | null, where: PropFilter[]): boolean {
@@ -388,16 +412,13 @@ function propsMatch(propsJson: string | null, where: PropFilter[]): boolean {
   return where.every((w) => {
     const actual = props && Object.prototype.hasOwnProperty.call(props, w.key) ? props[w.key] : undefined;
     if (w.value === null) return actual === null || actual === undefined;
-    // The SQL filters compare json_extract numerically, where booleans come back as 1/0 and
-    // collapse with the numbers 1/0. Strings never collapse; match that exactly.
-    const numeric = (v: unknown) => typeof v === "number" || typeof v === "boolean";
-    if (numeric(w.value) && numeric(actual)) return Number(w.value) === Number(actual);
+    // Match the SQL filters exactly: JSON types stay apart, so true, 1 and "1" differ.
     return actual === w.value;
   });
 }
 
 export interface BreakdownRow {
-  key: string | number | null;
+  key: string | number | boolean | null;
   total: number;
   ok: number;
   fail: number;
@@ -415,6 +436,7 @@ export interface DeleteEventResult {
   raw: number;
   rollups: number;
   reasons: number;
+  propertyRollups: number;
   uniqueDays: number;
   typeMetadata: boolean;
 }
@@ -584,10 +606,10 @@ export interface StatWindowCount {
 /** About how many steps a stat's trend has over its range. */
 export const STAT_TREND_POINTS = 24;
 
-const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string; bins: string }> = {
-  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups", bins: "timing_rollups" },
-  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h", bins: "timing_rollups_1h" },
-  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d", bins: "timing_rollups_1d" },
+const TIER_TABLES: Record<RollupTier, { size: number; rollups: string; reasons: string; bins: string; props: string }> = {
+  "5m": { size: SLOT, rollups: "rollups", reasons: "reason_rollups", bins: "timing_rollups", props: "property_rollups" },
+  "1h": { size: HOUR, rollups: "rollups_1h", reasons: "reason_rollups_1h", bins: "timing_rollups_1h", props: "property_rollups_1h" },
+  "1d": { size: DAY, rollups: "rollups_1d", reasons: "reason_rollups_1d", bins: "timing_rollups_1d", props: "property_rollups_1d" },
 };
 
 function binTable(name: string): string {
@@ -624,6 +646,60 @@ function reasonTable(name: string): string {
     PRIMARY KEY (name, slot, reason)
   ) WITHOUT ROWID`;
 }
+
+/**
+ * Counts of one chosen property value per slot. `value_key` is canonical JSON text, except the
+ * reserved bare `other` key for values past the cardinality limit. `submissions` is the unweighted
+ * event count that outcome-filtered series need beside the weighted total.
+ */
+function propertyRollupTable(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    value_key TEXT NOT NULL,
+    total REAL NOT NULL,
+    ok INTEGER NOT NULL,
+    fail INTEGER NOT NULL,
+    value_sum REAL NOT NULL,
+    value_count INTEGER NOT NULL,
+    value_last REAL,
+    value_last_ts INTEGER,
+    submissions INTEGER NOT NULL,
+    PRIMARY KEY (name, key, slot, value_key)
+  ) WITHOUT ROWID`;
+}
+
+/** Chosen-property tables, created idempotently for new buckets and buckets written before them. */
+const PROPERTY_ROLLUP_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS property_rollup_configs (
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    complete_since INTEGER NOT NULL,
+    PRIMARY KEY (name, key)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS property_rollup_values (
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_key TEXT NOT NULL,
+    last_slot INTEGER NOT NULL,
+    PRIMARY KEY (name, key, value_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS property_rollup_values_last_slot ON property_rollup_values (last_slot)`,
+  `CREATE TABLE IF NOT EXISTS property_rollup_overflow (
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    last INTEGER NOT NULL,
+    PRIMARY KEY (name, key)
+  ) WITHOUT ROWID`,
+  propertyRollupTable("property_rollups"),
+  `CREATE INDEX IF NOT EXISTS property_rollups_slot ON property_rollups (slot)`,
+  propertyRollupTable("property_rollups_1h"),
+  `CREATE INDEX IF NOT EXISTS property_rollups_1h_slot ON property_rollups_1h (slot)`,
+  propertyRollupTable("property_rollups_1d"),
+  `CREATE INDEX IF NOT EXISTS property_rollups_1d_slot ON property_rollups_1d (slot)`,
+];
 
 /** Hourly and daily tables filled from the 5-minute counts a bucket already has. */
 function coarserTier(tier: "1h" | "1d"): string[] {
@@ -923,6 +999,43 @@ const COUNT_COLUMNS =
 
 export function floorTo(t: number, size: number): number {
   return Math.floor(t / size) * size;
+}
+
+/** One piece of an exact millisecond window: partial edge slots from raw events, whole slots from rollups. */
+type ExactWindowSegment = { kind: "raw" | "rollup"; lo: number; hi: number };
+
+/** A property-rollup setting with the event time from which its rows are known complete. */
+type StoredPropertyRollupSetting = PropertyRollupSetting & { completeSince: number };
+
+/**
+ * Splits [from, to) at whole 5-minute slot boundaries. Rollup rows are whole slots, so only the
+ * middle can come from them exactly; the at-most-two partial edge slots need raw events.
+ */
+function exactWindowSegments(from: number, to: number): ExactWindowSegment[] {
+  const segments: ExactWindowSegment[] = [];
+  if (from >= to) return segments;
+  const startSlot = floorTo(from, SLOT);
+  const endSlot = floorTo(to - 1, SLOT);
+  if (startSlot === endSlot) {
+    if (from === startSlot && to === startSlot + SLOT) segments.push({ kind: "rollup", lo: from, hi: to });
+    else segments.push({ kind: "raw", lo: from, hi: to });
+    return segments;
+  }
+  let firstWhole = from;
+  if (from > startSlot) {
+    segments.push({ kind: "raw", lo: from, hi: startSlot + SLOT });
+    firstWhole = startSlot + SLOT;
+  }
+  const trailing = to < endSlot + SLOT;
+  const lastWholeEnd = trailing ? endSlot : to;
+  if (firstWhole < lastWholeEnd) segments.push({ kind: "rollup", lo: firstWhole, hi: lastWholeEnd });
+  if (trailing) segments.push({ kind: "raw", lo: endSlot, hi: to });
+  return segments;
+}
+
+/** Whether kept raw events cover [start, end), allowing the clock-edge slop of range requests. */
+function rawWindowCovered(start: number, end: number, rawCompleteFrom: number): boolean {
+  return start >= rawCompleteFrom || (rawCompleteFrom < end && rawCompleteFrom - start <= RAW_EDGE_MS);
 }
 
 function iso(t: number): string {
@@ -1328,6 +1441,7 @@ export class Store {
     this.ensureIdempotencyFingerprintV2();
     this.ensureEventKinds();
     this.ensureEventReasons();
+    this.ensurePropertyRollupSchema();
     // Alerts, their transition history and incidents. Additive: older buckets create the tables
     // when they next open, and existing counts, marks and stats are untouched.
     if (this.getMeta("alerts_schema") === null) this.setMeta("alerts_schema", "1");
@@ -1482,6 +1596,18 @@ export class Store {
         PRIMARY KEY (name, kind)
       ) WITHOUT ROWID`,
     );
+  }
+
+  /** Creates chosen-property tables and adds the exact-coverage start to older settings rows. */
+  private ensurePropertyRollupSchema(): void {
+    for (const statement of PROPERTY_ROLLUP_SCHEMA) this.sql.exec(statement);
+    const columns = new Set(this.sql.exec<{ name: string }>(`PRAGMA table_info(property_rollup_configs)`).toArray().map((r) => r.name));
+    if (!columns.has("complete_since")) {
+      this.sql.exec(`ALTER TABLE property_rollup_configs ADD COLUMN complete_since INTEGER`);
+      this.sql.exec(
+        `UPDATE property_rollup_configs SET complete_since = CASE WHEN since = 0 THEN 0 ELSE since + ${LIMITS.maxFutureMs + 1} END WHERE complete_since IS NULL`,
+      );
+    }
   }
 
   /**
@@ -1726,6 +1852,60 @@ export class Store {
     return out;
   }
 
+  /** Properties chosen for write-time aggregation, optionally of one event name. */
+  propertyRollups(name?: string): PropertyRollupSetting[] {
+    const rows = name === undefined
+      ? this.sql.exec<{ name: string; key: string; since: number }>(`SELECT name, key, since FROM property_rollup_configs ORDER BY name, key`).toArray()
+      : this.sql.exec<{ name: string; key: string; since: number }>(`SELECT name, key, since FROM property_rollup_configs WHERE name = ? ORDER BY key`, name).toArray();
+    return rows.map((row) => ({ name: row.name, key: row.key, since: Number(row.since) }));
+  }
+
+  /** Removes one property's rows and its retention-aware value inventory. */
+  private clearPropertyRollup(name: string, key: string): void {
+    for (const tier of ROLLUP_TIERS) this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].props} WHERE name = ? AND key = ?`, name, key);
+    this.sql.exec(`DELETE FROM property_rollup_values WHERE name = ? AND key = ?`, name, key);
+    this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ? AND key = ?`, name, key);
+  }
+
+  /**
+   * Replaces the properties aggregated for one event. Existing keys keep their original start;
+   * added keys start now, and removed keys' bounded rows are deleted rather than read again.
+   */
+  setPropertyRollups(name: string, keys: string[], now: number): PropertyRollupSetting[] {
+    return this.transaction(() => {
+      const current = this.propertyRollups(name);
+      const wanted = new Set(keys);
+      for (const row of current) {
+        if (wanted.has(row.key)) continue;
+        this.clearPropertyRollup(row.name, row.key);
+        this.sql.exec(`DELETE FROM property_rollup_configs WHERE name = ? AND key = ?`, row.name, row.key);
+      }
+      const existing = new Set(current.map((row) => row.key));
+      const latestBefore = this.latestStoredEventTime(name);
+      const completeSince = Math.max(now, latestBefore === null ? now : latestBefore + 1);
+      for (const key of keys) {
+        if (!existing.has(key)) {
+          this.sql.exec(`INSERT INTO property_rollup_configs (name, key, since, complete_since) VALUES (?, ?, ?, ?)`, name, key, now, completeSince);
+        }
+      }
+      return this.propertyRollups(name);
+    });
+  }
+
+  /** The newest event time already stored for this name. Writes update this before activation can serialize after them. */
+  private latestStoredEventTime(name: string): number | null {
+    const ts = this.sql.exec<{ ts: number | null }>(`SELECT last_seen_at AS ts FROM event_monitoring WHERE name = ?`, name).toArray()[0]?.ts;
+    return ts === null || ts === undefined ? null : Number(ts);
+  }
+
+  /** One property's aggregation setting, or null when it is not chosen. */
+  private propertyRollupConfig(name: string, key: string): StoredPropertyRollupSetting | null {
+    const row = this.sql
+      .exec<{ since: number; complete_since: number | null }>(`SELECT since, complete_since FROM property_rollup_configs WHERE name = ? AND key = ?`, name, key)
+      .toArray()[0];
+    return row ? { name, key, since: Number(row.since), completeSince: Number(row.complete_since ?? row.since) } : null;
+  }
+
   /**
    * Events whose event name is not yet in the bucket and would exceed the distinct-name limit.
    * Names already stored keep working, even in a bucket already over the limit after an upgrade;
@@ -1801,6 +1981,128 @@ export class Store {
     });
   }
 
+  /**
+   * Whether new distinct values must still group as other. Once a property has overflowed, an old
+   * overflow row may contain any value that was not in the exact inventory then. A purged exact
+   * inventory therefore cannot make room again until the newest overflow write is beyond even the
+   * daily rows; otherwise a reappearing value would be exact in new rows while its older total was
+   * hidden in other, making a merged exact range unequal to the raw breakdown.
+   */
+  private propertyRollupOverflowClosed(name: string, key: string): boolean {
+    const row = this.sql.exec<{ last: number }>(`SELECT last FROM property_rollup_overflow WHERE name = ? AND key = ?`, name, key).toArray()[0];
+    if (!row) return false;
+    if (Number(row.last) < this.purgedBefore("1d")) {
+      this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ? AND key = ?`, name, key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * The canonical value key each stored event uses for each configured property. The first
+   * MAX_PROPERTY_ROLLUP_VALUES typed values keep their own rows; later distinct values use the
+   * reserved other key. The inventory is batch-aware, so a burst of new values cannot race itself,
+   * and it is touched once per distinct value rather than once per event.
+   */
+  private propertyRollupValues(events: NormalizedEvent[], inRollupWindow: boolean[]): {
+    configs: Map<string, PropertyRollupSetting[]>;
+    values: Map<string, string>;
+  } {
+    const names = [...new Set(events.map((e) => e.name))];
+    const configs = new Map<string, PropertyRollupSetting[]>();
+    for (const name of names) {
+      const settings = this.propertyRollups(name);
+      if (settings.length) configs.set(name, settings);
+    }
+    const values = new Map<string, string>();
+    if (!configs.size) return { configs, values };
+
+    const counts = new Map<string, number>();
+    const overflowClosed = new Map<string, boolean>();
+    const decisions = new Map<string, string>();
+    const touched = new Map<string, { name: string; key: string; valueKey: string; lastSlot: number }>();
+    const touch = (name: string, key: string, valueKey: string, ts: number) => {
+      const id = `${name}\u0000${key}\u0000${valueKey}`;
+      const current = touched.get(id);
+      if (current) current.lastSlot = Math.max(current.lastSlot, ts);
+      else touched.set(id, { name, key, valueKey, lastSlot: ts });
+    };
+
+    for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
+      const e = events[eventIndex]!;
+      if (!inRollupWindow[eventIndex]) continue;
+      const settings = configs.get(e.name) ?? [];
+      for (const setting of settings) {
+        if (e.ts < setting.since) continue;
+        const has = e.props !== null && Object.prototype.hasOwnProperty.call(e.props, setting.key);
+        const canonical = encodePropertyValue(has ? e.props![setting.key] : undefined);
+        const decisionId = `${e.name}\u0000${setting.key}\u0000${canonical}`;
+        let valueKey = decisions.get(decisionId);
+        if (valueKey === undefined) {
+          const known =
+            this.sql
+              .exec(`SELECT 1 AS x FROM property_rollup_values WHERE name = ? AND key = ? AND value_key = ? LIMIT 1`, e.name, setting.key, canonical)
+              .toArray().length > 0;
+          if (known) {
+            valueKey = canonical;
+          } else {
+            const countId = `${e.name}\u0000${setting.key}`;
+            let used = counts.get(countId);
+            if (used === undefined) {
+              used = Number(
+                this.sql
+                  .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM property_rollup_values WHERE name = ? AND key = ?`, e.name, setting.key)
+                  .toArray()[0]?.n ?? 0,
+              );
+              counts.set(countId, used);
+            }
+            let closed = overflowClosed.get(countId);
+            if (closed === undefined) {
+              closed = this.propertyRollupOverflowClosed(e.name, setting.key);
+              overflowClosed.set(countId, closed);
+            }
+            if (used < MAX_PROPERTY_ROLLUP_VALUES && !closed) {
+              this.sql.exec(
+                `INSERT INTO property_rollup_values (name, key, value_key, last_slot) VALUES (?, ?, ?, ?) ON CONFLICT (name, key, value_key) DO NOTHING`,
+                e.name,
+                setting.key,
+                canonical,
+                e.ts,
+              );
+              counts.set(countId, used + 1);
+              valueKey = canonical;
+            } else {
+              overflowClosed.set(countId, true);
+              this.sql.exec(
+                `INSERT INTO property_rollup_overflow (name, key, last) VALUES (?, ?, ?)
+                 ON CONFLICT (name, key) DO UPDATE SET last = MAX(last, excluded.last)`,
+                e.name,
+                setting.key,
+                e.ts,
+              );
+              valueKey = OTHER_PROPERTY_VALUE;
+            }
+          }
+          decisions.set(decisionId, valueKey);
+        }
+        values.set(`${eventIndex}\u0000${setting.key}`, valueKey);
+        if (valueKey !== OTHER_PROPERTY_VALUE) touch(e.name, setting.key, valueKey, e.ts);
+      }
+    }
+
+    for (const row of touched.values()) {
+      this.sql.exec(
+        `INSERT INTO property_rollup_values (name, key, value_key, last_slot) VALUES (?, ?, ?, ?)
+         ON CONFLICT (name, key, value_key) DO UPDATE SET last_slot = MAX(last_slot, excluded.last_slot)`,
+        row.name,
+        row.key,
+        row.valueKey,
+        row.lastSlot,
+      );
+    }
+    return { configs, values };
+  }
+
   /** Archived rows hidden by event deletions: each name through the raw-event id it was deleted at. */
   eventDeletions(): Record<string, number> {
     return Object.fromEntries(
@@ -1825,9 +2127,11 @@ export class Store {
       const uniqueDays = countIn("uniques_1d");
       let rollups = 0;
       let reasons = 0;
+      let propertyRollups = 0;
       for (const tier of ROLLUP_TIERS) {
         rollups += countIn(TIER_TABLES[tier].rollups);
         reasons += countIn(TIER_TABLES[tier].reasons);
+        propertyRollups += countIn(TIER_TABLES[tier].props);
       }
       const typeMetadata = countIn("event_types") > 0;
       const seenDays = this.sql
@@ -1871,7 +2175,13 @@ export class Store {
       for (const tier of ROLLUP_TIERS) {
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].rollups} WHERE name = ?`, name);
         this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].reasons} WHERE name = ?`, name);
+        this.sql.exec(`DELETE FROM ${TIER_TABLES[tier].props} WHERE name = ?`, name);
       }
+      this.sql.exec(`DELETE FROM property_rollup_values WHERE name = ?`, name);
+      this.sql.exec(`DELETE FROM property_rollup_overflow WHERE name = ?`, name);
+      // Keeping the owner's choice means the same name may be sent again. Every old row is gone,
+      // so even a historical import after this point is new data and can aggregate safely.
+      this.sql.exec(`UPDATE property_rollup_configs SET since = 0, complete_since = 0 WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_1d WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM uniques_seen WHERE name = ?`, name);
       this.sql.exec(`DELETE FROM active_events WHERE name = ?`, name);
@@ -1923,7 +2233,7 @@ export class Store {
       if (firstVisitor === null || firstVisitor === undefined) this.sql.exec(`DELETE FROM meta WHERE k = 'raw_visitors_since'`);
       else this.setMeta("raw_visitors_since", String(firstVisitor));
 
-      return { deletedAt: now, throughId, raw, rollups, reasons, uniqueDays, typeMetadata };
+      return { deletedAt: now, throughId, raw, rollups, reasons, propertyRollups, uniqueDays, typeMetadata };
     });
   }
 
@@ -2058,6 +2368,125 @@ export class Store {
       return `SELECT name, slot, bin, count FROM ${p.t.bins} WHERE slot >= ? AND slot < ?${name !== null ? " AND name = ?" : ""}`;
     });
     return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
+  }
+
+  /**
+   * Rollup spans for one chosen property when every slot they can read started after aggregation
+   * did. Slots that straddle the activation are never complete, because events before the setting
+   * was saved are not backfilled; such a query keeps the bounded raw path instead.
+   */
+  private propertyRollupPlan(
+    name: string,
+    key: string,
+    from: number,
+    to: number,
+    grain: number,
+    offset: number,
+  ): { setting: PropertyRollupSetting; spans: Span[] } | null {
+    const setting = this.propertyRollupConfig(name, key);
+    if (!setting || from >= to) return null;
+    const spans = this.spans(from, to, grain, offset);
+    for (const span of spans) {
+      const complete = Math.ceil(setting.completeSince / span.t.size) * span.t.size;
+      if (span.lo < complete) return null;
+      const tier = ROLLUP_TIERS.find((candidate) => TIER_TABLES[candidate].size === span.t.size);
+      if (tier && span.lo < this.purgedBefore(tier)) return null;
+    }
+    return { setting, spans };
+  }
+
+  /** A subquery over chosen-property rows of `spans`, optionally of one exact value key. */
+  private propertyRollupRows(
+    spans: Span[],
+    name: string,
+    key: string,
+    valueKey: string | null = null,
+  ): { sql: string; bindings: unknown[] } {
+    const columns = "name, key, slot, value_key, total, ok, fail, value_sum, value_count, value_last, value_last_ts, submissions";
+    const bindings: unknown[] = [];
+    const parts = spans.map((p) => {
+      bindings.push(p.lo, p.hi, name, key);
+      if (valueKey !== null) bindings.push(valueKey);
+      return `SELECT ${columns} FROM ${p.t.props} WHERE slot >= ? AND slot < ? AND name = ? AND key = ?${valueKey !== null ? " AND value_key = ?" : ""}`;
+    });
+    return { sql: `(${parts.join(" UNION ALL ")})`, bindings };
+  }
+
+  /**
+   * An exact millisecond window using this property's rollups where they are complete and raw
+   * events everywhere before that. The rollup part starts at the first whole slot of the finest
+   * tier still available at the range start that both the range and aggregation start fully cover;
+   * everything earlier, including a partial edge slot and the not-yet-aggregated period, must be
+   * raw. Null means no rollup portion exists, the raw part is no longer kept, or the tier rows are
+   * themselves too coarse to end at the exact boundary. Callers then keep the bounded raw path.
+   */
+  private exactPropertyRollupPlan(
+    name: string,
+    key: string,
+    from: number,
+    to: number,
+    rawCompleteFrom: number,
+    grain = DAY,
+    offset = 0,
+  ): {
+    setting: StoredPropertyRollupSetting;
+    segments: ExactWindowSegment[];
+    rollupPieces: { lo: number; hi: number; spans: Span[] }[];
+  } | null {
+    const setting = this.propertyRollupConfig(name, key);
+    if (!setting || from >= to) return null;
+    // No registered value means no write was ever aggregated: either nothing arrived yet, or the
+    // name's writes do not build rollups at all (engagement evidence bypasses them). Rows cannot
+    // tell the two apart, so the bounded raw path answers instead of a silently empty middle.
+    if (!this.sql.exec(`SELECT 1 AS x FROM property_rollup_values WHERE name = ? AND key = ? LIMIT 1`, name, key).toArray().length) return null;
+    const firstWhole = Math.ceil(from / SLOT) * SLOT;
+    const lastWholeEnd = Math.floor(to / SLOT) * SLOT;
+    if (firstWhole >= lastWholeEnd) return null;
+    const size = this.statSlotSize(firstWhole);
+    const rollupStart = Math.max(Math.ceil(firstWhole / size) * size, Math.ceil(setting.completeSince / size) * size);
+    // The finest tier still available may be coarser than five minutes. Only whole rows of that
+    // tier may end the rollup part; the rest of the exact range is a raw trailing edge.
+    const rollupEnd = Math.floor(lastWholeEnd / size) * size;
+    if (rollupStart >= rollupEnd) return null;
+    const segments: ExactWindowSegment[] = [];
+    if (from < rollupStart) segments.push({ kind: "raw", lo: from, hi: rollupStart });
+    segments.push({ kind: "rollup", lo: rollupStart, hi: rollupEnd });
+    if (rollupEnd < to) segments.push({ kind: "raw", lo: rollupEnd, hi: to });
+
+    const rollupPieces: { lo: number; hi: number; spans: Span[] }[] = [];
+    for (const segment of segments) {
+      if (segment.kind === "raw") {
+        if (!rawWindowCovered(segment.lo, segment.hi, rawCompleteFrom)) return null;
+        continue;
+      }
+      const plan = this.propertyRollupPlan(name, key, segment.lo, segment.hi, grain, offset);
+      if (!plan) return null;
+      rollupPieces.push({ lo: segment.lo, hi: segment.hi, spans: plan.spans });
+    }
+    return { setting, segments, rollupPieces };
+  }
+
+  /** Whether this exact typed value has its own rows. Values grouped as other are not reconstructible. */
+  private propertyRollupValueKnown(name: string, key: string, valueKey: string): boolean {
+    if (valueKey === OTHER_PROPERTY_VALUE) return false;
+    return this.sql
+      .exec(`SELECT 1 AS x FROM property_rollup_values WHERE name = ? AND key = ? AND value_key = ? LIMIT 1`, name, key, valueKey)
+      .toArray().length > 0;
+  }
+
+  /** Whether an exact filtered stat window can be answered from chosen-property rows plus raw edge fill. */
+  propertyRollupCoversStat(q: StatQuery, from: number, to: number, rawCompleteFrom = this.rawCompleteFrom(Date.now())): boolean {
+    if (q.where.length !== 1) return false;
+    const metric = q.metric ?? "total";
+    if (metric === "lastValue" && this.typeOf(q.name) === "gauge") return false;
+    const filter = q.where[0]!;
+    if (!this.propertyRollupValueKnown(q.name, filter.key, encodePropertyValue(filter.value))) return false;
+    return this.exactPropertyRollupPlan(q.name, filter.key, from, to, rawCompleteFrom) !== null;
+  }
+
+  /** The event time from which this property has complete aggregation, or null when not chosen. */
+  propertyRollupSince(name: string, key: string): number | null {
+    return this.propertyRollupConfig(name, key)?.since ?? null;
   }
 
   /** The finest tier that still holds every count from `from` on, or the daily one when none does. */
@@ -2565,13 +2994,30 @@ export class Store {
         min: number | null;
         max: number | null;
       } & Record<keyof CountRow, number>;
-      // Aggregate the batch first so each (name, slot) is written once per tier.
+      type PropertyRollup = {
+        name: string;
+        key: string;
+        slot: number;
+        valueKey: string;
+        total: number;
+        ok: number;
+        fail: number;
+        value_sum: number;
+        value_count: number;
+        last: number | null;
+        lastTs: number | null;
+        submissions: number;
+      };
+      // Aggregate the batch first so each row is written once per tier.
       const tiers = ROLLUP_TIERS.map((tier) => ({
         ...TIER_TABLES[tier],
         from: from[tier] ?? -Infinity,
         rows: new Map<string, Rollup>(),
         reasonRows: new Map<string, { name: string; slot: number; reason: string; total: number }>(),
+        propertyRows: new Map<string, PropertyRollup>(),
       }));
+      const inRollupWindow = storedEvents.map((e) => tiers.some((t) => e.ts >= t.from));
+      const propertyInfo = this.propertyRollupValues(storedEvents, inRollupWindow);
       const gauges = new Set<string>();
       const timings = new Map<string, {unit:string; histogram:string}>();
       const latest = new Map<string, {ts: number; type: EventType}>();
@@ -2626,6 +3072,41 @@ export class Store {
             const rr = t.reasonRows.get(rk);
             if (rr) rr.total += 1;
             else t.reasonRows.set(rk, { name: e.name, slot, reason: rollupReason, total: 1 });
+          }
+          for (const setting of propertyInfo.configs.get(e.name) ?? []) {
+            const valueKey = propertyInfo.values.get(`${eventIndex}\u0000${setting.key}`);
+            if (valueKey === undefined) continue;
+            const pk = `${key}\u0000${setting.key}\u0000${valueKey}`;
+            let pr = t.propertyRows.get(pk);
+            if (!pr) {
+              pr = {
+                name: e.name,
+                key: setting.key,
+                slot,
+                valueKey,
+                total: 0,
+                ok: 0,
+                fail: 0,
+                value_sum: 0,
+                value_count: 0,
+                last: null,
+                lastTs: null,
+                submissions: 0,
+              };
+              t.propertyRows.set(pk, pr);
+            }
+            pr.total += totalIncrement(e);
+            pr.submissions += 1;
+            if (e.ok === true) pr.ok += 1;
+            if (e.ok === false) pr.fail += 1;
+            if (e.value !== null) {
+              pr.value_sum = clampFinite(pr.value_sum + e.value);
+              pr.value_count += 1;
+              if (pr.lastTs === null || e.ts >= pr.lastTs) {
+                pr.last = e.value;
+                pr.lastTs = e.ts;
+              }
+            }
           }
           if (e.type === "timing") {
             const bin = String(binOf(e.value!));
@@ -2798,6 +3279,37 @@ export class Store {
             r.slot,
             r.reason,
             r.total,
+          );
+        }
+        for (const r of t.propertyRows.values()) {
+          this.sql.exec(
+            `INSERT INTO ${t.props}
+               (name, key, slot, value_key, total, ok, fail, value_sum, value_count, value_last, value_last_ts, submissions)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (name, key, slot, value_key) DO UPDATE SET
+               total = total + excluded.total,
+               ok = ok + excluded.ok,
+               fail = fail + excluded.fail,
+               value_sum = MAX(?, MIN(?, value_sum + excluded.value_sum)),
+               value_count = value_count + excluded.value_count,
+               value_last = CASE WHEN excluded.value_last_ts >= COALESCE(value_last_ts, excluded.value_last_ts)
+                 THEN excluded.value_last ELSE value_last END,
+               value_last_ts = MAX(COALESCE(value_last_ts, excluded.value_last_ts), COALESCE(excluded.value_last_ts, value_last_ts)),
+               submissions = submissions + excluded.submissions`,
+            r.name,
+            r.key,
+            r.slot,
+            r.valueKey,
+            r.total,
+            r.ok,
+            r.fail,
+            r.value_sum,
+            r.value_count,
+            r.last,
+            r.lastTs,
+            r.submissions,
+            -MAX_FINITE,
+            MAX_FINITE,
           );
         }
       }
@@ -3346,9 +3858,10 @@ export class Store {
     q: { from: number; to: number; interval: Interval; offsetMinutes: number },
     rawFrom: number,
     scanBudget = rawScanBudget(),
+    rawCompleteFrom = this.rawCompleteFrom(Date.now()),
   ): ChartData {
     try {
-      return this.chartDataScan(specs, q, rawFrom, scanBudget);
+      return this.chartDataScan(specs, q, rawFrom, scanBudget, rawCompleteFrom);
     } catch (err) {
       const error = rawScanErrorInfo(err);
       if (!error) throw err;
@@ -3373,6 +3886,7 @@ export class Store {
     q: { from: number; to: number; interval: Interval; offsetMinutes: number },
     rawFrom: number,
     scanBudget: RawScanBudget,
+    rawCompleteFrom: number,
   ): ChartData {
     const resolution = this.tierFor(q.from);
     const t = TIER_TABLES[resolution];
@@ -3411,6 +3925,220 @@ export class Store {
       if (spec.status === "fail") return { ...c, total: c.fail, ok: 0 };
       if (spec.status === "none") return { ...c, total: Math.max(0, (c.rows ?? c.total) - c.ok - c.fail), ok: 0, fail: 0 };
       return c;
+    };
+
+    const propertyShape = (spec: ChartSeriesConfig): { key: string; valueKey: string | null } | null => {
+      const filters = chartFilters(spec);
+      if (spec.groupBy !== null) {
+        if (filters.length > 1) return null;
+        if (filters.length === 1 && filters[0]!.key !== spec.groupBy) return null;
+        return { key: spec.groupBy, valueKey: filters.length === 1 ? encodePropertyValue(filters[0]!.value) : null };
+      }
+      if (filters.length !== 1) return null;
+      return { key: filters[0]!.key, valueKey: encodePropertyValue(filters[0]!.value) };
+    };
+
+    /**
+     * A filtered or grouped series from one property's write-time rows where they exactly cover
+     * whole slots, with raw events filling the period before activation and partial edge slots.
+     * The chart grid must itself align to the finest slots still available; otherwise a bin would
+     * split a rollup slot and the shape keeps the exact bounded raw path instead of approximating.
+     */
+    const groupedPropertySeries = (spec: ChartSeriesConfig, specIndex: number): ChartSeriesData[] | null => {
+      const shape = propertyShape(spec);
+      if (!shape) return null;
+      // Value columns are not split by outcome in any rollup tier, so an outcome-filtered value
+      // metric still belongs to the raw path even when its property shape is covered.
+      const valueMetric = spec.metric === "valueAvg" || spec.metric === "valueSum" || spec.metric === "lastValue";
+      // A gauge can carry a reading forward from before the range; stored slot rows alone cannot
+      // reconstruct that reading, so lastValue keeps the raw path even when the filter itself is covered.
+      if (spec.metric === "lastValue" || (spec.status !== "all" && valueMetric)) return null;
+      const exact = this.exactPropertyRollupPlan(spec.name, shape.key, q.from, q.to, rawCompleteFrom, size, offset);
+      if (!exact) return null;
+      if (shape.valueKey !== null && !this.propertyRollupValueKnown(spec.name, shape.key, shape.valueKey)) return null;
+      const firstPiece = exact.rollupPieces[0];
+      if (!firstPiece) return null;
+      const finest = this.statSlotSize(firstPiece.lo);
+      const gridStart = starts[0] ?? bucketOf(q.from);
+      if (size % finest !== 0 || offset % finest !== 0 || gridStart % finest !== 0) return null;
+
+      const type = this.typeOf(spec.name);
+      const decode = (valueKey: string): { value: string | number | boolean | null; other: boolean } =>
+        valueKey === OTHER_PROPERTY_VALUE ? { value: "other", other: true } : { value: decodePropertyValue(valueKey), other: false };
+      const groupId = (group: { value: string | number | boolean | null; other: boolean }) => JSON.stringify([group.value, group.other]);
+      type SlotAcc = { total: number; rows: number; ok: number; fail: number; value_sum: number; value_count: number; last: number | null; lastTs: number | null };
+      type GroupAcc = { value: string | number | boolean | null; other: boolean; total: number; slots: Map<number, SlotAcc> };
+      const emptySlot = (): SlotAcc => ({ total: 0, rows: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0, last: null, lastTs: null });
+      const collected = new Map<string, GroupAcc>();
+      const ensureGroup = (valueKey: string): GroupAcc => {
+        const decoded = decode(valueKey);
+        const id = groupId(decoded);
+        const current = collected.get(id);
+        if (current) return current;
+        const made: GroupAcc = { ...decoded, total: 0, slots: new Map() };
+        collected.set(id, made);
+        return made;
+      };
+      const addSlot = (group: GroupAcc, at: number, add: Partial<SlotAcc> & { total: number }) => {
+        const current = group.slots.get(at) ?? emptySlot();
+        current.total += add.total;
+        current.rows += Number(add.rows ?? 0);
+        current.ok += Number(add.ok ?? 0);
+        current.fail += Number(add.fail ?? 0);
+        current.value_sum = clampFinite(current.value_sum + clampFinite(Number(add.value_sum ?? 0)));
+        current.value_count += Number(add.value_count ?? 0);
+        if (add.last !== null && add.last !== undefined && add.lastTs !== null && add.lastTs !== undefined && (current.lastTs === null || add.lastTs >= current.lastTs)) {
+          current.last = Number(add.last);
+          current.lastTs = Number(add.lastTs);
+        }
+        group.slots.set(at, current);
+        group.total += add.total;
+      };
+
+      for (const piece of exact.rollupPieces) {
+        const src = this.propertyRollupRows(piece.spans, spec.name, shape.key, shape.valueKey);
+        const rows = this.sql
+          .exec<{
+            slot: number;
+            value_key: string;
+            total: number;
+            rows: number;
+            ok: number;
+            fail: number;
+            value_sum: number;
+            value_count: number;
+            value_last: number | null;
+            value_last_ts: number | null;
+          }>(
+            `SELECT slot, value_key, SUM(total) AS total, SUM(submissions) AS rows, SUM(ok) AS ok, SUM(fail) AS fail,
+               SUM(value_sum) AS value_sum, SUM(value_count) AS value_count, value_last, MAX(value_last_ts) AS value_last_ts
+             FROM ${src.sql} GROUP BY slot, value_key`,
+            ...src.bindings,
+          )
+          .toArray();
+        for (const row of rows) {
+          const valueKey = spec.groupBy ? row.value_key : shape.valueKey!;
+          addSlot(ensureGroup(valueKey), bucketOf(Number(row.slot)), {
+            total: Number(row.total),
+            rows: Number(row.rows),
+            ok: Number(row.ok),
+            fail: Number(row.fail),
+            value_sum: Number(row.value_sum),
+            value_count: Number(row.value_count),
+            last: row.value_last,
+            lastTs: row.value_last_ts,
+          });
+        }
+      }
+
+      // Raw pieces are grouped inside SQLite, but typed exactly like the raw chart path. Values
+      // written before activation stay exact; later values use the write-time cardinality decision.
+      const filters = chartFilters(spec);
+      const f = propWhere(filters);
+      const groupPath = `$."${shape.key}"`;
+      const groupValueSql = `json_extract(events.props, '${groupPath}')`;
+      const groupTypeSql = `CASE json_type(events.props, '${groupPath}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'real' THEN 'integer' ELSE typeof(${groupValueSql}) END`;
+      const rawValueKey = (v: string | number | null, vt: string | null, beforeActivation: number): string => {
+        if (!spec.groupBy) return shape.valueKey!;
+        const canonical = encodePropertyValue(propertyJsonValue(v, vt) as PropFilter["value"]);
+        return beforeActivation === 1 || this.propertyRollupValueKnown(spec.name, shape.key, canonical) ? canonical : OTHER_PROPERTY_VALUE;
+      };
+      for (const segment of exact.segments) {
+        if (segment.kind !== "raw") continue;
+        this.prepareRawScan(spec.name, segment.lo, segment.hi, scanBudget);
+        const rows = this.sql
+          .exec<{
+            b: number;
+            v: string | number | null;
+            vt: string | null;
+            before_activation: number;
+            total: number;
+            rows: number;
+            ok: number | null;
+            fail: number | null;
+            value_sum: number | null;
+            value_count: number | null;
+          }>(
+            `SELECT CAST((events.ts + ?) / ? AS INTEGER) AS b, ${groupValueSql} AS v, ${groupTypeSql} AS vt,
+               events.ts < ? AS before_activation,
+               SUM(increment) AS total, COUNT(*) AS rows, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+               SUM(CASE WHEN value IS NULL THEN 0 ELSE value END) AS value_sum, SUM(value IS NOT NULL) AS value_count
+             FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql}
+             GROUP BY b, v, vt, before_activation`,
+            offset,
+            size,
+            exact.setting.completeSince,
+            spec.name,
+            segment.lo,
+            segment.hi,
+            ...f.bindings,
+          )
+          .toArray();
+        for (const row of rows) {
+          const at = Number(row.b) * size - offset;
+          addSlot(ensureGroup(rawValueKey(row.v, row.vt, Number(row.before_activation))), at, {
+            total: Number(row.total),
+            rows: Number(row.rows),
+            ok: Number(row.ok ?? 0),
+            fail: Number(row.fail ?? 0),
+            value_sum: Number(row.value_sum ?? 0),
+            value_count: Number(row.value_count ?? 0),
+          });
+        }
+      }
+
+
+      const typeRank = (key: string | number | boolean | null) => (key === null ? 3 : typeof key === "number" ? 0 : typeof key === "boolean" ? 1 : 2);
+      const ranked = [...collected.values()].sort((a, b) =>
+        b.total - a.total || typeRank(a.value) - typeRank(b.value) || String(a.value).localeCompare(String(b.value)) || Number(a.other) - Number(b.other),
+      );
+      let groups: GroupAcc[];
+      let truncated = false;
+      if (spec.groupBy) {
+        truncated = ranked.length > spec.topN;
+        groups = ranked.slice(0, spec.topN);
+      } else {
+        const valueKey = shape.valueKey!;
+        const id = groupId(decode(valueKey));
+        groups = [collected.get(id) ?? { value: null, other: false, total: 0, slots: new Map() }];
+      }
+
+      return groups.map((group, groupIndex) => {
+        const sum = { total: 0, ok: 0, fail: 0, value_sum: 0, value_count: 0 };
+        let carried: number | null = null;
+        const points = starts.map((at) => {
+          const raw = group.slots.get(at) ?? emptySlot();
+          const c = { ...outcome(spec, raw), last: raw.last };
+          for (const k of Object.keys(sum) as (keyof typeof sum)[]) {
+            sum[k] = k === "value_sum" ? clampFinite(sum[k] + c[k]) : sum[k] + c[k];
+          }
+          if (c.last !== null) carried = c.last;
+          return pointOf(at, metricOf(c, c.last, spec.metric, type), c.total);
+        });
+        const summaryValue = spec.metric === "lastValue" ? metricOf(sum, carried, spec.metric, type) : metricOf(sum, null, spec.metric, type);
+        const baseLabel = labelOf(spec, spec.groupBy ? group.value : undefined);
+        return {
+          key: `s${specIndex}${spec.groupBy ? `g${groupIndex}` : ""}`,
+          event: spec.name,
+          label: group.other && spec.groupBy ? `${baseLabel} (grouped)` : baseLabel,
+          color: spec.color,
+          axis: spec.axis,
+          metric: spec.metric,
+          unit: metricUnit(spec.metric),
+          type,
+          source: exact.rollupPieces.some((piece) => piece.spans.length)
+            ? exact.segments.some((segment) => segment.kind === "raw")
+              ? ("mixed" as const)
+              : ("rollup" as const)
+            : ("raw" as const),
+          ...(spec.groupBy ? { group: group.value } : {}),
+          ...(group.other && spec.groupBy ? { other: true as const } : {}),
+          truncated,
+          limitedFrom: null,
+          points,
+          summary: { value: summaryValue, total: sum.total },
+        };
+      });
     };
 
     const rawSeries = (spec: ChartSeriesConfig, specIndex: number): ChartSeriesData[] => {
@@ -3578,7 +4306,11 @@ export class Store {
       // when the outcome is filtered; property filters and groups always do.
       const valueMetric = spec.metric === "valueAvg" || spec.metric === "valueSum" || spec.metric === "lastValue";
       const needsRaw = Object.keys(spec.where).length > 0 || spec.groupBy !== null || spec.status === "none" || (spec.status !== "all" && valueMetric);
-      if (needsRaw) return rawSeries(spec, specIndex);
+      if (needsRaw) {
+        const rolled = groupedPropertySeries(spec, specIndex);
+        if (rolled !== null) return rolled;
+        return rawSeries(spec, specIndex);
+      }
       const result = this.series({ name: spec.name, from: q.from, to: q.to, interval, offsetMinutes: q.offsetMinutes });
       const points = result.points.map((p) => {
         const c = { ...outcome(spec, { total: p.total, ok: p.ok, fail: p.fail }), value_sum: p.valueSum, value_count: p.valueCount };
@@ -3661,10 +4393,14 @@ export class Store {
     this.prepareRawScan(q.name, q.from, q.to, scanBudget);
     const counted = this.rawUniquesFrom(q.from, q.to) !== null;
     return this.sql
-      .exec<{ v: string | number | null; total: number; ok: number | null; fail: number | null; uniques: number }>(
-        `SELECT json_extract(props, ?) AS v, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+      .exec<{ v: string | number | null; vt: string | null; total: number; ok: number | null; fail: number | null; uniques: number }>(
+        `SELECT json_extract(props, ?) AS v,
+           CASE json_type(props, ?) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'real' THEN 'integer' ELSE typeof(json_extract(props, ?)) END AS vt,
+           SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
            COUNT(DISTINCT ${VISITOR_KEY}) AS uniques
-         FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v ORDER BY total DESC LIMIT ?`,
+         FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v, vt ORDER BY total DESC, v IS NULL, vt, v LIMIT ?`,
+        `$."${q.key}"`,
+        `$."${q.key}"`,
         `$."${q.key}"`,
         q.name,
         q.from,
@@ -3676,8 +4412,111 @@ export class Store {
       .map((row) => {
         const ok = Number(row.ok ?? 0);
         const fail = Number(row.fail ?? 0);
-        return { key: row.v, total: Number(row.total), ok, fail, successRate: rate(ok, fail), uniques: counted ? Number(row.uniques) : null };
+        return { key: propertyJsonValue(row.v, row.vt), total: Number(row.total), ok, fail, successRate: rate(ok, fail), uniques: counted ? Number(row.uniques) : null };
       });
+  }
+
+  /**
+   * A property breakdown from write-time rows when they cover this exact query shape and range,
+   * otherwise the bounded raw breakdown. Partial edge slots come from raw events and whole slots
+   * from the property rows, so an unaligned range is exact too. Values past the per-property
+   * cardinality limit come back as the explicit other row; unique visitors cannot be summed across
+   * slots and stay unavailable whenever any rollup row is used.
+   */
+  byPropAuto(
+    q: { name: string; key: string; where?: PropFilter[]; from: number; to: number; limit: number },
+    scanBudget = rawScanBudget(),
+    rawCompleteFrom = this.rawCompleteFrom(Date.now()),
+  ): { rows: BreakdownRow[]; source: "raw" | "rollup" | "mixed"; rollupFrom: number | null } {
+    const where = q.where ?? [];
+    const filter = where.length === 1 ? where[0]! : null;
+    const shaped = where.length === 0 || (filter !== null && filter.key === q.key);
+    const exact = shaped ? this.exactPropertyRollupPlan(q.name, q.key, q.from, q.to, rawCompleteFrom) : null;
+    const valueKey = filter ? encodePropertyValue(filter.value) : null;
+    if (!exact || (valueKey !== null && !this.propertyRollupValueKnown(q.name, q.key, valueKey))) {
+      return { rows: this.byProp(q, scanBudget), source: "raw", rollupFrom: this.propertyRollupSince(q.name, q.key) };
+    }
+
+    type Acc = { key: string | number | boolean | null; other: boolean; total: number; ok: number; fail: number };
+    const merged = new Map<string, Acc>();
+    const add = (valueKey: string, total: number, ok: number, fail: number) => {
+      const current = merged.get(valueKey) ?? {
+        key: valueKey === OTHER_PROPERTY_VALUE ? "other" : decodePropertyValue(valueKey),
+        other: valueKey === OTHER_PROPERTY_VALUE,
+        total: 0,
+        ok: 0,
+        fail: 0,
+      };
+      current.total += total;
+      current.ok += ok;
+      current.fail += fail;
+      merged.set(valueKey, current);
+    };
+
+    for (const piece of exact.rollupPieces) {
+      const src = this.propertyRollupRows(piece.spans, q.name, q.key, valueKey);
+      for (const row of this.sql
+        .exec<{ value_key: string; total: number; ok: number | null; fail: number | null }>(
+          `SELECT value_key, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail FROM ${src.sql} GROUP BY value_key`,
+          ...src.bindings,
+        )
+        .toArray()) {
+        add(row.value_key, Number(row.total), Number(row.ok ?? 0), Number(row.fail ?? 0));
+      }
+    }
+
+    const f = propWhere(where);
+    for (const segment of exact.segments) {
+      if (segment.kind !== "raw") continue;
+      this.prepareRawScan(q.name, segment.lo, segment.hi, scanBudget);
+      const rows = this.sql
+        .exec<{ v: string | number | null; vt: string | null; before_activation: number; total: number; ok: number | null; fail: number | null }>(
+          `SELECT json_extract(props, ?) AS v,
+             CASE json_type(props, ?) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'real' THEN 'integer' ELSE typeof(json_extract(props, ?)) END AS vt,
+             events.ts < ? AS before_activation,
+             SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail
+           FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY v, vt, before_activation`,
+          `$."${q.key}"`,
+          `$."${q.key}"`,
+          `$."${q.key}"`,
+          exact.setting.completeSince,
+          q.name,
+          segment.lo,
+          segment.hi,
+          ...f.bindings,
+        )
+        .toArray();
+      for (const row of rows) {
+        const canonical = encodePropertyValue(propertyJsonValue(row.v, row.vt) as PropFilter["value"]);
+        // Values in the fully represented stream use the same cardinality decision as the whole
+        // slots beside them. Older values were never certainly part of it and stay exact in the fill.
+        const storedKey =
+          Number(row.before_activation) === 1 || this.propertyRollupValueKnown(q.name, q.key, canonical) ? canonical : OTHER_PROPERTY_VALUE;
+        add(storedKey, Number(row.total), Number(row.ok ?? 0), Number(row.fail ?? 0));
+      }
+    }
+
+    const typeRank = (key: Acc["key"]) => (key === null ? 3 : typeof key === "number" ? 0 : typeof key === "boolean" ? 1 : 2);
+    const rows = [...merged.values()]
+      .sort((a, b) =>
+        b.total - a.total ||
+        typeRank(a.key) - typeRank(b.key) ||
+        String(a.key).localeCompare(String(b.key)) ||
+        Number(a.other) - Number(b.other),
+      )
+      .slice(0, q.limit)
+      .map((row) => ({
+        key: row.key,
+        total: row.total,
+        ok: row.ok,
+        fail: row.fail,
+        successRate: rate(row.ok, row.fail),
+        uniques: null,
+        ...(row.other ? { other: true as const } : {}),
+      }));
+    const hasRollup = exact.rollupPieces.some((piece) => piece.spans.length);
+    const source = hasRollup ? (exact.segments.some((segment) => segment.kind === "raw") ? "mixed" : "rollup") : "raw";
+    return { rows, source, rollupFrom: exact.setting.since };
   }
 
   /** The step and point count every stat trend uses over this range, even when no metric query remains. */
@@ -3689,9 +4528,10 @@ export class Store {
 
   /**
    * Each stat's value over [from, to), and the same metric in equal steps of `step` ms from
-   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with property filters
-   * reads raw events; one without reads the finest rollups that cover the range. Queries that
-   * differ only in status or metric are read once.
+   * `from` on (about STAT_TREND_POINTS of them), for a trend line. A stat with one exact property
+   * filter reads whole slots from its configured property rollup and raw events for the rest of the
+   * exact window when possible; other filtered stats read raw events, and unfiltered stats read the
+   * finest rollups that cover the range. Queries that differ only in status or metric are read once.
    *
    * `samples` counts what a minimum-samples rule checks: outcomes for a success rate, values for
    * value metrics, and submissions for the others. Rollup rows whose submission count is not
@@ -3709,6 +4549,7 @@ export class Store {
     const t = TIER_TABLES[this.tierFor(from)];
     const { step, points: n } = this.statTrendShape(from, to);
     const scanBudget = options.scanBudget ?? rawScanBudget();
+    const rawCompleteFrom = options.rawCompleteFrom ?? this.rawCompleteFrom(Date.now());
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
     type Bin = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number; lastValue: number | null; lastTs: number | null };
     type Base = { bins: Bin[]; before: number | null; error: RawScanErrorInfo | null };
@@ -3727,6 +4568,85 @@ export class Store {
       let before: number | null = null;
       let error: RawScanErrorInfo | null = null;
       if (q.where.length) {
+        const filter = q.where.length === 1 ? q.where[0]! : null;
+        const valueKey = filter ? encodePropertyValue(filter.value) : null;
+        const grain = step % HOUR === 0 ? HOUR : step;
+        const exact = filter && !wantLast ? this.exactPropertyRollupPlan(q.name, filter.key, from, to, rawCompleteFrom, grain, 0) : null;
+        if (filter && exact && valueKey !== null && this.propertyRollupValueKnown(q.name, filter.key, valueKey)) {
+          try {
+            const add = (position: number, r: { submissions: number; total: number; ok: number; fail: number; value_sum: number; value_count: number }) => {
+              const i = Math.min(n - 1, Math.max(0, Math.floor(position)));
+              const b = bins[i]!;
+              b.submissions += r.submissions;
+              b.total += r.total;
+              b.ok += r.ok;
+              b.fail += r.fail;
+              b.valueSum = clampFinite(b.valueSum + clampFinite(r.value_sum));
+              b.valueCount += r.value_count;
+            };
+            for (const piece of exact.rollupPieces) {
+              const src = this.propertyRollupRows(piece.spans, q.name, filter.key, valueKey);
+              const rows = this.sql
+                .exec<{
+                  slot: number;
+                  submissions: number;
+                  total: number;
+                  ok: number;
+                  fail: number;
+                  value_sum: number;
+                  value_count: number;
+                }>(`SELECT slot, submissions, total, ok, fail, value_sum, value_count FROM ${src.sql}`, ...src.bindings)
+                .toArray();
+              for (const r of rows) {
+                add((Number(r.slot) - from) / step, {
+                  submissions: Number(r.submissions),
+                  total: Number(r.total),
+                  ok: Number(r.ok),
+                  fail: Number(r.fail),
+                  value_sum: Number(r.value_sum),
+                  value_count: Number(r.value_count),
+                });
+              }
+            }
+            // Exact millisecond edges are small by construction; everything before complete
+            // property rows is raw too, still under the same bounded scan contract.
+            const f = propWhere(q.where);
+            for (const segment of exact.segments) {
+              if (segment.kind !== "raw") continue;
+              this.prepareRawScan(q.name, segment.lo, segment.hi, scanBudget);
+              const rows = this.sql
+                .exec<{ i: number; submissions: number; total: number | null; ok: number | null; fail: number | null; value_sum: number | null; value_count: number | null }>(
+                  `SELECT (events.ts - ?) / ? AS i, COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+                     SUM(value) AS value_sum, COUNT(value) AS value_count
+                   FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql} GROUP BY i`,
+                  from,
+                  step,
+                  q.name,
+                  segment.lo,
+                  segment.hi,
+                  ...f.bindings,
+                )
+                .toArray();
+              for (const r of rows) {
+                const i = Math.min(n - 1, Math.max(0, Math.floor(Number(r.i))));
+                add(i, {
+                  submissions: Number(r.submissions ?? 0),
+                  total: Number(r.total ?? 0),
+                  ok: Number(r.ok ?? 0),
+                  fail: Number(r.fail ?? 0),
+                  value_sum: Number(r.value_sum ?? 0),
+                  value_count: Number(r.value_count ?? 0),
+                });
+              }
+            }
+          } catch (err) {
+            if (!options.collectScanErrors || !isRawScanError(err)) throw err;
+            error = rawScanErrorInfo(err);
+          }
+          const value = { bins, before, error };
+          done.set(key, value);
+          return value;
+        }
         const f = propWhere(q.where);
         try {
           const candidates = this.prepareRawScan(q.name, from, to, scanBudget);
@@ -3922,7 +4842,7 @@ export class Store {
     rawCompleteFrom = this.rawCompleteFrom(to),
     options: RawScanOptions & { counted?: StatCount[] | null } = {},
   ): StatWindowCount[] {
-    const scanOptions: RawScanOptions = { ...options, scanBudget: options.scanBudget ?? rawScanBudget() };
+    const scanOptions: RawScanOptions = { ...options, scanBudget: options.scanBudget ?? rawScanBudget(), rawCompleteFrom: options.rawCompleteFrom ?? rawCompleteFrom };
     type Query = StatQuery & { metric: NonNullable<StatQuery["metric"]> };
     type Segment = { kind: "raw" | "rollup"; lo: number; hi: number };
     type Totals = { submissions: number; total: number; ok: number; fail: number; valueSum: number; valueCount: number };
@@ -3943,6 +4863,63 @@ export class Store {
           name,
           lo,
           hi,
+        )
+        .toArray()[0];
+      return {
+        submissions: Number(row?.submissions ?? 0),
+        total: Number(row?.total ?? 0),
+        ok: Number(row?.ok ?? 0),
+        fail: Number(row?.fail ?? 0),
+        valueSum: clampFinite(Number(row?.value_sum ?? 0)),
+        valueCount: Number(row?.value_count ?? 0),
+      };
+    };
+    const addRawFiltered = (name: string, where: PropFilter[], lo: number, hi: number): Totals => {
+      const f = propWhere(where);
+      this.prepareRawScan(name, lo, hi, scanOptions.scanBudget!);
+      const row = this.sql
+        .exec<{
+          submissions: number;
+          total: number | null;
+          ok: number | null;
+          fail: number | null;
+          value_sum: number | null;
+          value_count: number | null;
+        }>(
+          `SELECT COUNT(*) AS submissions, SUM(increment) AS total, SUM(ok = 1) AS ok, SUM(ok = 0) AS fail,
+             SUM(value) AS value_sum, COUNT(value) AS value_count
+           FROM events WHERE events.name = ? AND events.ts >= ? AND events.ts < ?${f.sql}`,
+          name,
+          lo,
+          hi,
+          ...f.bindings,
+        )
+        .toArray()[0];
+      return {
+        submissions: Number(row?.submissions ?? 0),
+        total: Number(row?.total ?? 0),
+        ok: Number(row?.ok ?? 0),
+        fail: Number(row?.fail ?? 0),
+        valueSum: clampFinite(Number(row?.value_sum ?? 0)),
+        valueCount: Number(row?.value_count ?? 0),
+      };
+    };
+    const addPropertyRollup = (name: string, filter: PropFilter, piece: { lo: number; hi: number; spans: Span[] }): Totals => {
+      const valueKey = encodePropertyValue(filter.value);
+      const src = this.propertyRollupRows(piece.spans, name, filter.key, valueKey);
+      const row = this.sql
+        .exec<{
+          submissions: number | null;
+          total: number | null;
+          ok: number | null;
+          fail: number | null;
+          value_sum: number | null;
+          value_count: number | null;
+        }>(
+          `SELECT SUM(submissions) AS submissions, SUM(total) AS total, SUM(ok) AS ok, SUM(fail) AS fail,
+             SUM(value_sum) AS value_sum, SUM(value_count) AS value_count
+           FROM ${src.sql}`,
+          ...src.bindings,
         )
         .toArray()[0];
       return {
@@ -4011,41 +4988,75 @@ export class Store {
     };
     // A range exactly as long as raw retention can start moments before the cutoff because the
     // request took time before this clock was read; that is full coverage, not a gap.
-    const rawCovered = (start: number, end: number): boolean =>
-      start >= rawCompleteFrom || (rawCompleteFrom < end && rawCompleteFrom - start <= RAW_EDGE_MS);
+    const rawCovered = (start: number, end: number): boolean => rawWindowCovered(start, end, rawCompleteFrom);
     const incomplete = (): StatWindowCount => ({
       value: null,
       samples: 0,
       parts: { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
       complete: false,
     });
+
+    /**
+     * The exact-window version of a one-property filtered stat: raw events cover the period before
+     * complete property rows and partial edge slots, whole slots between them come from that value's
+     * rows. Null means this query is not exactly covered and the caller keeps its raw fallback.
+     * Gauge carry-forward still needs the raw backward scan and is deliberately not claimed here.
+     */
+    const exactPropertyWindow = (q: Query): StatWindowCount | null => {
+      if (q.where.length !== 1) return null;
+      if (q.metric === "lastValue" && this.typeOf(q.name) === "gauge") return null;
+      const filter = q.where[0]!;
+      if (!this.propertyRollupValueKnown(q.name, filter.key, encodePropertyValue(filter.value))) return null;
+      if (from < to && from < this.rollupCoverageFrom()) return null;
+      const exact = this.exactPropertyRollupPlan(q.name, filter.key, from, to, rawCompleteFrom);
+      if (!exact) return null;
+      const totals = emptyTotals();
+      for (const segment of exact.segments) {
+        const piece = segment.kind === "rollup" ? exact.rollupPieces.find((p) => p.lo === segment.lo && p.hi === segment.hi) : null;
+        const part = segment.kind === "raw" ? addRawFiltered(q.name, q.where, segment.lo, segment.hi) : piece ? addPropertyRollup(q.name, filter, piece) : null;
+        if (part === null) return null;
+        totals.submissions += part.submissions;
+        totals.total += part.total;
+        totals.ok += part.ok;
+        totals.fail += part.fail;
+        totals.valueSum = clampFinite(totals.valueSum + part.valueSum);
+        totals.valueCount += part.valueCount;
+      }
+      const parts: StatMetricParts = {
+        total: totals.total,
+        ok: totals.ok,
+        fail: totals.fail,
+        valueSum: totals.valueSum,
+        valueCount: totals.valueCount,
+        lastValue: null,
+      };
+      const samples =
+        q.metric === "successRate"
+          ? totals.ok + totals.fail
+          : q.metric === "valueAvg" || q.metric === "valueSum" || q.metric === "lastValue"
+            ? totals.valueCount
+            : totals.submissions;
+      return { value: statMetricValue(q.metric, q.status, parts), samples, parts, complete: true };
+    };
+
     return queries.map((rawQuery, index) => {
+      const q = { ...rawQuery, metric: rawQuery.metric ?? "total" } as Query;
       if (rawQuery.where.length) {
+        let exact: StatWindowCount | null = null;
+        try {
+          exact = exactPropertyWindow(q);
+        } catch (err) {
+          const scan = rawScanErrorInfo(err);
+          if (scan && scanOptions.collectScanErrors) return { ...incomplete(), error: scan };
+          throw err;
+        }
+        if (exact) return exact;
         const counted = options.counted?.[index] ?? this.countStats([rawQuery], from, to, scanOptions)[0]!;
         if (counted.error) return { ...incomplete(), error: counted.error };
         return { value: counted.value, samples: counted.samples, parts: counted.parts, complete: from < to ? rawCovered(from, to) : true };
       }
-      const q = { ...rawQuery, metric: rawQuery.metric ?? "total" } as Query;
       if (from < to && from < this.rollupCoverageFrom()) return incomplete();
-      const segments: Segment[] = [];
-      if (from < to) {
-        const startSlot = floorTo(from, SLOT);
-        const endSlot = floorTo(to - 1, SLOT);
-        if (startSlot === endSlot) {
-          if (from === startSlot && to === startSlot + SLOT) segments.push({ kind: "rollup", lo: from, hi: to });
-          else segments.push({ kind: "raw", lo: from, hi: to });
-        } else {
-          let firstWhole = from;
-          if (from > startSlot) {
-            segments.push({ kind: "raw", lo: from, hi: startSlot + SLOT });
-            firstWhole = startSlot + SLOT;
-          }
-          const trailing = to < endSlot + SLOT;
-          const lastWholeEnd = trailing ? endSlot : to;
-          if (firstWhole < lastWholeEnd) segments.push({ kind: "rollup", lo: firstWhole, hi: lastWholeEnd });
-          if (trailing) segments.push({ kind: "raw", lo: endSlot, hi: to });
-        }
-      }
+      const segments: Segment[] = exactWindowSegments(from, to);
       if (segments.some((s) => {
         if (s.kind !== "rollup") return false;
         const size = this.statSlotSize(s.lo);
@@ -4596,7 +5607,11 @@ export class Store {
         deleteSome(t.rollups, "name, slot", "slot", cutoff);
         deleteSome(t.reasons, "name, slot, reason", "slot", cutoff);
         deleteSome(t.bins, "name, slot, bin", "slot", cutoff);
-        if (tier === "1d") deleteSome("uniques_1d", "name, slot", "slot", cutoff);
+        deleteSome(t.props, "name, key, slot, value_key", "slot", cutoff);
+        if (tier === "1d") {
+          deleteSome("uniques_1d", "name, slot", "slot", cutoff);
+          deleteSome("property_rollup_values", "name, key, value_key", "last_slot", cutoff);
+        }
         const first = oldest(t.rollups, "slot");
         if (first !== null) soonest(first + t.size + days * DAY);
       }

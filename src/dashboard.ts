@@ -1283,11 +1283,18 @@ function drillPanel(root, event, origTools) {
         return [el("span", { class: "muted", text: "›" }), b];
       }));
     if (!quiet) box.replaceChildren(el("div", { class: "dh" }, crumbs, tools), el("p", { class: "dnote", text: "Loading properties…" }));
-    let keys;
-    try { keys = await api(root + "/props?" + new URLSearchParams(base)); } catch (x) { if (my === seq && !quiet) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
+    let keys, settings;
+    try {
+      [keys, settings] = await Promise.all([
+        api(root + "/props?" + new URLSearchParams(base)),
+        api(root + "/property-rollups?" + new URLSearchParams({ name: event })).catch(soft),
+      ]);
+    } catch (x) { if (my === seq && !quiet) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
     const used = new Set(drill.path.map((p) => p.key));
-    const free = keys.keys.filter((k) => !used.has(k.key));
+    const known = new Map(keys.keys.map((k) => [k.key, k]));
+    for (const p of settings?.events?.[0]?.properties ?? []) if (!known.has(p.key)) known.set(p.key, { key: p.key, total: 0 });
+    const free = [...known.values()].filter((k) => !used.has(k.key));
     const since = Date.parse(keys.rawFrom), from = Date.parse(keys.from), to = Date.parse(keys.to);
     const note = since >= to ? "Raw events are not kept here, so properties cannot be split."
       : "From raw events" + (since > from + 6e4 ? ", since " + stamp(since) : "") + ".";
@@ -1305,6 +1312,12 @@ function drillPanel(root, event, origTools) {
     try { br = await api(root + "/breakdown?" + new URLSearchParams(Object.assign({ by: "prop:" + drill.key, limit: "20" }, base))); } catch (x) { if (my === seq && !quiet) box.replaceChildren(head, el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
     const total = br.rows.reduce((a, r) => a + r.total, 0);
+    const rollupSince = br.rollupFrom ? Date.parse(br.rollupFrom) : null;
+    const dataNote = br.source === "rollup"
+      ? "From property rollups" + (rollupSince !== null ? ", recorded since " + stamp(rollupSince) : "") + ". Visitors are not counted in property rollups."
+      : br.source === "mixed"
+        ? "From property rollups, with raw events filling partial slots at the edges. Visitors are not counted in property rollups."
+        : note;
     const deeper = drill.path.length < MAX_DRILL && free.length > 1;
     // Visitors per value, when the bucket records who sent raw events.
     const vis = br.uniquesFrom ? Date.parse(br.uniquesFrom) : null;
@@ -1332,7 +1345,7 @@ function drillPanel(root, event, origTools) {
         vis === null ? null : el("span", { class: "c", text: "Visitors", title: "A distinctId counts once in the range; an anonymous visitor once per UTC day" }),
         el("span", { class: "c", text: "Share" }), el("span", { class: "c", text: "Success" })), rows)
         : el("p", { class: "dnote", text: "No events in this range." }),
-      el("p", { class: "dnote", text: note + (vis !== null && vis > Math.max(from, since) + 6e4 ? " Visitors counted since " + stamp(vis) + "." : "") + (br.rows.length >= 20 ? " Top 20 values." : "") }));
+      el("p", { class: "dnote", text: dataNote + (vis !== null && vis > Math.max(from, since) + 6e4 ? " Visitors counted since " + stamp(vis) + "." : "") + (br.rows.length >= 20 ? " Top 20 values." : "") }));
   };
   go();
   // New events of this name: fetch the breakdown again, at most every 3 s, and not while its

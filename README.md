@@ -390,8 +390,8 @@ empty bins take no rows. Stored bins last as long as the tier's counts
 and are purged with them, so percentiles over older ranges read the hourly or daily bins. Each response's `timing`
 object carries the sparse bin counts in `bins` (bin index as a string -> count), so clients can merge or redraw them;
 at most one entry per non-empty bin per point and summary. Raw timing samples are kept as raw events only within raw
-retention (`raw` days) for event listing and property breakdowns; after raw retention expires, property filtering has
-no samples, while series percentiles continue from the rollups.
+retention (`raw` days) for event listing and property breakdowns; after raw retention expires, unconfigured property
+filtering has no samples, while series percentiles continue from the rollups.
 
 **Reading.** See [Series](#query) below. Timing events add `timing` to every series point, summary and `names` row:
 `count`, `sum`, `mean`, `p50`, `p95`, `p99`, `unit`, `histogram`, `approximate`, `incompatible` and sparse `bins`.
@@ -454,18 +454,20 @@ counts back from `to`.
 | `GET /v1/buckets/:b/web/engagement?range&interval&limit` | [Engagement report](#engagement-reports): opt-in visible time, coverage and scroll-depth reach by canonical path |
 | `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
-| `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts and visitors per property value (raw events, retention period only); `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
+| `GET /v1/buckets/:b/breakdown?name&by=prop:<key>&where` | Counts per property value, exactly from [chosen property rollups](#chosen-property-rollups) where configured and otherwise from raw events; visitors only for raw-backed rows; `where` is a JSON object of up to 3 exact property values to drill into; `source=archive` reads the [R2 archive](#archive-to-r2) instead |
+| `GET`/`PUT /v1/buckets/:b/property-rollups` | List or replace the [chosen property rollups](#chosen-property-rollups) of one event (write needs a manage key) |
 | `GET /v1/buckets/:b/props?name&where` | Property keys sent with an event, most used first (raw events) |
 | `GET /v1/buckets/:b/events?name&before&limit` | Raw events, newest first; pass the last `ts` as `before` to page |
 | `GET /v1/buckets/:b/inspect?name&limit` | Manager-only ingestion inspection: accepted rows in receipt order with contributions and sanitized payloads, plus short-lived rejection diagnostics |
-| `DELETE /v1/buckets/:b/events?name` | Deletes one exact event name's raw data, rollups, cached gauge reading and type in this bucket; needs manage access. Archive objects are not rewritten, but archive reads hide the deleted rows; usage accounting is unchanged |
+| `DELETE /v1/buckets/:b/events?name` | Deletes one exact event name's raw data, rollups, chosen property rows, cached gauge reading and type in this bucket; needs manage access. Archive objects are not rewritten, but archive reads hide the deleted rows; usage accounting is unchanged |
 | `GET /v1/buckets/:b/archive?from&to` | [Archive](#archive-to-r2) objects per UTC day (default last 30 days) |
 | `GET /v1/buckets/:b/archive/events?name&where&from&to` | Archived events as NDJSON, oldest first (default last day) |
 | `DELETE /v1/buckets/:b` | Deletes the bucket and all its data |
 
 **Raw scan limits.** Reads that inspect raw events are bounded so one read cannot monopolize a bucket: a property
 breakdown or property-key list, a stat, chart series, comparison or alert window with property filters, and a range-wide
-unique count may scan at most 250,000 candidate raw rows in one scan. Candidates are counted through the `(name, ts)` or
+unique count may scan at most 250,000 candidate raw rows in one scan. A configured property rollup answers whole slots
+without scanning them; only their raw edge or pre-activation portions count against these limits. Candidates are counted through the `(name, ts)` or
 `(ts)` index before the scan; property filters do not reduce the count because properties are not indexed. The raw scans
 of one stats, charts-data, compare or overview request share a 500,000-row budget per bucket; a read that inspects the
 same candidate set in several aggregation passes charges each pass against that budget. Overview range visitors have a
@@ -475,6 +477,61 @@ and ad-hoc comparisons return `400` with `raw_scan_limit_exceeded` or `raw_scan_
 affected cards unavailable with `scanError`; chart data carries a per-chart `error`; overview range visitors return
 `uvRange: null` with `uvRangeError`; filtered alert evaluations become `unavailable` and neither fire nor recover.
 Unfiltered names, series and stats still read stored rollups and are unaffected.
+
+### Chosen property rollups
+
+By default, property breakdowns, property-filtered stats and charts, and filtered alert windows inspect raw events,
+so they reach only as far as raw retention. For a high-volume event whose properties are known in advance, the owner
+can choose up to 5 properties per event name to aggregate at write time:
+
+```bash
+curl -X PUT https://<worker>/v1/buckets/myapp/property-rollups   -H "authorization: Bearer $MANAGE_KEY" -H 'content-type: application/json'   -d '{"name":"checkout","properties":["plan","country"]}'
+curl "https://<worker>/v1/buckets/myapp/property-rollups?name=checkout" -H "authorization: Bearer $KEY"
+```
+
+`PUT` needs the admin token or a manage key and replaces that event name's list. Adding a new key starts it at the
+write of the setting; keeping an existing key in the replacement preserves its original start. Removing a key deletes
+its aggregated rows and cardinality state. Nothing is backfilled: each returned property carries `since`, and a range
+before that time uses raw events where they remain. `GET` is available to read keys too, lists every configured event
+name, and can be narrowed with `name`. Values must be scalar property keys in the same format as event `props`;
+duplicates, unknown fields and more than 5 keys answer `400`.
+
+For every live, imported or late event at or after `since`, each chosen property updates the 5-minute, hourly and
+daily aggregate rows for its exact typed value. Strings, numbers, booleans and null stay distinct (`1`, `"1"` and
+`true` do not collapse). The first 100 distinct typed values of a property keep their own rows while their data is
+retained; later distinct values are grouped in the reserved row with key `"other"` and `"other": true`. The grouped
+row is a sum of all overflow values, so totals, weighted counter amounts, `ok`, `fail`, value sums and success rates
+still add up exactly; it is not one literal value named `other`. Late events update the tiers that still cover their
+timestamp. Retention purges the aggregate rows with their tier, and purges cardinality state once daily rows are gone.
+Deleting an event name deletes these rows and cardinality state too; if the same name is sent again it starts fresh,
+and historical events imported after that deletion are new data. Renaming an event still means sending a new event
+name, which has its own independent property-rollup setting.
+
+Reads use these rows only when they can represent the request exactly:
+
+- `breakdown?by=prop:<key>` can use the key being broken down, including a drill-down filter on that same key.
+- A stat, comparison input, alert rule or chart series can use one exact property filter. Several different property
+  filters, gauges with `lastValue`, unconfigured keys, and property-key discovery remain raw reads.
+- Whole aggregate slots come from the property rows; partial slots at the ends of an exact range (and the short
+  activation edge) come from raw events while they are kept. Chart bins that would split the available aggregate
+  slots, for example an hourly grid shifted by a non-hour timezone, remain raw rather than cutting a row in half.
+
+A property breakdown response therefore has `source` `rollup`, `mixed` or `raw`, plus `rollupFrom` when that property
+is configured. `mixed` means stored property rows answered the whole slots and raw events filled only incomplete edge
+slots. In a project the per-bucket rows are merged with types and grouped overflow rows kept apart; its `source` is
+`rollup` only when every bucket used rollup rows. Property rows do not record visitor identities, so rollup-backed
+breakdown rows return `uniques: null`; visitors are still exact for raw-backed rows. When exact coverage is impossible,
+the read falls back to the bounded raw scan and exposes the usual `rawFrom`, `since`, `limitedFrom`, `scanError` or
+alert `incomplete_data` signal instead of presenting partial history as complete.
+
+The cost is deliberately opt-in. A local `node:sqlite` benchmark of 10,000 events spread over 29 days, each with five
+short low-cardinality properties, is a trend rather than a production measurement: one configured key took about 1.8×
+the baseline write time (681 ms versus 371 ms), added 13,625 aggregate rows and about 1.15 MB (roughly 115 bytes per
+event), and answered an aligned 29-day breakdown in about 0.5 ms instead of a 9.5 ms raw scan. Configuring all five
+keys took about 4.5× the write time (1.67 s), added 61,600 aggregate rows and about 5.5 MB (roughly 548 bytes per
+event), while the same breakdown stayed below 1 ms. Write work grows with chosen keys and distinct values per slot,
+not with the age of the range being read; high-cardinality values beyond the cap collapse into `other` rows rather
+than growing without bound.
 
 `series`:
 
@@ -1226,7 +1283,8 @@ zero, a missing input or an input without a value makes that headline or point e
 `raw_scan_limit_exceeded` or `raw_scan_budget_exceeded`, `unavailableInput` names the input when there is one, and
 `pointUnavailable` is parallel to `trend`. A filtered input whose raw
 events do not reach back over the whole range (or trend point, or comparison window) is `input_unavailable` too, with `since`
-saying when they start: the filtered stat still shows its partial count, but a formula would set it against inputs and `seconds`
+saying when they start. A filter covered exactly by its [chosen property rollup](#chosen-property-rollups) is not raw-limited.
+Otherwise the filtered stat still shows its partial count, but a formula would set it against inputs and `seconds`
 of the full span. A latest gauge reading is used whenever there is one. A real zero input or result remains zero. The dashboard
 writes formula results between -1 and 1 with three significant digits, so a small rate does not read as zero. `PATCH` can change
 a formula and clear `unit` with `null`; deleting a referenced stat turns dependents into `missing_input` rather than breaking their stored definitions.
@@ -1261,11 +1319,13 @@ window with nothing counted for a ratio, makes the baseline `null` rather than m
 and only suppresses the relative percentage. `GET /v1/projects/:p/stats` takes the same parameters. A share link's stats never carry a
 comparison, because the baseline would read before the shared range. Ratios combine numerators and denominators,
 so `successRate` is computed from the summed `ok` and `fail` counts and `valueAvg` from the summed values and sample
-counts; missing values are `null`, distinct from zero, and a `where` stat's steps before raw events start are also
+counts; missing values are `null`, distinct from zero, and a raw-backed `where` stat's steps before raw events start are also
 `null`. The project endpoint lists the stats of each of the project's buckets, marked with their bucket, and the MCP tool
 `list_stats` reads them. A stat without
-`where` counts from the stored totals, so any range; one with `where` counts raw events, so it starts no earlier than
-raw events are kept, and its `since` says from when when that is later than `from`. If that filtered scan crosses the row
+`where` counts from the stored totals, so any range. One with one exact property filter uses its configured property
+rollup over whole slots, with raw events only for incomplete edge slots; other `where` stats count raw events. When a
+stat still depends on raw events it starts no earlier than they are kept, and its `since` says from when when that is
+later than `from`. If that filtered scan crosses the row
 limit or the request budget, the stat's value and trend are null, `unavailable` is the scan code and `scanError` carries
 `code` and a message suggesting a shorter range; other stats in the same response still load. With the admin token,
 `PATCH /v1/buckets/:b/stats/:id` changes some fields, `PUT /v1/buckets/:b/stats/order` with `{"ids": [...]}` sets
@@ -1298,11 +1358,13 @@ resuming does not reset the baseline: the silence clock keeps running while paus
 window may fire on the first check after resume.
 A preview of a `noData` draft measures from the last sample, so it shows how long the event has been silent now; the saved
 rule still waits a full window from its baseline.
-A rule with a property filter `where` counts raw events. If its trailing `window` (or a `drop` rule's previous equal
-window) starts before raw events are complete, under the current raw retention or an earlier purge, the evaluation is
+A rule with one exact property filter `where` can use its configured property rollup over whole slots and raw events
+at incomplete edges; any other filtered rule counts raw events. If its trailing `window` (or a `drop` rule's previous equal
+window) cannot be counted exactly under the current retention or an earlier purge, the evaluation is
 `unavailable` with reason `incomplete_data` and leaves state, streak and any incident unchanged. If the bounded raw
 scan refuses the window, the reason is `raw_scan_limit_exceeded` or `raw_scan_budget_exceeded` instead; that refusal likewise neither fires nor recovers
-a rule. A window exactly as long as raw retention counts as covered; raw retention `0` never covers a filtered window.
+a rule. A raw-backed window exactly as long as raw retention counts as covered; raw retention `0` never covers a raw-backed
+filtered window, but does not by itself disable one fully represented by a property rollup.
 `minSamples` defaults to 0 and counts outcomes for `successRate`, values for value metrics and submissions for the
 others. Rollup rows written before accepted-entry counting, or only partly covered since (see the `coverage` notes for
 `series` under [Query](#query)), use `total` as the sample-count estimate; `total` is the sum of increments and can
@@ -1446,8 +1508,10 @@ curl -X POST https://<worker>/v1/buckets/myapp/charts -H "authorization: Bearer 
 `PUT /v1/buckets/:b/charts/:id` replaces a chart whole and `DELETE` removes it. `GET /v1/buckets/:b/charts` lists them
 with the caller's `access`. `POST /v1/buckets/:b/charts/data` draws up to 8 charts in one request, saved ones by
 `ids` or unsaved ones in the create shape under `charts`, so clients batch a dashboard's refresh into one call. A
-series with property filters or a breakdown reads raw events, so it starts no earlier than they are kept and says so
-in `limitedFrom`; one without reads the stored counts, whose `countsFrom` says from when they are complete. If a raw-backed
+series with one exact property filter or a breakdown can read its configured property rollup over whole slots, with raw
+events filling incomplete edge slots; such a series reports `source` `rollup` or `mixed`. Other filtered series read raw
+events, so they start no earlier than raw events are kept and say so in `limitedFrom`; one without filters reads the stored
+counts, whose `countsFrom` says from when they are complete. If a raw-backed
 scan crosses the row limit or the batch budget, that chart's data has an `error` object with the stable code and a message
 suggesting a shorter range, and no partial series; the other charts in the response still draw.
 
@@ -1456,10 +1520,10 @@ suggesting a shorter range, and no partial series; the other charts in the respo
 API keys (`ocr_…`), project keys (`ocp_…`) and all-scope keys (`ocg_…`) each have an `access` of `read` (the default) or
 `manage`:
 
-- a **bucket** manage key changes its bucket: stats, marks, alerts, retention, keys, the ingest key, deleting one event's
+- a **bucket** manage key changes its bucket: stats, marks, alerts, property rollups, retention, keys, the ingest key, deleting one event's
   data, and deleting the bucket;
 - a **project** manage key changes the project's marks, retention, keys and public switch, and the stats, marks,
-  alerts, retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
+  alerts, property rollups, retention, keys and single-event deletion of its buckets, but does not create, delete or regroup them;
 - an **all-scope** key reaches every bucket and project, including ones created later. With `manage` it can do on them
   what the admin token can, including creating buckets and projects and setting the global retention;
 - an all-scope key made with `projects` and/or `buckets` reaches only those. A listed project's buckets are resolved on
@@ -1570,7 +1634,7 @@ that used `counter.track(name, { value: amount })` for command volume should pas
 ```
 
 **Evidence and uncertainty.** Three read-only tools use only the series, chart, comparison and mark reads the key may already call;
-filtered chart series can read raw events inside that authorization, and no tool bypasses the key's scope. Their answers are structured JSON: actual UTC windows, metric units, resolutions,
+filtered chart series can read raw events and configured property rollups inside that authorization, and no tool bypasses the key's scope. Their answers are structured JSON: actual UTC windows, metric units, resolutions,
 sample counts, coverage and explicit limits are part of the evidence, and output lists have documented deterministic order.
 
 `detect_anomalies` inspects only completed slots of one event metric. A slot is compared with slots at the same UTC time of day in
@@ -1595,7 +1659,7 @@ ascending by start.
 optional `where` property filters and optional outcome `status` (`all`, `ok`, `fail` or `none`), following the saved-chart series
 contract. Selections without filters use the ordinary series API, also over projects. Any property- or outcome-filtered selection uses the aligned chart-data
 read of one bucket, so pass `bucket` under a project or all-scope key. The chart contract reads stored counts where they already represent
-the selection and raw events otherwise; raw-backed series are bounded by raw retention and `limitedFrom` says where they start. Pearson's coefficient is unitless and calculated only from non-partial slots where both sides have finite values; a slot without a gauge
+the selection and raw events otherwise, including configured property rollups with raw edge fills; raw-backed series are bounded by raw retention and `limitedFrom` says where they start. Pearson's coefficient is unitless and calculated only from non-partial slots where both sides have finite values; a slot without a gauge
 reading of its own has none. Every pair
 reports its input positions, paired sample count, slot count, coverage ratio, constant-input flags and coalesced `excludedGaps` (at most
 100 ranges, with a count when truncated). A pair is `unavailable` for a constant input or fewer than `minPairs` pairs (default 3); it never
@@ -1642,13 +1706,13 @@ Each bucket keeps four tiers of data, each for a number of days or forever:
 
 | Tier | Default | Used for |
 | --- | --- | --- |
-| `raw` | `RAW_RETENTION_DAYS` (90) | Listing events, property breakdowns, filtered stats and filtered alert windows/baselines; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
+| `raw` | `RAW_RETENTION_DAYS` (90) | Listing events, property discovery, unconfigured property breakdowns/filters, exact edge fills and filtered alert windows/baselines; `0` keeps none; [archived to R2](#archive-to-r2) first when configured |
 | `5m` | 90 days, or as long as `raw` if longer | Series at `5m` to `1d` |
 | `1h` | 400 days | Series at `1h` and `1d` |
 | `1d` | forever | Series at `1d` |
 
-Every batch of events is counted into all three count tiers as it arrives. Timing histogram bins are kept and purged
-with the same tiers as their counts. A coarser tier is never kept shorter than a finer one; a shorter value is raised
+Every batch of events is counted into all three count tiers as it arrives. Rows of chosen property rollups and timing
+histogram bins are kept and purged with the same tiers as their counts. A coarser tier is never kept shorter than a finer one; a shorter value is raised
 to match. Old data is removed every few hours.
 
 Web visit derivation keeps a separate small state: for each daily visitor key, finalized sessions and the event links
@@ -2053,8 +2117,9 @@ for page views, not user events; its result is `{ kind: "accepted", accepted }`,
 `unauthorized`, `forbidden`, `rate_limited` and `deleting`.
 
 `query.summaries` reads event counts and freshness, `query.series` reads rollup time series, `query.recent` reads raw
-events newest-first, `query.breakdown` reads failure reasons or raw property breakdowns, and `query.properties` lists raw
-property keys. Raw property breakdowns and property-key results reach only as far as raw retention; their `rawFrom`
+events newest-first, `query.breakdown` reads failure reasons or property breakdowns, and `query.properties` lists raw
+property keys. A breakdown of a configured property may use its stored rollup rows and reports `source` plus `rollupFrom`;
+otherwise raw property breakdowns and property-key results reach only as far as raw retention. Their `rawFrom`
 fields expose that boundary, with a current-retention cutoff inside the range and no more than 10 seconds after its
 start reported as the start because the request and bucket clocks are read moments apart. Series continue through the
 5-minute, hourly and daily rollups according to their configured retention.
@@ -2063,7 +2128,7 @@ pushed to existing buckets when changed.
 
 The standalone service uses this same Core implementation for ingest, ingest keys, bucket and project lifecycle, retention,
 monitoring, project visibility, recent events, summaries, series and raw breakdowns. HTTP routing, credential parsing, the Dashboard, MCP,
-live sockets, charts, alerts, archive reads and other transport-specific features remain outside the Core contract.
+live sockets, charts, alerts, archive reads, property-rollup settings and other transport-specific features remain outside the Core contract.
 
 ### Embedding the HTTP handler
 
