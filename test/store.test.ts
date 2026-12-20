@@ -1239,6 +1239,27 @@ describe("Store", () => {
     expect(caught).toMatchObject({ code: "raw_scan_limit_exceeded" });
   });
 
+  it("does not scan backward when a filtered gauge's first point has its own reading", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0)).toBe(true);
+    db.prepare(`INSERT INTO event_types (name, type) VALUES ('queue_depth', 'gauge')`).run();
+    const from = T0 + RAW_SCAN_QUERY_ROWS + HOUR;
+    // More non-matching rows before the range than the backward scan may walk: without the
+    // first-point shortcut this read would be refused even though nothing needs the older rows.
+    db.prepare(
+      `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+       INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+       SELECT ? + x, ?, 'queue_depth', NULL, NULL, NULL, NULL, NULL, '{"plan":"free"}', 1, NULL FROM seq`,
+    ).run(RAW_SCAN_QUERY_ROWS + 1, T0, T0);
+    db.prepare(
+      `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+       VALUES (?, ?, 'queue_depth', NULL, NULL, 7, NULL, NULL, '{"plan":"pro"}', 1, NULL)`,
+    ).run(from + 60_000, T0);
+    const query = { name: "queue_depth", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "lastValue" as const };
+    expect(store.countStats([query], from, from + HOUR)[0]).toMatchObject({ value: 7 });
+  });
+
   it("charges a refused scan's bounded probe against the request budget", () => {
     const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
     const budget = rawScanBudget();

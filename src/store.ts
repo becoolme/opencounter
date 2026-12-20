@@ -3777,9 +3777,11 @@ export class Store {
               bins[i]!.lastValue = Number(r.value);
             }
             // A sparse gauge's previous reading can be far back. Read newest rows lazily and stop at
-            // the row cap rather than letting one value-less scan walk the whole raw history.
+            // the row cap rather than letting one value-less scan walk the whole raw history. The
+            // reading before the range only carries into leading empty points, so a first point
+            // with its own reading makes this scan unnecessary.
             let scanned = 0;
-            withCursor(
+            if (bins[0]!.lastValue === null) withCursor(
               this.sql.exec<{ value: number | null; props: string | null }>(
                 `SELECT value, props FROM events WHERE events.name = ? AND events.ts < ?
                  ORDER BY events.ts DESC, events.id DESC`,
