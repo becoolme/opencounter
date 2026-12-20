@@ -75,6 +75,9 @@ export class Bucket extends DurableObject<Env> {
    */
   private readonly ingestRate = new Map<string, { windowStart: number; count: number }>();
 
+  /** The same counters for server keys, one entry per key. */
+  private readonly serverIngestRate = new Map<string, { windowStart: number; count: number }>();
+
   private pruneIngestRate(now: number): boolean {
     if (this.ingestRate.size > 10_000) {
       for (const [k, v] of this.ingestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.ingestRate.delete(k);
@@ -107,12 +110,12 @@ export class Bucket extends DurableObject<Env> {
   private allowServerIngest(keyId: string, now: number, units: number): boolean {
     const limit = serverIngestRateLimit(this.env);
     if (limit === 0) return true;
-    if (!this.pruneIngestRate(now)) return false;
-    const id = `key:${keyId}`;
-    const current = this.ingestRate.get(id);
+    const current = this.serverIngestRate.get(keyId);
     if (!current || now - current.windowStart >= INGEST_RATE_WINDOW_MS) {
       if (units > limit) return false;
-      this.ingestRate.set(id, { windowStart: now, count: units });
+      // One entry per active key; a new window also drops the entries of keys no longer in use.
+      for (const [k, v] of this.serverIngestRate) if (now - v.windowStart >= INGEST_RATE_WINDOW_MS) this.serverIngestRate.delete(k);
+      this.serverIngestRate.set(keyId, { windowStart: now, count: units });
       return true;
     }
     if (current.count + units > limit) return false;

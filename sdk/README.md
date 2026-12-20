@@ -180,7 +180,7 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `endpoint` | `https://opencounter.app` | Base URL of the service, for a self-hosted Worker |
 | `flushAt` | `50` | Send once this many events are queued (at most 500) |
 | `flushIntervalMs` | `5000` | Send queued events after this long; `0` turns the timer off |
-| `maxQueueSize` | `10000` | Events beyond this many are dropped while the server is unreachable |
+| `maxQueueSize` | `10000` | Events beyond this many are dropped while the server is unreachable or refusing events |
 | `maxAttempts` | `3` | Tries per event before it is dropped |
 | `disabled` | `false` | Turns the client into a no-op, for tests and local development |
 | `onError` | `console.warn` | Called with the error and the number of events dropped, including refused (429) or unsent events at shutdown |
@@ -192,7 +192,8 @@ wire. A manager's setting wins over later SDK declarations, and a monitor cleare
 manager sets it again. A heartbeat is an ordinary counted event with those monitor fields; repeated identical
 configuration does not rewrite the monitor.
 
-Events are batched and retried on network errors, 429 and 5xx. A 429 response honors `Retry-After` before retrying,
+Events are batched and retried on network errors, 429 and 5xx. After a 429 response, automatic sends wait for
+`Retry-After` while new events keep queueing (up to `maxQueueSize`); `flush()` and `shutdown()` send at once,
 and events that still cannot be delivered (including on `shutdown()`) are reported to `onError`, never dropped
 silently. A 4xx (a wrong key, an invalid event) is not retried.
 

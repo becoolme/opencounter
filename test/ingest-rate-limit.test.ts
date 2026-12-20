@@ -126,6 +126,21 @@ describe("server ingest key rate limit", () => {
     }
   });
 
+  it("counts server keys apart from browser keys", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await harness("4");
+      const counters = (bucket as unknown as { ingestRate: Map<string, { windowStart: number; count: number }> }).ingestRate;
+      for (let i = 0; i <= 10_000; i++) counters.set(`ip:ing_web:${i}`, { windowStart: T0, count: 1 });
+      expect(await bucket.ingest("server", [ev("tick", T0)], [], "test-bucket")).toMatchObject({ accepted: 1 });
+      expect(await bucket.ingest("server", [ev("tick", T0)], [], "test-bucket")).toMatchObject({ accepted: 1 });
+      expect(await bucket.ingest("server", [ev("tick", T0)], [], "test-bucket")).toBe("rate_limited");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts engagement updates on the server-key budget", async () => {
     vi.useFakeTimers();
     try {

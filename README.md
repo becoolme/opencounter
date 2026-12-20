@@ -66,13 +66,15 @@ or `https://*.shop.example`) creates a public key for `$pv` only by default. It 
 interaction tracker: it may then also send untyped ordinary custom events (never gauges, timings, typed counters or
 monitored streams). Use a separate private key without origins for servers.
 Existing keys with `origins: null` retain their behavior. Each restricted key accepts up to 120 requests a minute per IP and
-6,000 a minute per key; excess requests get `429 rate_limited` with `Retry-After: 60`. An unrestricted server key has no
-per-IP limit: it accepts 60,000 combined units a minute per key, counting one for each request and one for each event it
-carries (engagement updates count the same way), then answers `429 rate_limited` with `Retry-After: 60`. Set the
-`SERVER_INGEST_RATE_LIMIT` variable to change that per-minute budget, or `0` to turn it off; browser-key limits stay
-fixed. The counters are in memory in each bucket and start again when the bucket restarts. The list shows each key's label,
-origins, interaction opt-in, the start of the key, when it was made and when it last sent events (updated at most once a minute). A
-revoked key gets `401` at once. A bucket with no keys left
+6,000 a minute per key; excess requests get `429 rate_limited` with `Retry-After: 60`. An unrestricted server key has
+no per-IP limit: it accepts 60,000 combined units a minute per key, counting one for each request and one for each
+event it carries (engagement updates count the same way), then answers `429 rate_limited` with `Retry-After: 60`. Set
+the `SERVER_INGEST_RATE_LIMIT` variable to change that per-minute budget, or `0` to turn it off. A request that costs
+more than the whole budget is always refused, so keep it at 501 or more for full 500-event batches. Browser-key limits
+stay fixed. The counters are in memory in each bucket and start again when the bucket restarts. The list shows each
+key's label, origins, interaction opt-in, the start of the key, when it was made and when it last sent events (updated
+at most once a minute). A revoked key gets `401` at once.
+A bucket with no keys left
 keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label`,
 `origins` and `interactions`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
 do not know which.
@@ -118,10 +120,10 @@ counter.track("$pv", {
 await counter.shutdown(); // flush before a short-lived process exits
 ```
 
-Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx; 429 responses
-honor `Retry-After`, and events that cannot be delivered are reported to `onError` (including on shutdown) rather than
-dropped silently. `key` is required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/`
-with `pnpm build:sdk`.
+Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx; after a 429,
+automatic sends wait for `Retry-After` while new events keep queueing (`flush()` and `shutdown()` send at once), and
+events that cannot be delivered are reported to `onError` (including on shutdown) rather than dropped silently. `key`
+is required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
 Pass an `idempotencyKey` in the event options (`track`, `increment`, `heartbeat`, `success`, `failure`, `result` or
 `gauge`) to collapse retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
 

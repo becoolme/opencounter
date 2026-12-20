@@ -308,6 +308,67 @@ describe("sdk", () => {
     }
   });
 
+  it("queues new events until Retry-After passes, even past flushAt", async () => {
+    vi.useFakeTimers();
+    try {
+      const onError = vi.fn();
+      const { fn, calls } = fakeFetch([{ status: 429, headers: { "retry-after": "60" } }]);
+      const c = createClient({ ...base, fetch: fn, onError, flushAt: 5, flushIntervalMs: 1000, maxAttempts: 3 });
+      for (let i = 0; i < 59; i++) {
+        c.track("tick");
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      // One refused send, then nothing although flushAt and flushIntervalMs passed many times.
+      expect(calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.events).toHaveLength(59);
+
+      // Normal batching resumes after the accepted send.
+      for (let i = 0; i < 5; i++) c.track("tick");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(3);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds sends that were already waiting when the refusal arrived", async () => {
+    vi.useFakeTimers();
+    try {
+      const sizes: number[] = [];
+      const fn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        sizes.push(JSON.parse(String(init!.body)).events.length);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return sizes.length === 1 ? new Response("{}", { status: 429, headers: { "retry-after": "60" } }) : new Response("{}", { status: 202 });
+      });
+      const c = createClient({ ...base, fetch: fn as unknown as typeof fetch, flushAt: 2, flushIntervalMs: 1000 });
+      c.track("a");
+      c.track("b");
+      await vi.advanceTimersByTimeAsync(10);
+      // Queued while the first send is in flight: one by flushAt, one by the timer.
+      c.track("c");
+      c.track("d");
+      c.track("e");
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(sizes).toEqual([2]);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(sizes).toEqual([2, 5]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends at once on an explicit flush during a Retry-After wait", async () => {
+    const { fn, calls } = fakeFetch([{ status: 429, headers: { "retry-after": "60" } }, 202]);
+    const c = createClient({ ...base, fetch: fn });
+    c.track("a");
+    await c.flush();
+    await c.flush();
+    expect(calls).toHaveLength(2);
+  });
+
   it("reports refused events with the refusal instead of dropping them silently", async () => {
     const onError = vi.fn();
     const { fn, calls } = fakeFetch([429, 429, 429]);

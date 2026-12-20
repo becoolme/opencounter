@@ -791,6 +791,11 @@ describe("browser tracker", () => {
     await Promise.resolve();
     expect(warned.logs).toContainEqual(["[opencounter]", "send refused", 503, null]);
 
+    // Other warnings stay behind debug.
+    const invalid = browserFixture({ url: "https://shop.example/start" });
+    tracker(invalid, { key: "" });
+    expect(invalid.logs).toEqual([]);
+
     const healthy = browserFixture({
       url: "https://shop.example/start",
       fetch: async () => ({ ok: true, status: 202, headers: { get: () => null } }),
