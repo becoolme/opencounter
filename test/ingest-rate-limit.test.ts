@@ -127,19 +127,25 @@ describe("server ingest key rate limit", () => {
   });
 
   it("counts engagement updates on the server-key budget", async () => {
-    const { bucket } = await harness("5");
-    const update = (seq: number) => ({
-      token: `pv_${"a".repeat(32)}`,
-      path: "/pricing",
-      seq,
-      ts: T0,
-      visibleMs: 1_000,
-      maxDepth: 50,
-      final: false,
-    });
-    expect(await bucket.ingestEngagement("server", [update(1), update(2)], null, null)).toMatchObject({ accepted: 2 });
-    expect(await bucket.ingestEngagement("server", [update(3)], null, null)).toMatchObject({ accepted: 1 });
-    expect(await bucket.ingestEngagement("server", [update(4)], null, null)).toBe("rate_limited");
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { bucket } = await harness("5");
+      const update = (seq: number) => ({
+        token: `pv_${"a".repeat(32)}`,
+        path: "/pricing",
+        seq,
+        ts: T0,
+        visibleMs: 1_000,
+        maxDepth: 50,
+        final: false,
+      });
+      expect(await bucket.ingestEngagement("server", [update(1), update(2)], null, null)).toMatchObject({ accepted: 2 });
+      expect(await bucket.ingestEngagement("server", [update(3)], null, null)).toMatchObject({ accepted: 1 });
+      expect(await bucket.ingestEngagement("server", [update(4)], null, null)).toBe("rate_limited");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("can be turned off or changed through the environment", async () => {
