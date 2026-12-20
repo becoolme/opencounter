@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { binOf } from "../src/histogram";
-import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, Store, TypeConflictError, usageMonth } from "../src/store";
+import { DAY, HOUR, IDEMPOTENCY_WINDOW_MS, EventLimitError, IdempotencyConflictError, RAW_SCAN_QUERY_ROWS, RAW_SCAN_REQUEST_ROWS, Store, TypeConflictError, rawScanBudget, rawScanErrorInfo, usageMonth } from "../src/store";
 import { compareStatMetric, comparisonWindows } from "../src/merge";
 import { LIMITS, eventFingerprints, parseBatch, type NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -25,6 +25,19 @@ function readyStore() {
   expect(store.initialize("other", T0)).toBe(false);
   expect(store.useIngestKey("hash", T0)).toBe(true);
   return store;
+}
+
+/** A store with many raw rows of one event, written directly so the test does not pay ingest's cost. */
+function rawVolumeStore(rows: number, name = "scan") {
+  const db = new DatabaseSync(":memory:");
+  const store = new Store(memorySql(db), memoryTransaction(db));
+  expect(store.initialize("hash", T0)).toBe(true);
+  db.prepare(
+    `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+     INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+     SELECT ? + (x % 1000), ?, ?, NULL, NULL, NULL, NULL, 'v' || x, '{"plan":"pro"}', 1, NULL FROM seq`,
+  ).run(rows, T0, T0, name);
+  return { db, store };
 }
 
 describe("Store", () => {
@@ -1141,6 +1154,197 @@ describe("Store", () => {
     ]);
   });
 
+  it("refuses property and unique raw scans over the row limit before returning partial numbers", () => {
+    const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
+    const from = T0;
+    const to = T0 + HOUR;
+    const failure = (read: () => unknown) => {
+      try {
+        read();
+      } catch (err) {
+        return err as { code?: string; message?: string };
+      }
+      throw new Error("read unexpectedly succeeded");
+    };
+    const filtered = { name: "scan", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    const failures = [
+      failure(() => store.byProp({ name: "scan", key: "plan", from, to, limit: 10 })),
+      failure(() => store.propKeys({ name: "scan", from, to, limit: 10 })),
+      failure(() => store.countStats([filtered], from, to)),
+      failure(() => store.countStatsExact([filtered], from, to, from)),
+      failure(() => store.rangeUniques(from, to)),
+    ];
+    for (const err of failures) expect(err).toMatchObject({ code: "raw_scan_limit_exceeded" });
+    expect(failures[0]!.message).toMatch(/shorter range/);
+
+    const chart = store.chartData(
+      [{ name: "scan", metric: "total", where: { plan: "pro" }, status: "all", label: null, color: null, axis: "left", groupBy: null, topN: 3 }],
+      { from, to, interval: "1h", offsetMinutes: 0 },
+      from,
+    );
+    expect(chart.series).toEqual([]);
+    expect(chart.error).toMatchObject({ code: "raw_scan_limit_exceeded" });
+    expect(chart.error!.message).toMatch(/shorter range/);
+
+    // Unfiltered reads still come from rollups and are not refused because raw events are large.
+    expect(() => store.countStats([{ ...filtered, where: [] }], from, to)).not.toThrow();
+    expect(store.countStats([{ ...filtered, where: [] }], from, to)[0]).not.toHaveProperty("error");
+  });
+
+  it("allows a raw scan exactly at the row limit", () => {
+    const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS);
+    const rows = store.byProp({ name: "scan", key: "plan", from: T0, to: T0 + HOUR, limit: 10 });
+    expect(rows).toMatchObject([{ key: "pro", total: RAW_SCAN_QUERY_ROWS }]);
+  });
+
+  it("counts rows rather than weighted counter increments toward the scan limit", () => {
+    const store = readyStore();
+    // 100 rows totaling 100,000 jobs: far over the row limit if increments were counted instead.
+    store.insert(
+      Array.from({ length: 100 }, (_, i) => ev("jobs", T0 + i + 1, { type: "counter", value: 1000, props: { plan: "pro" } })),
+      T0,
+      true,
+    );
+    const filtered = { name: "jobs", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    expect(store.countStats([filtered], T0, T0 + HOUR)[0]).toMatchObject({ value: 100_000 });
+    expect(store.byProp({ name: "jobs", key: "plan", from: T0, to: T0 + HOUR, limit: 10 })).toMatchObject([{ key: "pro", total: 100_000 }]);
+  });
+
+  it("counts non-matching rows toward a sparse gauge's backward scan limit", () => {
+    const gaugeStore = (nonMatching: number) => {
+      const db = new DatabaseSync(":memory:");
+      const store = new Store(memorySql(db), memoryTransaction(db));
+      expect(store.initialize("hash", T0)).toBe(true);
+      db.prepare(`INSERT INTO event_types (name, type) VALUES ('queue_depth', 'gauge')`).run();
+      db.prepare(
+        `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         VALUES (?, ?, 'queue_depth', NULL, NULL, 42, NULL, NULL, '{"plan":"pro"}', 1, NULL)`,
+      ).run(T0, T0);
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ? + x, ?, 'queue_depth', NULL, NULL, NULL, NULL, NULL, '{"plan":"free"}', 1, NULL FROM seq`,
+      ).run(nonMatching, T0, T0);
+      return store;
+    };
+    const query = { name: "queue_depth", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "lastValue" as const };
+    const from = T0 + RAW_SCAN_QUERY_ROWS + HOUR;
+    expect(gaugeStore(RAW_SCAN_QUERY_ROWS - 1).countStats([query], from, from + HOUR)[0]).toMatchObject({ value: 42 });
+    let caught: unknown;
+    try {
+      gaugeStore(RAW_SCAN_QUERY_ROWS).countStats([query], from, from + HOUR);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: "raw_scan_limit_exceeded" });
+  });
+
+  it("does not scan backward when a filtered gauge's first point has its own reading", () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new Store(memorySql(db), memoryTransaction(db));
+    expect(store.initialize("hash", T0)).toBe(true);
+    db.prepare(`INSERT INTO event_types (name, type) VALUES ('queue_depth', 'gauge')`).run();
+    const from = T0 + RAW_SCAN_QUERY_ROWS + HOUR;
+    // More non-matching rows before the range than the backward scan may walk: without the
+    // first-point shortcut this read would be refused even though nothing needs the older rows.
+    db.prepare(
+      `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+       INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+       SELECT ? + x, ?, 'queue_depth', NULL, NULL, NULL, NULL, NULL, '{"plan":"free"}', 1, NULL FROM seq`,
+    ).run(RAW_SCAN_QUERY_ROWS + 1, T0, T0);
+    db.prepare(
+      `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+       VALUES (?, ?, 'queue_depth', NULL, NULL, 7, NULL, NULL, '{"plan":"pro"}', 1, NULL)`,
+    ).run(from + 60_000, T0);
+    const query = { name: "queue_depth", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "lastValue" as const };
+    expect(store.countStats([query], from, from + HOUR)[0]).toMatchObject({ value: 7 });
+  });
+
+  it("charges a refused scan's bounded probe against the request budget", () => {
+    const { store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
+    const budget = rawScanBudget();
+    const filtered = { name: "scan", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const };
+    let caught: unknown;
+    try {
+      store.countStats([filtered], T0, T0 + HOUR, { scanBudget: budget });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: "raw_scan_limit_exceeded" });
+    expect(budget.remaining).toBe(RAW_SCAN_REQUEST_ROWS - RAW_SCAN_QUERY_ROWS - 1);
+  });
+
+  it("keeps serialized scan errors actionable when the message does not cross RPC", () => {
+    expect(rawScanErrorInfo({ name: "RawScanError", code: "raw_scan_limit_exceeded" })).toMatchObject({
+      code: "raw_scan_limit_exceeded",
+      message: expect.stringMatching(/shorter range/),
+    });
+    expect(rawScanErrorInfo({ name: "RawScanError", code: "raw_scan_budget_exceeded" })).toMatchObject({
+      code: "raw_scan_budget_exceeded",
+      message: expect.stringMatching(/shorter range|split the request/),
+    });
+  });
+
+  it("keeps other filtered stats available when one is over the row limit", () => {
+    const { db, store } = rawVolumeStore(RAW_SCAN_QUERY_ROWS + 1);
+    db.prepare(
+      `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+       VALUES (?, ?, 'small', NULL, NULL, NULL, NULL, 'small-v', '{"plan":"pro"}', 1, NULL)`,
+    ).run(T0 + 1, T0);
+    const filtered = (name: string) => ({ name, where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const });
+    const reads = store.countStats([filtered("scan"), filtered("small")], T0, T0 + HOUR, { collectScanErrors: true });
+    expect(reads[0]).toMatchObject({ error: { code: "raw_scan_limit_exceeded" } });
+    expect(reads[0]!.error!.message).toMatch(/shorter range/);
+    expect(reads[1]).toMatchObject({ value: 1 });
+    expect(reads[1]).not.toHaveProperty("error");
+  });
+
+  it("shares the raw-scan budget across filtered stats in one read", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("scan-a", T0 + 1, { props: { plan: "pro" } }),
+        ev("scan-a", T0 + 2, { props: { plan: "pro" } }),
+        ev("scan-b", T0 + 3, { props: { plan: "pro" } }),
+        ev("scan-b", T0 + 4, { props: { plan: "pro" } }),
+        ev("plain", T0 + 5),
+      ],
+      T0,
+      true,
+    );
+    const filtered = (name: string) => ({ name, where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "total" as const });
+    const reads = store.countStats([filtered("scan-a"), filtered("scan-b"), filtered("missing"), { name: "plain", where: [], status: "all", metric: "total" }], T0, T0 + HOUR, {
+      scanBudget: rawScanBudget(3),
+      collectScanErrors: true,
+    });
+    expect(reads[0]).toMatchObject({ value: 2 });
+    expect(reads[0]).not.toHaveProperty("error");
+    expect(reads[1]).toMatchObject({ error: { code: "raw_scan_budget_exceeded" } });
+    expect(reads[1]!.error!.message).toMatch(/shorter range|split the request/);
+    expect(reads[2]).toMatchObject({ value: 0 });
+    expect(reads[2]).not.toHaveProperty("error");
+    expect(reads[3]).toMatchObject({ value: 1 });
+    expect(reads[3]).not.toHaveProperty("error");
+  });
+
+  it("counts the repeated in-range scan of a filtered gauge stat against the budget", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("queue", T0 + 1, { type: "gauge", value: 4, props: { plan: "pro" } }),
+        ev("queue", T0 + 2, { type: "gauge", value: 5, props: { plan: "pro" } }),
+      ],
+      T0,
+      true,
+    );
+    const query = { name: "queue", where: [{ key: "plan", value: "pro" }], status: "all" as const, metric: "lastValue" as const };
+    const refused = store.countStats([query], T0, T0 + HOUR, { scanBudget: rawScanBudget(3), collectScanErrors: true })[0]!;
+    expect(refused).toMatchObject({ value: null, error: { code: "raw_scan_budget_exceeded" } });
+    const enough = store.countStats([query], T0, T0 + HOUR, { scanBudget: rawScanBudget(4), collectScanErrors: true })[0]!;
+    expect(enough).toMatchObject({ value: 5 });
+    expect(enough).not.toHaveProperty("error");
+  });
+
   it("pages raw events and purges old ones", () => {
     const store = readyStore();
     store.insert([1, 2, 3, 4, 5].map((i) => ev("a", T0 + i, { props: { i } })), T0, true);
@@ -1480,6 +1684,48 @@ describe("Store", () => {
     expect(none!.value).toBe(5);
     const [missing] = store.countStats([{ name: "queue", where: [{ key: "region", value: "nowhere" }], status: "all", metric: "lastValue" }], T0, T0 + HOUR);
     expect(missing!.value).toBeNull();
+  });
+
+  it("matches boolean and missing properties when carrying a filtered gauge reading", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("flagged", T0 + 1, { type: "gauge", value: 1, props: { beta: true } }),
+        ev("flagged", T0 + 2, { type: "gauge", value: 2, props: { beta: false } }),
+        ev("flagged", T0 + 3, { type: "gauge", value: 3, props: { beta: null } }),
+        ev("flagged", T0 + 4, { type: "gauge", value: 4 }),
+      ],
+      T0,
+      true,
+    );
+    const read = (value: string | number | boolean | null) =>
+      store.countStats([{ name: "flagged", where: [{ key: "beta", value }], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR)[0]!;
+    expect(read(true).value).toBe(1);
+    expect(read(false).value).toBe(2);
+    expect(read(null).value).toBe(4);
+  });
+
+  it("collapses booleans with 1 and 0 in a carried gauge reading the way the SQL filters do", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("flagged", T0 + 1, { type: "gauge", value: 1, props: { beta: true } }),
+        ev("flagged", T0 + 2, { type: "gauge", value: 2, props: { beta: 0 } }),
+        ev("flagged", T0 + 3, { type: "gauge", value: 3, props: { beta: 1 } }),
+        ev("flagged", T0 + 4, { type: "gauge", value: 4, props: { beta: "1" } }),
+      ],
+      T0,
+      true,
+    );
+    const read = (value: string | number | boolean | null) =>
+      store.countStats([{ name: "flagged", where: [{ key: "beta", value }], status: "all", metric: "lastValue" }], T0 + HOUR, T0 + 2 * HOUR)[0]!;
+    // json_extract compares numerically: true, 1 and 1.0 are one value, as are false and 0.
+    expect(read(true).value).toBe(3);
+    expect(read(1).value).toBe(3);
+    expect(read(false).value).toBe(2);
+    expect(read(0).value).toBe(2);
+    // Strings never collapse with numbers.
+    expect(read("1").value).toBe(4);
   });
 
   it("computes filtered raw stat metrics with the same semantics", () => {

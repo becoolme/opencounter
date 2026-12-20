@@ -85,7 +85,7 @@ import { MAX_PROJECT_BUCKETS, MAX_SHARE_LINKS, PUBLIC_RANGES, type ShareLink, de
 import { Registry } from "./registry";
 import { parseRetention } from "./retention";
 import { createUsageService, USAGE_MONTH_RE, USAGE_STABLE_ATTEMPTS } from "./usage";
-import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
+import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, rawScanErrorInfo, usageMonth, type Access, type Interval, type KeyScope, type PropFilter, type SeriesInclude, type SeriesResult, type UsageDays } from "./store";
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, ENGAGEMENT_EVENT, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
@@ -206,6 +206,8 @@ export async function handleRequest(request: Request, env: Env, as?: PrincipalIn
   } catch (err) {
     if (err instanceof HttpError) return error(err.status, err.code, err.message);
     if (err instanceof ReportError) return error(400, err.code, err.message);
+    const scanError = rawScanErrorInfo(err);
+    if (scanError) return error(400, scanError.code, scanError.message);
     console.error(err);
     return error(500, "internal_error", "Something went wrong");
   }
@@ -2019,7 +2021,11 @@ async function bucketAction(
       if (!ok) return error(404, "stat_not_found", "No such stat");
       const r = await stub.listStats({ from: now, to: now });
       return json(200, {
-        stats: r!.stats.map(({ value: _v, trend: _t, trendStep: _s, unavailable: _u, unavailableInput: _i, pointUnavailable: _p, since: _since, ...st }) => st),
+        stats: r!.stats.map((row) => {
+          const read = row as typeof row & { unavailable?: unknown; unavailableInput?: unknown; pointUnavailable?: unknown; since?: unknown; scanError?: unknown };
+          const { value: _v, trend: _t, trendStep: _s, unavailable: _u, unavailableInput: _i, pointUnavailable: _p, since: _since, scanError: _scan, ...st } = read;
+          return st;
+        }),
       });
     }
     case "DELETE /events": {
@@ -2676,6 +2682,15 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
   const marks = [...pinned, ...found.flatMap((p) => (p.marks ?? []).map((m) => (one ? m : { ...m, bucket: p.bucket })))];
   marks.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
   const statParts = found.filter((p) => p.stats);
+  const uvErrors = found.flatMap((p) => (p.uvRangeError ? [{ bucket: p.bucket, ...p.uvRangeError }] : []));
+  const uvRangeScanError = uvErrors.find((e) => e.code === "raw_scan_budget_exceeded") ?? uvErrors[0];
+  const uvRangeError = uvRangeScanError
+    ? {
+        code: uvRangeScanError.code,
+        message: uvRangeScanError.message,
+        ...(one ? {} : { buckets: uvErrors.map((e) => e.bucket) }),
+      }
+    : null;
   return json(200, {
     from: iso(from),
     to: iso(to),
@@ -2701,6 +2716,7 @@ async function overviewRead(env: Env, inProject: string[], url: URL, scope: { bu
     pv: ask.pv ? seriesOf(found.map((p) => p.pv), ask.pv) : null,
     uvFrom: iso(uvFrom),
     uvRange: rangeVisitors(found.map((p) => p.uvRange)),
+    uvRangeError,
     uvNames: mergeNames(found.map((p) => p.uvNames ?? []), OVERVIEW_NAMES).map((n) => ({ name: n.name, uniques: n.uniques })),
     stats:
       mode === "public"

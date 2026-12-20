@@ -395,6 +395,30 @@ describe("raw web-report scan", () => {
     expect(store.webReportEvents({ from: 0, to: REPORT_LIMITS.maxScanEventsPerBucket + 2, limit: REPORT_LIMITS.maxScanEventsPerBucket, maxBytes, fields }).truncated).toBe(true);
   });
 
+  it("closes a partially consumed raw scan cursor", () => {
+    const db = new DatabaseSync(":memory:");
+    const inner = memorySql(db);
+    let closes = 0;
+    const sql = {
+      exec<T>(query: string, ...bindings: unknown[]) {
+        const cursor = inner.exec<T>(query, ...bindings);
+        return {
+          toArray: () => cursor.toArray(),
+          [Symbol.iterator]: () => cursor[Symbol.iterator](),
+          close: () => {
+            closes += 1;
+          },
+        };
+      },
+    };
+    const store = new Store(sql, memoryTransaction(db));
+    store.initialize("hash", T0, `gen_${"c".repeat(32)}`);
+    db.prepare(`INSERT INTO events (ts, received_at, name) VALUES (?, ?, '$pv'), (?, ?, '$pv')`).run(T0, T0, T0 + 1, T0 + 1);
+    const scan = store.webReportEvents({ from: T0, to: T0 + 2, limit: 1, maxBytes: REPORT_LIMITS.maxScanBytesPerBucket, fields: { web: [], props: [], visitors: false } });
+    expect(scan.truncated).toBe(true);
+    expect(closes).toBe(1);
+  });
+
   it("returns only the fields a report reads and stops at the byte budget", () => {
     const db = new DatabaseSync(":memory:");
     const store = new Store(memorySql(db), memoryTransaction(db));

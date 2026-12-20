@@ -4,6 +4,7 @@ import type { AlertIncident, AlertRule, AlertTransition } from "../src/alerts";
 import type { AlertDestination } from "../src/alert-deliveries";
 import { archiveKey, archivedNdjson, gzipLines, listArchive, type ArchiveBucket } from "../src/archive";
 import type { NormalizedEvent } from "../src/validate";
+import { RAW_SCAN_QUERY_ROWS } from "../src/store";
 import { memorySql, memoryTransaction } from "./memory-store";
 
 vi.mock("cloudflare:workers", () => ({
@@ -121,7 +122,9 @@ type BucketLike = {
   deleteEvent(name: string): Promise<unknown>;
   listAlertTransitions(q: { ruleId?: string; limit: number }): Promise<AlertTransition[] | null>;
   listAlertIncidents(q: { ruleId?: string; limit: number }): Promise<AlertIncident[] | null>;
-  overview(a: { uvRange?: { from: number; to: number } }): Promise<{ uvRange: { total: number; names: unknown[] } | null } | null>;
+  overview(a: { uvRange?: { from: number; to: number }; stats?: { from: number; to: number } }): Promise<{ stats?: { stats: { value: number | null }[] } | null; uvRange: { total: number; names: unknown[] } | null; uvRangeError?: { code: string; message: string } | null } | null>;
+  addStat(id: string, body: Record<string, unknown>): Promise<Record<string, unknown> | "full" | { error: string } | null>;
+  listStats(q: { from: number; to: number; comparison?: { mode: "previous" | "yesterday" | "lastWeek" | "weekAverage"; timeZone: string } }): Promise<{ stats: Record<string, unknown>[] } | null>;
   compareMetric(q: Record<string, unknown>): Promise<{ current: { complete: boolean } } | null>;
   byProp(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
   propKeys(q: Record<string, unknown>): Promise<{ rawFrom: number } | null>;
@@ -1184,6 +1187,111 @@ describe("raw coverage at the retention edge", () => {
         comparison: { mode: "previous", timeZone: "UTC" },
       });
       expect(out?.current.complete).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("raw scan limits", () => {
+  it("degrades over-limit stats and range uniques while other stats keep loading", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * 60 * MIN);
+      const { db, bucket } = await bucketHarness("90");
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'scan', NULL, NULL, NULL, NULL, 'v' || x, '{"plan":"pro"}', 1, NULL FROM seq`,
+      ).run(RAW_SCAN_QUERY_ROWS + 1, T0 + 1, T0);
+      db.prepare(
+        `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         VALUES (?, ?, 'small', NULL, NULL, NULL, NULL, 'small-v', '{"plan":"pro"}', 1, NULL)`,
+      ).run(T0 + 2, T0);
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('raw_visitors_since', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run(String(T0));
+
+      const addedScan = await bucket.addStat("st_scan", { label: "Scan", name: "scan", where: [{ key: "plan", value: "pro" }] });
+      const addedSmall = await bucket.addStat("st_small", { label: "Small", name: "small", where: [{ key: "plan", value: "pro" }] });
+      const addedFormula = await bucket.addStat("st_formula", { label: "Formula", formula: "st_scan * 2" });
+      for (const added of [addedScan, addedSmall, addedFormula]) expect(added).not.toMatchObject({ error: expect.any(String) });
+
+      const out = await bucket.listStats({ from: T0, to: T0 + 60 * MIN });
+      const stats = new Map((out?.stats ?? []).map((s) => [s.id, s]));
+      expect(stats.get("st_scan")).toMatchObject({
+        value: null,
+        unavailable: "raw_scan_limit_exceeded",
+        scanError: { code: "raw_scan_limit_exceeded" },
+      });
+      expect(String((stats.get("st_scan")?.scanError as { message?: string } | undefined)?.message)).toMatch(/shorter range/);
+      expect(stats.get("st_formula")).toMatchObject({
+        value: null,
+        unavailable: "raw_scan_limit_exceeded",
+        scanError: { code: "raw_scan_limit_exceeded" },
+      });
+      expect(stats.get("st_small")).toMatchObject({ value: 1 });
+      expect(stats.get("st_small")).not.toHaveProperty("unavailable");
+      expect(stats.get("st_small")).not.toHaveProperty("scanError");
+
+      const overview = await bucket.overview({ uvRange: { from: T0, to: T0 + 60 * MIN } });
+      expect(overview?.uvRange).toBeNull();
+      expect(overview?.uvRangeError).toMatchObject({ code: "raw_scan_limit_exceeded" });
+      expect(overview?.uvRangeError?.message).toMatch(/shorter range/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps filtered cards and range visitors on a busy day", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * 60 * MIN);
+      const { db, bucket } = await bucketHarness("90");
+      // Visitors alone use 2 x 200,000 rows and the two cards another 2 x 200,000: more than one
+      // 500,000-row budget would allow if they shared it.
+      const rows = 200_000;
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'fetch', NULL, NULL, NULL, NULL, 'v' || (x % 7000), CASE WHEN x % 8 = 0 THEN '{"provider":"b"}' ELSE '{"provider":"a"}' END, 1, NULL FROM seq`,
+      ).run(rows, T0 + 1, T0);
+      db.prepare(`INSERT INTO meta (k, v) VALUES ('raw_visitors_since', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`).run(String(T0));
+      for (const provider of ["a", "b"]) {
+        const added = await bucket.addStat(`st_${provider}`, { label: provider, name: "fetch", where: [{ key: "provider", value: provider }] });
+        expect(added).not.toMatchObject({ error: expect.any(String) });
+      }
+
+      const range = { from: T0, to: T0 + 60 * MIN };
+      const overview = await bucket.overview({ uvRange: range, stats: range });
+      expect(overview?.uvRangeError).toBeNull();
+      expect(overview?.uvRange).toEqual({ total: 7000, names: [{ name: "fetch", uniques: 7000 }] });
+      expect(overview?.stats?.stats.map((s) => s.value)).toEqual([rows - rows / 8, rows / 8]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks a comparison whose baseline scan is refused without hiding the current value", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 2 * 60 * MIN);
+      const { db, bucket } = await bucketHarness("90");
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'cmp_scan', NULL, NULL, NULL, NULL, 'v' || x, '{"plan":"pro"}', 1, NULL FROM seq`,
+      ).run(RAW_SCAN_QUERY_ROWS + 1, T0 + 1, T0);
+      db.prepare(
+        `INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         VALUES (?, ?, 'cmp_scan', NULL, NULL, NULL, NULL, 'current-v', '{"plan":"pro"}', 1, NULL)`,
+      ).run(T0 + 60 * MIN + 1, T0);
+      const added = await bucket.addStat("st_cmp_scan", { label: "Compared scan", name: "cmp_scan", where: [{ key: "plan", value: "pro" }] });
+      expect(added).not.toMatchObject({ error: expect.any(String) });
+
+      const out = await bucket.listStats({ from: T0 + 60 * MIN, to: T0 + 120 * MIN, comparison: { mode: "previous", timeZone: "UTC" } });
+      const stat = out?.stats[0] as { value?: unknown; comparison?: { baseline?: unknown; incomplete?: boolean; scanError?: { code?: string; message?: string } } } | undefined;
+      expect(stat?.value).toBe(1);
+      expect(stat?.comparison).toMatchObject({ baseline: null, incomplete: true, scanError: { code: "raw_scan_limit_exceeded" } });
+      expect(stat?.comparison?.scanError?.message).toMatch(/shorter range/);
     } finally {
       vi.useRealTimers();
     }

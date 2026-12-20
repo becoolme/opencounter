@@ -28,7 +28,7 @@ import type { MetricComparisonRead, MetricQuery } from "./compare";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKeyForEvents, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
-import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
+import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, rawScanBudget, rawScanErrorInfo, type RawScanBudget, type RawScanErrorInfo, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
 import type { ConversionGoalInput } from "./goal-types";
 import type { EngagementUpdate } from "./engagement";
@@ -608,8 +608,9 @@ export class Bucket extends DurableObject<Env> {
     if (!this.store.isReady()) return null;
     const query = { name: q.name, where: q.where, status: q.status, metric: q.metric };
     const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
+    const scanBudget = rawScanBudget();
     const read = (from: number, to: number) => {
-      const counted = this.store.countStatsExact([query], from, to, rawCompleteFrom)[0]!;
+      const counted = this.store.countStatsExact([query], from, to, rawCompleteFrom, { scanBudget })[0]!;
       return {
         value: counted.complete ? counted.value : null,
         parts: counted.complete ? counted.parts : { total: 0, ok: 0, fail: 0, valueSum: 0, valueCount: 0, lastValue: null },
@@ -1023,7 +1024,7 @@ export class Bucket extends DurableObject<Env> {
     from: number,
     to: number,
     rawFrom: number,
-    options: { exactCompleteFrom?: number; headlineOnly?: boolean } = {},
+    options: { exactCompleteFrom?: number; headlineOnly?: boolean; scanBudget?: RawScanBudget } = {},
   ): {
     value: number | null;
     trend: (number | null)[];
@@ -1033,6 +1034,7 @@ export class Bucket extends DurableObject<Env> {
     input?: string;
     pointUnavailable: (FormulaUnavailable | null)[];
     complete: boolean;
+    scanError?: RawScanErrorInfo;
   }[] {
     type Evaluated = {
       value: number | null;
@@ -1043,6 +1045,7 @@ export class Bucket extends DurableObject<Env> {
       input?: string;
       pointUnavailable: (FormulaUnavailable | null)[];
       complete: boolean;
+      scanError?: RawScanErrorInfo;
     };
     const failed = (unavailable: FormulaUnavailable, input?: string): Evaluated => ({
       value: null,
@@ -1081,9 +1084,11 @@ export class Bucket extends DurableObject<Env> {
     for (const s of stats) collect(s.id, []);
 
     const shape = this.store.statTrendShape(from, to);
-    const counted = options.headlineOnly ? null : this.store.countStats(queries, from, to);
+    const scanBudget = options.scanBudget ?? rawScanBudget();
+    const scanOptions = { scanBudget, collectScanErrors: true };
+    const counted = options.headlineOnly ? null : this.store.countStats(queries, from, to, scanOptions);
     const exact =
-      options.exactCompleteFrom === undefined ? null : this.store.countStatsExact(queries, from, to, options.exactCompleteFrom);
+      options.exactCompleteFrom === undefined ? null : this.store.countStatsExact(queries, from, to, options.exactCompleteFrom, { ...scanOptions, counted });
     const base = new Map<string, Evaluated>();
     queryOwners.forEach((id, i) => {
       const s = byId.get(id)!;
@@ -1098,14 +1103,16 @@ export class Bucket extends DurableObject<Env> {
       // inputs and a duration of the whole span. A latest reading stands for itself whenever there is one.
       const covered = (start: number): FormulaUnavailable | null =>
         raw && s.metric !== "lastValue" && rawFrom > start ? "input_unavailable" : null;
+      const scanError = c?.error ?? x?.error ?? null;
       base.set(id, {
-        value: useExact ? x!.value : (c?.value ?? null),
-        trend: trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * step) <= rawFrom ? null : v)),
+        value: scanError ? null : useExact ? x!.value : (c?.value ?? null),
+        trend: scanError ? trend.map(() => null) : trend.map((v, j) => (raw && Math.min(to, from + (j + 1) * step) <= rawFrom ? null : v)),
         step,
         samples: useExact ? x!.samples : (c?.samples ?? 0),
-        unavailable: covered(from),
-        pointUnavailable: trend.map((_, j) => covered(from + j * step)),
-        complete: x ? x.complete : true,
+        unavailable: scanError?.code ?? covered(from),
+        pointUnavailable: trend.map((_, j) => scanError?.code ?? covered(from + j * step)),
+        complete: scanError ? false : x ? x.complete : true,
+        ...(scanError ? { scanError } : {}),
       });
     });
 
@@ -1148,6 +1155,8 @@ export class Bucket extends DurableObject<Env> {
       }
       // A formula's coverage is that of every metric input it evaluates.
       const complete = inputIds.every((input, index) => !byId.has(input) || inputStates[index]?.complete !== false);
+      const scanInput = headline.input ? inputStates[inputIds.indexOf(headline.input)] : undefined;
+      const scanError = headline.unavailable === "raw_scan_limit_exceeded" || headline.unavailable === "raw_scan_budget_exceeded" ? scanInput?.scanError : undefined;
       const out: Evaluated = {
         value: headline.value,
         trend,
@@ -1157,6 +1166,7 @@ export class Bucket extends DurableObject<Env> {
         ...(headline.input ? { input: headline.input } : {}),
         pointUnavailable,
         complete,
+        ...(scanError ? { scanError } : {}),
       };
       memo.set(id, out);
       return out;
@@ -1169,7 +1179,8 @@ export class Bucket extends DurableObject<Env> {
     const byId = new Map(stats.map((s) => [s.id, s]));
     const rawFrom = this.rawCoverageFrom(q.from, q.to);
     const rawCompleteFrom = this.store.rawCompleteFrom(Date.now(), this.retention().raw);
-    const counts = this.evaluateStats(stats, q.from, q.to, rawFrom, { exactCompleteFrom: rawCompleteFrom });
+    const scanBudget = rawScanBudget();
+    const counts = this.evaluateStats(stats, q.from, q.to, rawFrom, { exactCompleteFrom: rawCompleteFrom, scanBudget });
     const mode = q.comparison?.mode ?? "off";
     // Every stat in a baseline window is read in one batch; the week average reuses the same batch
     // for each of its seven windows rather than querying one stat at a time.
@@ -1179,12 +1190,12 @@ export class Bucket extends DurableObject<Env> {
     // Do not turn an invalid baseline into a measured zero.
     const baseline = windows.map((w, j) =>
       w.to > w.from
-        ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!, { exactCompleteFrom: rawCompleteFrom, headlineOnly: true })
+        ? this.evaluateStats(stats, w.from, w.to, rawStarts[j]!, { exactCompleteFrom: rawCompleteFrom, headlineOnly: true, scanBudget })
         : null,
     );
     return {
       stats: stats.map((s, i) => {
-        const { value, trend, step, unavailable, input, pointUnavailable, complete } = counts[i]!;
+        const { value, trend, step, unavailable, input, pointUnavailable, complete, scanError } = counts[i]!;
         // A stat with property filters, or a formula using one, has no input for steps that end
         // before raw events start.
         const raw = statUsesRaw(s, byId);
@@ -1195,6 +1206,14 @@ export class Bucket extends DurableObject<Env> {
             const covered = w.to > w.from && read?.complete === true;
             return { ...w, value: covered ? (read?.value ?? null) : null, complete: covered };
           });
+          let comparisonScanError: RawScanErrorInfo | undefined;
+          for (const read of baseline) {
+            const scanError = read?.[i]?.scanError;
+            if (scanError) {
+              comparisonScanError = scanError;
+              break;
+            }
+          }
           const compared = compareStatMetric({
             mode,
             // Formula values are plain numbers in whatever unit the owner wrote; the API does
@@ -1208,6 +1227,7 @@ export class Bucket extends DurableObject<Env> {
           comparison = {
             mode,
             ...compared,
+            ...(comparisonScanError ? { scanError: comparisonScanError } : {}),
             windows: values.map((w) => ({
               from: new Date(w.from).toISOString(),
               to: new Date(w.to).toISOString(),
@@ -1229,7 +1249,10 @@ export class Bucket extends DurableObject<Env> {
                 pointUnavailable,
                 since: raw && rawFrom > q.from ? new Date(rawFrom).toISOString() : null,
               }
-            : {}),
+            : unavailable
+              ? { unavailable }
+              : {}),
+          ...(scanError ? { scanError } : {}),
           ...(comparison ? { comparison } : {}),
         };
       }),
@@ -1251,6 +1274,17 @@ export class Bucket extends DurableObject<Env> {
       const failing = failingName(names, a.series.name);
       reasons = failing ? { name: failing.name, from: a.series.from, to: a.series.to, limit: a.top.reasons } : null;
     }
+    let uvRange: { total: number; names: { name: string; uniques: number }[] } | null = null;
+    let uvRangeError: RawScanErrorInfo | null = null;
+    if (a.uvRange) {
+      try {
+        // Has its own budget, so a busy bucket's visitor count leaves the stat cards all of theirs.
+        uvRange = this.rangeUniques(a.uvRange.from, a.uvRange.to);
+      } catch (err) {
+        uvRangeError = rawScanErrorInfo(err);
+        if (!uvRangeError) throw err;
+      }
+    }
     return {
       series,
       prev: a.prev ? s.series(a.prev) : null,
@@ -1259,7 +1293,8 @@ export class Bucket extends DurableObject<Env> {
       uv: a.uv ? s.series(a.uv) : null,
       uvNames: a.uvNames ? s.names(a.uvNames) : null,
       pv: a.pv ? s.series(a.pv) : null,
-      uvRange: a.uvRange ? this.rangeUniques(a.uvRange.from, a.uvRange.to) : null,
+      uvRange,
+      uvRangeError,
       marks: a.marks ? this.marks.list("", a.marks) : null,
       recent: a.recent ? s.recent(a.recent) : null,
       stats: a.stats ? this.statCounts(a.stats) : null,
@@ -1301,10 +1336,11 @@ export class Bucket extends DurableObject<Env> {
     }
     chosen.push(...ask.charts);
     const rawFrom = this.rawCoverageFrom(q.from, q.to);
+    const scanBudget = rawScanBudget();
     return {
       missing,
       charts: chosen.map((c) => {
-        const data: ChartData = this.store.chartData(c.series, q, rawFrom);
+        const data: ChartData = this.store.chartData(c.series, q, rawFrom, scanBudget);
         const out: ExecutedChart = { title: c.title, kind: c.kind, series: c.series, data };
         if ("id" in c) {
           out.id = c.id;

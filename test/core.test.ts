@@ -98,6 +98,23 @@ describe("read-only callers", () => {
   });
 });
 
+describe("raw scan failures", () => {
+  it("surfaces a serialized scan refusal as the same explicit error in REST and Core", async () => {
+    const scan = { name: "RawScanError", code: "raw_scan_limit_exceeded", message: "This read would scan too many raw events. Use a shorter range" };
+    const { env } = fake({
+      byProp: () => {
+        throw scan;
+      },
+    });
+    const res = await handleRequest(new Request("https://x/v1/buckets/web/breakdown?name=a&by=prop%3Ap"), env, systemAdmin());
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "raw_scan_limit_exceeded", message: expect.stringMatching(/shorter range/) } });
+
+    const result = await createCore(env).query.breakdown(systemAdmin(), { bucket: "web", name: "a", from: 1, to: 2, by: { property: "p" } });
+    expect(result).toMatchObject({ ok: false, error: { code: "raw_scan_limit_exceeded", message: expect.stringMatching(/shorter range/) } });
+  });
+});
+
 describe("ingest key management", () => {
   const saved = { id: "ing_1", label: null, prefix: "oc_web_", origins: null, interactions: false, createdAt: "", lastUsedAt: null };
 

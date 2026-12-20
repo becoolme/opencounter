@@ -1696,6 +1696,9 @@ describe("Stat comparisons", () => {
     expect(partial.text).toBe("— partial history");
     expect(partial.title).toContain("kept history");
     expect(cmp.statDelta(null, comparison(), "total", "higher")!.text).toBe("— no data");
+    const scan = cmp.statDelta(5, comparison({ baseline: null, scanError: { message: "This read would scan too many raw events. Use a shorter range" } }), "total", "higher")!;
+    expect(scan.text).toBe("— scan limit; use shorter range");
+    expect(scan.title).toContain("shorter range");
   });
 
   it("suppresses the relative percentage for a zero baseline", () => {
@@ -1812,6 +1815,15 @@ describe("Stat formulas in the dashboard script", () => {
     expect(preview("100 * st_part / st_all")).toMatchObject({ value: null, unavailable: "input_unavailable", input: "st_part" });
     expect(preview("st_pct + 1")).toMatchObject({ value: null, unavailable: "input_unavailable", input: "st_pct" });
     expect(preview("st_last / st_all")).toMatchObject({ value: 0.2, unavailable: null });
+  });
+
+  it("keeps scan-unavailable metric inputs explicit in formula previews", () => {
+    const stats = [
+      { id: "st_scan", bucket: "web", where: { plan: "pro" }, metric: "total", value: null, trend: [null], unavailable: "raw_scan_limit_exceeded" },
+      { id: "st_all", bucket: "web", where: {}, metric: "total", value: 20, trend: [20] },
+    ];
+    expect(formulas.evaluateStatFormula("st_scan / st_all", stats, "web", "", 60, null)).toMatchObject({ value: null, unavailable: "raw_scan_limit_exceeded", input: "st_scan" });
+    expect(formulas.evaluateStatFormula("st_scan / st_all", stats, "web", "", 60, 0)).toMatchObject({ value: null, unavailable: "raw_scan_limit_exceeded", input: "st_scan" });
   });
 
   it("leaves an unavailable headline over a filtered input alone on a live push", () => {

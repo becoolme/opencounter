@@ -445,7 +445,16 @@ export function formulaInputs(node: FormulaNode): string[] {
 }
 
 /** Why a formula cannot produce a number in this range or point. */
-export const FORMULA_UNAVAILABLE = ["missing_input", "input_unavailable", "division_by_zero", "invalid_formula", "cycle", "non_finite"] as const;
+export const FORMULA_UNAVAILABLE = [
+  "missing_input",
+  "input_unavailable",
+  "division_by_zero",
+  "invalid_formula",
+  "cycle",
+  "non_finite",
+  "raw_scan_limit_exceeded",
+  "raw_scan_budget_exceeded",
+] as const;
 export type FormulaUnavailable = (typeof FORMULA_UNAVAILABLE)[number];
 
 export interface FormulaResolution {
@@ -458,7 +467,7 @@ export interface FormulaResolution {
 export interface FormulaResult {
   value: number | null;
   unavailable: FormulaUnavailable | null;
-  /** The input behind `missing_input` or `input_unavailable`, when there is one. */
+  /** The input behind an unavailable result, when there is one. */
   input?: string;
 }
 
@@ -472,6 +481,7 @@ export function evaluateFormula(node: FormulaNode, resolve: (id: string) => Form
     if (n.type === "input") {
       const input = resolve(n.id);
       if (!input.found) return bad("missing_input", n.id);
+      if (input.unavailable === "raw_scan_limit_exceeded" || input.unavailable === "raw_scan_budget_exceeded") return bad(input.unavailable, n.id);
       if (input.unavailable || input.value === null || !Number.isFinite(input.value)) return bad("input_unavailable", n.id);
       return { ok: true, value: input.value };
     }

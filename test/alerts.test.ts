@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { AlertStore, MAX_ALERTS, parseAlertInput, type AlertRule } from "../src/alerts";
-import { Store } from "../src/store";
+import { RAW_SCAN_QUERY_ROWS, Store } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction } from "./memory-store";
 
@@ -592,6 +592,49 @@ describe("AlertStore evaluation", () => {
       });
       expect(alerts.transitions({ ruleId: "al_firing", limit: 10 }).map((t) => t.kind)).toEqual(["firing"]);
       expect(alerts.incidents({ ruleId: "al_firing", limit: 10 })).toMatchObject([{ id: incident, status: "firing" }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("neither fires nor recovers a filtered rule when its raw scan is over the limit", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0);
+      const { db, alerts } = setup(T0);
+      db.prepare(
+        `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+         INSERT INTO events (ts, received_at, name, ok, reason, value, distinct_id, visitor, props, increment, web)
+         SELECT ?, ?, 'scan_alert', NULL, NULL, NULL, NULL, NULL, '{"plan":"pro"}', 1, NULL FROM seq`,
+      ).run(RAW_SCAN_QUERY_ROWS + 1, T0 - 1000, T0);
+      const input = {
+        label: "Scan refusal",
+        name: "scan_alert",
+        condition: "above",
+        metric: "total",
+        threshold: 0,
+        window: "5m",
+        where: { plan: "pro" },
+      };
+      expect(alerts.preview(input, T0)).toMatchObject({
+        evaluation: {
+          outcome: "unavailable",
+          reason: "raw_scan_limit_exceeded",
+          violated: null,
+          observedValue: null,
+          scanError: { code: "raw_scan_limit_exceeded", message: expect.stringMatching(/shorter range/) },
+        },
+      });
+
+      alerts.create("al_scan", input, T0);
+      expect(tick(alerts, T0 + MIN).deliveries).toEqual([]);
+      expect(alerts.get("al_scan")).toMatchObject({ state: "healthy", incidentId: null, lastError: "raw_scan_limit_exceeded" });
+
+      // A firing rule keeps its incident too: the refusal is not evidence that the value recovered.
+      db.prepare(`UPDATE alerts SET state = 'firing', incident_id = 'inc_scan', incident_started_at = ? WHERE id = 'al_scan'`).run(T0);
+      expect(tick(alerts, T0 + 2 * MIN).deliveries).toEqual([]);
+      expect(alerts.get("al_scan")).toMatchObject({ state: "firing", incidentId: "inc_scan", lastError: "raw_scan_limit_exceeded" });
+      expect(alerts.transitions({ ruleId: "al_scan", limit: 10 })).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

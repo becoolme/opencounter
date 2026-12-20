@@ -19,6 +19,7 @@ import { parseRetention, type Retention, type RetentionOverride } from "./retent
 import {
   INTERVALS,
   SERIES_INCLUDES,
+  rawScanErrorInfo,
   type BreakdownRow,
   type IngestKey,
   type Interval,
@@ -101,7 +102,9 @@ export type CoreErrorCode =
   | "bucket_exists"
   | "unknown_buckets"
   | "buckets_need_project"
-  | "project_has_buckets";
+  | "project_has_buckets"
+  | "raw_scan_limit_exceeded"
+  | "raw_scan_budget_exceeded";
 
 /** A typed failure. Indexed validation errors are present on the codes that have them. */
 export interface CoreError {
@@ -980,20 +983,26 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
       if (!q.by || typeof q.by !== "object" || !PROP_KEY_RE.test(q.by.property)) return fail("invalid_query", 'by must be "reason" or a property breakdown');
       const whereProblem = validWhere(q.by.where);
       if (whereProblem) return fail("invalid_query", whereProblem);
-      const result = await bucketStub(q.bucket).byProp({ name: q.name, key: q.by.property, where: q.by.where ?? [], from: q.from, to: q.to, limit });
-      return result
-        ? ok({
-            name: q.name,
-            by: `prop:${q.by.property}`,
-            where: whereJson(q.by.where),
-            from: iso(q.from),
-            to: iso(q.to),
-            source: "raw",
-            rawFrom: iso(result.rawFrom),
-            uniquesFrom: result.uniquesFrom === null ? null : iso(result.uniquesFrom),
-            rows: result.rows,
-          })
-        : fail("bucket_not_found", `Bucket "${q.bucket}" does not exist`);
+      try {
+        const result = await bucketStub(q.bucket).byProp({ name: q.name, key: q.by.property, where: q.by.where ?? [], from: q.from, to: q.to, limit });
+        return result
+          ? ok({
+              name: q.name,
+              by: `prop:${q.by.property}`,
+              where: whereJson(q.by.where),
+              from: iso(q.from),
+              to: iso(q.to),
+              source: "raw",
+              rawFrom: iso(result.rawFrom),
+              uniquesFrom: result.uniquesFrom === null ? null : iso(result.uniquesFrom),
+              rows: result.rows,
+            })
+          : fail("bucket_not_found", `Bucket "${q.bucket}" does not exist`);
+      } catch (err) {
+        const scan = rawScanErrorInfo(err);
+        if (scan) return fail(scan.code, scan.message);
+        throw err;
+      }
     },
 
     async properties(caller, q) {
@@ -1006,18 +1015,24 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
       if (whereProblem) return fail("invalid_query", whereProblem);
       const limit = validLimit(q.limit, 25, 100);
       if (limit === null) return fail("invalid_query", "limit must be a whole number from 1 to 100");
-      const result = await bucketStub(q.bucket).propKeys({ name: q.name, where: q.where ?? [], from: q.from, to: q.to, limit });
-      return result
-        ? ok({
-            name: q.name,
-            where: whereJson(q.where),
-            from: iso(q.from),
-            to: iso(q.to),
-            source: "raw",
-            rawFrom: iso(result.rawFrom),
-            keys: result.keys,
-          })
-        : fail("bucket_not_found", `Bucket "${q.bucket}" does not exist`);
+      try {
+        const result = await bucketStub(q.bucket).propKeys({ name: q.name, where: q.where ?? [], from: q.from, to: q.to, limit });
+        return result
+          ? ok({
+              name: q.name,
+              where: whereJson(q.where),
+              from: iso(q.from),
+              to: iso(q.to),
+              source: "raw",
+              rawFrom: iso(result.rawFrom),
+              keys: result.keys,
+            })
+          : fail("bucket_not_found", `Bucket "${q.bucket}" does not exist`);
+      } catch (err) {
+        const scan = rawScanErrorInfo(err);
+        if (scan) return fail(scan.code, scan.message);
+        throw err;
+      }
     },
   };
 

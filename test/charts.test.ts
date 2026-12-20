@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { CHARTS_SCHEMA, ChartStore, MAX_CHART_GROUPS, MAX_DRAWN_SERIES, parseChart, type ChartSeriesConfig } from "../src/charts";
-import { DAY, HOUR, Store } from "../src/store";
+import { DAY, HOUR, Store, rawScanBudget } from "../src/store";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
 
@@ -130,6 +130,51 @@ describe("chart data", () => {
     expect(data.series[0]).toMatchObject({ group: 403, truncated: true, source: "raw" });
     expect(data.series[0]!.points.map((p) => p.value)).toEqual([2, 0, 0, 0]);
     expect(data.series[0]!.summary).toEqual({ value: 2, total: 2 });
+  });
+
+  it("shares the raw-scan budget across charts while leaving rollup charts unaffected", () => {
+    const store = readyStore();
+    store.insert(
+      [
+        ev("scan-a", T0 + 1, { props: { plan: "pro" } }),
+        ev("scan-a", T0 + 2, { props: { plan: "pro" } }),
+        ev("scan-b", T0 + 3, { props: { plan: "pro" } }),
+        ev("scan-b", T0 + 4, { props: { plan: "pro" } }),
+      ],
+      T0,
+      true,
+    );
+    const q = { from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const budget = rawScanBudget(3);
+    const first = store.chartData([spec({ name: "scan-a", where: { plan: "pro" } })], q, T0, budget);
+    const second = store.chartData([spec({ name: "scan-b", where: { plan: "pro" } })], q, T0, budget);
+    const rollup = store.chartData([spec({ name: "scan-b" })], q, T0, budget);
+    expect(first.error).toBeUndefined();
+    expect(first.series[0]!.summary.value).toBe(2);
+    expect(second.series).toEqual([]);
+    expect(second.error).toMatchObject({ code: "raw_scan_budget_exceeded" });
+    expect(second.error!.message).toMatch(/shorter range|split the request/);
+    expect(rollup.error).toBeUndefined();
+    expect(rollup.series[0]!.summary.value).toBe(2);
+  });
+
+  it("counts repeated aggregation passes of a grouped raw scan against the budget", () => {
+    const store = readyStore();
+    store.insert(
+      [ev("scan", T0 + 1, { props: { plan: "pro" } }), ev("scan", T0 + 2, { props: { plan: "pro" } })],
+      T0,
+      true,
+    );
+    const q = { from: T0, to: T0 + HOUR, interval: "1h" as const, offsetMinutes: 0 };
+    const where = { plan: "pro" };
+    const ungrouped = store.chartData([spec({ name: "scan", where })], q, T0, rawScanBudget(2));
+    expect(ungrouped.error).toBeUndefined();
+    const refused = store.chartData([spec({ name: "scan", where, groupBy: "plan" })], q, T0, rawScanBudget(3));
+    expect(refused.series).toEqual([]);
+    expect(refused.error).toMatchObject({ code: "raw_scan_budget_exceeded" });
+    const enough = store.chartData([spec({ name: "scan", where, groupBy: "plan" })], q, T0, rawScanBudget(4));
+    expect(enough.error).toBeUndefined();
+    expect(enough.series[0]!.summary.value).toBe(2);
   });
 
   it("leaves filtered slots before raw retention empty and reports the limit", () => {
