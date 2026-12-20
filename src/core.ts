@@ -11,14 +11,16 @@ import {
   permissionDecision,
   type Principal,
 } from "./authz";
-import { generateIngestKey, keyPrefix, parseIngestKey, sha256Hex } from "./keys";
+import { generateIngestKey, keyPrefix, parseIngestKey, randomHex, sha256Hex } from "./keys";
 import { MAX_MONITOR_DURATION_MS, type MonitorStatus } from "./monitor";
+import { parseOrigins } from "./origins";
 import { MAX_PROJECT_BUCKETS, parsePublicRanges, type BucketRecord, type Project, type PublicRange } from "./projects";
 import { parseRetention, type Retention, type RetentionOverride } from "./retention";
 import {
   INTERVALS,
   SERIES_INCLUDES,
   type BreakdownRow,
+  type IngestKey,
   type Interval,
   type NameSummary,
   type PropFilter,
@@ -55,6 +57,7 @@ export type { PublicRange } from "./projects";
 export type { Retention, RetentionOverride } from "./retention";
 export type {
   BreakdownRow,
+  IngestKey,
   Interval,
   NameSummary,
   PropFilter,
@@ -90,6 +93,8 @@ export type CoreErrorCode =
   | "bucket_not_found"
   | "project_not_found"
   | "monitoring_not_found"
+  | "key_not_found"
+  | "too_many_keys"
   | "bucket_taken"
   | "project_taken"
   | "project_full"
@@ -130,6 +135,22 @@ export interface CoreCreatedBucket {
   bucket: string;
   project: string;
   /** Shown only here, as in the standalone service. Store a hash nowhere else. */
+  ingestKey: string;
+}
+
+/** A new ingest key's settings. With `origins` it is a public browser key, for `$pv` only unless `interactions` is on. */
+export interface CoreIngestKeyInput {
+  /** Up to 100 characters. */
+  label?: string | null;
+  /** Up to 10 site origins, such as `https://example.com` or `https://*.example.com`; omitted, the key takes any. */
+  origins?: string[] | null;
+  /** Lets a browser key send ordinary custom events too; needs `origins`. */
+  interactions?: boolean;
+}
+
+export interface CoreCreatedIngestKey extends IngestKey {
+  bucket: string;
+  /** The key itself, shown only here: the bucket keeps a hash. */
   ingestKey: string;
 }
 
@@ -329,6 +350,14 @@ export interface OpenCounterCore {
     listBuckets(caller: Principal): Promise<CoreResult<CoreBucket[]>>;
     getBucket(caller: Principal, bucket: string): Promise<CoreResult<CoreBucketInfo>>;
     deleteBucket(caller: Principal, bucket: string): Promise<CoreResult<{ deleted: string }>>;
+    /** Adds an ingest key beside the bucket's others, up to 20. */
+    createIngestKey(caller: Principal, bucket: string, input?: CoreIngestKeyInput): Promise<CoreResult<CoreCreatedIngestKey>>;
+    /** The bucket's ingest keys, without their secrets. */
+    listIngestKeys(caller: Principal, bucket: string): Promise<CoreResult<IngestKey[]>>;
+    /** Revokes one ingest key by its id. */
+    deleteIngestKey(caller: Principal, bucket: string, id: string): Promise<CoreResult<{ deleted: string }>>;
+    /** Revokes every ingest key of the bucket and returns one new one. */
+    rotateIngestKeys(caller: Principal, bucket: string, input?: CoreIngestKeyInput): Promise<CoreResult<CoreCreatedIngestKey>>;
     getBucketRetention(caller: Principal, bucket: string): Promise<CoreResult<CoreBucketRetention>>;
     setBucketRetention(caller: Principal, bucket: string, retention: RetentionOverride): Promise<CoreResult<CoreBucketRetention>>;
     setMonitoring(caller: Principal, input: CoreMonitoringInput): Promise<CoreResult<MonitorStatus>>;
@@ -367,6 +396,7 @@ const withoutGeneration = <T extends { generation: number }>(resource: T): Omit<
 const iso = (t: number): string => new Date(t).toISOString();
 const MAX_POINTS = 2000;
 const MAX_WHERE = 3;
+const MAX_INGEST_KEYS = 20;
 
 /** The farthest a JavaScript date reaches from the epoch, either way. */
 const MAX_TIME = 8.64e15;
@@ -412,6 +442,30 @@ function whereJson(where: PropFilter[] | undefined): Record<string, PropFilter["
 function validRetention(raw: RetentionOverride): RetentionOverride | string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "retention must be an object";
   return parseRetention(raw as Record<string, unknown>);
+}
+
+/** A new key for the bucket and the fields stored for it, or what is wrong with `input`. */
+async function newIngestKey(bucket: string, input: CoreIngestKeyInput) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "ingest key settings must be an object";
+  const label = input.label ?? null;
+  if (label !== null && (typeof label !== "string" || label.length > 100)) return "label must be a string of at most 100 characters";
+  const parsed = parseOrigins(input.origins);
+  if ("error" in parsed) return parsed.error;
+  if (input.interactions !== undefined && typeof input.interactions !== "boolean") return "interactions must be true or false";
+  const interactions = input.interactions === true;
+  if (interactions && !parsed.origins) return "interactions are for browser keys with origins";
+  const key = generateIngestKey(bucket);
+  return {
+    key,
+    fields: {
+      id: `ing_${randomHex(8)}`,
+      hash: await sha256Hex(key),
+      prefix: keyPrefix(key),
+      label: label?.trim() || null,
+      origins: parsed.origins,
+      interactions,
+    },
+  };
 }
 
 function validateMonitoring(input: CoreMonitoringInput): string | null {
@@ -610,6 +664,42 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
       return (await deleteBucketStorage(bucketStub(bucket), registry(), bucket))
         ? ok({ deleted: bucket })
         : fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
+    },
+
+    async createIngestKey(caller, bucket, input = {}) {
+      const denied = await bucketAccess(caller, bucket, "update");
+      if (denied) return { ok: false, error: denied };
+      const made = await newIngestKey(bucket, input);
+      if (typeof made === "string") return fail("invalid_input", made);
+      const stub = bucketStub(bucket);
+      const saved = await stub.createIngestKey({ ...made.fields, max: MAX_INGEST_KEYS });
+      if (saved) return ok({ bucket, ...saved, ingestKey: made.key });
+      return (await stub.info())
+        ? fail("too_many_keys", `A bucket can have at most ${MAX_INGEST_KEYS} ingest keys`)
+        : fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
+    },
+
+    async listIngestKeys(caller, bucket) {
+      const denied = await bucketAccess(caller, bucket, "read", "read", "GET /ingest-keys");
+      if (denied) return { ok: false, error: denied };
+      const keys = await bucketStub(bucket).listIngestKeys();
+      return keys ? ok(keys) : fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
+    },
+
+    async deleteIngestKey(caller, bucket, id) {
+      const denied = await bucketAccess(caller, bucket, "update");
+      if (denied) return { ok: false, error: denied };
+      if (typeof id !== "string") return fail("invalid_input", "id must be an ingest key id");
+      return (await bucketStub(bucket).deleteIngestKey(id)) ? ok({ deleted: id }) : fail("key_not_found", "No such ingest key");
+    },
+
+    async rotateIngestKeys(caller, bucket, input = {}) {
+      const denied = await bucketAccess(caller, bucket, "update");
+      if (denied) return { ok: false, error: denied };
+      const made = await newIngestKey(bucket, input);
+      if (typeof made === "string") return fail("invalid_input", made);
+      const saved = await bucketStub(bucket).rotateKey(made.fields);
+      return saved ? ok({ bucket, ...saved, ingestKey: made.key }) : fail("bucket_not_found", `Bucket "${bucket}" does not exist`);
     },
 
     async getBucketRetention(caller, bucket) {

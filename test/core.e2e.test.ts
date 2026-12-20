@@ -177,6 +177,41 @@ describe("embedded Core", () => {
     expect(badInterval).toMatchObject({ ok: false, error: { code: "invalid_query" } });
     const projectsForOther = (await (await embedded(host.base, "/core/projects", {}, "tenant-b")).json()) as { ok: true; value: { name: string }[] };
     expect(projectsForOther.value.map((p) => p.name)).not.toContain("core-team");
+
+    // Ingest keys: made, listed, revoked and rotated by the host, with the first key still working beside them.
+    type Made = { ok: boolean; value: { id: string; bucket: string; label: string | null; prefix: string; origins: string[] | null; ingestKey: string }; error?: { code: string } };
+    const keys = async <T = Made>(method: string, path = "", input?: unknown, owner = "tenant-a") =>
+      (await (await embedded(host.base, `/core/buckets/core-owned/ingest-keys${path}`, { method, ...(input ? { body: JSON.stringify(input) } : {}) }, owner)).json()) as T;
+    const send = async (key: string, context = {}) =>
+      ((await (await embedded(host.base, "/core/ingest", { method: "POST", body: JSON.stringify({ key, batch: { name: "$pv", ip: "203.0.113.8", web: { url: "https://shop.example/" } }, context }) })).json()) as { kind: string }).kind;
+    const server = await keys("POST", "", { label: " api " });
+    expect(server).toMatchObject({ ok: true, value: { bucket: "core-owned", label: "api", origins: null } });
+    expect(server.value.ingestKey.startsWith(server.value.prefix)).toBe(true);
+    expect(await send(server.value.ingestKey)).toBe("accepted");
+    const browser = await keys("POST", "", { origins: ["https://Shop.Example/"] });
+    expect(browser.value.origins).toEqual(["https://shop.example"]);
+    expect(await send(browser.value.ingestKey, { origin: "https://shop.example", clientIp: "203.0.113.8", userAgent: "Mozilla/5.0 Chrome/120 Safari/537.36" })).toBe("accepted");
+    expect(await send(browser.value.ingestKey, { origin: "https://evil.example", clientIp: "203.0.113.8" })).toBe("forbidden");
+
+    const listed = await keys<{ ok: true; value: { id: string }[] }>("GET");
+    expect(listed.value.map((k) => k.id)).toEqual([expect.stringMatching(/^ing_/), server.value.id, browser.value.id]);
+    expect(JSON.stringify(listed)).not.toContain(server.value.ingestKey);
+    expect(JSON.stringify(listed)).not.toContain("hash");
+    for (const [method, path] of [["GET", ""], ["POST", ""], ["POST", "/rotate"], ["DELETE", `/${server.value.id}`]] as const) {
+      expect(await keys(method, path, undefined, "tenant-b")).toMatchObject({ ok: false, error: { code: "bucket_not_found" } });
+    }
+
+    expect(await keys("DELETE", `/${server.value.id}`)).toEqual({ ok: true, value: { deleted: server.value.id } });
+    expect(await keys("DELETE", `/${server.value.id}`)).toMatchObject({ ok: false, error: { code: "key_not_found" } });
+    expect(await send(server.value.ingestKey)).toBe("unauthorized");
+
+    for (let made = 2; made < 20; made++) expect((await keys("POST")).ok).toBe(true);
+    const extra = await keys("POST");
+    expect(extra).toMatchObject({ ok: false, error: { code: "too_many_keys" } });
+    const rotated = await keys("POST", "/rotate", { label: "only" });
+    expect(await keys("GET")).toMatchObject({ ok: true, value: [{ id: rotated.value.id, label: "only" }] });
+    expect(await send(browser.value.ingestKey)).toBe("unauthorized");
+    expect(await send(rotated.value.ingestKey)).toBe("accepted");
     await stop(host.worker);
   }, 120_000);
 });
