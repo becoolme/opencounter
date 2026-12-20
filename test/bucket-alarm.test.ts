@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import type { AlertIncident, AlertRule, AlertTransition } from "../src/alerts";
+import type { AlertDestination } from "../src/alert-deliveries";
 import { archiveKey, archivedNdjson, gzipLines, listArchive, type ArchiveBucket } from "../src/archive";
 import type { NormalizedEvent } from "../src/validate";
 import { memorySql, memoryTransaction } from "./memory-store";
@@ -112,7 +113,8 @@ type BucketLike = {
   setRetention(r: Record<string, number | null>): Promise<boolean>;
   setMonitoring(name: string, settings: Record<string, unknown>): Promise<unknown>;
   createAlert(id: string, body: Record<string, unknown>): Promise<AlertRule | "full" | { error: string } | null>;
-  createAlertDestination(id: string, body: Record<string, unknown>, origin?: string): Promise<Record<string, unknown> | "full" | "not_configured" | { error: string } | null>;
+  listAlertDestinations(): Promise<{ destinations: AlertDestination[]; emailAvailable: boolean } | null>;
+  createAlertDestination(id: string, body: Record<string, unknown>, origin?: string): Promise<Record<string, unknown> | "full" | "not_configured" | "email_not_configured" | { error: string } | null>;
   testAlertDestination(id: string, origin?: string): Promise<Record<string, unknown> | null>;
   listAlerts(): Promise<AlertRule[] | null>;
   setAlertPaused(id: string, paused: boolean): Promise<AlertRule | null>;

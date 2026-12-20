@@ -4798,7 +4798,8 @@ function alertsPage(v, main) {
     ruleDestBox.replaceChildren(...(list.length ? list.map((d) => {
       const input = el("input", { type: "checkbox", value: d.id });
       input.checked = chosen.has(d.id);
-      return el("label", { class: "chk" }, input, el("span", { text: d.label + " · " + d.kind + " · " + d.target }));
+      const kind = d.kind === "email" && !emailAvailable ? "email (not configured)" : d.kind;
+      return el("label", { class: "chk" }, input, el("span", { text: d.label + " · " + kind + " · " + d.target }));
     }) : [el("small", { text: "No destinations on this bucket yet. Add one below; without a selection the alert only records history." })]));
   };
 

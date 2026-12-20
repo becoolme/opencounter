@@ -1418,11 +1418,30 @@ describe("dashboard", () => {
 
   it("disables email destinations until availability loads, while keeping existing ones editable", async () => {
     const existing = { id: "ad_email", label: "Ops email", kind: "email", target: "o…@example.com", status: "ok", bucket: "app" };
+    const rule = {
+      id: "al_rule",
+      label: "Silent",
+      name: "heartbeat",
+      condition: "noData",
+      metric: "total",
+      threshold: null,
+      windowMs: 900_000,
+      minSamples: 0,
+      consecutiveViolations: 1,
+      cooldownMs: 0,
+      where: {},
+      status: "all",
+      destinationIds: ["ad_email"],
+      paused: false,
+      state: "healthy",
+      lastEvaluatedAt: null,
+      bucket: "app",
+    };
     const writes: { method?: string; path: string; body?: unknown }[] = [];
     const main = makeAlertsPage(async (path, method, body) => {
       if (method) writes.push({ method, path, body });
       if (path.endsWith("/alerts/destinations")) return { destinations: [existing], emailAvailable: false };
-      if (path.endsWith("/alerts")) return { alerts: [] };
+      if (path.endsWith("/alerts")) return { alerts: [rule] };
       return { names: [] };
     });
     await flushPromises();
@@ -1453,8 +1472,14 @@ describe("dashboard", () => {
     expect(writes).toEqual([]);
     expect(destinationForm().text()).toContain("Email is not configured");
 
+    // The rule editor marks the same destination instead of presenting it as a working channel.
+    const editButtons = descendants(main).filter((n) => n.tagName === "button" && n.text() === "Edit");
+    (editButtons.at(-1) as unknown as Handler).onclick!();
+    const ruleForm = forms().at(-1)!;
+    expect(ruleForm.text()).toContain("Ops email · email (not configured) · o…@example.com");
+
     // An existing destination can still be opened and edited while email is unavailable.
-    button("Edit").onclick!();
+    button("Edit", true).onclick!();
     expect(kind.value).toBe("email");
     inputs[0]!.value = "Ops email edited";
     inputs.at(-1)!.value = "alerts@example.org";
