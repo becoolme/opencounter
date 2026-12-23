@@ -60,7 +60,10 @@ export interface TrackOptions {
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
-  /** Opaque key (1-200 characters) that collapses identical retries for 24 hours. */
+  /**
+   * Opaque key (1-200 characters) that collapses identical retries for 24 hours. When left out,
+   * the client generates one per event unless `autoIdempotencyKey` is false.
+   */
   idempotencyKey?: string;
 }
 
@@ -95,13 +98,34 @@ export interface ClientOptions {
   flushIntervalMs?: number;
   /** Events beyond this many are dropped while the server is unreachable. Default 10000. */
   maxQueueSize?: number;
-  /** Tries per event before it is dropped. Default 3. */
+  /**
+   * How long an event keeps being retried after it was queued, as milliseconds or a duration such
+   * as "30m". Default "1h", at most "24h" (the server's idempotency window).
+   */
+  maxRetryAge?: string | number;
+  /** Optional cap on tries per event, on top of `maxRetryAge`. Default: no cap. */
   maxAttempts?: number;
+  /**
+   * Give every event without an `idempotencyKey` a generated one, so a retry of a request the
+   * server already stored is not counted twice. Default true.
+   */
+  autoIdempotencyKey?: boolean;
+  /**
+   * Keeps undelivered events across restarts: `load` returns what `save` last stored (or null),
+   * either directly or as a promise. Use one storage per process. Default: memory only.
+   */
+  storage?: QueueStorage;
   /** Turns the client into a no-op, for tests and local development. */
   disabled?: boolean;
   /** Called when events are dropped. Default: console.warn. */
   onError?: (error: Error, dropped: number) => void;
   fetch?: typeof fetch;
+}
+
+/** Where a client keeps undelivered events. The data is an opaque string. */
+export interface QueueStorage {
+  load(): string | null | undefined | Promise<string | null | undefined>;
+  save(data: string): void | Promise<void>;
 }
 
 interface WireEvent {
@@ -126,6 +150,26 @@ interface WireEvent {
 interface Queued {
   event: WireEvent;
   attempts: number;
+  /** When the event was queued, in epoch milliseconds; bounds how long it is retried. */
+  queuedAt: number;
+}
+
+/** Version tag of the stored queue format. */
+const STORAGE_VERSION = 1;
+/** Longest wait between automatic retries without a Retry-After. */
+const MAX_BACKOFF_MS = 60_000;
+/** Matches the server's idempotency window, so a retried event is never counted twice. */
+const MAX_RETRY_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_RETRY_AGE_MS = 60 * 60 * 1000;
+
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  const c = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (typeof c?.getRandomValues === "function") c.getRandomValues(buf);
+  else for (let i = 0; i < bytes; i++) buf[i] = Math.floor(Math.random() * 256);
+  let out = "";
+  for (const b of buf) out += b.toString(16).padStart(2, "0");
+  return out;
 }
 
 const MAX_DURATION_MS = 3650 * 86_400_000;
@@ -198,6 +242,16 @@ export class OpenCounter {
   private readonly flushIntervalMs: number;
   private readonly maxQueueSize: number;
   private readonly maxAttempts: number;
+  private readonly maxRetryAgeMs: number;
+  private readonly autoKey: boolean;
+  /** Random per-client prefix for generated idempotency keys; a counter follows it. */
+  private readonly keyPrefix = randomHex(12);
+  private keySeq = 0;
+  private readonly storage: QueueStorage | undefined;
+  /** Whether storage may still hold events, so an empty queue is saved once, not after every send. */
+  private stored = false;
+  /** Automatic sends refused or failed in a row, for backoff. */
+  private failures = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly onError: (error: Error, dropped: number) => void;
   private lastError: Error | null = null;
@@ -210,9 +264,15 @@ export class OpenCounter {
     this.flushAt = Math.min(Math.max(options.flushAt ?? 50, 1), MAX_BATCH);
     this.flushIntervalMs = options.flushIntervalMs ?? 5000;
     this.maxQueueSize = options.maxQueueSize ?? 10_000;
-    this.maxAttempts = options.maxAttempts ?? 3;
+    this.maxAttempts = options.maxAttempts ?? Infinity;
+    const age = durationMs(options.maxRetryAge, "maxRetryAge") ?? DEFAULT_RETRY_AGE_MS;
+    if (age <= 0 || age > MAX_RETRY_AGE_MS) throw new RangeError("[opencounter] maxRetryAge must be longer than zero and at most 24h");
+    this.maxRetryAgeMs = age;
+    this.autoKey = options.autoIdempotencyKey ?? true;
+    this.storage = options.disabled ? undefined : options.storage;
     this.fetchImpl = options.fetch ?? ((...args) => fetch(...args));
     this.onError = options.onError ?? ((err, n) => console.warn(`[opencounter] dropped ${n} event(s): ${err.message}`));
+    if (this.storage) this.chain = this.chain.then(() => this.restore());
   }
 
   track(name: string, options: TrackOptions = {}): void {
@@ -235,8 +295,11 @@ export class OpenCounter {
       return;
     }
     const { ts, ...rest } = e;
-    const time = ts === undefined ? Date.now() : ts instanceof Date ? ts.getTime() : typeof ts === "string" ? Date.parse(ts) : ts;
-    this.queue.push({ event: { ...rest, ts: time }, attempts: 0 });
+    const now = Date.now();
+    const time = ts === undefined ? now : ts instanceof Date ? ts.getTime() : typeof ts === "string" ? Date.parse(ts) : ts;
+    const event: WireEvent = { ...rest, ts: time };
+    if (event.idempotencyKey === undefined && this.autoKey) event.idempotencyKey = `oc-${this.keyPrefix}-${(this.keySeq++).toString(36)}`;
+    this.queue.push({ event, attempts: 0, queuedAt: now });
 
     if (this.queue.length >= this.flushAt && Date.now() >= this.notBefore) void this.enqueueDrain(true);
     else this.schedule();
@@ -324,11 +387,16 @@ export class OpenCounter {
     return this.chain;
   }
 
-  /** Flushes and stops the timer. Call before the process exits; undelivered events are reported. */
+  /**
+   * Flushes and stops the timer. Call before the process exits; undelivered events are kept in
+   * `storage` when there is one, and reported otherwise.
+   */
   async shutdown(): Promise<void> {
     await this.flush();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    // Saved events are not lost, so they are not reported as dropped.
+    if (this.queue.length > 0 && this.storage && (await this.persist())) return;
     if (this.queue.length > 0) {
       const dropped = this.queue.splice(0).length;
       this.onError(this.lastError ?? new Error("events were not delivered before shutdown"), dropped);
@@ -356,19 +424,81 @@ export class OpenCounter {
       const outcome = await this.send(batch);
       if (outcome.kind === "retry") {
         this.lastError = outcome.error;
-        const keep = batch.filter((q) => ++q.attempts < this.maxAttempts);
+        const now = Date.now();
+        const keep = batch.filter((q) => ++q.attempts < this.maxAttempts && now - q.queuedAt < this.maxRetryAgeMs);
         if (keep.length < batch.length) this.onError(outcome.error, batch.length - keep.length);
         this.queue.unshift(...keep);
-        this.notBefore = outcome.retryAfterMs === null ? 0 : Date.now() + outcome.retryAfterMs;
+        this.failures++;
+        // Exponential backoff from the flush interval, with jitter so many clients do not retry in step.
+        const backoff = this.flushIntervalMs > 0
+          ? Math.min(this.flushIntervalMs * 2 ** (this.failures - 1), MAX_BACKOFF_MS) * (0.8 + Math.random() * 0.4)
+          : 0;
+        const wait = Math.max(outcome.retryAfterMs ?? 0, backoff);
+        this.notBefore = wait > 0 ? now + wait : 0;
         // Events queued during the send may have set a timer that is now too early.
         if (this.timer) clearTimeout(this.timer);
         this.timer = null;
+        await this.persist();
         if (this.queue.length) this.schedule();
         return;
       }
       this.lastError = null;
       this.notBefore = 0;
+      this.failures = 0;
     }
+    if (this.stored) await this.persist();
+  }
+
+  /**
+   * Saves the queue to storage; an empty queue clears what an earlier save left. Returns whether
+   * storage now holds the queue.
+   */
+  private async persist(): Promise<boolean> {
+    if (!this.storage) return false;
+    if (this.queue.length === 0 && !this.stored) return true;
+    const data = JSON.stringify({ v: STORAGE_VERSION, events: this.queue });
+    try {
+      await this.storage.save(data);
+      this.stored = this.queue.length > 0;
+      return true;
+    } catch (err) {
+      this.onError(err instanceof Error ? err : new Error("storage save failed"), 0);
+      return false;
+    }
+  }
+
+  /** Puts events a previous run saved ahead of anything queued since. */
+  private async restore(): Promise<void> {
+    let raw: string | null | undefined;
+    try {
+      raw = await this.storage!.load();
+    } catch (err) {
+      this.onError(err instanceof Error ? err : new Error("storage load failed"), 0);
+      return;
+    }
+    if (!raw) return;
+    this.stored = true;
+    let saved: Queued[] = [];
+    try {
+      const parsed = JSON.parse(raw) as { v?: unknown; events?: unknown };
+      if (parsed?.v === STORAGE_VERSION && Array.isArray(parsed.events)) saved = parsed.events as Queued[];
+    } catch {
+      // Unreadable data is replaced by the next save.
+    }
+    const now = Date.now();
+    const fresh = saved.filter(
+      (q) => q && typeof q.event?.name === "string" && Number.isFinite(q.queuedAt) && now - q.queuedAt < this.maxRetryAgeMs && (q.attempts ?? 0) < this.maxAttempts,
+    );
+    const room = Math.max(0, this.maxQueueSize - this.queue.length);
+    const restored = fresh.slice(0, room);
+    const dropped = saved.length - restored.length;
+    if (dropped > 0) this.onError(new Error("stored events were too old or did not fit in the queue"), dropped);
+    if (restored.length === 0) {
+      await this.persist();
+      return;
+    }
+    this.queue.unshift(...restored.map((q) => ({ event: q.event, attempts: q.attempts ?? 0, queuedAt: q.queuedAt })));
+    this.schedule();
   }
 
   private async send(batch: Queued[]): Promise<{ kind: "done" } | { kind: "retry"; error: Error; retryAfterMs: number | null }> {

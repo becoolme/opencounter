@@ -120,12 +120,16 @@ counter.track("$pv", {
 await counter.shutdown(); // flush before a short-lived process exits
 ```
 
-Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx; after a 429,
-automatic sends wait for `Retry-After` while new events keep queueing (`flush()` and `shutdown()` send at once), and
-events that cannot be delivered are reported to `onError` (including on shutdown) rather than dropped silently. `key`
-is required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
-Pass an `idempotencyKey` in the event options (`track`, `increment`, `heartbeat`, `success`, `failure`, `result` or
-`gauge`) to collapse retries after a timeout or deploy; see [Idempotency keys](#idempotency-keys).
+Events are batched (`flushAt` 50, `flushIntervalMs` 5000) and retried on network errors, 429 and 5xx with exponential
+backoff (up to one minute between tries, at least `Retry-After` after a 429) for `maxRetryAge` (one hour by default,
+at most 24 hours). New events keep queueing meanwhile (`flush()` and `shutdown()` send at once), and events that
+cannot be delivered are reported to `onError` (including on shutdown) rather than dropped silently. Pass a `storage`
+(`load()` and `save(data)`, such as a file or `localStorage`) to keep undelivered events across restarts. `key` is
+required; `endpoint` defaults to `https://opencounter.app`. The package is built from `sdk/` with `pnpm build:sdk`.
+Every event gets a generated `idempotencyKey` unless you pass your own in the event options (`track`, `increment`,
+`heartbeat`, `success`, `failure`, `result` or `gauge`), so retries after a lost response, timeout or deploy are
+collapsed instead of counted twice (`autoIdempotencyKey: false` turns generation off); see
+[Idempotency keys](#idempotency-keys).
 
 The SDK helpers keep the common paths explicit: `track` records an ordinary event once; `increment` records an
 explicit counter amount (`increment("whois_inserted", 618)`, default 1, zero preserved); `gauge` records a sample

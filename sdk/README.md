@@ -181,7 +181,10 @@ const counter = createClient({ key: process.env.OPENCOUNTER_KEY!, endpoint: "htt
 | `flushAt` | `50` | Send once this many events are queued (at most 500) |
 | `flushIntervalMs` | `5000` | Send queued events after this long; `0` turns the timer off |
 | `maxQueueSize` | `10000` | Events beyond this many are dropped while the server is unreachable or refusing events |
-| `maxAttempts` | `3` | Tries per event before it is dropped |
+| `maxRetryAge` | `"1h"` | How long an event is retried after it was queued, as milliseconds or a duration such as `"30m"`; at most `"24h"` |
+| `maxAttempts` | no cap | Optional cap on tries per event, on top of `maxRetryAge` |
+| `autoIdempotencyKey` | `true` | Give each event without an `idempotencyKey` a generated one, so retries are never counted twice |
+| `storage` | memory only | Keeps undelivered events across restarts; see [Keeping events across restarts](#keeping-events-across-restarts) |
 | `disabled` | `false` | Turns the client into a no-op, for tests and local development |
 | `onError` | `console.warn` | Called with the error and the number of events dropped, including refused (429) or unsent events at shutdown |
 | `fetch` | global `fetch` | A custom fetch |
@@ -192,15 +195,46 @@ wire. A manager's setting wins over later SDK declarations, and a monitor cleare
 manager sets it again. A heartbeat is an ordinary counted event with those monitor fields; repeated identical
 configuration does not rewrite the monitor.
 
-Events are batched and retried on network errors, 429 and 5xx. After a 429 response, automatic sends wait for
-`Retry-After` while new events keep queueing (up to `maxQueueSize`); `flush()` and `shutdown()` send at once,
-and events that still cannot be delivered (including on `shutdown()`) are reported to `onError`, never dropped
-silently. A 4xx (a wrong key, an invalid event) is not retried.
+Events are batched and retried on network errors, 429 and 5xx. Automatic retries back off: the first waits
+`flushIntervalMs`, each later one twice as long, up to one minute, with ±20% jitter. After a 429, they wait at least
+the response's `Retry-After`. New events keep queueing meanwhile (up to `maxQueueSize`), and `flush()` and
+`shutdown()` send at once. An event is retried for `maxRetryAge` (one hour by default) from when it was queued and
+keeps its original `ts`, so it lands in the right time bucket however late it arrives. Events that still cannot be
+delivered are reported to `onError`, never dropped silently. A 4xx (a wrong key, an invalid event) is not retried.
 
-Pass an optional `idempotencyKey` (an opaque string of 1 to 200 characters) in the options of `track`, `increment`,
-`heartbeat`, `success`, `failure`, `result` or `gauge` to make retries safe across timeouts and deploys. The server collapses identical
-retries for 24 hours from first acceptance and rejects the same key reused with different content with a 400; see the
-[Idempotency keys](https://opencounter.app/docs#ingest) section of the API reference.
+Every event carries an `idempotencyKey`. Pass your own (an opaque string of 1 to 200 characters) in the options of
+`track`, `increment`, `heartbeat`, `success`, `failure`, `result` or `gauge` to collapse retries across processes,
+timeouts and deploys; otherwise the client generates one, so a retry of a request whose response was lost is not
+counted twice. The server collapses identical retries for 24 hours from first acceptance and rejects the same key
+reused with different content with a 400; see the [Idempotency keys](https://opencounter.app/docs#ingest) section of
+the API reference. Each keyed event keeps a small record on the server for those 24 hours; a very high-volume sender
+that prefers an occasional double count can set `autoIdempotencyKey: false`.
+
+### Keeping events across restarts
+
+By default the queue lives in memory, so events not yet delivered are lost when the process exits. Pass a `storage`
+with `load()` and `save(data)` to keep them: the client saves the queue after a failed send and at `shutdown()`,
+clears it once everything is delivered, and sends saved events first when the next client starts. `data` is an opaque
+string; `load()` returns what `save` last stored, or `null`. Both may return a promise. Saved events past `maxRetryAge`
+are reported to `onError` and dropped. A failing `save` is reported to `onError` with a count of 0, and events stay
+in memory.
+
+```ts
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+
+const file = "/var/lib/myapp/opencounter-queue.json"; // one file per process
+const counter = createClient({
+  key: process.env.OPENCOUNTER_KEY!,
+  storage: {
+    load: () => { try { return readFileSync(file, "utf8"); } catch { return null; } },
+    save: (data) => { writeFileSync(`${file}.tmp`, data); renameSync(`${file}.tmp`, file); },
+  },
+});
+```
+
+In a browser, `localStorage` works the same way: `load: () => localStorage.getItem("oc-queue")` and
+`save: (data) => localStorage.setItem("oc-queue", data)`. It holds about 5 MB, so lower `maxQueueSize` there. A Worker
+has no local disk: keep calling `ctx.waitUntil(counter.flush())`.
 
 In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` at the end of each request.
 

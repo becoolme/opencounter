@@ -15,7 +15,8 @@ function fakeFetch(statuses: FakeStatus[]) {
   return { fn: fn as unknown as typeof fetch, calls };
 }
 
-const base = { endpoint: "https://counter.test/", key: "oc_app_" + "a".repeat(64), flushIntervalMs: 0 };
+// Generated idempotency keys are random, so wire-format tests turn them off; the retry tests below cover them.
+const base = { endpoint: "https://counter.test/", key: "oc_app_" + "a".repeat(64), flushIntervalMs: 0, autoIdempotencyKey: false };
 
 describe("sdk", () => {
   it("sends to opencounter.app unless an endpoint is set", async () => {
@@ -390,6 +391,175 @@ describe("sdk", () => {
     await c.shutdown();
     expect(calls).toHaveLength(1);
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("429") }), 1);
+  });
+
+  it("gives each event a generated idempotency key by default and keeps it on retry", async () => {
+    const { fn, calls } = fakeFetch([503, 202]);
+    const c = createClient({ endpoint: base.endpoint, key: base.key, flushIntervalMs: 0, fetch: fn });
+    c.track("a");
+    c.increment("b", 2);
+    c.track("c", { idempotencyKey: "mine" });
+    await c.flush();
+    await c.flush();
+    const [first, second] = calls.map((call) => call.events.map((e) => e.idempotencyKey));
+    expect(first![0]).toMatch(/^oc-[0-9a-f]{24}-[0-9a-z]+$/);
+    expect(new Set(first).size).toBe(3);
+    expect(first![2]).toBe("mine");
+    expect(second).toEqual(first);
+    expect(calls[1]!.events).toEqual(calls[0]!.events);
+  });
+
+  it("backs off exponentially between automatic retries, up to a minute", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5); // no jitter
+    try {
+      const { fn, calls } = fakeFetch(Array(10).fill(503));
+      const c = createClient({ ...base, fetch: fn, flushIntervalMs: 1000 });
+      c.track("a");
+      const at: number[] = [];
+      for (let t = 0; t < 200_000; t += 100) {
+        await vi.advanceTimersByTimeAsync(100);
+        while (at.length < calls.length) at.push(t + 100);
+      }
+      const gaps = at.slice(1).map((t, i) => t - at[i]!);
+      expect(gaps.slice(0, 8)).toEqual([1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]);
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not send early when flushAt is reached during a backoff", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      const { fn, calls } = fakeFetch([503, 503]);
+      const c = createClient({ ...base, fetch: fn, flushIntervalMs: 1000, flushAt: 2 });
+      c.track("a");
+      c.track("b");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(calls).toHaveLength(2);
+      c.track("c");
+      c.track("d");
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(calls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toHaveLength(3);
+      expect(calls[2]!.events).toHaveLength(4);
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps retrying until maxRetryAge, then reports the events as dropped", async () => {
+    vi.useFakeTimers();
+    try {
+      const onError = vi.fn();
+      const { fn, calls } = fakeFetch(Array(100).fill(0));
+      const c = createClient({ ...base, fetch: fn, onError, flushIntervalMs: 1000, maxRetryAge: "30s" });
+      c.track("a");
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(onError).not.toHaveBeenCalled();
+      expect(calls.length).toBeGreaterThan(3);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "network down" }), 1);
+      const sent = calls.length;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(calls).toHaveLength(sent);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a maxRetryAge past the server's 24-hour idempotency window", () => {
+    expect(() => createClient({ ...base, maxRetryAge: "25h" })).toThrow(/at most 24h/);
+    expect(() => createClient({ ...base, maxRetryAge: 0 })).toThrow(/longer than zero/);
+    expect(() => createClient({ ...base, maxRetryAge: "24h" })).not.toThrow();
+  });
+
+  describe("storage", () => {
+    function memoryStorage(initial: string | null = null) {
+      const box = { data: initial, saves: 0 };
+      return { box, storage: { load: async () => box.data, save: async (d: string) => { box.data = d; box.saves++; } } };
+    }
+
+    it("saves undelivered events and sends them from the next client with the same keys", async () => {
+      const { box, storage } = memoryStorage();
+      const first = fakeFetch([503]);
+      const a = createClient({ endpoint: base.endpoint, key: base.key, flushIntervalMs: 0, fetch: first.fn, storage, onError: vi.fn() });
+      a.track("signup", { ts: 1_800_000_000_000 });
+      await a.flush();
+      expect(JSON.parse(box.data!).events).toHaveLength(1);
+
+      const second = fakeFetch([202]);
+      const b = createClient({ endpoint: base.endpoint, key: base.key, flushIntervalMs: 0, fetch: second.fn, storage });
+      b.track("later");
+      await b.flush();
+      expect(second.calls[0]!.events.map((e) => e.name)).toEqual(["signup", "later"]);
+      expect(second.calls[0]!.events[0]).toEqual(first.calls[0]!.events[0]);
+      expect(JSON.parse(box.data!).events).toEqual([]);
+
+      // Nothing left to clear: later sends do not write to storage again.
+      const saves = box.saves;
+      b.track("more");
+      await b.flush();
+      expect(box.saves).toBe(saves);
+    });
+
+    it("keeps events in storage at shutdown instead of reporting them dropped", async () => {
+      const { box, storage } = memoryStorage();
+      const onError = vi.fn();
+      const { fn } = fakeFetch([0]);
+      const c = createClient({ ...base, fetch: fn, storage, onError });
+      c.track("a");
+      await c.shutdown();
+      expect(onError).not.toHaveBeenCalled();
+      expect(JSON.parse(box.data!).events.map((q: { event: { name: string } }) => q.event.name)).toEqual(["a"]);
+    });
+
+    it("drops stored events older than maxRetryAge and ignores unreadable data", async () => {
+      const now = Date.now();
+      const old = { event: { name: "old", ts: now - 7_200_000 }, attempts: 1, queuedAt: now - 7_200_000 };
+      const recent = { event: { name: "recent", ts: now - 60_000 }, attempts: 1, queuedAt: now - 60_000 };
+      const { storage } = memoryStorage(JSON.stringify({ v: 1, events: [old, recent] }));
+      const onError = vi.fn();
+      const { fn, calls } = fakeFetch([202]);
+      const c = createClient({ ...base, fetch: fn, storage, onError });
+      await c.flush();
+      expect(calls[0]!.events.map((e) => e.name)).toEqual(["recent"]);
+      expect(onError).toHaveBeenCalledWith(expect.any(Error), 1);
+
+      const broken = memoryStorage("not json");
+      const d = createClient({ ...base, fetch: fakeFetch([]).fn, storage: broken.storage });
+      await d.flush();
+      expect(JSON.parse(broken.box.data!)).toEqual({ v: 1, events: [] });
+    });
+
+    it("reports a failing storage and keeps retrying from memory", async () => {
+      const onError = vi.fn();
+      const storage = { load: () => null, save: () => { throw new Error("disk full"); } };
+      const { fn, calls } = fakeFetch([503, 202]);
+      const c = createClient({ ...base, fetch: fn, storage, onError });
+      c.track("a");
+      await c.flush();
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "disk full" }), 0);
+      await c.flush();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.events.map((e) => e.name)).toEqual(["a"]);
+    });
+
+    it("reports undelivered events at shutdown when storage cannot save them", async () => {
+      const onError = vi.fn();
+      const storage = { load: () => null, save: () => { throw new Error("disk full"); } };
+      const c = createClient({ ...base, fetch: fakeFetch([0]).fn, storage, onError });
+      c.track("a");
+      await c.shutdown();
+      expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({ message: "network down" }), 1);
+    });
   });
 
   it("drops a batch the server rejects with 4xx", async () => {
