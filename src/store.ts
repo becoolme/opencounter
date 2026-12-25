@@ -602,6 +602,8 @@ export interface ExperimentObservation {
   unit: string;
   day: number;
   goalIds: string[];
+  /** The event's `value`, added to each reached goal's per-unit sum; null counts as 0. */
+  value?: number | null;
 }
 
 export interface ApiKey {
@@ -896,7 +898,8 @@ const GOAL_SCHEMA = [
 /**
  * A/B experiments, and per experiment the units that carried a variant and the units that reached
  * each goal. A unit is a salted daily visitor hash, or a salted hash of a distinctId. A unit keeps the
- * first variant it was seen with; conversions count only under that variant.
+ * first variant it was seen with; conversions count only under that variant. A conversion row's
+ * `value` sums the `value` of every goal event that unit sent under its variant.
  */
 const EXPERIMENT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS experiments (
@@ -924,6 +927,7 @@ const EXPERIMENT_SCHEMA = [
     unit TEXT NOT NULL,
     variant TEXT NOT NULL,
     day INTEGER NOT NULL,
+    value REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (experiment_id, goal_id, unit)
   ) WITHOUT ROWID`,
 ];
@@ -1537,6 +1541,7 @@ export class Store {
     this.sql.exec(`CREATE INDEX IF NOT EXISTS events_visitor_ts ON events (visitor, ts) WHERE visitor IS NOT NULL`);
     for (const statement of GOAL_SCHEMA) this.sql.exec(statement);
     for (const statement of EXPERIMENT_SCHEMA) this.sql.exec(statement);
+    this.ensureExperimentConversionValue();
     // Visits are derived only for writes after this version first opened the bucket. Earlier raw
     // events are not backfilled. A bucket with no events or counts yet has no such gap at all.
     if (this.getMeta("visits_since") === null) {
@@ -1643,6 +1648,14 @@ export class Store {
     if (!columns.length) return;
     if (!columns.some((c) => c.name === "origins")) {
       this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN origins TEXT`);
+    }
+  }
+
+  /** Per-unit goal values were added after the first experiments release; earlier rows sum to 0. */
+  private ensureExperimentConversionValue(): void {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(experiment_conversions)`).toArray();
+    if (columns.length && !columns.some((c) => c.name === "value")) {
+      this.sql.exec(`ALTER TABLE experiment_conversions ADD COLUMN value REAL NOT NULL DEFAULT 0`);
     }
   }
 
@@ -2737,7 +2750,8 @@ export class Store {
 
   /**
    * Records units and conversions. A unit keeps the variant it was first seen with; a conversion
-   * counts once per unit and goal, and only when it carries that variant.
+   * counts once per unit and goal, and only when it carries that variant. Every goal event under
+   * that variant adds its value to the unit's sum for the goal.
    */
   recordExperimentObservations(observations: ExperimentObservation[]): void {
     if (!observations.length) return;
@@ -2757,12 +2771,14 @@ export class Store {
         if (assigned !== o.variant) continue;
         for (const goalId of o.goalIds) {
           this.sql.exec(
-            `INSERT INTO experiment_conversions (experiment_id, goal_id, unit, variant, day) VALUES (?, ?, ?, ?, ?) ON CONFLICT (experiment_id, goal_id, unit) DO NOTHING`,
+            `INSERT INTO experiment_conversions (experiment_id, goal_id, unit, variant, day, value) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (experiment_id, goal_id, unit) DO UPDATE SET value = value + excluded.value`,
             o.experimentId,
             goalId,
             o.unit,
             o.variant,
             o.day,
+            Number.isFinite(o.value) ? o.value! : 0,
           );
         }
       }
@@ -2775,13 +2791,16 @@ export class Store {
       units[row.variant] = Number(row.n);
     }
     const conversions: Record<string, Record<string, number>> = {};
-    for (const row of this.sql.exec<{ goal_id: string; variant: string; n: number }>(
-      `SELECT goal_id, variant, COUNT(*) AS n FROM experiment_conversions WHERE experiment_id = ? GROUP BY goal_id, variant`,
+    const values: Record<string, Record<string, { sum: number; sumSquares: number }>> = {};
+    for (const row of this.sql.exec<{ goal_id: string; variant: string; n: number; total: number; squares: number }>(
+      `SELECT goal_id, variant, COUNT(*) AS n, TOTAL(value) AS total, TOTAL(value * value) AS squares
+       FROM experiment_conversions WHERE experiment_id = ? GROUP BY goal_id, variant`,
       id,
     )) {
       (conversions[row.goal_id] ??= {})[row.variant] = Number(row.n);
+      (values[row.goal_id] ??= {})[row.variant] = { sum: Number(row.total), sumSquares: Number(row.squares) };
     }
-    return { units, conversions };
+    return { units, conversions, values };
   }
 
   createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {

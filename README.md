@@ -815,10 +815,11 @@ most one conversion per unit.
 {"experiment":{"id":"ex_…","key":"pricing","status":"running",…},
  "units":[{"key":"control","weight":1,"units":4210},{"key":"green","weight":1,"units":4188}],
  "sampleRatio":{"pValue":0.81,"mismatch":false},"mde":0.1,
- "goals":[{"goal":"gl_…","name":"Free signup","primary":true,"requiredUnitsPerVariant":14751,
+ "goals":[{"goal":"gl_…","name":"Free signup","primary":true,"requiredUnitsPerVariant":14751,"hasValue":false,
    "variants":[{"key":"control","control":true,"units":4210,"conversions":421,"rate":0.1},
      {"key":"green","control":false,"units":4188,"conversions":473,"rate":0.1129,"difference":0.0129,
-      "differenceInterval":[-0.0003,0.0261],"lift":0.129,"liftInterval":[-0.003,0.261],"pValue":0.055}]}]}
+      "differenceInterval":[-0.0003,0.0261],"lift":0.129,"liftInterval":[-0.003,0.261],"pValue":0.055,
+      "chanceToBeat":0.973,"expectedLoss":0.00007}]}]}
 ```
 
 Each variant is compared with the control by a two-sided two-proportion z-test: `difference` is the rate difference
@@ -828,6 +829,27 @@ p < 0.001 (a chi-square test); results are then unreliable, usually because of a
 `requiredUnitsPerVariant` estimates the units each variant needs to detect a relative lift of `mde` (default 0.1, at
 most 10) with 80% power, from the control's current rate. Decide the sample size before you start and read the result
 once it is reached: stopping as soon as `pValue` dips under 0.05 overstates wins.
+
+Every variant other than the control also carries a Bayesian reading of the same rates, from uniform Beta(1, 1) priors:
+`chanceToBeat` is the probability that its rate is higher than the control's, and `expectedLoss` is the rate given up on
+average by choosing it if it is in fact worse (0.00007 is 0.007 percentage points). They answer "how sure are we, and
+what does a wrong call cost" and are easier to act on than a p-value, but they do not make peeking safe either.
+
+**Values.** A goal's events may carry a `value`, such as an order amount. The bucket adds up each unit's values per goal,
+and `hasValue` is true once any nonzero value is recorded. Each variant then gets `value` (`total` and `perUnit`, where units
+that never converted count as 0), and every other variant gets `valueComparison`, a Welch's t-test of value per unit
+against the control:
+
+```json
+{"key":"green","value":{"total":5640,"perUnit":1.35},
+ "valueComparison":{"difference":0.21,"differenceInterval":[-0.05,0.47],"lift":0.184,"liftInterval":[-0.044,0.412],"pValue":0.11}}
+```
+
+`valueComparison` is `null` until each side has at least two units, and its `pValue` is `null` when value per unit varies on neither side.
+A value is added only for the variant the unit was first counted in.
+
+The MCP tools `list_experiments` and `experiment_results` (with an optional `mde`) read the same list and results with a
+read key.
 
 ### Engagement reports
 

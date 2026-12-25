@@ -839,6 +839,8 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .xprog .track{height:4px;background:var(--track);position:relative}
 .xprog .track i{position:absolute;left:0;top:0;bottom:0;background:var(--green)}
 .xtable .wrow{grid-template-columns:minmax(0,1fr) 72px 64px 64px 64px minmax(90px,160px) 52px 128px}
+.xtable.xextra{border-top:1px solid var(--line2);margin-top:6px}
+.xtable.xextra .wrow{grid-template-columns:var(--xcols)}
 .ci{position:relative;display:block;height:10px}
 .ci b{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--line)}
 .ci i{position:absolute;top:3px;height:4px;border-radius:2px;background:var(--muted)}
@@ -851,8 +853,8 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .xg{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
 .xgoals{display:flex;flex-wrap:wrap;gap:4px 14px}
 .dnote{margin:0;color:var(--muted);font-size:12px}
-@media (max-width:860px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 60px 56px 60px 56px 48px;}.xtable .wrow>:nth-child(6),.xtable .wrow>:nth-child(8){display:none}}
-@media (max-width:560px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 64px 60px 52px}.xtable .wrow>:nth-child(2),.xtable .wrow>:nth-child(3){display:none}}
+@media (max-width:860px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 60px 56px 60px 56px 48px;}.xtable .wrow>:nth-child(6),.xtable .wrow>:nth-child(8){display:none}.xtable.xextra.xval .wrow{grid-template-columns:minmax(0,1fr) 72px 64px 72px 56px 48px}.xtable.xextra .wrow.h{font-size:11.5px}}
+@media (max-width:560px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 64px 60px 52px}.xtable .wrow>:nth-child(2),.xtable .wrow>:nth-child(3){display:none}.xtable.xextra .wrow,.xtable.xextra.xval .wrow{grid-template-columns:minmax(0,1fr) 72px 60px}.xtable.xextra .wrow>:nth-child(n+4){display:none}.xtable.xextra .wrow>:nth-child(2),.xtable.xextra .wrow>:nth-child(3){display:block}.xtable.xextra.xval .wrow>:nth-child(3){display:none}.xtable.xextra.xval .wrow>:nth-child(4){display:block}}
 .wempty{padding:18px;margin:0;color:var(--muted);font-size:12.5px}
 .werror{padding:18px;margin:0;color:var(--fail-ink);font-size:12.5px}
 .wactions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
@@ -5028,7 +5030,35 @@ function experimentsPage(v, main) {
             variant.control ? el("span", { class: "ci" }) : liftBar(variant.liftInterval, scale),
             el("span", { class: "c m", text: variant.control ? "" : pText(variant.pValue) }),
             v2 ? el("span", { class: "astate " + v2.cls, text: v2.text }) : el("span", {}));
-        })));
+        })),
+      extraTable(goal));
+  };
+
+  const money = (value) => value === null || value === undefined ? "—" : value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const chance = (value) => value === null || value === undefined ? "—" : value > 0.999 ? "> 99.9%" : value < 0.001 ? "< 0.1%" : pct(value, 1);
+  // Bayesian chance to beat and risk for every goal, and value per unit when the goal's events carry values.
+  const extraTable = (goal) => {
+    const columns = "minmax(0,1fr) 120px 80px" + (goal.hasValue ? " 96px 72px minmax(110px,170px) 52px" : "");
+    const head = [el("span", { text: goal.hasValue ? "Variant · value per unit" : "Variant" }),
+      el("span", { class: "c", text: "Chance to beat", title: "Bayesian chance that this variant's rate is higher than the control's" }),
+      el("span", { class: "c", text: "Risk", title: "Expected loss: the rate given up on average by choosing this variant if it is in fact worse" })];
+    if (goal.hasValue) head.push(el("span", { class: "c", text: "Value/unit" }), el("span", { class: "c", text: "Lift" }), el("span", { text: "95% interval" }), el("span", { class: "c", text: "p" }));
+    const valueScale = Math.max(0.05, ...goal.variants.flatMap((variant) => variant.valueComparison && variant.valueComparison.liftInterval ? variant.valueComparison.liftInterval.map(Math.abs) : []));
+    return el("div", { class: "wrows xtable xextra" + (goal.hasValue ? " xval" : ""), style: "--xcols:" + columns },
+      el("div", { class: "wrow h" }, head),
+      goal.variants.map((variant) => {
+        const cells = [el("span", { class: "k" }, el("span", { text: variant.key + (variant.control && variant.key !== "control" ? " (control)" : "") })),
+          el("span", { class: "c", text: variant.control ? "" : chance(variant.chanceToBeat) }),
+          el("span", { class: "c m", text: variant.control || variant.expectedLoss === null || variant.expectedLoss === undefined ? "" : variant.expectedLoss < 0.0001 ? "<0.01%" : pct(variant.expectedLoss, 2) })];
+        if (goal.hasValue) {
+          const vc = variant.valueComparison;
+          cells.push(el("span", { class: "c", text: money(variant.value ? variant.value.perUnit : null), title: variant.value ? "Total " + money(variant.value.total) : null }),
+            el("span", { class: "c", text: variant.control || !vc ? "" : signed(vc.lift) }),
+            variant.control || !vc ? el("span", { class: "ci" }) : liftBar(vc.liftInterval, valueScale),
+            el("span", { class: "c m", text: variant.control || !vc ? "" : pText(vc.pValue) }));
+        }
+        return el("div", { class: "wrow" }, cells);
+      }));
   };
 
   function drawDetail() {
@@ -5076,7 +5106,7 @@ function experimentsPage(v, main) {
         el("span", { class: "s", text: (total ? pct(unit.units / total) : "—") + " of units · planned " + Math.round((unit.weight / weightSum) * 100) + "%" })))));
       if (!total) pieces.push(el("p", { class: "webnote", text: "No units yet. Units appear once events carrying this experiment's assignment arrive (the $exp exposure or any event with exp)." }));
       for (const goal of r.goals) pieces.push(goalBlock(goal));
-      pieces.push(el("p", { class: "wfoot", text: "Each variant is compared with the control by a two-sided two-proportion z-test. Lift is relative to the control's rate; the bar is its 95% interval against zero. Decide the sample before you start and read the result once it is reached: stopping as soon as p dips under 0.05 overstates wins. Anonymous visitors count as a new unit each UTC day; send a distinctId for per-user results." }));
+      pieces.push(el("p", { class: "wfoot", text: "Each variant is compared with the control by a two-sided two-proportion z-test. Lift is relative to the control's rate; the bar is its 95% interval against zero. Chance to beat is the Bayesian probability that the variant's rate is higher, and risk is the rate you would lose on average by picking it if it is worse. When a goal's events carry a value, value per unit (units that never converted count as 0) is compared by Welch's t-test. Decide the sample before you start and read the result once it is reached: stopping as soon as p dips under 0.05 overstates wins. Anonymous visitors count as a new unit each UTC day; send a distinctId for per-user results." }));
     }
     pieces.push(el("details", { class: "xhow" }, el("summary", { text: "How to assign variants in code" }), snippet(x)));
     detail.replaceChildren(...pieces);

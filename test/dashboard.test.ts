@@ -2235,14 +2235,18 @@ describe("Experiments page", () => {
         goal: "g_signup", name: "Signup", primary: true, requiredUnitsPerVariant: 4000,
         variants: [
           { key: "control", control: true, units: 5000, conversions: 500, rate: 0.1 },
-          { key: "green", control: false, units: 5100, conversions: 612, rate: 0.12, difference: 0.02, differenceInterval: [0.008, 0.032], lift: 0.2, liftInterval: [0.08, 0.32], pValue: 0.001 },
+          { key: "green", control: false, units: 5100, conversions: 612, rate: 0.12, difference: 0.02, differenceInterval: [0.008, 0.032], lift: 0.2, liftInterval: [0.08, 0.32], pValue: 0.001, chanceToBeat: 0.9996, expectedLoss: 0.00001 },
         ],
       },
       {
-        goal: "g_buy", name: "Purchase", primary: false, requiredUnitsPerVariant: 90000,
+        goal: "g_buy", name: "Purchase", primary: false, requiredUnitsPerVariant: 90000, hasValue: true,
         variants: [
-          { key: "control", control: true, units: 5000, conversions: 50, rate: 0.01 },
-          { key: "green", control: false, units: 5100, conversions: 52, rate: 0.0102, difference: 0.0002, differenceInterval: [-0.0037, 0.0041], lift: 0.02, liftInterval: [-0.37, 0.41], pValue: 0.92 },
+          { key: "control", control: true, units: 5000, conversions: 50, rate: 0.01, value: { total: 2500, perUnit: 0.5 } },
+          {
+            key: "green", control: false, units: 5100, conversions: 52, rate: 0.0102, value: { total: 3060, perUnit: 0.6 },
+            difference: 0.0002, differenceInterval: [-0.0037, 0.0041], lift: 0.02, liftInterval: [-0.37, 0.41], pValue: 0.92, chanceToBeat: 0.554, expectedLoss: 0.0012,
+            valueComparison: { difference: 0.1, differenceInterval: [-0.1, 0.3], lift: 0.2, liftInterval: [-0.2, 0.6], pValue: 0.31 },
+          },
         ],
       },
     ],
@@ -2272,6 +2276,15 @@ describe("Experiments page", () => {
     expect(text).toContain("keep collecting");
     expect(text).toContain("5,000 of 4,000 units per variant");
     expect(text).toContain("sample reached");
+    // Bayesian chance to beat and risk per goal; value per unit only for the goal whose events carry values.
+    expect(text).toContain("> 99.9%");
+    expect(text).toContain("<0.01%");
+    expect(text).toContain("55.4%");
+    expect(text).toContain("0.12%");
+    expect(text).toContain("Value/unit");
+    expect(text.match(/Value\/unit/g)).toHaveLength(1);
+    expect(text).toContain("0.60");
+    expect(text).toContain("0.310");
     expect(text).not.toContain("Sample ratio mismatch");
     expect(button(main, "Stop")).toBeDefined();
     expect(button(main, "Start")).toBeUndefined();
