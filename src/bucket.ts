@@ -29,10 +29,13 @@ import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention }
 import { ARCHIVE_GENERATION_RE, archiveKeyForEvents, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
 import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, rawScanBudget, rawScanErrorInfo, type RawScanBudget, type RawScanErrorInfo, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
-import type { ConversionGoalInput } from "./goal-types";
+import type { ConversionGoal, ConversionGoalInput } from "./goal-types";
+import { goalEventMatches } from "./goals";
+import { experimentResults, type ExperimentInput, type ExperimentPatch } from "./experiments";
+import type { ExperimentObservation } from "./store";
 import type { EngagementUpdate } from "./engagement";
 import { ACTIVE_KEEP_MS, ACTIVE_OVERLAP_MS, MAX_ACTIVE_WINDOW_MS, type ActiveAsk } from "./active";
-import { validationErrorCode, type EventFingerprintSet, type NormalizedEvent, type ValidationError } from "./validate";
+import { EXPOSURE_EVENT, validationErrorCode, type EventFingerprintSet, type NormalizedEvent, type ValidationError } from "./validate";
 import { chartNames, failingName, type OverviewAsk } from "./overview";
 import { originAllowed } from "./origins";
 
@@ -382,7 +385,7 @@ export class Bucket extends DurableObject<Env> {
     if (!key) return "unauthorized";
     if (!originAllowed(key.origins, origin)) return "forbidden";
     if (key.origins) {
-      const pageviewOnly = (e: NormalizedEvent) => e.name !== "$pv" && !(key.interactions && e.type === undefined && e.expectedIntervalMs === undefined);
+      const pageviewOnly = (e: NormalizedEvent) => e.name !== "$pv" && e.name !== EXPOSURE_EVENT && !(key.interactions && e.type === undefined && e.expectedIntervalMs === undefined);
       if (events.some((e) => pageviewOnly(e) || e.expectedIntervalMs !== undefined)) return "forbidden";
       if (!this.allowBrowserIngest(key.id, clientIp, now)) return "rate_limited";
     } else if (!this.allowServerIngest(key.id, now, 1 + events.length)) {
@@ -392,6 +395,7 @@ export class Bucket extends DurableObject<Env> {
     const retention = this.retention();
     const visitors = await this.visitors(events, anons, now);
     const aliases = await this.activeAliases(events, anons, now);
+    const experimentUnits = await this.experimentUnits(events, visitors);
     // Check again after the async hashing: an ingest that started before deletion was prepared
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
@@ -407,6 +411,7 @@ export class Bucket extends DurableObject<Env> {
     }
     const stored = outcome.stored.map((i) => events[i]!);
     this.rememberDuplicates(events, outcome.stored);
+    if (experimentUnits) this.recordExperiments(events, outcome.stored, experimentUnits);
     if (stored.length && this.ctx.getWebSockets(LIVE_TAG).length) {
       this.live.add(stored, now, outcome.stored.map((i) => outcome.rawIds[i] ?? null));
       this.queueLiveFlush();
@@ -1394,6 +1399,87 @@ export class Bucket extends DurableObject<Env> {
         return out;
       }),
     };
+  }
+
+  /**
+   * The unit each event counts as in experiments: a salted hash of its distinctId, stable across
+   * days, or else its daily visitor hash. Null when no event carries experiment assignments.
+   */
+  private async experimentUnits(events: NormalizedEvent[], visitors: (string | null)[]): Promise<(string | null)[] | null> {
+    if (!events.some((e) => e.exp)) return null;
+    let salt = this.store.getMeta("experiment_salt");
+    if (salt === null) {
+      salt = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      this.store.setMeta("experiment_salt", salt);
+    }
+    const unitSalt = salt;
+    return Promise.all(
+      events.map(async (e, i) => {
+        if (!e.exp) return null;
+        if (e.distinctId !== null) return `d:${await visitorHash(unitSalt, e.distinctId)}`;
+        const visitor = visitors[i] ?? null;
+        return visitor === null ? null : `v:${visitor}`;
+      }),
+    );
+  }
+
+  /** Counts stored events' experiment assignments and the goals they reached, for running or stopped experiments. */
+  private recordExperiments(events: NormalizedEvent[], stored: number[], units: (string | null)[]): void {
+    const candidates = stored.filter((i) => events[i]!.exp && units[i] !== null);
+    if (!candidates.length) return;
+    const experiments = new Map(this.store.listExperiments().filter((x) => x.status !== "draft").map((x) => [x.key, x]));
+    if (!experiments.size) return;
+    const goals = new Map<string, ConversionGoal | null>();
+    const goal = (id: string) => {
+      if (!goals.has(id)) goals.set(id, this.store.getGoal(id));
+      return goals.get(id)!;
+    };
+    const observations: ExperimentObservation[] = [];
+    for (const i of candidates) {
+      const e = events[i]!;
+      for (const [key, variant] of Object.entries(e.exp!)) {
+        const x = experiments.get(key);
+        if (!x || !x.variants.some((v) => v.key === variant)) continue;
+        if (x.startedAt === null || e.ts < Date.parse(x.startedAt)) continue;
+        if (x.endedAt !== null && e.ts >= Date.parse(x.endedAt)) continue;
+        const row = { id: 0, ts: e.ts, name: e.name, distinctId: e.distinctId, visitor: null, props: e.props, web: e.web ?? null, type: e.type ?? null, expectedIntervalMs: e.expectedIntervalMs ?? null };
+        const reached = x.goalIds.filter((id) => {
+          const g = goal(id);
+          return g !== null && goalEventMatches(g, row);
+        });
+        observations.push({ experimentId: x.id, variant, unit: units[i]!, day: Math.floor(e.ts / DAY) * DAY, goalIds: reached });
+      }
+    }
+    this.store.recordExperimentObservations(observations);
+  }
+
+  async listExperiments() {
+    return this.store.isReady() ? this.store.listExperiments() : null;
+  }
+
+  async getExperiment(id: string) {
+    return this.store.isReady() ? this.store.getExperiment(id) : null;
+  }
+
+  async createExperiment(id: string, input: ExperimentInput) {
+    return this.store.isReady() ? this.store.createExperiment(id, input, Date.now()) : null;
+  }
+
+  async updateExperiment(id: string, patch: ExperimentPatch) {
+    return this.store.isReady() ? this.store.updateExperiment(id, patch, Date.now()) : null;
+  }
+
+  async deleteExperiment(id: string): Promise<boolean> {
+    return this.store.isReady() && this.store.deleteExperiment(id);
+  }
+
+  /** Null when the bucket or experiment does not exist. */
+  async experimentResults(id: string, mde?: number) {
+    if (!this.store.isReady()) return null;
+    const experiment = this.store.getExperiment(id);
+    if (!experiment) return null;
+    const goals = experiment.goalIds.map((goalId) => this.store.getGoal(goalId)).filter((g): g is ConversionGoal => g !== null);
+    return experimentResults(experiment, goals, this.store.experimentCounts(id), mde);
   }
 
   async listGoals() {

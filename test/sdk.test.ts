@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createClient } from "../sdk/index";
+import { experimentBucket, pickVariant } from "../sdk/experiment";
+import { parseBatch } from "../src/validate";
 
 type FakeStatus = number | { status: number; headers?: Record<string, string> };
 
@@ -579,5 +581,36 @@ describe("sdk", () => {
     c.track("a");
     await c.flush();
     expect(calls).toHaveLength(0);
+  });
+
+  it("assigns experiment variants deterministically and exposes once per user", async () => {
+    const { fn, calls } = fakeFetch([]);
+    const c = createClient({ ...base, fetch: fn });
+    const variants = ["control", { key: "green", weight: 3 }];
+    const v = c.experiment("pricing", variants, { distinctId: "user_1" });
+    expect(c.experiment("pricing", variants, { distinctId: "user_1" })).toBe(v);
+    expect(createClient({ ...base, fetch: fn }).experiment("pricing", variants, { distinctId: "user_1" })).toBe(v);
+    c.experiment("pricing", variants, { distinctId: "user_2", expose: false });
+    c.track("signup", { distinctId: "user_1", exp: { pricing: v } });
+    await c.flush();
+    expect(calls[0]!.events).toMatchObject([
+      { name: "$exp", distinctId: "user_1", exp: { pricing: v } },
+      { name: "signup", distinctId: "user_1", exp: { pricing: v } },
+    ]);
+    expect(parseBatch({ events: calls[0]!.events }, Date.now(), "live").ok).toBe(true);
+    expect(() => c.experiment("pricing", variants, {} as never)).toThrow(/distinctId/);
+    expect(() => c.experiment("pricing", ["a"], { distinctId: "u" })).toThrow(TypeError);
+  });
+
+  it("splits users by weight", () => {
+    const counts = { a: 0, b: 0 };
+    for (let i = 0; i < 20_000; i++) counts[pickVariant([{ key: "a", weight: 1 }, { key: "b", weight: 3 }], experimentBucket("exp", `user_${i}`)) as "a" | "b"]++;
+    expect(counts.b / 20_000).toBeGreaterThan(0.73);
+    expect(counts.b / 20_000).toBeLessThan(0.77);
+    // Different experiments split the same users independently.
+    let same = 0;
+    for (let i = 0; i < 20_000; i++) if ((experimentBucket("x", `u${i}`) < 0.5) === (experimentBucket("y", `u${i}`) < 0.5)) same++;
+    expect(same / 20_000).toBeGreaterThan(0.48);
+    expect(same / 20_000).toBeLessThan(0.52);
   });
 });

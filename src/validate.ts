@@ -42,9 +42,14 @@ export const OTHER_REASON = `other:${"x".repeat(LIMITS.maxReasonLength)}`;
 export type BatchMode = "live" | "import";
 
 /** Event names: `user_signed_up`, `export.run`, `billing:charge`, and the built-in `$pv`. */
-export const NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv)$/;
+export const NAME_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,99}|\$pv|\$exp)$/;
 /** The built-in page view. Each one names its visitor's IP address, so it counts page views and unique visitors together. */
 export const PAGE_VIEW = "$pv";
+/** The built-in experiment exposure: sent once when a unit is assigned, with exactly one `exp` entry. */
+export const EXPOSURE_EVENT = "$exp";
+/** Experiment and variant keys inside `exp`. */
+const EXP_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$/;
+const MAX_EXPERIMENTS_PER_EVENT = 5;
 /**
  * Internal raw-storage name for opt-in engagement updates. It is deliberately outside NAME_RE:
  * callers cannot ingest, select, chart or delete it as a user-defined event.
@@ -81,6 +86,8 @@ export interface NormalizedEvent {
   graceMs?: number;
   /** Normalized page dimensions, always present on `$pv` and optional on ordinary events. */
   web?: WebContext;
+  /** Experiment assignments the sender was in: experiment key to variant key. */
+  exp?: Record<string, string>;
   /** Optional opaque key that collapses identical retries within the deduplication window. */
   idempotencyKey?: string;
   /** Internal: `ts` was filled by the server because the event named none; it is not part of the event's content. */
@@ -137,6 +144,7 @@ export function validationErrorCode(message: string): string {
   if (message.startsWith("web.")) return "invalid_web_context";
   if (message === "web must be an object" || message === "web has an unknown field") return "invalid_web_context";
   if (message.startsWith("distinctId must")) return "invalid_distinct_id";
+  if (message.startsWith("exp ") || message.startsWith("exp.") || message.startsWith("$exp ")) return "invalid_experiments";
   if (message.startsWith("idempotencyKey must")) return "invalid_idempotency_key";
   if (message === "idempotencyKey was already used with different content") return "idempotency_key_conflict";
   if (message.startsWith("props may have")) return "too_many_props";
@@ -163,7 +171,7 @@ export interface BatchOptions extends WebNormalizeOptions {
   browser?: boolean;
 }
 
-const FIELDS = new Set(["name", "type", "histogram", "unit", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "expectedInterval", "expectedIntervalMs", "grace", "graceMs", "web", "idempotencyKey"]);
+const FIELDS = new Set(["name", "type", "histogram", "unit", "ts", "ok", "reason", "value", "distinctId", "props", "ip", "expectedInterval", "expectedIntervalMs", "grace", "graceMs", "web", "exp", "idempotencyKey"]);
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV6_RE = /^[0-9a-f:.]{2,45}$/;
@@ -238,7 +246,7 @@ export function normalizeEvent(
     if (!FIELDS.has(key)) return `Unknown field "${key}"`;
   }
 
-  const { name, type, histogram, unit, ts, ok, reason, value, distinctId, props, ip, web, idempotencyKey } = raw;
+  const { name, type, histogram, unit, ts, ok, reason, value, distinctId, props, ip, web, exp, idempotencyKey } = raw;
   const expectedIntervalMs = durationField(raw, "expectedInterval", "expectedIntervalMs");
   if (typeof expectedIntervalMs === "string") return expectedIntervalMs;
   const graceMs = durationField(raw, "grace", "graceMs");
@@ -246,7 +254,7 @@ export function normalizeEvent(
   if (expectedIntervalMs !== undefined && expectedIntervalMs <= 0) return "expectedInterval must be longer than zero";
   if (graceMs !== undefined && expectedIntervalMs === undefined) return "grace needs expectedInterval";
   if (typeof name !== "string" || !NAME_RE.test(name)) {
-    return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv";
+    return "name must be 1-100 characters: letters, digits and _ . : / -, starting with a letter or digit, or $pv or $exp";
   }
   // A browser request's own address is authoritative: an event's ip must not override it.
   let cleanIp: string | null = null;
@@ -333,6 +341,29 @@ export function normalizeEvent(
     }
   }
 
+  let cleanExp: Record<string, string> | null = null;
+  if (exp !== undefined && exp !== null) {
+    if (!isObject(exp)) return "exp must be an object of experiment keys to variant keys";
+    const entries = Object.entries(exp);
+    if (entries.length > MAX_EXPERIMENTS_PER_EVENT) return `exp may name at most ${MAX_EXPERIMENTS_PER_EVENT} experiments`;
+    if (entries.length && (type === "gauge" || type === "timing" || expectedIntervalMs !== undefined)) {
+      return "exp is only allowed on ordinary events, $pv and $exp";
+    }
+    if (entries.length) {
+      cleanExp = {};
+      for (const [key, v] of entries) {
+        if (!EXP_KEY_RE.test(key)) return `exp key "${key}" must be 1-50 letters, digits, _ or -, starting with a letter or digit`;
+        if (typeof v !== "string" || !EXP_KEY_RE.test(v)) return `exp.${key} must be a variant key of 1-50 letters, digits, _ or -`;
+        Object.defineProperty(cleanExp, key, { value: v, writable: true, enumerable: true, configurable: true });
+      }
+    }
+  }
+  if (name === EXPOSURE_EVENT) {
+    if (cleanExp === null || Object.keys(cleanExp).length !== 1) return "$exp needs exp with exactly one experiment";
+    if (type !== undefined && type !== null) return "$exp is a counter";
+    if (value !== undefined && value !== null) return "$exp takes no value";
+  }
+
   let cleanProps: Record<string, PropValue> | null = null;
   if (props !== undefined && props !== null) {
     if (!isObject(props)) return "props must be an object";
@@ -366,6 +397,7 @@ export function normalizeEvent(
     props: cleanProps,
     ...(expectedIntervalMs !== undefined ? { expectedIntervalMs, graceMs: graceMs ?? 0 } : {}),
     ...(cleanWeb !== null ? { web: cleanWeb } : {}),
+    ...(cleanExp !== null ? { exp: cleanExp } : {}),
     ...(cleanIp !== null ? { ip: cleanIp } : {}),
     ...(key !== null ? { idempotencyKey: key } : {}),
   } as NormalizedEvent & { ip?: string };
@@ -430,6 +462,8 @@ function fingerprint(event: NormalizedEvent, includeServerWeb: boolean): string 
     event.idempotencyIp ?? null,
     ...(event.expectedIntervalMs !== undefined ? [event.expectedIntervalMs, event.graceMs] : []),
     ...(web ? [web] : []),
+    // Appended only when present, so fingerprints of events without experiments are unchanged.
+    ...(event.exp ? [{ exp: Object.fromEntries(Object.keys(event.exp).sort().map((key) => [key, event.exp![key]])) }] : []),
   ]);
 }
 

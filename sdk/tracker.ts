@@ -2,7 +2,9 @@
  * OpenCounter's lightweight browser page-view tracker for the built-in `$pv` event.
  *
  * It has no dependencies, does not use cookies, localStorage or any persistent visitor id, and
- * never reads form fields. Only the current location, the document referrer's origin, the
+ * never reads form fields. The one exception is opt-in: on pages that call `experiment()`, the
+ * variant chosen for each experiment is kept in localStorage (never an identifier) so a visitor
+ * keeps seeing the same variant. Only the current location, the document referrer's origin, the
  * browser language, a coarse viewport width bucket and explicitly supplied props are sent.
  * Queries other than the five allowed UTMs, fragments, credentials and secrets are stripped
  * before transmission.
@@ -11,6 +13,8 @@
  * `createPageviewTracker` from `opencounter/tracker`.
  */
 
+/** A variant key, or a variant with a relative weight (whole number 1-1000, default 1). The first is the control. */
+export type ExperimentVariantInput = string | { key: string; weight?: number };
 export type PropValue = string | number | boolean | null;
 
 export type PageviewProps = Record<string, PropValue>;
@@ -200,6 +204,13 @@ export interface Tracker {
   pageview(options?: PageviewInput): void;
   /** Send an ordinary custom event with explicit props and, by default, sanitized current page context. */
   track(name: string, options?: TrackEventOptions): void;
+  /**
+   * Returns this visitor's variant of an experiment (the first variant is the control) and sends
+   * a `$exp` exposure at most once a day. After the first call on a page, that page's events carry
+   * this browser's assignments (up to 5, most recently used first). Call it on every page whose
+   * events should count as conversions.
+   */
+  experiment(key: string, variants: readonly ExperimentVariantInput[]): string;
   enable(): void;
   disable(): void;
   setProps(props: PageviewProps): void;
@@ -208,6 +219,31 @@ export interface Tracker {
 }
 
 const DEFAULT_ENDPOINT = "https://opencounter.app";
+const EXPERIMENT_STORAGE_KEY = "oc_exp";
+// Kept in this file (not imported from ./experiment) so the standalone builds stay one module
+// and esbuild can still drop the interaction code from the baseline script.
+const EXPERIMENT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$/;
+const MAX_EXPERIMENTS_PER_EVENT = 5;
+const experimentVariants = (key: string, variants: readonly ExperimentVariantInput[]): { key: string; weight: number }[] => {
+  const list = Array.isArray(variants) ? variants.map((v) => (typeof v === "string" ? { key: v, weight: 1 } : { key: v?.key, weight: v?.weight ?? 1 })) : [];
+  if (
+    !EXPERIMENT_KEY_RE.test(key) ||
+    list.length < 2 ||
+    list.length > 5 ||
+    list.some((v) => typeof v.key !== "string" || !EXPERIMENT_KEY_RE.test(v.key) || !Number.isInteger(v.weight) || v.weight < 1 || v.weight > 1000) ||
+    new Set(list.map((v) => v.key)).size !== list.length
+  ) {
+    throw new TypeError("[opencounter] invalid experiment: check the key, 2-5 unique variant keys and whole-number weights 1-1000");
+  }
+  return list as { key: string; weight: number }[];
+};
+const pickVariant = (variants: { key: string; weight: number }[], point: number): string => {
+  let edge = point * variants.reduce((sum, v) => sum + v.weight, 0);
+  for (const v of variants) if ((edge -= v.weight) < 0) return v.key;
+  return variants[variants.length - 1]!.key;
+};
+/** An assignment not used for this long is forgotten. */
+const ASSIGNMENT_TTL_MS = 90 * 86_400_000;
 const GLOBAL_STATE = "__opencounterTracker";
 const MAX_PROPS = 25;
 const MAX_PROP_STRING = 500;
@@ -782,6 +818,40 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
   let lastLocationPath: string | null = null;
   let sentAny = false;
   const sentAt: number[] = [];
+  // Experiment assignments: variant, UTC day of the last exposure sent, and when last used.
+  type Assignment = { v: string; d: number; t: number };
+  let assignments: Record<string, Assignment> | null = null;
+  const storage = (): { getItem(k: string): string | null; setItem(k: string, v: string): void } | null => {
+    try {
+      return (win?.localStorage as never) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const loadAssignments = (): Record<string, Assignment> => {
+    if (assignments) return assignments;
+    assignments = {};
+    try {
+      const raw = JSON.parse(storage()?.getItem(EXPERIMENT_STORAGE_KEY) ?? "{}") as Record<string, Assignment>;
+      const cutoff = Date.now() - ASSIGNMENT_TTL_MS;
+      for (const [key, a] of Object.entries(raw ?? {})) {
+        if (EXPERIMENT_KEY_RE.test(key) && a && typeof a.v === "string" && EXPERIMENT_KEY_RE.test(a.v) && a.t > cutoff) {
+          assignments[key] = { v: a.v, d: Number(a.d) || 0, t: a.t };
+        }
+      }
+    } catch {
+      // unreadable storage starts empty
+    }
+    return assignments;
+  };
+  // Storage is only touched once this page has called experiment(); plain page views never read it.
+  const activeExp = (): Record<string, string> | null => {
+    if (!assignments) return null;
+    const list = Object.entries(assignments)
+      .sort((a, b) => b[1].t - a[1].t)
+      .slice(0, MAX_EXPERIMENTS_PER_EVENT);
+    return list.length ? Object.fromEntries(list.map(([key, a]) => [key, a.v])) : null;
+  };
 
   const print = (level: "debug" | "warn", parts: unknown[]) => {
     try {
@@ -813,6 +883,10 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
 
   const send = (payload: Record<string, unknown>, endpointPath = "/v1/events", beacon = false): boolean => {
     if (!enabled) return false;
+    if (endpointPath === "/v1/events" && payload.exp === undefined) {
+      const exp = activeExp();
+      if (exp) payload = { ...payload, exp };
+    }
     const body = JSON.stringify(payload);
     // Keep every request bounded; the server caps batches at 256 KB, props keep this far smaller.
     if (body.length > 32 * 1024) {
@@ -1700,6 +1774,25 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       } catch (err) {
         warn("event failed", err);
       }
+    },
+    experiment(key: string, variants: readonly ExperimentVariantInput[]): string {
+      const list = experimentVariants(key, variants);
+      const all = loadAssignments();
+      const now = Date.now();
+      const kept = all[key];
+      const variant = kept && list.some((v) => v.key === kept.v) ? kept.v : pickVariant(list, Math.random());
+      const day = Math.floor(now / 86_400_000);
+      const exposed = kept?.v === variant ? kept.d : 0;
+      // Before consent nothing is stored or sent; the choice lasts for this page only.
+      all[key] = { v: variant, d: exposed, t: now };
+      if (!enabled) return variant;
+      if (exposed !== day && send({ name: "$exp", exp: { [key]: variant } })) all[key]!.d = day;
+      try {
+        storage()?.setItem(EXPERIMENT_STORAGE_KEY, JSON.stringify(all));
+      } catch {
+        // storage may be full or blocked; the variant still holds for this page
+      }
+      return variant;
     },
     enable() {
       if (!keyValid || !endpointValid) return;

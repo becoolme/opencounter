@@ -1,4 +1,4 @@
-import { PAGE_VIEW, type EventType, type PropValue } from "./validate";
+import { EXPOSURE_EVENT, PAGE_VIEW, type EventType, type PropValue } from "./validate";
 import type { WebContext } from "./web";
 
 /**
@@ -72,7 +72,8 @@ const AMBIENT_INTERACTION_NAMES = new Set(["heartbeat", "keepalive", "ping", "vi
  * ambient name segments. A conversion such as `signup` or `purchase` qualifies by being explicit.
  */
 export function qualifyingInteraction(event: Pick<VisitEventRow, "name" | "type" | "expectedIntervalMs">): boolean {
-  if (event.name === PAGE_VIEW || event.type === "gauge" || event.type === "timing") return false;
+  // An experiment exposure is sent by the page on assignment, not by a person.
+  if (event.name === PAGE_VIEW || event.name === EXPOSURE_EVENT || event.type === "gauge" || event.type === "timing") return false;
   if (event.expectedIntervalMs !== null && event.expectedIntervalMs !== undefined) return false;
   const segments = event.name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   return !segments.some((segment) => AMBIENT_INTERACTION_NAMES.has(segment));

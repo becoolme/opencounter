@@ -1,6 +1,6 @@
 {
   "name": "opencounter",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Client for OpenCounter: count product events, successes and failures. Sends to opencounter.app or your own Worker.",
   "license": "MIT",
   "type": "module",

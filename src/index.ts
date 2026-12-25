@@ -128,6 +128,7 @@ import {
   sortGoalReportRows,
   type ConversionGoal,
 } from "./goals";
+import { EXPERIMENT_LIMITS, experimentJson, parseExperimentCreate, parseExperimentPatch } from "./experiments";
 import {
   aggregateEngagementEvents,
   decodeEngagementCursor,
@@ -1204,6 +1205,14 @@ async function webReportRead(
  * web reports. Conversion reports deliberately use retained raw rows only: archive objects do not
  * contain the derived visit links needed to tell visit conversions, boundary crossings and orphans apart.
  */
+/** Whether every id names one of the bucket's conversion goals. */
+async function goalsExist(stub: BucketStub, ids: string[]): Promise<boolean> {
+  const goals = await stub.listGoals();
+  if (!goals) return false;
+  const known = new Set(goals.map((goal) => goal.id));
+  return ids.every((id) => known.has(id));
+}
+
 async function goalReportRead(stub: BucketStub, bucket: string, goal: ConversionGoal, inputQuery: ReturnType<typeof parseGoalReportQuery> & object): Promise<Response | null> {
   const initial = inputQuery;
   const cursor = decodeGoalReportCursor(initial.cursor, goal, initial, bucket);
@@ -1664,6 +1673,37 @@ async function bucketAction(
     return json(200, { bucket, goal: goalJson(updated) });
   }
 
+  const experimentMatch = /^(GET|PATCH|DELETE) \/web\/experiments\/(ex_[a-z0-9]+)$/.exec(action);
+  if (experimentMatch) {
+    const id = experimentMatch[2]!;
+    const notFound = () => error(404, "experiment_not_found", "No such experiment");
+    if (experimentMatch[1] === "GET") {
+      const experiment = await stub.getExperiment(id);
+      return experiment ? json(200, { bucket, experiment: experimentJson(experiment) }) : notFound();
+    }
+    if (experimentMatch[1] === "DELETE") {
+      return (await stub.deleteExperiment(id)) ? json(200, { deleted: id }) : notFound();
+    }
+    const patch = parseExperimentPatch(await readJson(req));
+    if (typeof patch === "string") throw new HttpError(400, "invalid_experiment", patch);
+    if (patch.goalIds && !(await goalsExist(stub, patch.goalIds))) throw new HttpError(400, "invalid_experiment", "goals must name this bucket's conversion goals");
+    const updated = await stub.updateExperiment(id, patch);
+    if (updated === null) return notFound();
+    if (updated === "exists") return error(409, "experiment_exists", "An experiment with this key already exists");
+    if (updated === "locked") return error(409, "experiment_locked", "The key and variants can change only while the experiment is a draft");
+    if (updated === "transition") return error(409, "invalid_transition", "An experiment moves from draft to running to stopped");
+    return json(200, { bucket, experiment: experimentJson(updated) });
+  }
+  const experimentResultsMatch = /^GET \/web\/experiments\/(ex_[a-z0-9]+)\/results$/.exec(action);
+  if (experimentResultsMatch) {
+    const rawMde = q.get("mde");
+    const mde = rawMde === null ? undefined : Number(rawMde);
+    if (mde !== undefined && !(mde > 0 && mde <= 10)) throw bad("mde must be a relative change above 0 and at most 10, such as 0.1 for 10%");
+    const results = await stub.experimentResults(experimentResultsMatch[1]!, mde);
+    if (results) return json(200, { bucket, ...(results as Record<string, unknown>) });
+    return (await stub.info()) ? error(404, "experiment_not_found", "No such experiment") : missing();
+  }
+
   switch (action) {
     case "PUT /": {
       // Every bucket sits in a project: the one named here, or else one of the bucket's own name.
@@ -1811,6 +1851,21 @@ async function bucketAction(
       const identifiedOnly = boolParam(q, ["identified", "identifiedOnly", "distinctIdOnly"]);
       const active = await stub.active({ name, windowMs, identifiedOnly, asOf: now });
       return active ? json(200, active) : missing();
+    }
+    case "GET /web/experiments": {
+      const experiments = await stub.listExperiments();
+      return experiments ? json(200, { bucket, experiments: experiments.map(experimentJson) }) : missing();
+    }
+    case "POST /web/experiments": {
+      const parsed = parseExperimentCreate(await readJson(req));
+      if (typeof parsed === "string") throw new HttpError(400, "invalid_experiment", parsed);
+      if (!(await stub.info())) return missing();
+      if (!(await goalsExist(stub, parsed.goalIds))) throw new HttpError(400, "invalid_experiment", "goals must name this bucket's conversion goals");
+      const created = await stub.createExperiment(`ex_${randomHex(8)}`, parsed);
+      if (created === null) return missing();
+      if (created === "full") return error(409, "too_many_experiments", `A bucket can have at most ${EXPERIMENT_LIMITS.maxExperiments} experiments`);
+      if (created === "exists") return error(409, "experiment_exists", "An experiment with this key already exists");
+      return json(201, { bucket, experiment: experimentJson(created) });
     }
     case "GET /web/goals": {
       const goals = await stub.listGoals();

@@ -115,7 +115,7 @@ describe("conversion goal definitions", () => {
       props: { plan: "free", trial: true },
     });
     expect(parseGoalCreate({ name: "Pricing", route: "/pricing/:plan" })).toMatchObject({ kind: "route", route: "/pricing/:plan" });
-    expect(parseGoalCreate({ name: "Bad", event: "$pv" })).toBe("event must be an ordinary event name, not $pv");
+    expect(parseGoalCreate({ name: "Bad", event: "$pv" })).toBe("event must be an ordinary event name, not $pv or $exp");
     expect(parseGoalCreate({ name: "Bad", event: "signup", route: "/x" })).toBe("pass exactly one of event or route");
     expect(parseGoalCreate({ name: "Bad", event: "signup", props: { nested: {} } })).toBe("props.nested must be a string, number, boolean or null");
     const proto = parseGoalCreate({ name: "Proto", event: "signup", props: JSON.parse('{"__proto__":"safe"}') });

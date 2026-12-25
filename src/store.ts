@@ -28,6 +28,7 @@ import type { WebContext } from "./web";
 import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoint, type ChartSeriesConfig, type ChartSeriesData, MAX_DRAWN_SERIES } from "./charts";
 import type { WebReportEventRow, WebReportFields } from "./report";
 import { GOAL_LIMITS, type ConversionGoal, type ConversionGoalInput } from "./goal-types";
+import { EXPERIMENT_LIMITS, type Experiment, type ExperimentCounts, type ExperimentInput, type ExperimentPatch, type ExperimentStatus, type ExperimentVariant } from "./experiments";
 import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
 import {
   MAX_PROPERTY_ROLLUP_VALUES,
@@ -556,6 +557,53 @@ function conversionGoal(row: ConversionGoalRow): ConversionGoal {
   };
 }
 
+interface ExperimentRow {
+  id: string;
+  key: string;
+  name: string;
+  variants: string;
+  goal_ids: string;
+  status: string;
+  started_at: number | null;
+  ended_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function parseJsonList<T>(raw: string): T[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function experimentRow(row: ExperimentRow): Experiment {
+  const status: ExperimentStatus = row.status === "running" || row.status === "stopped" ? row.status : "draft";
+  return {
+    id: row.id,
+    key: row.key,
+    name: row.name,
+    variants: parseJsonList<ExperimentVariant>(row.variants),
+    goalIds: parseJsonList<string>(row.goal_ids),
+    status,
+    startedAt: row.started_at === null ? null : iso(Number(row.started_at)),
+    endedAt: row.ended_at === null ? null : iso(Number(row.ended_at)),
+    createdAt: iso(Number(row.created_at)),
+    updatedAt: iso(Number(row.updated_at)),
+  };
+}
+
+/** One unit's assignment, and the goals it reached, from one event of a running experiment. */
+export interface ExperimentObservation {
+  experimentId: string;
+  variant: string;
+  unit: string;
+  day: number;
+  goalIds: string[];
+}
+
 export interface ApiKey {
   id: string;
   access: Access;
@@ -843,6 +891,41 @@ const GOAL_SCHEMA = [
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+];
+
+/**
+ * A/B experiments, and per experiment the units that carried a variant and the units that reached
+ * each goal. A unit is a salted daily visitor hash, or a salted hash of a distinctId. A unit keeps the
+ * first variant it was seen with; conversions count only under that variant.
+ */
+const EXPERIMENT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS experiments (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    variants TEXT NOT NULL,
+    goal_ids TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at INTEGER,
+    ended_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS experiment_units (
+    experiment_id TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    PRIMARY KEY (experiment_id, unit)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS experiment_conversions (
+    experiment_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    PRIMARY KEY (experiment_id, goal_id, unit)
+  ) WITHOUT ROWID`,
 ];
 
 // Added after the first release, so it is also created for buckets that already exist.
@@ -1453,6 +1536,7 @@ export class Store {
     for (const statement of VISIT_SCHEMA) this.sql.exec(statement);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS events_visitor_ts ON events (visitor, ts) WHERE visitor IS NOT NULL`);
     for (const statement of GOAL_SCHEMA) this.sql.exec(statement);
+    for (const statement of EXPERIMENT_SCHEMA) this.sql.exec(statement);
     // Visits are derived only for writes after this version first opened the bucket. Earlier raw
     // events are not backfilled. A bucket with no events or counts yet has no such gap at all.
     if (this.getMeta("visits_since") === null) {
@@ -2568,6 +2652,136 @@ export class Store {
     const found = this.sql.exec(`SELECT 1 AS x FROM conversion_goals WHERE id = ?`, id).toArray().length > 0;
     if (found) this.sql.exec(`DELETE FROM conversion_goals WHERE id = ?`, id);
     return found;
+  }
+
+  listExperiments(): Experiment[] {
+    return this.sql
+      .exec<ExperimentRow>(`SELECT * FROM experiments ORDER BY created_at DESC, id`)
+      .toArray()
+      .map(experimentRow);
+  }
+
+  getExperiment(id: string): Experiment | null {
+    const row = this.sql.exec<ExperimentRow>(`SELECT * FROM experiments WHERE id = ?`, id).toArray()[0];
+    return row ? experimentRow(row) : null;
+  }
+
+  private experimentKeyTaken(key: string, exceptId: string | null = null): boolean {
+    return this.sql.exec(`SELECT 1 AS x FROM experiments WHERE key = ? AND id IS NOT ?`, key, exceptId).toArray().length > 0;
+  }
+
+  createExperiment(id: string, input: ExperimentInput, now: number): Experiment | "exists" | "full" {
+    if (this.sql.exec(`SELECT 1 AS x FROM experiments WHERE id = ?`, id).toArray().length) return "exists";
+    if (Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM experiments`).toArray()[0]?.n ?? 0) >= EXPERIMENT_LIMITS.maxExperiments) return "full";
+    if (this.experimentKeyTaken(input.key)) return "exists";
+    this.sql.exec(
+      `INSERT INTO experiments (id, key, name, variants, goal_ids, status, started_at, ended_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'draft', NULL, NULL, ?, ?)`,
+      id,
+      input.key,
+      input.name,
+      JSON.stringify(input.variants),
+      JSON.stringify(input.goalIds),
+      now,
+      now,
+    );
+    return this.getExperiment(id)!;
+  }
+
+  /**
+   * Applies an update. The key and variants change only in draft; status moves draft to running
+   * to stopped. Null when the experiment does not exist.
+   */
+  updateExperiment(id: string, patch: ExperimentPatch, now: number): Experiment | "exists" | "locked" | "transition" | null {
+    const current = this.getExperiment(id);
+    if (!current) return null;
+    if (current.status !== "draft" && (patch.key !== undefined || patch.variants !== undefined)) return "locked";
+    let status = current.status;
+    let startedAt = current.startedAt === null ? null : Date.parse(current.startedAt);
+    let endedAt = current.endedAt === null ? null : Date.parse(current.endedAt);
+    if (patch.status !== undefined && patch.status !== current.status) {
+      if (patch.status === "running" && current.status === "draft") {
+        status = "running";
+        startedAt = now;
+      } else if (patch.status === "stopped" && current.status === "running") {
+        status = "stopped";
+        endedAt = now;
+      } else {
+        return "transition";
+      }
+    }
+    const key = patch.key ?? current.key;
+    if (this.experimentKeyTaken(key, id)) return "exists";
+    this.sql.exec(
+      `UPDATE experiments SET key = ?, name = ?, variants = ?, goal_ids = ?, status = ?, started_at = ?, ended_at = ?, updated_at = ? WHERE id = ?`,
+      key,
+      patch.name ?? current.name,
+      JSON.stringify(patch.variants ?? current.variants),
+      JSON.stringify(patch.goalIds ?? current.goalIds),
+      status,
+      startedAt,
+      endedAt,
+      now,
+      id,
+    );
+    return this.getExperiment(id);
+  }
+
+  deleteExperiment(id: string): boolean {
+    const found = this.sql.exec(`SELECT 1 AS x FROM experiments WHERE id = ?`, id).toArray().length > 0;
+    if (!found) return false;
+    this.sql.exec(`DELETE FROM experiment_conversions WHERE experiment_id = ?`, id);
+    this.sql.exec(`DELETE FROM experiment_units WHERE experiment_id = ?`, id);
+    this.sql.exec(`DELETE FROM experiments WHERE id = ?`, id);
+    return true;
+  }
+
+  /**
+   * Records units and conversions. A unit keeps the variant it was first seen with; a conversion
+   * counts once per unit and goal, and only when it carries that variant.
+   */
+  recordExperimentObservations(observations: ExperimentObservation[]): void {
+    if (!observations.length) return;
+    this.transaction(() => {
+      for (const o of observations) {
+        this.sql.exec(
+          `INSERT INTO experiment_units (experiment_id, unit, variant, day) VALUES (?, ?, ?, ?) ON CONFLICT (experiment_id, unit) DO NOTHING`,
+          o.experimentId,
+          o.unit,
+          o.variant,
+          o.day,
+        );
+        if (!o.goalIds.length) continue;
+        const assigned = this.sql
+          .exec<{ variant: string }>(`SELECT variant FROM experiment_units WHERE experiment_id = ? AND unit = ?`, o.experimentId, o.unit)
+          .toArray()[0]?.variant;
+        if (assigned !== o.variant) continue;
+        for (const goalId of o.goalIds) {
+          this.sql.exec(
+            `INSERT INTO experiment_conversions (experiment_id, goal_id, unit, variant, day) VALUES (?, ?, ?, ?, ?) ON CONFLICT (experiment_id, goal_id, unit) DO NOTHING`,
+            o.experimentId,
+            goalId,
+            o.unit,
+            o.variant,
+            o.day,
+          );
+        }
+      }
+    });
+  }
+
+  experimentCounts(id: string): ExperimentCounts {
+    const units: Record<string, number> = {};
+    for (const row of this.sql.exec<{ variant: string; n: number }>(`SELECT variant, COUNT(*) AS n FROM experiment_units WHERE experiment_id = ? GROUP BY variant`, id)) {
+      units[row.variant] = Number(row.n);
+    }
+    const conversions: Record<string, Record<string, number>> = {};
+    for (const row of this.sql.exec<{ goal_id: string; variant: string; n: number }>(
+      `SELECT goal_id, variant, COUNT(*) AS n FROM experiment_conversions WHERE experiment_id = ? GROUP BY goal_id, variant`,
+      id,
+    )) {
+      (conversions[row.goal_id] ??= {})[row.variant] = Number(row.n);
+    }
+    return { units, conversions };
   }
 
   createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {
