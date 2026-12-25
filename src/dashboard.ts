@@ -822,6 +822,37 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .wrow .c{text-align:right;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
 .wrow .c.m{color:var(--muted)}
 .wfoot{margin:0;padding:8px 14px 10px;color:var(--muted);font-size:12px}
+.xrow.on{background:var(--bg)}
+.xpick{padding:0;border:0;background:none;color:var(--ink);font:inherit;font-weight:500;text-align:left;cursor:pointer}
+.xpick:hover{text-decoration:underline}
+.astate.draft{background:var(--track);color:var(--muted)}
+.astate.running{background:var(--green-bg, var(--track));color:var(--green-ink)}
+.astate.stopped{background:var(--track);color:var(--ink2)}
+.xunits{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));border-top:1px solid var(--line2)}
+.xunits .kpi{border-left:1px solid var(--line2)}
+.xunits .kpi:first-child{border-left:0}
+.xunits .kpi .v{font-size:26px}
+.xunits .kpi .s{font-size:12px;color:var(--muted)}
+.xgoal{border-top:1px solid var(--line);padding-top:12px}
+.xgh{display:flex;align-items:center;gap:8px;padding:0 14px 8px;font-size:13.5px}
+.xprog{display:grid;grid-template-columns:auto minmax(80px,1fr) auto;gap:10px;align-items:center;padding:0 14px 10px;color:var(--muted);font-size:12.5px}
+.xprog .track{height:4px;background:var(--track);position:relative}
+.xprog .track i{position:absolute;left:0;top:0;bottom:0;background:var(--green)}
+.xtable .wrow{grid-template-columns:minmax(0,1fr) 72px 64px 64px 64px minmax(90px,160px) 52px 128px}
+.ci{position:relative;display:block;height:10px}
+.ci b{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--line)}
+.ci i{position:absolute;top:3px;height:4px;border-radius:2px;background:var(--muted)}
+.ci i.up{background:var(--green)}
+.ci i.down{background:var(--fail)}
+.apreview.xcode{margin:0 18px 14px;white-space:pre-wrap;word-break:break-word}
+.xhow{border-top:1px solid var(--line2);padding:8px 14px 0}
+.xhow summary{cursor:pointer;color:var(--muted);font-size:12.5px;padding-bottom:8px}
+.xhow .apreview.xcode{margin:0 0 14px}
+.xg{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
+.xgoals{display:flex;flex-wrap:wrap;gap:4px 14px}
+.dnote{margin:0;color:var(--muted);font-size:12px}
+@media (max-width:860px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 60px 56px 60px 56px 48px;}.xtable .wrow>:nth-child(6),.xtable .wrow>:nth-child(8){display:none}}
+@media (max-width:560px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 64px 60px 52px}.xtable .wrow>:nth-child(2),.xtable .wrow>:nth-child(3){display:none}}
 .wempty{padding:18px;margin:0;color:var(--muted);font-size:12.5px}
 .werror{padding:18px;margin:0;color:var(--fail-ink);font-size:12.5px}
 .wactions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
@@ -1677,7 +1708,7 @@ async function start() {
 function projectOf(bucket) { return side.projects.find((p) => p.buckets.includes(bucket)) || null; }
 
 /**
- * #p/name, with /retention or /web, and ?b=a,b to show only some of the project's buckets;
+ * #p/name, with /retention, /web, /alerts or /experiments, and ?b=a,b to show only some of the project's buckets;
  * the web view also carries its non-secret range, breakdown and filter state in the hash.
  * #retention for the global level; #keys for keys, which belong to no project; #new and #new/project to create a project or a
  * bucket. The older #b/name opens the bucket's project with that bucket picked.
@@ -1700,7 +1731,7 @@ function parseHash() {
   }
   // Keys are not tied to a project; older project and bucket key links open the one keys page.
   if (/^#(p|b)[/][^/]+[/]keys$/.test(h)) return { kind: "global", name: "", tab: "keys", sel: [] };
-  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys|alerts|web))?$/.exec(h);
+  const m = /^#(p|b)[/]([^/]+)(?:[/](retention|keys|alerts|web|experiments))?$/.exec(h);
   if (m) {
     const name = decodeURIComponent(m[2]);
     const tab = m[3] || "overview";
@@ -1779,6 +1810,7 @@ function renderBar() {
   const tabs = el("nav", { class: "tabs", "aria-label": "Dashboard" },
     el("a", { href: target("overview"), "aria-current": !making && tab === "overview" ? "page" : null, text: "Overview" }),
     el("a", { href: target("web"), "aria-current": !making && tab === "web" ? "page" : null, text: "Web" }),
+    el("a", { href: target("experiments"), "aria-current": !making && tab === "experiments" ? "page" : null, text: "Experiments" }),
     el("a", { href: target("alerts"), "aria-current": !making && tab === "alerts" ? "page" : null, text: "Alerts" }),
     el("a", { href: target("retention"), "aria-current": !making && tab === "retention" ? "page" : null, text: "Retention" }),
     el("a", { href: target("keys"), "aria-current": !making && tab === "keys" ? "page" : null, text: "Keys" }),
@@ -1974,7 +2006,7 @@ function route() {
     cancelWebAnalytics();
     const page = el("div", {});
     mainEl.append(page);
-    (view.tab === "retention" ? retentionPage : view.tab === "alerts" ? (p) => alertsPage(view, p) : keysPage)(page);
+    (view.tab === "retention" ? retentionPage : view.tab === "alerts" ? (p) => alertsPage(view, p) : view.tab === "experiments" ? (p) => experimentsPage(view, p) : keysPage)(page);
     return;
   }
   cancelWebAnalytics();
@@ -4661,6 +4693,405 @@ async function shareForm(meta, sh) {
     ranges: rangeBoxes.filter((b) => b.checked).map((b) => b.value),
     live: live.checked,
   };
+}
+
+/* ---------------- Experiments ---------------- */
+
+/**
+ * A/B experiments of one bucket at a time: the list, one experiment's results against its control,
+ * and the form that defines it. Results come from the aggregate results endpoint only; nothing here
+ * reads raw events. The picked bucket and experiment ride in the hash as eb and x.
+ */
+function experimentsPage(v, main) {
+  const enc = encodeURIComponent;
+  const buckets = shownBuckets(v).filter((b) => side.buckets.some((x) => x.name === b));
+  if (!buckets.length) {
+    main.replaceChildren(el("div", { class: "panel" }, el("p", { class: "empty", text: "No buckets in this view." })));
+    return;
+  }
+  const seq = loadSeq;
+  const wanted = new URLSearchParams(location.hash.split("?")[1] || "");
+  const state = {
+    bucket: buckets.includes(wanted.get("eb")) ? wanted.get("eb") : buckets[0],
+    list: null,
+    listError: null,
+    goals: [],
+    picked: wanted.get("x"),
+    results: null,
+    resultsError: null,
+    mde: 0.1,
+    editing: null,
+  };
+  let listSeq = 0;
+  let resultsSeq = 0;
+  const root = () => "/v1/buckets/" + enc(state.bucket);
+  const stale = () => seq !== loadSeq;
+  const picked = () => state.list ? state.list.find((x) => x.id === state.picked) || null : null;
+  const goalName = (id) => {
+    const goal = state.goals.find((g) => g.id === id);
+    return goal ? goal.name : id;
+  };
+  const pct = (value, digits = 1) => value === null || value === undefined ? "—" : (value * 100).toFixed(digits) + "%";
+  const signed = (value, digits = 1) => value === null || value === undefined ? "—" : (value > 0 ? "+" : value < 0 ? "−" : "") + Math.abs(value * 100).toFixed(digits) + "%";
+  const interval = (pair) => pair ? "[" + signed(pair[0]) + ", " + signed(pair[1]) + "]" : "";
+  const pText = (p) => p === null || p === undefined ? "—" : p < 0.001 ? "<0.001" : p.toFixed(3);
+
+  /** Keeps the picked bucket and experiment in the hash without a navigation. */
+  const remember = () => {
+    const [h, qs] = location.hash.split("?");
+    const params = new URLSearchParams(qs || "");
+    if (buckets.length > 1) params.set("eb", state.bucket); else params.delete("eb");
+    if (state.picked) params.set("x", state.picked); else params.delete("x");
+    const q = params.toString();
+    try { history.replaceState(null, "", (h || "#") + (q ? "?" + q : "")); } catch {}
+  };
+
+  /* ---- the form ---- */
+  const keyInput = el("input", { type: "text", maxlength: "50", required: true, placeholder: "pricing-layout", pattern: "[A-Za-z0-9](?:[A-Za-z0-9_]|-)*" });
+  const nameInput = el("input", { type: "text", maxlength: "100", required: true, placeholder: "Pricing page layout" });
+  const variantsInput = el("input", { type: "text", required: true, value: "control, treatment", placeholder: "control, green or control:1, green:3" });
+  const syncPrimary = () => { for (const box of goalBoxes) box.disabled = box.value === primarySelect.value; };
+  const primarySelect = el("select", { "aria-label": "Primary goal", onchange: () => syncPrimary() });
+  const extraGoals = el("div", { class: "xgoals" });
+  let goalBoxes = [];
+  const goalsHelp = el("span", { class: "msg" });
+  const formMsg = el("span", { class: "msg" });
+  const lockNote = el("p", { class: "dnote", hidden: true, text: "Key and variants are locked once an experiment starts. Name and goals can still change; a goal added later counts from then on." });
+  const saveBtn = el("button", { class: "btn primary small", type: "submit", text: "Create experiment" });
+  const keyLabel = el("label", {}, "Key (used in code and events)", keyInput);
+  const variantsLabel = el("label", {}, "Variants, control first (optional :weight)", variantsInput);
+
+  /** "a, b:3" to the API's variant list; a string when the variant has no weight. */
+  const parseVariants = (text) => text.split(",").map((part) => part.trim()).filter(Boolean).map((part) => {
+    const at = part.lastIndexOf(":");
+    if (at < 0) return part;
+    const weight = Number(part.slice(at + 1).trim());
+    return { key: part.slice(0, at).trim(), weight: Number.isFinite(weight) ? weight : NaN };
+  });
+  const variantsText = (variants) => {
+    const same = variants.every((x) => x.weight === variants[0].weight);
+    return variants.map((x) => same ? x.key : x.key + ":" + x.weight).join(", ");
+  };
+
+  const fillGoals = (chosen) => {
+    primarySelect.replaceChildren(...state.goals.map((g) => el("option", { value: g.id, text: g.name })));
+    if (chosen.length) primarySelect.value = chosen[0];
+    goalBoxes = state.goals.map((g) => {
+      const box = el("input", { type: "checkbox", value: g.id });
+      box.checked = chosen.slice(1).includes(g.id);
+      return box;
+    });
+    extraGoals.replaceChildren(...goalBoxes.map((box, i) => el("label", { class: "chk" }, box, state.goals[i].name)));
+    syncPrimary();
+    goalsHelp.textContent = state.goals.length ? "" : "This bucket has no conversion goals yet. Define one on the Web tab first: experiments measure goals.";
+    goalsHelp.className = state.goals.length ? "msg" : "msg bad";
+  };
+  const chosenGoals = () => {
+    const primary = primarySelect.value;
+    const extra = goalBoxes.filter((box) => box.checked && box.value !== primary).map((box) => box.value);
+    return primary ? [primary, ...extra] : [];
+  };
+
+  const form = el("form", { class: "mform", onsubmit: async (event) => {
+    event.preventDefault();
+    const editing = state.editing;
+    const locked = editing && editing.status !== "draft";
+    const body = { name: nameInput.value.trim(), goals: chosenGoals() };
+    if (!locked) {
+      body.key = keyInput.value.trim();
+      body.variants = parseVariants(variantsInput.value);
+      if (body.variants.length < 2) {
+        formMsg.className = "msg bad";
+        formMsg.textContent = "List at least two variants, separated by commas.";
+        return;
+      }
+    }
+    if (!body.goals.length) {
+      formMsg.className = "msg bad";
+      formMsg.textContent = "Pick a primary goal.";
+      return;
+    }
+    saveBtn.disabled = true;
+    formMsg.className = "msg";
+    formMsg.textContent = "Saving…";
+    try {
+      const saved = await api(root() + "/web/experiments" + (editing ? "/" + enc(editing.id) : ""), editing ? "PATCH" : "POST", body);
+      saveBtn.disabled = false;
+      closeForm();
+      state.picked = saved.experiment.id;
+      readList();
+    } catch (x) {
+      saveBtn.disabled = false;
+      if (fail(x)) return;
+      formMsg.className = "msg bad";
+      formMsg.textContent = x.message;
+    }
+  } },
+    el("div", { class: "two" }, el("label", {}, "Name", nameInput), keyLabel),
+    variantsLabel,
+    el("label", {}, "Primary goal (decides the experiment)", primarySelect),
+    el("div", { class: "xg" }, el("span", { class: "xgl", text: "Other goals to watch" }), extraGoals),
+    goalsHelp,
+    lockNote,
+    el("div", { class: "row" }, saveBtn, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => closeForm() }), formMsg));
+  const sheet = sideSheet(form, () => closeForm());
+  const openForm = (experiment) => {
+    state.editing = experiment;
+    const locked = experiment && experiment.status !== "draft";
+    nameInput.value = experiment ? experiment.name : "";
+    keyInput.value = experiment ? experiment.key : "";
+    variantsInput.value = experiment ? variantsText(experiment.variants) : "control, treatment";
+    keyInput.disabled = !!locked;
+    variantsInput.disabled = !!locked;
+    lockNote.hidden = !locked;
+    fillGoals(experiment ? experiment.goals : state.goals.length ? [state.goals[0].id] : []);
+    saveBtn.textContent = experiment ? "Save experiment" : "Create experiment";
+    formMsg.className = "msg";
+    formMsg.textContent = "";
+    sheet.open(experiment ? "Edit experiment" : "New experiment");
+    nameInput.focus();
+  };
+  const closeForm = () => {
+    state.editing = null;
+    sheet.close();
+  };
+
+  /* ---- reading ---- */
+  const readList = async () => {
+    const my = ++listSeq;
+    state.list = null;
+    state.listError = null;
+    draw();
+    try {
+      const [body, goals] = await Promise.all([
+        api(root() + "/web/experiments"),
+        api(root() + "/web/goals").catch((x) => { soft(x); return { goals: [] }; }),
+      ]);
+      if (stale() || my !== listSeq) return;
+      state.list = Array.isArray(body.experiments) ? body.experiments : [];
+      state.goals = Array.isArray(goals.goals) ? goals.goals : [];
+      if (!picked()) state.picked = state.list.length ? state.list[0].id : null;
+      remember();
+      draw();
+      readResults();
+    } catch (x) {
+      if (stale() || my !== listSeq) return;
+      if (fail(x)) return;
+      state.listError = x;
+      draw();
+    }
+  };
+  const readResults = async () => {
+    const experiment = picked();
+    const my = ++resultsSeq;
+    state.results = null;
+    state.resultsError = null;
+    drawDetail();
+    if (!experiment || experiment.status === "draft") return;
+    try {
+      const body = await api(root() + "/web/experiments/" + enc(experiment.id) + "/results?mde=" + state.mde);
+      if (stale() || my !== resultsSeq) return;
+      state.results = body;
+      drawDetail();
+    } catch (x) {
+      if (stale() || my !== resultsSeq) return;
+      if (fail(x)) return;
+      state.resultsError = x;
+      drawDetail();
+    }
+  };
+
+  /* ---- actions ---- */
+  const act = async (experiment, method, body) => {
+    try {
+      await api(root() + "/web/experiments/" + enc(experiment.id), method, body);
+      if (method === "DELETE") state.picked = null;
+      readList();
+    } catch (x) {
+      if (!fail(x)) notice(x.message);
+    }
+  };
+  const start = async (experiment) => {
+    if (!(await ask("Start “" + experiment.name + "”? Counting begins now; events sent before this moment are not counted. Key and variants lock once it starts.", "Start", false))) return;
+    act(experiment, "PATCH", { status: "running" });
+  };
+  const stop = async (experiment) => {
+    if (!(await ask("Stop “" + experiment.name + "”? Counting ends now, the results stay, and a stopped experiment cannot be restarted.", "Stop"))) return;
+    act(experiment, "PATCH", { status: "stopped" });
+  };
+  const remove = async (experiment) => {
+    if (!(await ask("Delete “" + experiment.name + "” and its counts? Stored events are unaffected, but the results cannot be recovered.", "Delete"))) return;
+    act(experiment, "DELETE");
+  };
+
+  /* ---- drawing ---- */
+  const count = el("span", { class: "s", text: "" });
+  const listBox = el("div", {});
+  const detail = el("section", { class: "panel", "aria-label": "Experiment results", hidden: true });
+  const addBtn = el("button", { class: "btn small", type: "button", text: "New experiment", onclick: () => openForm(null) });
+  const bucketSelect = el("select", { "aria-label": "Experiment bucket", onchange: () => {
+    state.bucket = bucketSelect.value;
+    state.picked = null;
+    readList();
+  } }, buckets.map((b) => el("option", { value: b, text: b })));
+  bucketSelect.value = state.bucket;
+  const picker = buckets.length > 1 ? el("label", { class: "s" }, "Bucket ", bucketSelect) : null;
+
+  const statusText = (x) => x.status === "running" ? "running" : x.status === "stopped" ? "stopped" : "draft";
+  const when = (x) => x.status === "draft" ? "created " + stamp(Date.parse(x.createdAt))
+    : x.status === "running" ? "since " + stamp(Date.parse(x.startedAt))
+    : stamp(Date.parse(x.startedAt)) + " – " + stamp(Date.parse(x.endedAt));
+  const row = (x) => el("div", { class: "arow xrow" + (x.id === state.picked ? " on" : "") },
+    el("div", { class: "an" },
+      el("button", { type: "button", class: "xpick", "aria-current": x.id === state.picked ? "true" : null, text: x.name, onclick: () => {
+        state.picked = x.id;
+        remember();
+        draw();
+        readResults();
+      } }),
+      el("span", { text: x.key + " · " + x.variants.map((variant) => variant.key).join(" / ") })),
+    el("span", { class: "astate " + x.status, text: statusText(x) }),
+    el("div", { class: "ad" }, el("span", { text: when(x) }), el("span", { text: goalName(x.goals[0]) + (x.goals.length > 1 ? " +" + (x.goals.length - 1) : "") })),
+    el("div", { class: "aacts" }));
+
+  function draw() {
+    count.textContent = state.list ? String(state.list.length) : "";
+    if (state.listError) {
+      const restricted = state.listError.status === 401 || state.listError.status === 403;
+      listBox.replaceChildren(el("p", { class: restricted ? "wempty" : "werror", text: restricted ? "Restricted: this access level cannot read experiments for " + state.bucket + "." : state.listError.message }));
+    } else if (!state.list) {
+      listBox.replaceChildren(el("p", { class: "wempty", text: "Loading experiments…" }));
+    } else if (!state.list.length) {
+      listBox.replaceChildren(el("p", { class: "wempty", text: "No experiments in " + state.bucket + " yet. Create one, add the assignment to your code, then start it." }));
+    } else {
+      listBox.replaceChildren(...state.list.map(row));
+    }
+    drawDetail();
+  }
+
+  /** How to assign this experiment's variants, for the SDK and the browser tracker. */
+  const snippet = (x) => {
+    const variants = JSON.stringify(x.variants.map((variant) => variant.weight === x.variants[0].weight && x.variants.every((y) => y.weight === x.variants[0].weight) ? variant.key : { key: variant.key, weight: variant.weight }));
+    return el("pre", { class: "apreview xcode", text:
+      "// Server (opencounter SDK): the same user always gets the same variant\\n" +
+      "const variant = counter.experiment(" + JSON.stringify(x.key) + ", " + variants + ", { distinctId: user.id });\\n" +
+      "counter.track(\\"signup_completed\\", { distinctId: user.id, exp: { " + JSON.stringify(x.key) + ": variant } });\\n\\n" +
+      "// Browser (tracker.js): call it on every page whose events should count\\n" +
+      "const variant = window.opencounter.experiment(" + JSON.stringify(x.key) + ", " + variants + ");" });
+  };
+
+  /** A lift interval drawn against zero; scale is the largest absolute end shown in this goal. */
+  const liftBar = (pair, scale) => {
+    if (!pair) return el("span", { class: "ci" });
+    const at = (value) => Math.max(0, Math.min(100, 50 + (value / scale) * 50));
+    const lo = at(pair[0]);
+    const hi = at(pair[1]);
+    const tone = pair[0] > 0 ? " up" : pair[1] < 0 ? " down" : "";
+    return el("span", { class: "ci", title: "95% interval of the lift: " + interval(pair) },
+      el("b", {}),
+      el("i", { class: tone.trim() || null, style: "left:" + lo.toFixed(2) + "%;width:" + Math.max(0.8, hi - lo).toFixed(2) + "%" }));
+  };
+
+  const verdict = (variant, enough) => {
+    if (variant.pValue === null || variant.pValue === undefined) return { cls: "", text: "no data yet" };
+    if (variant.pValue < 0.05) return { cls: variant.difference > 0 ? "running" : "firing", text: (variant.difference > 0 ? "better" : "worse") + (enough ? "" : " · early") };
+    return { cls: "", text: enough ? "no clear difference" : "keep collecting" };
+  };
+
+  const goalBlock = (goal) => {
+    const control = goal.variants.find((variant) => variant.control);
+    const smallest = Math.min(...goal.variants.map((variant) => variant.units));
+    const required = goal.requiredUnitsPerVariant;
+    const enough = required !== null && smallest >= required;
+    const scale = Math.max(0.05, ...goal.variants.flatMap((variant) => variant.liftInterval ? variant.liftInterval.map(Math.abs) : []));
+    const progress = required === null
+      ? el("p", { class: "wfoot", text: control && control.units > 0 ? "No conversions in the control yet, so the sample needed cannot be estimated." : "Waiting for the first units." })
+      : el("div", { class: "xprog" },
+        el("span", { text: smallest.toLocaleString() + " of " + required.toLocaleString() + " units per variant to detect a " + Math.round(state.mde * 100) + "% lift" }),
+        el("span", { class: "track" }, el("i", { style: "width:" + Math.min(100, (smallest / required) * 100).toFixed(1) + "%" })),
+        el("span", { class: "s", text: enough ? "sample reached" : Math.round(Math.min(100, (smallest / required) * 100)) + "%" }));
+    return el("div", { class: "xgoal" },
+      el("div", { class: "xgh" }, el("b", { text: goal.name || goal.goal }), goal.primary ? el("span", { class: "xtag", text: "primary" }) : null),
+      progress,
+      el("div", { class: "wrows xtable" },
+        el("div", { class: "wrow h" },
+          el("span", { text: "Variant" }), el("span", { class: "c", text: "Units" }), el("span", { class: "c", text: "Conv." }), el("span", { class: "c", text: "Rate" }),
+          el("span", { class: "c", text: "Lift" }), el("span", { text: "95% interval" }), el("span", { class: "c", text: "p" }), el("span", { text: "" })),
+        goal.variants.map((variant) => {
+          const v2 = variant.control ? null : verdict(variant, enough);
+          return el("div", { class: "wrow" },
+            el("span", { class: "k" }, el("span", { text: variant.key + (variant.control && variant.key !== "control" ? " (control)" : "") })),
+            el("span", { class: "c", text: variant.units.toLocaleString() }),
+            el("span", { class: "c", text: variant.conversions.toLocaleString() }),
+            el("span", { class: "c", text: pct(variant.rate, 2) }),
+            el("span", { class: "c", text: variant.control ? "" : signed(variant.lift) }),
+            variant.control ? el("span", { class: "ci" }) : liftBar(variant.liftInterval, scale),
+            el("span", { class: "c m", text: variant.control ? "" : pText(variant.pValue) }),
+            v2 ? el("span", { class: "astate " + v2.cls, text: v2.text }) : el("span", {}));
+        })));
+  };
+
+  function drawDetail() {
+    const x = picked();
+    detail.hidden = !x;
+    if (!x) { detail.replaceChildren(); return; }
+    const acts = [];
+    if (x.status === "draft") acts.push(el("button", { class: "btn primary small", type: "button", text: "Start", onclick: () => start(x) }));
+    if (x.status === "running") acts.push(el("button", { class: "btn small", type: "button", text: "Stop", onclick: () => stop(x) }));
+    acts.push(el("button", { class: "btn small", type: "button", text: "Edit", onclick: () => openForm(x) }));
+    acts.push(el("button", { class: "btn small danger", type: "button", text: "Delete", onclick: () => remove(x) }));
+    const weightSum = x.variants.reduce((sum, variant) => sum + variant.weight, 0);
+    const pieces = [
+      el("div", { class: "phead" },
+        el("span", { class: "ctitle" }, el("span", { class: "t", text: x.name }), el("span", { class: "s", text: x.key + " · " + statusText(x) + " · " + when(x) })),
+        el("span", { class: "wactions" }, ...acts)),
+      el("div", { class: "webmeta" },
+        el("span", { text: "Split " + x.variants.map((variant) => variant.key + " " + Math.round((variant.weight / weightSum) * 100) + "%").join(" · ") }),
+        el("span", { class: "x", text: "·" }),
+        el("span", { text: "Goals " + x.goals.map(goalName).join(", ") })),
+    ];
+    if (x.status === "draft") {
+      pieces.push(el("p", { class: "webnote", text: "Nothing is counted while this is a draft. Add the assignment below to your code, deploy it, then start the experiment." }));
+      pieces.push(snippet(x));
+      detail.replaceChildren(...pieces);
+      return;
+    }
+    const mdeSelect = el("select", { "aria-label": "Smallest lift to detect", onchange: () => {
+      state.mde = Number(mdeSelect.value);
+      readResults();
+    } }, [0.02, 0.05, 0.1, 0.2, 0.5].map((value) => el("option", { value: String(value), text: Math.round(value * 100) + "% lift" })));
+    mdeSelect.value = String(state.mde);
+    pieces.push(el("div", { class: "webmeta" }, el("label", {}, "Plan the sample for a ", mdeSelect)));
+    if (state.resultsError) pieces.push(el("p", { class: "werror", text: state.resultsError.message }));
+    else if (!state.results) pieces.push(el("p", { class: "wempty", text: "Loading results…" }));
+    else {
+      const r = state.results;
+      const total = r.units.reduce((sum, unit) => sum + unit.units, 0);
+      if (r.sampleRatio && r.sampleRatio.mismatch) {
+        pieces.push(el("p", { class: "webnote partial", text: "Sample ratio mismatch: the units per variant are far from the configured split (p " + pText(r.sampleRatio.pValue) + "). Assignment or tracking is likely broken, for example one variant failing to send events, so these results are unreliable until it is fixed." }));
+      }
+      pieces.push(el("div", { class: "xunits" }, r.units.map((unit) => el("div", { class: "kpi xkpi" },
+        el("span", { class: "l", text: unit.key }),
+        el("span", { class: "v", text: unit.units.toLocaleString() }),
+        el("span", { class: "s", text: (total ? pct(unit.units / total) : "—") + " of units · planned " + Math.round((unit.weight / weightSum) * 100) + "%" })))));
+      if (!total) pieces.push(el("p", { class: "webnote", text: "No units yet. Units appear once events carrying this experiment's assignment arrive (the $exp exposure or any event with exp)." }));
+      for (const goal of r.goals) pieces.push(goalBlock(goal));
+      pieces.push(el("p", { class: "wfoot", text: "Each variant is compared with the control by a two-sided two-proportion z-test. Lift is relative to the control's rate; the bar is its 95% interval against zero. Decide the sample before you start and read the result once it is reached: stopping as soon as p dips under 0.05 overstates wins. Anonymous visitors count as a new unit each UTC day; send a distinctId for per-user results." }));
+    }
+    pieces.push(el("details", { class: "xhow" }, el("summary", { text: "How to assign variants in code" }), snippet(x)));
+    detail.replaceChildren(...pieces);
+  }
+
+  main.replaceChildren(el("div", { class: "stack" },
+    el("div", { style: "max-width:820px" },
+      el("div", { class: "crumb", text: "Experiments" }),
+      el("h1", { text: "Experiments" }),
+      el("p", { class: "lede", text: "Compare variants of one change against your conversion goals. Define the experiment, assign variants in code with the SDK or the browser tracker, then start it; each bucket counts units and conversions per variant as events arrive and compares every variant with the control." })),
+    el("section", { class: "panel", "aria-label": "Experiments" },
+      el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Experiments" }), count), el("span", { class: "wactions" }, picker, addBtn)),
+      listBox, sheet.node),
+    detail));
+  readList();
 }
 
 /* ---------------- Alerts ---------------- */

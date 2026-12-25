@@ -1173,7 +1173,7 @@ describe("dashboard", () => {
       "signal: controller.signal",
       "cancelWebAnalytics",
       "runLimited(jobs, 3",
-      "retention|keys|alerts|web",
+      "retention|keys|alerts|web|experiments",
     ]) {
       expect(script).toContain(text);
     }
@@ -2175,5 +2175,175 @@ describe("Live stat cards", () => {
     expect(script).toContain("focusBefore.setSelectionRange(selection[0], selection[1]);");
     expect(script).toContain("const focus = (name) => { v.event = name === v.event ? \"\" : name; load(main, true, true); };");
     expect(script).toContain("if (mainEl) load(mainEl);");
+  });
+});
+
+/** Runs the real experiments page against a fake DOM and API; `api` gets every request it makes. */
+function makeExperimentsPage(api: (path: string, method?: string, body?: unknown) => Promise<unknown>, hash = "#p/web/experiments"): FakeElement {
+  const script = renderDashboard("n").match(/<script nonce="n">([\s\S]*?)<\/script>/)![1]!;
+  const start = script.indexOf("function experimentsPage");
+  const end = script.indexOf("/* ---------------- Alerts", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) =>
+    Object.assign(fakeEl(tag, attrs, ...children), { onclick: attrs.onclick, onsubmit: attrs.onsubmit, onchange: attrs.onchange, focus: () => {} });
+  const sideSheet = (form: FakeElement) => {
+    const node = fakeEl("dialog", {}, form);
+    return { node, open: (title: string) => { node.attrs.open = title; }, close: () => { delete node.attrs.open; }, isOpen: () => "open" in node.attrs };
+  };
+  const env: Record<string, unknown> = {
+    el,
+    api,
+    sideSheet,
+    shownBuckets: () => ["app"],
+    side: { buckets: [{ name: "app" }] },
+    location: { hash },
+    loadSeq: 0,
+    soft: () => null,
+    fail: () => false,
+    notice: () => {},
+    ask: async () => true,
+    stamp: String,
+  };
+  const main = new FakeElement("main");
+  new Function(...Object.keys(env), "main", `${script.slice(start, end)}; experimentsPage({}, main);`)(...Object.values(env), main);
+  return main;
+}
+
+describe("Experiments page", () => {
+  const goals = [
+    { id: "g_signup", name: "Signup", type: "event", event: "signup", route: null, props: {} },
+    { id: "g_buy", name: "Purchase", type: "event", event: "buy", route: null, props: {} },
+  ];
+  const draft = {
+    id: "ex_draft", key: "hero", name: "Hero copy", status: "draft",
+    variants: [{ key: "control", weight: 1 }, { key: "bold", weight: 1 }], goals: ["g_signup"],
+    startedAt: null, endedAt: null, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
+  };
+  const running = {
+    ...draft, id: "ex_run", key: "pricing", name: "Pricing layout", status: "running",
+    variants: [{ key: "control", weight: 1 }, { key: "green", weight: 1 }], goals: ["g_signup", "g_buy"], startedAt: "2026-12-02T00:00:00.000Z",
+  };
+  const results = (mismatch: boolean) => ({
+    bucket: "app",
+    experiment: running,
+    units: [{ key: "control", weight: 1, units: 5000 }, { key: "green", weight: 1, units: 5100 }],
+    sampleRatio: { pValue: mismatch ? 0.0001 : 0.32, mismatch },
+    mde: 0.1,
+    goals: [
+      {
+        goal: "g_signup", name: "Signup", primary: true, requiredUnitsPerVariant: 4000,
+        variants: [
+          { key: "control", control: true, units: 5000, conversions: 500, rate: 0.1 },
+          { key: "green", control: false, units: 5100, conversions: 612, rate: 0.12, difference: 0.02, differenceInterval: [0.008, 0.032], lift: 0.2, liftInterval: [0.08, 0.32], pValue: 0.001 },
+        ],
+      },
+      {
+        goal: "g_buy", name: "Purchase", primary: false, requiredUnitsPerVariant: 90000,
+        variants: [
+          { key: "control", control: true, units: 5000, conversions: 50, rate: 0.01 },
+          { key: "green", control: false, units: 5100, conversions: 52, rate: 0.0102, difference: 0.0002, differenceInterval: [-0.0037, 0.0041], lift: 0.02, liftInterval: [-0.37, 0.41], pValue: 0.92 },
+        ],
+      },
+    ],
+  });
+  type Handlers = { onclick: () => Promise<void>; onsubmit: (e: unknown) => Promise<void>; onchange: () => void };
+  const button = (main: FakeElement, text: string) => descendants(main).filter((n) => n.tagName === "button" && n.text() === text).at(-1) as unknown as Handlers | undefined;
+
+  it("lists experiments, picks the one in the hash and shows its results against the control", async () => {
+    const calls: string[] = [];
+    const main = makeExperimentsPage(async (path, method) => {
+      calls.push(`${method ?? "GET"} ${path}`);
+      if (path.endsWith("/web/experiments")) return { experiments: [draft, running] };
+      if (path.endsWith("/web/goals")) return { goals };
+      if (path.includes("/results")) return results(false);
+      throw new Error("unexpected " + path);
+    }, "#p/web/experiments?x=ex_run");
+    await flushPromises();
+    const text = main.text();
+    expect(text).toContain("Hero copy");
+    expect(text).toContain("Pricing layout");
+    expect(calls).toContain("GET /v1/buckets/app/web/experiments/ex_run/results?mde=0.1");
+    expect(calls.some((c) => c.includes("ex_draft/results"))).toBe(false);
+    expect(text).toContain("green");
+    expect(text).toContain("+20.0%");
+    expect(text).toContain("better");
+    // The secondary goal has reached neither significance nor its sample.
+    expect(text).toContain("keep collecting");
+    expect(text).toContain("5,000 of 4,000 units per variant");
+    expect(text).toContain("sample reached");
+    expect(text).not.toContain("Sample ratio mismatch");
+    expect(button(main, "Stop")).toBeDefined();
+    expect(button(main, "Start")).toBeUndefined();
+  });
+
+  it("warns about a sample ratio mismatch", async () => {
+    const main = makeExperimentsPage(async (path) => {
+      if (path.endsWith("/web/experiments")) return { experiments: [running] };
+      if (path.endsWith("/web/goals")) return { goals };
+      return results(true);
+    });
+    await flushPromises();
+    expect(main.text()).toContain("Sample ratio mismatch");
+  });
+
+  it("shows a draft's code and starts it", async () => {
+    const sent: unknown[] = [];
+    let list: Record<string, unknown>[] = [draft];
+    const main = makeExperimentsPage(async (path, method, body) => {
+      if (method === "PATCH") {
+        sent.push(body);
+        list = [{ ...draft, status: "running", startedAt: "2026-12-03T00:00:00.000Z" }];
+        return { experiment: list[0] };
+      }
+      if (path.endsWith("/web/experiments")) return { experiments: list };
+      if (path.endsWith("/web/goals")) return { goals };
+      if (path.includes("/results")) return { ...results(false), units: [], goals: [] };
+      throw new Error("unexpected " + path);
+    });
+    await flushPromises();
+    expect(main.text()).toContain("Nothing is counted while this is a draft");
+    expect(main.text()).toContain('counter.experiment("hero", ["control","bold"], { distinctId: user.id })');
+    await button(main, "Start")!.onclick();
+    await flushPromises();
+    expect(sent).toEqual([{ status: "running" }]);
+    expect(button(main, "Stop")).toBeDefined();
+  });
+
+  it("creates an experiment from the form with weights and goals", async () => {
+    const posted: unknown[] = [];
+    const main = makeExperimentsPage(async (path, method, body) => {
+      if (method === "POST") {
+        posted.push(body);
+        return { experiment: { ...draft, id: "ex_new" } };
+      }
+      if (path.endsWith("/web/experiments")) return { experiments: [] };
+      if (path.endsWith("/web/goals")) return { goals };
+      throw new Error("unexpected " + path);
+    });
+    await flushPromises();
+    expect(main.text()).toContain("No experiments in app yet");
+    await button(main, "New experiment")!.onclick();
+    const inputs = descendants(main).filter((n) => n.tagName === "input");
+    const [name, key, variants] = inputs;
+    name!.value = "Checkout";
+    key!.value = "checkout";
+    variants!.value = "control, fast:3";
+    const buy = inputs.find((n) => n.attrs.value === "g_buy")! as unknown as { checked: boolean };
+    buy.checked = true;
+    const form = descendants(main).find((n) => n.tagName === "form")! as unknown as Handlers;
+    await form.onsubmit({ preventDefault() {} });
+    expect(posted).toEqual([{ name: "Checkout", goals: ["g_signup", "g_buy"], key: "checkout", variants: ["control", { key: "fast", weight: 3 }] }]);
+  });
+
+  it("asks for goals first when the bucket has none", async () => {
+    const main = makeExperimentsPage(async (path) => {
+      if (path.endsWith("/web/experiments")) return { experiments: [] };
+      if (path.endsWith("/web/goals")) return { goals: [] };
+      throw new Error("unexpected " + path);
+    });
+    await flushPromises();
+    await button(main, "New experiment")!.onclick();
+    expect(main.text()).toContain("This bucket has no conversion goals yet");
   });
 });

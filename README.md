@@ -773,6 +773,10 @@ An experiment compares variants of one change, such as a pricing page layout, ag
 and the bucket counts units and conversions per variant as events arrive. The counts are kept apart from raw events, so
 results outlast raw retention.
 
+The dashboard's **Experiments** tab lists a bucket's experiments, creates and edits them, starts and stops them, shows
+the assignment code for a draft, and reads results per goal: units per variant, conversion rate, lift with its 95%
+interval, p-value, progress toward the planned sample and a sample-ratio warning.
+
 An experiment has a `key` used in events (1-50 letters, digits, `_` or `-`), a `name`, 2-5 `variants` (a key, or
 `{"key","weight"}` with a whole-number weight from 1 to 1000; the first is the control), and 1-5 `goals` (goal ids; the
 first is the primary goal). It starts as `draft`, where nothing is counted. `PATCH {"status":"running"}` starts it and
