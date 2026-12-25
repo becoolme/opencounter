@@ -294,11 +294,150 @@ export function requiredUnitsPerVariant(baseRate: number, mde: number): number |
   return Math.ceil(n);
 }
 
+/**
+ * Regularized incomplete beta I_x(a, b), by the continued fraction of Numerical Recipes 6.4
+ * (modified Lentz), using the symmetry relation where it converges faster.
+ */
+function betaIncomplete(a: number, b: number, x: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const front = Math.exp(logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log(1 - x));
+  const fraction = (a: number, b: number, x: number) => {
+    let c = 1;
+    let d = 1 - ((a + b) * x) / (a + 1);
+    if (Math.abs(d) < 1e-300) d = 1e-300;
+    d = 1 / d;
+    let h = d;
+    for (let m = 1; m < 500; m++) {
+      const m2 = 2 * m;
+      let aa = (m * (b - m) * x) / ((a + m2 - 1) * (a + m2));
+      d = 1 + aa * d;
+      if (Math.abs(d) < 1e-300) d = 1e-300;
+      c = 1 + aa / c;
+      if (Math.abs(c) < 1e-300) c = 1e-300;
+      d = 1 / d;
+      h *= d * c;
+      aa = (-(a + m) * (a + b + m) * x) / ((a + m2) * (a + m2 + 1));
+      d = 1 + aa * d;
+      if (Math.abs(d) < 1e-300) d = 1e-300;
+      c = 1 + aa / c;
+      if (Math.abs(c) < 1e-300) c = 1e-300;
+      d = 1 / d;
+      const delta = d * c;
+      h *= delta;
+      if (Math.abs(delta - 1) < 1e-15) break;
+    }
+    return h;
+  };
+  return x < (a + 1) / (a + b + 2) ? (front * fraction(a, b, x)) / a : 1 - (front * fraction(b, a, 1 - x)) / b;
+}
+
+/** Two-sided p-value of Student's t with `df` degrees of freedom: P(|T| >= |t|). */
+export function studentTTwoSided(t: number, df: number): number {
+  if (!Number.isFinite(t)) return 0;
+  return betaIncomplete(df / 2, 0.5, df / (df + t * t));
+}
+
+/** The t value whose two-sided p-value is 0.05, found by bisection. */
+export function tCritical975(df: number): number {
+  if (df > 1e6) return Z_975;
+  let lo = 0;
+  let hi = 1000;
+  for (let i = 0; i < 100; i++) {
+    const mid = (lo + hi) / 2;
+    if (studentTTwoSided(mid, df) > 0.05) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+export interface MeanComparison {
+  /** Variant value per unit minus the control's. */
+  difference: number;
+  /** 95% Welch interval of the difference. */
+  differenceInterval: [number, number];
+  /** Relative change against the control's value per unit; null when that is zero. */
+  lift: number | null;
+  liftInterval: [number, number] | null;
+  /** Two-sided p-value of Welch's t-test; null when neither side varies. */
+  pValue: number | null;
+}
+
+/**
+ * Compares value per unit (units that never converted count as 0) with Welch's t-test, from each
+ * side's unit count, value sum and sum of squared per-unit values. Null with fewer than two units.
+ */
+export function compareMeans(
+  control: { units: number; sum: number; sumSquares: number },
+  variant: { units: number; sum: number; sumSquares: number },
+): MeanComparison | null {
+  if (control.units < 2 || variant.units < 2) return null;
+  const stats = (side: { units: number; sum: number; sumSquares: number }) => {
+    const mean = side.sum / side.units;
+    const variance = Math.max(0, (side.sumSquares - side.units * mean * mean) / (side.units - 1));
+    return { mean, se2: variance / side.units };
+  };
+  const c = stats(control);
+  const v = stats(variant);
+  const difference = v.mean - c.mean;
+  const se = Math.sqrt(c.se2 + v.se2);
+  let pValue: number | null = null;
+  let half = 0;
+  if (se > 0) {
+    const df = (c.se2 + v.se2) ** 2 / ((c.se2 * c.se2) / (control.units - 1) + (v.se2 * v.se2) / (variant.units - 1));
+    pValue = studentTTwoSided(difference / se, df);
+    half = tCritical975(df) * se;
+  }
+  const differenceInterval: [number, number] = [difference - half, difference + half];
+  return {
+    difference,
+    differenceInterval,
+    lift: c.mean !== 0 ? difference / Math.abs(c.mean) : null,
+    liftInterval: c.mean !== 0 ? [differenceInterval[0] / Math.abs(c.mean), differenceInterval[1] / Math.abs(c.mean)] : null,
+    pValue,
+  };
+}
+
+function normalPdf(x: number): number {
+  return Math.exp(-0.5 * x * x) / Math.sqrt(2 * Math.PI);
+}
+
+export interface BayesComparison {
+  /** Posterior probability that the variant's rate is higher than the control's. */
+  chanceToBeat: number;
+  /** Expected conversion-rate loss (absolute) if the variant is chosen and the control is better. */
+  expectedLoss: number;
+}
+
+/**
+ * Bayesian comparison of two conversion rates with uniform Beta(1, 1) priors. Each Beta posterior
+ * is approximated by a normal distribution with the same mean and variance, which gives closed
+ * forms for both numbers.
+ */
+export function bayesProportions(controlUnits: number, controlConversions: number, units: number, conversions: number): BayesComparison | null {
+  if (controlUnits <= 0 || units <= 0) return null;
+  const posterior = (n: number, k: number) => {
+    const a = 1 + k;
+    const b = 1 + n - k;
+    return { mean: a / (a + b), variance: (a * b) / ((a + b) ** 2 * (a + b + 1)) };
+  };
+  const c = posterior(controlUnits, controlConversions);
+  const v = posterior(units, conversions);
+  const mu = v.mean - c.mean;
+  const sigma = Math.sqrt(c.variance + v.variance);
+  return {
+    chanceToBeat: normalCdf(mu / sigma),
+    expectedLoss: Math.max(0, sigma * normalPdf(mu / sigma) - mu * normalCdf(-mu / sigma)),
+  };
+}
+
 export interface ExperimentCounts {
   /** Units that carried each variant. */
   units: Record<string, number>;
   /** Converted units per goal id, then per variant. */
   conversions: Record<string, Record<string, number>>;
+  /** Per goal id, then per variant: the sum of converted units' goal values and of their squares. */
+  values?: Record<string, Record<string, { sum: number; sumSquares: number }>>;
 }
 
 /** The results document for one experiment. `mde` is the relative change the sample-size estimate targets. */
@@ -308,6 +447,9 @@ export function experimentResults(experiment: Experiment, goals: ConversionGoal[
   const goalById = new Map(goals.map((goal) => [goal.id, goal]));
   const results = experiment.goalIds.map((goalId, index) => {
     const converted = counts.conversions[goalId] ?? {};
+    const valued = counts.values?.[goalId] ?? {};
+    const valueOf = (variant: string) => ({ units: unitsOf(variant), sum: valued[variant]?.sum ?? 0, sumSquares: valued[variant]?.sumSquares ?? 0 });
+    const hasValue = experiment.variants.some((v) => (valued[v.key]?.sumSquares ?? 0) > 0);
     const controlUnits = unitsOf(control);
     const controlConversions = converted[control] ?? 0;
     const controlRate = controlUnits > 0 ? controlConversions / controlUnits : null;
@@ -317,17 +459,23 @@ export function experimentResults(experiment: Experiment, goals: ConversionGoal[
       name: goalById.get(goalId)?.name ?? null,
       primary: index === 0,
       requiredUnitsPerVariant: required,
+      hasValue,
       variants: experiment.variants.map((variant) => {
         const units = unitsOf(variant.key);
         const conversions = converted[variant.key] ?? 0;
-        const comparison = variant.key === control ? null : compareProportions(controlUnits, controlConversions, units, conversions);
+        const isControl = variant.key === control;
+        const comparison = isControl ? null : compareProportions(controlUnits, controlConversions, units, conversions);
+        const bayes = isControl ? null : bayesProportions(controlUnits, controlConversions, units, conversions);
+        const value = valueOf(variant.key);
+        const valueComparison = isControl || !hasValue ? null : compareMeans(valueOf(control), value);
         return {
           key: variant.key,
-          control: variant.key === control,
+          control: isControl,
           units,
           conversions,
           rate: units > 0 ? conversions / units : null,
-          ...(variant.key === control
+          ...(hasValue ? { value: { total: value.sum, perUnit: units > 0 ? value.sum / units : null } } : {}),
+          ...(isControl
             ? {}
             : {
                 difference: comparison?.difference ?? null,
@@ -335,6 +483,9 @@ export function experimentResults(experiment: Experiment, goals: ConversionGoal[
                 lift: comparison?.lift ?? null,
                 liftInterval: comparison?.liftInterval ?? null,
                 pValue: comparison?.pValue ?? null,
+                chanceToBeat: bayes?.chanceToBeat ?? null,
+                expectedLoss: bayes?.expectedLoss ?? null,
+                ...(hasValue ? { valueComparison } : {}),
               }),
         };
       }),

@@ -1305,6 +1305,36 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "list_experiments",
+    target: "bucket",
+    description:
+      "Lists a bucket's A/B experiments: id, key, name, status (draft, running or stopped), variants with their weights, goal ids (the first is the primary goal), and when each started and ended. Use the returned id with experiment_results.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    run(_args, ctx) {
+      return ok(ctx, "web/experiments", {});
+    },
+  },
+  {
+    name: "experiment_results",
+    target: "bucket",
+    description:
+      "Reads one experiment's results. units counts each user once under the first variant it was assigned; sampleRatio flags a split that differs from the weights (p below 0.001), which means the assignment or tracking is broken and the results should not be trusted. Each goal compares every variant with the control (the first variant): conversions, rate, lift with a 95% interval and a two-sided p-value, chanceToBeat (Bayesian chance the variant's rate beats the control's) and expectedLoss (the rate lost on average by choosing the variant if it is worse), plus requiredUnitsPerVariant for the minimum detectable relative effect mde. When hasValue is true the goal's events carried values: value gives the total and value per unit, and valueComparison compares value per unit with Welch's t-test (difference, lift, 95% intervals, p-value), counting units that never converted as 0.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Experiment id from list_experiments, such as ex_1a2b3c4d." },
+        mde: { type: "number", exclusiveMinimum: 0, maximum: 10, description: "Minimum detectable relative effect for the sample-size estimate, such as 0.1 for 10%. Defaults to 0.1." },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    run(args, ctx) {
+      const mde = args.mde;
+      if (mde !== undefined && (typeof mde !== "number" || !Number.isFinite(mde) || mde <= 0)) throw new ToolError("mde must be a positive number");
+      return ok(ctx, `web/experiments/${id(args)}/results`, params({ mde: mde === undefined ? undefined : String(mde) }));
+    },
+  },
+  {
     name: "create_conversion_goal",
     target: "bucket",
     manage: true,

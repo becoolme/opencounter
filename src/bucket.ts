@@ -1447,7 +1447,7 @@ export class Bucket extends DurableObject<Env> {
           const g = goal(id);
           return g !== null && goalEventMatches(g, row);
         });
-        observations.push({ experimentId: x.id, variant, unit: units[i]!, day: Math.floor(e.ts / DAY) * DAY, goalIds: reached });
+        observations.push({ experimentId: x.id, variant, unit: units[i]!, day: Math.floor(e.ts / DAY) * DAY, goalIds: reached, value: e.value });
       }
     }
     this.store.recordExperimentObservations(observations);

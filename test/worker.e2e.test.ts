@@ -1815,6 +1815,8 @@ describe("worker", () => {
       "web_report",
       "list_conversion_goals",
       "conversion_report",
+      "list_experiments",
+      "experiment_results",
       "web_engagement",
       "list_properties",
       "list_marks",
@@ -4626,8 +4628,8 @@ describe("worker", () => {
           { name: "$exp", distinctId: "u1", exp: { cta: "control" } },
           { name: "$exp", distinctId: "u2", exp: { cta: "green" } },
           { name: "$exp", distinctId: "u3", exp: { cta: "green" } },
-          { name: "signup", distinctId: "u3", exp: { cta: "green" } },
-          { name: "signup", distinctId: "u3", exp: { cta: "green" } },
+          { name: "signup", distinctId: "u3", exp: { cta: "green" }, value: 30 },
+          { name: "signup", distinctId: "u3", exp: { cta: "green" }, value: 20 },
           // Without exp a conversion is not attributed, and an unknown variant or experiment is ignored.
           { name: "signup", distinctId: "u1" },
           { name: "$exp", distinctId: "u4", exp: { cta: "purple" } },
@@ -4647,9 +4649,32 @@ describe("worker", () => {
       ["control", 1, 0],
       ["green", 2, 1],
     ]);
+    // Goal values add up per unit: the second signup counts no new conversion but adds its value.
+    expect(results.goals[0].hasValue).toBe(true);
+    expect(results.goals[0].variants.map((v: any) => v.value)).toEqual([
+      { total: 0, perUnit: 0 },
+      { total: 50, perUnit: 25 },
+    ]);
+    expect(results.goals[0].variants[1]).toHaveProperty("chanceToBeat");
+    expect(results.goals[0].variants[1]).toHaveProperty("valueComparison");
     expect((await asKey(readKey, `${path}/results?mde=0`)).status).toBe(400);
     expect((await asKey(readKey, "/v1/buckets/abtest/web/experiments/ex_missing/results")).status).toBe(404);
     expect(((await (await asKey(readKey, "/v1/buckets/abtest/web/experiments")).json()) as any).experiments).toHaveLength(1);
+
+    // MCP reads the same list and results with a read key.
+    const mcp = async (name: string, args: Record<string, unknown>) =>
+      ((await (
+        await asKey(readKey, "/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        })
+      ).json()) as any).result;
+    expect((await mcp("list_experiments", {})).structuredContent.experiments.map((x: any) => x.id)).toEqual([experiment.id]);
+    const mcpResults = (await mcp("experiment_results", { id: experiment.id, mde: 0.2 })).structuredContent;
+    expect(mcpResults).toMatchObject({ mde: 0.2, units: results.units });
+    expect(mcpResults.goals[0].variants[1].value).toEqual({ total: 50, perUnit: 25 });
+    expect((await mcp("experiment_results", { id: experiment.id, mde: 0 })).isError).toBe(true);
 
     // A browser key restricted to $pv still accepts the exposure event.
     const site = (await (await admin("/v1/buckets/abtest/ingest-keys", { method: "POST", body: JSON.stringify({ origins: ["https://shop.example"] }) })).json()) as { ingestKey: string };
