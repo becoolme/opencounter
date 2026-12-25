@@ -4680,15 +4680,39 @@ describe("worker", () => {
     const site = (await (await admin("/v1/buckets/abtest/ingest-keys", { method: "POST", body: JSON.stringify({ origins: ["https://shop.example"] }) })).json()) as { ingestKey: string };
     expect((await send({ name: "$exp", distinctId: "u6", exp: { cta: "control" } }, site.ingestKey, "https://shop.example")).status).toBe(202);
     expect((await send({ name: "signup", distinctId: "u6", exp: { cta: "control" } }, site.ingestKey, "https://shop.example")).status).toBe(403);
+    const fromBrowser = (body: unknown, userAgent: string) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${site.ingestKey}`, origin: "https://shop.example", "user-agent": userAgent },
+        body: JSON.stringify(body),
+      });
+    // A crawler that runs the page's script is stored as an event but counts as no unit.
+    expect((await fromBrowser({ name: "$exp", distinctId: "crawler", exp: { cta: "green" } }, "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")).status).toBe(202);
+    // Two anonymous visitors behind one address and browser in different variants are two units.
+    const shared = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+    expect((await fromBrowser({ name: "$exp", exp: { cta: "control" } }, shared)).status).toBe(202);
+    expect((await fromBrowser({ name: "$exp", exp: { cta: "green" } }, shared)).status).toBe(202);
+    const mid = (await (await admin(`${path}/results`)).json()) as any;
+    expect(mid.units.map((u: any) => u.units)).toEqual([3, 3]);
+    expect(mid.anonymousUnits).toBe(2);
+
+    // The goal cannot be deleted or redefined while the experiment measures it.
+    const goalPath = `/v1/buckets/abtest/web/goals/${goal.id}`;
+    const inUse = await admin(goalPath, { method: "DELETE" });
+    expect(inUse.status).toBe(409);
+    expect(((await inUse.json()) as any).error.code).toBe("goal_in_use");
+    expect((await admin(goalPath, { method: "PATCH", body: JSON.stringify({ event: "signup_done" }) })).status).toBe(409);
+    expect((await admin(goalPath, { method: "PATCH", body: JSON.stringify({ name: "Sign-up" }) })).status).toBe(200);
 
     const stopped = ((await (await admin(path, { method: "PATCH", body: JSON.stringify({ status: "stopped" }) })).json()) as any).experiment;
     expect(stopped.status).toBe("stopped");
     expect(stopped.endedAt).not.toBeNull();
     expect((await send({ name: "$exp", distinctId: "late", exp: { cta: "green" } })).status).toBe(202);
     const final = (await (await admin(`${path}/results`)).json()) as any;
-    expect(final.units.map((u: any) => u.units)).toEqual([2, 2]);
+    expect(final.units.map((u: any) => u.units)).toEqual([3, 3]);
     expect((await admin(path, { method: "DELETE" })).status).toBe(200);
     expect((await admin(path)).status).toBe(404);
+    expect((await admin(goalPath, { method: "DELETE" })).status).toBe(200);
   });
 
   it("manages conversion goals and reports visit conversion with scoped access", async () => {

@@ -659,3 +659,13 @@ describe("experiment assignments", () => {
     expect(parse({ name: "a", exp: {} })).toBe(parse({ name: "a" }));
   });
 });
+
+describe("experiment assignments when importing", () => {
+  it("are refused, since experiments only count live events", () => {
+    const ts = Date.UTC(2026, 0, 1);
+    const result = parseBatch({ name: "signup", ts, exp: { cta: "green" } }, Date.UTC(2026, 5, 1), "import");
+    expect(result).toMatchObject({ ok: false, errors: [{ message: expect.stringContaining("importing") }] });
+    expect(validationErrorCode((result as { errors: { message: string }[] }).errors[0]!.message)).toBe("invalid_experiments");
+    expect(parseBatch({ name: "signup", ts, exp: { cta: "green" } }, ts + 1000)).toMatchObject({ ok: true });
+  });
+});

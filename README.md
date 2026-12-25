@@ -729,6 +729,10 @@ curl -X PATCH "https://<worker>/v1/buckets/myapp/web/goals/gl_…" \
 curl -X DELETE "https://<worker>/v1/buckets/myapp/web/goals/gl_…" -H "authorization: Bearer $MANAGE_KEY"
 ```
 
+A goal that a running or stopped [experiment](#experiments) measures cannot be deleted or have its matcher or `props`
+changed (`409 goal_in_use`), since that would rewrite the experiment's results; renaming it is allowed. Delete the
+experiment first, or measure the new definition with a new goal.
+
 `GET /v1/buckets/:b/web/goals/report?id=gl_…` reads the goal's conversion report. It uses the same time-window, interval, timezone,
 row-limit, cursor, coverage and cost semantics as a web report, with these metrics:
 
@@ -802,12 +806,17 @@ tracker's `tracker.experiment(key, variants)` pick a variant and send the built-
 exactly one assignment: `{"name":"$exp","exp":{"pricing":"green"}}`. Any later event may carry up to five assignments in
 `exp`; a conversion counts toward an experiment only when the event that reaches its goal carries the assignment.
 Assignments to an unknown experiment or variant, to a draft, before the start or after the stop are ignored, and `exp`
-is not allowed on gauges, timings or monitored events. Browser keys accept `$exp` alongside `$pv`.
+is not allowed on gauges, timings or monitored events. Browser keys accept `$exp` alongside `$pv`. Imports refuse
+`exp` (`400 invalid_events`): experiments count only live events. Browser events whose user agent looks like a bot or
+crawler count no unit.
 
 **Units.** An event with a `distinctId` counts as that user, through a salted hash that stays stable across days.
-Anonymous browser events count as the daily visitor, so the same anonymous person is a new unit each UTC day. A unit
-keeps the first variant it was counted in; later events with a different variant do not count. Each goal counts at
-most one conversion per unit.
+Anonymous browser events count as the daily visitor in the variant they carry, so the same anonymous person is a new
+unit each UTC day, and two visitors behind one address and browser in different variants stay two units. A unit keeps
+the first variant it was counted in; later events with a different variant do not count. Each goal counts at most one
+conversion per unit. An experiment counts at most 500,000 units and a bucket at most 2,000,000 across its experiments;
+past that, new units are not counted while conversions of units already counted still are. Results report
+`anonymousUnits` (how many units are anonymous visitor-days) and `unitLimit`.
 
 `GET /v1/buckets/:b/web/experiments/:id/results?mde=0.1` reads the results:
 
@@ -823,16 +832,20 @@ most one conversion per unit.
 ```
 
 Each variant is compared with the control by a two-sided two-proportion z-test: `difference` is the rate difference
-with its 95% interval, `lift` the relative difference, and `pValue` the chance of a difference at least this large if
+with its 95% interval (Newcombe's hybrid score interval, built from Wilson intervals, so it stays sensible near 0% and
+100%), `lift` the relative difference with that interval divided by the control's rate, and `pValue` the chance of a difference at least this large if
 the variants were the same. `sampleRatio.mismatch` is true when the split of units departs from the weights with
 p < 0.001 (a chi-square test); results are then unreliable, usually because of a bug in assignment or tracking.
 `requiredUnitsPerVariant` estimates the units each variant needs to detect a relative lift of `mde` (default 0.1, at
 most 10) with 80% power, from the control's current rate. Decide the sample size before you start and read the result
-once it is reached: stopping as soon as `pValue` dips under 0.05 overstates wins.
+once it is reached: stopping as soon as `pValue` dips under 0.05 overstates wins. Each variant and goal is tested on
+its own, with no correction for multiple comparisons: with several variants or goals, one crossing 0.05 by chance
+becomes likely, so let the primary goal decide.
 
 Every variant other than the control also carries a Bayesian reading of the same rates, from uniform Beta(1, 1) priors:
 `chanceToBeat` is the probability that its rate is higher than the control's, and `expectedLoss` is the rate given up on
-average by choosing it if it is in fact worse (0.00007 is 0.007 percentage points). They answer "how sure are we, and
+average by choosing it if it is in fact worse (0.00007 is 0.007 percentage points). Both are computed exactly from the
+Beta posteriors, falling back to a normal approximation only for very large counts. They answer "how sure are we, and
 what does a wrong call cost" and are easier to act on than a p-value, but they do not make peeking safe either.
 
 **Values.** A goal's events may carry a `value`, such as an order amount. The bucket adds up each unit's values per goal,

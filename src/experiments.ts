@@ -15,6 +15,10 @@ export const EXPERIMENT_LIMITS = {
   maxGoals: 5,
   /** Experiment assignments one event may carry. */
   maxPerEvent: 5,
+  /** Units one experiment counts; later new units are left out, units already counted still convert. */
+  maxUnitsPerExperiment: 500_000,
+  /** Units all of a bucket's experiments count together. */
+  maxUnitsPerBucket: 2_000_000,
 } as const;
 
 /** Experiment and variant keys: what the SDK and events name them by. */
@@ -243,14 +247,30 @@ export interface ProportionComparison {
   pValue: number | null;
 }
 
+/** The 95% Wilson score interval of a proportion. */
+export function wilsonInterval(successes: number, trials: number): [number, number] {
+  if (trials <= 0) return [0, 1];
+  const p = successes / trials;
+  const z2 = Z_975 * Z_975;
+  const centre = (p + z2 / (2 * trials)) / (1 + z2 / trials);
+  const half = (Z_975 / (1 + z2 / trials)) * Math.sqrt((p * (1 - p)) / trials + z2 / (4 * trials * trials));
+  return [Math.max(0, centre - half), Math.min(1, centre + half)];
+}
+
 /** Compares a variant's conversion rate with the control's. */
 export function compareProportions(controlUnits: number, controlConversions: number, units: number, conversions: number): ProportionComparison | null {
   if (controlUnits <= 0 || units <= 0) return null;
   const pc = controlConversions / controlUnits;
   const pv = conversions / units;
   const difference = pv - pc;
-  const se = Math.sqrt((pc * (1 - pc)) / controlUnits + (pv * (1 - pv)) / units);
-  const differenceInterval: [number, number] = [difference - Z_975 * se, difference + Z_975 * se];
+  // Newcombe's hybrid score interval from two Wilson intervals: unlike the Wald interval it keeps
+  // its coverage near 0% and 100% and with small samples, where Wald collapses to a point.
+  const [lc, uc] = wilsonInterval(controlConversions, controlUnits);
+  const [lv, uv] = wilsonInterval(conversions, units);
+  const differenceInterval: [number, number] = [
+    difference - Math.sqrt((pv - lv) ** 2 + (uc - pc) ** 2),
+    difference + Math.sqrt((uv - pv) ** 2 + (pc - lc) ** 2),
+  ];
   const pooled = (controlConversions + conversions) / (controlUnits + units);
   const pooledSe = Math.sqrt(pooled * (1 - pooled) * (1 / controlUnits + 1 / units));
   const pValue = pooledSe > 0 ? 2 * (1 - normalCdf(Math.abs(difference) / pooledSe)) : null;
@@ -409,13 +429,45 @@ export interface BayesComparison {
   expectedLoss: number;
 }
 
+function logBeta(a: number, b: number): number {
+  return logGamma(a) + logGamma(b) - logGamma(a + b);
+}
+
 /**
- * Bayesian comparison of two conversion rates with uniform Beta(1, 1) priors. Each Beta posterior
- * is approximated by a normal distribution with the same mean and variance, which gives closed
- * forms for both numbers.
+ * P(X > Y) for X ~ Beta(a, b) and Y ~ Beta(c, d) with integer a, by the exact finite sum
+ * (Evan Miller, "Formulas for Bayesian A/B testing"). Takes `a` terms.
+ */
+function betaBeatProbability(a: number, b: number, c: number, d: number): number {
+  let total = 0;
+  const base = logBeta(c, d);
+  for (let i = 0; i < a; i++) {
+    total += Math.exp(logBeta(c + i, b + d) - Math.log(b + i) - logBeta(1 + i, b) - base);
+  }
+  return Math.min(1, Math.max(0, total));
+}
+
+/** Above this many conversions on the shorter side the exact sums get slow and the normal approximation is already close. */
+const EXACT_BAYES_MAX_TERMS = 20_000;
+
+/**
+ * Bayesian comparison of two conversion rates with uniform Beta(1, 1) priors. Both numbers are
+ * computed exactly from the Beta posteriors; with very many conversions they fall back to a normal
+ * approximation of each posterior, which is close at that size.
  */
 export function bayesProportions(controlUnits: number, controlConversions: number, units: number, conversions: number): BayesComparison | null {
   if (controlUnits <= 0 || units <= 0) return null;
+  const av = 1 + conversions;
+  const bv = 1 + units - conversions;
+  const ac = 1 + controlConversions;
+  const bc = 1 + controlUnits - controlConversions;
+  if (Math.min(av, ac) <= EXACT_BAYES_MAX_TERMS) {
+    // P(V > C), summing over whichever side has fewer conversions.
+    const beat = (a: number, b: number, c: number, d: number) => (a <= c ? betaBeatProbability(a, b, c, d) : 1 - betaBeatProbability(c, d, a, b));
+    const chanceToBeat = beat(av, bv, ac, bc);
+    // E[max(C - V, 0)] = E[C]·P(C' > V) - E[V]·P(C > V'), where a prime adds one success to that side.
+    const loss = (ac / (ac + bc)) * (1 - beat(av, bv, ac + 1, bc)) - (av / (av + bv)) * (1 - beat(av + 1, bv, ac, bc));
+    return { chanceToBeat, expectedLoss: Math.max(0, loss) };
+  }
   const posterior = (n: number, k: number) => {
     const a = 1 + k;
     const b = 1 + n - k;
@@ -438,6 +490,8 @@ export interface ExperimentCounts {
   conversions: Record<string, Record<string, number>>;
   /** Per goal id, then per variant: the sum of converted units' goal values and of their squares. */
   values?: Record<string, Record<string, { sum: number; sumSquares: number }>>;
+  /** Units without a distinctId: visitor-days, which count a returning visitor again on each new day. */
+  anonymousUnits?: number;
 }
 
 /** The results document for one experiment. `mde` is the relative change the sample-size estimate targets. */
@@ -496,6 +550,8 @@ export function experimentResults(experiment: Experiment, goals: ConversionGoal[
     experiment: experimentJson(experiment),
     units: experiment.variants.map((v) => ({ key: v.key, weight: v.weight, units: unitsOf(v.key) })),
     sampleRatio: srm,
+    anonymousUnits: counts.anonymousUnits ?? 0,
+    unitLimit: EXPERIMENT_LIMITS.maxUnitsPerExperiment,
     mde,
     goals: results,
   };

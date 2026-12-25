@@ -148,6 +148,12 @@ export function viewportBucket(width: number): ViewportBucket {
 const BOT_RE =
   /(?:googlebot|bingbot|yandexbot|duckduckbot|baiduspider|applebot|facebookexternalhit|twitterbot|linkedinbot|slackbot|discordbot|telegrambot|whatsapp|pinterestbot|redditbot|ahrefsbot|semrushbot|mj12bot|dotbot|petalbot|bytespider|gptbot|ccbot|\bbot\b)[/;\s)]?|crawler|spider|crawling|slurp|bingpreview|embedly|headless|phantomjs|lighthouse|curl\/|wget\/|python-requests|httpclient|go-http-client|okhttp|node-fetch|axios\//i;
 
+/** True when a user agent belongs to a crawler, preview fetcher, headless browser or HTTP library. */
+export function isBotUserAgent(raw: string | null | undefined): boolean {
+  const ua = typeof raw === "string" ? raw.slice(0, WEB_LIMITS.maxUserAgentLength).trim() : "";
+  return ua !== "" && BOT_RE.test(ua);
+}
+
 interface UaInfo {
   browser: string | null;
   os: string | null;

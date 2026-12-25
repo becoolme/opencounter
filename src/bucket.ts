@@ -370,6 +370,7 @@ export class Bucket extends DurableObject<Env> {
     fingerprints?: (EventFingerprintSet | null)[],
     origin: string | null = null,
     clientIp: string | null = null,
+    options: { experiments?: boolean } = {},
   ): Promise<
     | { accepted: number; duplicates: number }
     | { errors: ValidationError[] }
@@ -395,7 +396,7 @@ export class Bucket extends DurableObject<Env> {
     const retention = this.retention();
     const visitors = await this.visitors(events, anons, now);
     const aliases = await this.activeAliases(events, anons, now);
-    const experimentUnits = await this.experimentUnits(events, visitors);
+    const experimentUnits = options.experiments === false ? null : await this.experimentUnits(events, visitors);
     // Check again after the async hashing: an ingest that started before deletion was prepared
     // either writes completely before the deletion snapshot, or is refused here and writes nothing.
     if (this.store.isDeleting()) return "deleting";
@@ -1447,7 +1448,10 @@ export class Bucket extends DurableObject<Env> {
           const g = goal(id);
           return g !== null && goalEventMatches(g, row);
         });
-        observations.push({ experimentId: x.id, variant, unit: units[i]!, day: Math.floor(e.ts / DAY) * DAY, goalIds: reached, value: e.value });
+        // Anonymous units are visitor-days, and people behind one address with the same browser share
+        // one. Keying them per variant keeps such a collision from dropping the later variant's conversions.
+        const unit = units[i]!.startsWith("v:") ? `${units[i]}:${variant}` : units[i]!;
+        observations.push({ experimentId: x.id, variant, unit, day: Math.floor(e.ts / DAY) * DAY, goalIds: reached, value: e.value });
       }
     }
     this.store.recordExperimentObservations(observations);
@@ -1498,7 +1502,7 @@ export class Bucket extends DurableObject<Env> {
     return this.store.isReady() ? this.store.updateGoal(id, patch, Date.now()) : null;
   }
 
-  async deleteGoal(id: string): Promise<boolean> {
+  async deleteGoal(id: string): Promise<boolean | "in_use"> {
     return this.store.isReady() && this.store.deleteGoal(id);
   }
 

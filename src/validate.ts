@@ -346,6 +346,7 @@ export function normalizeEvent(
     if (!isObject(exp)) return "exp must be an object of experiment keys to variant keys";
     const entries = Object.entries(exp);
     if (entries.length > MAX_EXPERIMENTS_PER_EVENT) return `exp may name at most ${MAX_EXPERIMENTS_PER_EVENT} experiments`;
+    if (entries.length && mode === "import") return "exp is not accepted when importing: experiments only count live events";
     if (entries.length && (type === "gauge" || type === "timing" || expectedIntervalMs !== undefined)) {
       return "exp is only allowed on ordinary events, $pv and $exp";
     }
