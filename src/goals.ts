@@ -56,8 +56,8 @@ function goalFields(body: Record<string, unknown>, partial: boolean): { name?: s
   if (!partial || hasEvent || hasRoute) {
     if (hasEvent === hasRoute) return "pass exactly one of event or route";
     if (hasEvent) {
-      if (typeof body.event !== "string" || !NAME_RE.test(body.event) || body.event === "$pv") {
-        return "event must be an ordinary event name, not $pv";
+      if (typeof body.event !== "string" || !NAME_RE.test(body.event) || body.event === "$pv" || body.event === "$exp") {
+        return "event must be an ordinary event name, not $pv or $exp";
       }
       out.kind = "event";
       out.eventName = body.event;

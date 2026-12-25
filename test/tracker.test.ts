@@ -1426,14 +1426,78 @@ describe("browser tracker", () => {
   it("ships a small standalone script with version metadata", () => {
     expect(TRACKER_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
     expect(TRACKER_BYTES).toBe(Buffer.byteLength(TRACKER_JS));
-    expect(TRACKER_BYTES).toBeLessThan(20_000);
-    expect(TRACKER_GZIP_BYTES).toBeLessThan(8_000);
+    expect(TRACKER_BYTES).toBeLessThan(22_000);
+    expect(TRACKER_GZIP_BYTES).toBeLessThan(8_500);
     expect(TRACKER_INTERACTIONS_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
     expect(TRACKER_INTERACTIONS_BYTES).toBe(Buffer.byteLength(TRACKER_INTERACTIONS_JS));
     expect(TRACKER_INTERACTIONS_GZIP_BYTES).toBeLessThan(10_000);
     for (const js of [TRACKER_JS, TRACKER_INTERACTIONS_JS]) {
-      expect(js).not.toContain("localStorage");
+      // The only storage use is experiment(); the tests above check page views never touch it.
+      expect(js.split("localStorage")).toHaveLength(2);
       expect(js).not.toContain("document.cookie");
     }
+    // The baseline build must keep dropping the interaction code at bundle time.
+    expect(TRACKER_JS).not.toContain("outbound_link_click");
+    expect(TRACKER_INTERACTIONS_JS).toContain("outbound_link_click");
+  });
+
+  describe("experiments", () => {
+    const memoryStorage = () => {
+      const data = new Map<string, string>();
+      return {
+        data,
+        getItem: vi.fn((k: string) => data.get(k) ?? null),
+        setItem: vi.fn((k: string, v: string) => void data.set(k, v)),
+      };
+    };
+
+    it("assigns a sticky variant, exposes once a day and tags later events", () => {
+      const f = browserFixture();
+      const storage = memoryStorage();
+      f.win.localStorage = storage;
+      const t = tracker(f);
+      expect(storage.getItem).not.toHaveBeenCalled();
+      const variant = t.experiment("pricing", ["control", { key: "green", weight: 3 }]);
+      expect(["control", "green"]).toContain(variant);
+      expect(t.experiment("pricing", ["control", { key: "green", weight: 3 }])).toBe(variant);
+      const exposures = bodies(f).filter((b) => b.name === "$exp");
+      expect(exposures).toEqual([{ name: "$exp", exp: { pricing: variant } }]);
+      expect(parseBatch(exposures[0], Date.now(), "live", { browser: true }).ok).toBe(true);
+      t.pageview({ path: "/checkout" });
+      expect(bodies(f).at(-1)).toMatchObject({ name: "$pv", exp: { pricing: variant } });
+      expect(JSON.parse(storage.data.get("oc_exp")!)).toMatchObject({ pricing: { v: variant } });
+
+      // A later page load keeps the variant and does not expose again the same day.
+      const g = browserFixture();
+      g.win.localStorage = storage;
+      const t2 = tracker(g);
+      t2.pageview({ path: "/plain" });
+      expect(bodies(g).at(-1)).not.toHaveProperty("exp");
+      expect(t2.experiment("pricing", ["control", { key: "green", weight: 3 }])).toBe(variant);
+      expect(bodies(g).filter((b) => b.name === "$exp")).toEqual([]);
+    });
+
+    it("rejects invalid definitions and survives blocked storage", () => {
+      const f = browserFixture();
+      Object.defineProperty(f.win, "localStorage", { get: () => { throw new Error("blocked"); } });
+      const t = tracker(f);
+      expect(() => t.experiment("pricing", ["only"])).toThrow(TypeError);
+      expect(() => t.experiment("pricing", ["a", "a"])).toThrow(TypeError);
+      expect(() => t.experiment("bad key", ["a", "b"])).toThrow(TypeError);
+      expect(() => t.experiment("pricing", ["a", { key: "b", weight: 0 }])).toThrow(TypeError);
+      const v = t.experiment("pricing", ["a", "b"]);
+      expect(t.experiment("pricing", ["a", "b"])).toBe(v);
+      expect(bodies(f).filter((b) => b.name === "$exp")).toHaveLength(1);
+    });
+
+    it("stores and sends nothing before consent", () => {
+      const f = browserFixture();
+      const storage = memoryStorage();
+      f.win.localStorage = storage;
+      const t = tracker(f, { disabled: true });
+      t.experiment("pricing", ["a", "b"]);
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(f.outgoing).toHaveLength(0);
+    });
   });
 });

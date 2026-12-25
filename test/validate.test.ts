@@ -609,3 +609,53 @@ it("passes only digests of keyed payloads to storage",async()=>{
   const parsed=parseBatch({name:"$pv",ip:"203.0.113.7",idempotencyKey:"pv"},Date.now());
   expect(parsed.ok && (await eventFingerprints(parsed.events))[0]?.current).toMatch(/^[0-9a-f]{64}$/);
 });
+
+describe("experiment assignments", () => {
+  const errorOf = (body: unknown) => {
+    const r = parseBatch(body, NOW);
+    return r.ok ? null : r.errors[0]!.message;
+  };
+
+  it("keeps exp on ordinary events, $pv and the $exp exposure", () => {
+    const r = parseBatch(
+      [
+        { name: "signup", exp: { cta: "green", hero: "b" } },
+        { name: "$exp", exp: { cta: "green" } },
+      ],
+      NOW,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.events[0]!.exp).toEqual({ cta: "green", hero: "b" });
+      expect(r.events[1]).toMatchObject({ name: "$exp", exp: { cta: "green" } });
+    }
+  });
+
+  it("rejects malformed assignments with invalid_experiments", () => {
+    for (const body of [
+      { name: "a", exp: ["green"] },
+      { name: "a", exp: { "bad key": "x" } },
+      { name: "a", exp: { cta: 1 } },
+      { name: "a", exp: { a: "1", b: "1", c: "1", d: "1", e: "1", f: "1" } },
+      { name: "$exp" },
+      { name: "$exp", exp: { a: "1", b: "2" } },
+      { name: "$exp", exp: { a: "1" }, value: 2 },
+    ]) {
+      const message = errorOf(body);
+      expect(message, JSON.stringify(body)).not.toBeNull();
+      expect(validationErrorCode(message!), message!).toBe("invalid_experiments");
+    }
+    expect(errorOf({ name: "cpu", type: "gauge", value: 1, exp: { cta: "a" } })).toBe("exp is only allowed on ordinary events, $pv and $exp");
+  });
+
+  it("leaves fingerprints of events without exp unchanged and orders exp keys", () => {
+    const parse = (body: unknown) => {
+      const r = parseBatch(body, NOW);
+      if (!r.ok) throw new Error("invalid");
+      return eventFingerprint(r.events[0]!);
+    };
+    expect(parse({ name: "a", exp: { x: "1", y: "2" } })).toBe(parse({ name: "a", exp: { y: "2", x: "1" } }));
+    expect(parse({ name: "a", exp: { x: "1" } })).not.toBe(parse({ name: "a" }));
+    expect(parse({ name: "a", exp: {} })).toBe(parse({ name: "a" }));
+  });
+});

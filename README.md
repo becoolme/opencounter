@@ -61,7 +61,7 @@ curl -X DELETE https://<worker>/v1/buckets/myapp/ingest-keys/ing_… -H "authori
 ```
 
 `label` is optional (up to 100 characters). `origins` (optional, up to 10 site origins such as `https://shop.example`
-or `https://*.shop.example`) creates a public key for `$pv` only by default. It requires a matching
+or `https://*.shop.example`) creates a public key for `$pv` (and the `$exp` experiment exposure) only by default. It requires a matching
 `Origin` and cannot create marks or configure monitoring. Add `"interactions": true` when the key belongs to the
 interaction tracker: it may then also send untyped ordinary custom events (never gauges, timings, typed counters or
 monitored streams). Use a separate private key without origins for servers.
@@ -342,10 +342,11 @@ monitored buckets has reported yet; the tightest interval and grace are shown.
 | --- | --- |
 | Events per request | 500 |
 | Request body | 256 KB |
-| `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or `$pv` |
+| `name` | `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}`, or the built-in `$pv` and `$exp` |
 | `reason`, `distinctId` | 200 characters |
 | `props` | 25 keys, flat (string, number, boolean, null), strings up to 500 characters |
 | `value` | finite number with magnitude at most 1,000,000,000,000 (`±1e12`); on live ingest an explicit counter's value is nonnegative (zero and fractions allowed), negative measurements and gauge readings are allowed, and imports keep historical negative counter increments; timing values are also nonnegative |
+| `exp` | up to 5 experiment assignments (experiment key to variant key); exactly one on `$exp`; see [Experiments](#experiments) |
 | `web` | normalized page, attribution and audience dimensions on `$pv` or ordinary counted custom events; see [Page views](#page-views-pv) |
 | `ts` | up to 7 days in the past, 5 minutes in the future; defaults to receive time |
 | `idempotencyKey` | 1 to 200 characters; optional |
@@ -455,6 +456,7 @@ counts back from `to`.
 | `GET /v1/buckets/:b/web/report?range&interval&metrics&by&filters` | [Web report](#web-reports): `$pv` page views, visitors, finalized visits and engagement rates as a summary, aligned series and breakdown rows |
 | `GET`/`POST /v1/buckets/:b/web/goals` · `GET`/`PATCH`/`DELETE /v1/buckets/:b/web/goals/:id` | [Conversion goals](#conversion-goals): list/create and read/edit/delete bucket-scoped goal definitions (writes need a manage key) |
 | `GET /v1/buckets/:b/web/goals/report?id&range&interval&metrics&by&filters` | [Conversion report](#conversion-goals): conversion events, converted visitors and visits, finalized-visit conversion rate and acquisition breakdowns |
+| `GET`/`POST /v1/buckets/:b/web/experiments` · `GET`/`PATCH`/`DELETE /v1/buckets/:b/web/experiments/:id` · `GET …/:id/results?mde` | [Experiments](#experiments): A/B test definitions and per-variant results with confidence intervals (writes need a manage key) |
 | `GET /v1/buckets/:b/web/engagement?range&interval&limit` | [Engagement report](#engagement-reports): opt-in visible time, coverage and scroll-depth reach by canonical path |
 | `GET /v1/buckets/:b/web/dimensions` | Web-report dimension catalog and visitor semantics |
 | `GET /v1/buckets/:b/breakdown?name&by=reason` | Failure reasons (from the counts, any range) |
@@ -764,6 +766,65 @@ buckets they cover. Public projects and share links never expose them. The MCP t
 `list_conversion_goals`, `conversion_report`, `create_conversion_goal`, `update_conversion_goal` and
 `delete_conversion_goal` (the writes only for manage keys).
 
+### Experiments
+
+An experiment compares variants of one change, such as a pricing page layout, against
+[conversion goals](#conversion-goals). Define it once per bucket, assign each user or visitor a variant in your code,
+and the bucket counts units and conversions per variant as events arrive. The counts are kept apart from raw events, so
+results outlast raw retention.
+
+An experiment has a `key` used in events (1-50 letters, digits, `_` or `-`), a `name`, 2-5 `variants` (a key, or
+`{"key","weight"}` with a whole-number weight from 1 to 1000; the first is the control), and 1-5 `goals` (goal ids; the
+first is the primary goal). It starts as `draft`, where nothing is counted. `PATCH {"status":"running"}` starts it and
+`{"status":"stopped"}` ends it; a stopped experiment cannot restart. Key and variants are locked once it has started;
+name and goals can still change, and a goal added later counts only from then on. A bucket keeps at most 50
+experiments. Manage keys create, edit and delete them; read keys may list them and read results:
+
+```bash
+curl -X POST "https://<worker>/v1/buckets/myapp/web/experiments" \
+  -H "authorization: Bearer $MANAGE_KEY" -H "content-type: application/json" \
+  -d '{"key":"pricing","name":"Pricing page layout","variants":["control",{"key":"green","weight":1}],"goals":["gl_…"]}'
+# {"experiment":{"id":"ex_…","key":"pricing","status":"draft","variants":[{"key":"control","weight":1},{"key":"green","weight":1}],…}}
+
+curl -X PATCH "https://<worker>/v1/buckets/myapp/web/experiments/ex_…" \
+  -H "authorization: Bearer $MANAGE_KEY" -H "content-type: application/json" -d '{"status":"running"}'
+curl "https://<worker>/v1/buckets/myapp/web/experiments" -H "authorization: Bearer $KEY"
+curl "https://<worker>/v1/buckets/myapp/web/experiments/ex_…" -H "authorization: Bearer $KEY"
+curl -X DELETE "https://<worker>/v1/buckets/myapp/web/experiments/ex_…" -H "authorization: Bearer $MANAGE_KEY"
+```
+
+**Assignment happens in your code.** The SDK's `counter.experiment(key, variants, { distinctId })` and the browser
+tracker's `tracker.experiment(key, variants)` pick a variant and send the built-in exposure event `$exp`, which carries
+exactly one assignment: `{"name":"$exp","exp":{"pricing":"green"}}`. Any later event may carry up to five assignments in
+`exp`; a conversion counts toward an experiment only when the event that reaches its goal carries the assignment.
+Assignments to an unknown experiment or variant, to a draft, before the start or after the stop are ignored, and `exp`
+is not allowed on gauges, timings or monitored events. Browser keys accept `$exp` alongside `$pv`.
+
+**Units.** An event with a `distinctId` counts as that user, through a salted hash that stays stable across days.
+Anonymous browser events count as the daily visitor, so the same anonymous person is a new unit each UTC day. A unit
+keeps the first variant it was counted in; later events with a different variant do not count. Each goal counts at
+most one conversion per unit.
+
+`GET /v1/buckets/:b/web/experiments/:id/results?mde=0.1` reads the results:
+
+```json
+{"experiment":{"id":"ex_…","key":"pricing","status":"running",…},
+ "units":[{"key":"control","weight":1,"units":4210},{"key":"green","weight":1,"units":4188}],
+ "sampleRatio":{"pValue":0.81,"mismatch":false},"mde":0.1,
+ "goals":[{"goal":"gl_…","name":"Free signup","primary":true,"requiredUnitsPerVariant":14751,
+   "variants":[{"key":"control","control":true,"units":4210,"conversions":421,"rate":0.1},
+     {"key":"green","control":false,"units":4188,"conversions":473,"rate":0.1129,"difference":0.0129,
+      "differenceInterval":[-0.0003,0.0261],"lift":0.129,"liftInterval":[-0.003,0.261],"pValue":0.055}]}]}
+```
+
+Each variant is compared with the control by a two-sided two-proportion z-test: `difference` is the rate difference
+with its 95% interval, `lift` the relative difference, and `pValue` the chance of a difference at least this large if
+the variants were the same. `sampleRatio.mismatch` is true when the split of units departs from the weights with
+p < 0.001 (a chi-square test); results are then unreliable, usually because of a bug in assignment or tracking.
+`requiredUnitsPerVariant` estimates the units each variant needs to detect a relative lift of `mde` (default 0.1, at
+most 10) with 80% power, from the control's current rate. Decide the sample size before you start and read the result
+once it is reached: stopping as soon as `pValue` dips under 0.05 overstates wins.
+
 ### Engagement reports
 
 `GET /v1/buckets/:b/web/engagement` reports opt-in visible time and scroll depth by canonical path. It is
@@ -1040,7 +1101,9 @@ window.opencounter("init", {
 
 It reads only the current location, the external referrer's origin, the browser language, a coarse viewport width
 bucket and the props you supply. It never reads form fields, uses no cookies, localStorage identifiers or
-fingerprinting, and strips non-UTM queries, credentials, secrets and fragments before sending. Requests use
+fingerprinting, and strips non-UTM queries, credentials, secrets and fragments before sending. The one use of storage
+is opt-in: pages that call `window.opencounter.experiment()` keep the chosen variant per experiment, never an
+identifier, in localStorage (see [Experiments](#experiments)). Requests use
 `fetch` with `keepalive`, `credentials: "omit"` and `referrerPolicy: "no-referrer"`, and failures are isolated from
 navigation. For a self-hosted Worker set `data-endpoint`; allow the script and connection in CSP
 (`script-src <worker>; connect-src <worker>`, plus `'self'` where needed).

@@ -4594,6 +4594,78 @@ describe("worker", () => {
     expect(after.summary).toMatchObject({ visits: 2, bounce_rate: 0, bounce_rate_numerator: 0, bounce_rate_denominator: 2 });
   });
 
+  it("runs an experiment: assignments, goal conversions per variant and results", async () => {
+    const { ingestKey } = (await (await admin("/v1/buckets/abtest", { method: "PUT" })).json()) as { ingestKey: string };
+    const readKey = ((await (await admin("/v1/buckets/abtest/keys", { method: "POST", body: "{}" })).json()) as { key: string }).key;
+    const asKey = (key: string, path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, ...init.headers } });
+    const send = (body: unknown, token = ingestKey, origin?: string) =>
+      fetch(`${base}/v1/events`, { method: "POST", headers: { authorization: `Bearer ${token}`, ...(origin ? { origin } : {}) }, body: JSON.stringify(body) });
+    const goal = ((await (await admin("/v1/buckets/abtest/web/goals", { method: "POST", body: JSON.stringify({ name: "Signup", event: "signup" }) })).json()) as any).goal;
+
+    const bad = await admin("/v1/buckets/abtest/web/experiments", { method: "POST", body: JSON.stringify({ key: "cta", variants: ["control", "green"], goals: ["gl_missing"] }) });
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as any).error.code).toBe("invalid_experiment");
+    const body = JSON.stringify({ key: "cta", name: "Checkout button", variants: ["control", "green"], goals: [goal.id] });
+    expect((await asKey(readKey, "/v1/buckets/abtest/web/experiments", { method: "POST", body })).status).toBe(403);
+    const createdRes = await admin("/v1/buckets/abtest/web/experiments", { method: "POST", body });
+    expect(createdRes.status).toBe(201);
+    const experiment = ((await createdRes.json()) as any).experiment;
+    expect(experiment).toMatchObject({ key: "cta", status: "draft", goals: [goal.id], variants: [{ key: "control", weight: 1 }, { key: "green", weight: 1 }] });
+    expect((await admin("/v1/buckets/abtest/web/experiments", { method: "POST", body })).status).toBe(409);
+    const path = `/v1/buckets/abtest/web/experiments/${experiment.id}`;
+
+    // A draft experiment counts nothing.
+    expect((await send({ name: "$exp", distinctId: "early", exp: { cta: "green" } })).status).toBe(202);
+    const started = await admin(path, { method: "PATCH", body: JSON.stringify({ status: "running" }) });
+    expect(((await started.json()) as any).experiment.status).toBe("running");
+    expect((await admin(path, { method: "PATCH", body: JSON.stringify({ variants: ["a", "b"] }) })).status).toBe(409);
+
+    expect(
+      (
+        await send([
+          { name: "$exp", distinctId: "u1", exp: { cta: "control" } },
+          { name: "$exp", distinctId: "u2", exp: { cta: "green" } },
+          { name: "$exp", distinctId: "u3", exp: { cta: "green" } },
+          { name: "signup", distinctId: "u3", exp: { cta: "green" } },
+          { name: "signup", distinctId: "u3", exp: { cta: "green" } },
+          // Without exp a conversion is not attributed, and an unknown variant or experiment is ignored.
+          { name: "signup", distinctId: "u1" },
+          { name: "$exp", distinctId: "u4", exp: { cta: "purple" } },
+          { name: "$exp", distinctId: "u5", exp: { other: "a" } },
+        ])
+      ).status,
+    ).toBe(202);
+    expect((await send({ name: "$exp", exp: { cta: "green", hero: "b" } })).status).toBe(400);
+
+    const results = (await (await asKey(readKey, `${path}/results`)).json()) as any;
+    expect(results.units).toEqual([
+      { key: "control", weight: 1, units: 1 },
+      { key: "green", weight: 1, units: 2 },
+    ]);
+    expect(results.goals[0]).toMatchObject({ goal: goal.id, name: "Signup", primary: true });
+    expect(results.goals[0].variants.map((v: any) => [v.key, v.units, v.conversions])).toEqual([
+      ["control", 1, 0],
+      ["green", 2, 1],
+    ]);
+    expect((await asKey(readKey, `${path}/results?mde=0`)).status).toBe(400);
+    expect((await asKey(readKey, "/v1/buckets/abtest/web/experiments/ex_missing/results")).status).toBe(404);
+    expect(((await (await asKey(readKey, "/v1/buckets/abtest/web/experiments")).json()) as any).experiments).toHaveLength(1);
+
+    // A browser key restricted to $pv still accepts the exposure event.
+    const site = (await (await admin("/v1/buckets/abtest/ingest-keys", { method: "POST", body: JSON.stringify({ origins: ["https://shop.example"] }) })).json()) as { ingestKey: string };
+    expect((await send({ name: "$exp", distinctId: "u6", exp: { cta: "control" } }, site.ingestKey, "https://shop.example")).status).toBe(202);
+    expect((await send({ name: "signup", distinctId: "u6", exp: { cta: "control" } }, site.ingestKey, "https://shop.example")).status).toBe(403);
+
+    const stopped = ((await (await admin(path, { method: "PATCH", body: JSON.stringify({ status: "stopped" }) })).json()) as any).experiment;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.endedAt).not.toBeNull();
+    expect((await send({ name: "$exp", distinctId: "late", exp: { cta: "green" } })).status).toBe(202);
+    const final = (await (await admin(`${path}/results`)).json()) as any;
+    expect(final.units.map((u: any) => u.units)).toEqual([2, 2]);
+    expect((await admin(path, { method: "DELETE" })).status).toBe(200);
+    expect((await admin(path)).status).toBe(404);
+  });
+
   it("manages conversion goals and reports visit conversion with scoped access", async () => {
     expect((await admin("/v1/buckets/conversions", { method: "PUT" })).status).toBe(201);
     const asKey = (key: string, path: string, init: RequestInit = {}) =>

@@ -89,7 +89,8 @@ the attribution rules and field dictionary.
 `opencounter/tracker` is a dependency-free browser tracker for the same `$pv` event. It tracks the first visible load and SPA navigations, deduplicates
 unchanged routes, supports manual page views, opt-in hash routing, route exclusions and a before-send route template.
 It strips non-UTM queries, fragments, credentials and secrets before sending, reads no form fields, and uses no
-cookies, localStorage identifiers or fingerprinting.
+cookies, localStorage identifiers or fingerprinting. The one use of storage is opt-in: on pages that call
+[`experiment()`](#experiments), the chosen variant per experiment (never an identifier) is kept in localStorage.
 
 ```ts
 import { createPageviewTracker } from "opencounter/tracker";
@@ -147,6 +148,30 @@ measurement can add one update per interval plus a final update for each sampled
 Existing `$pv` events with `props: { page: "/pricing" }` keep working unchanged; nothing stored is rewritten. For the
 normalized page/attribution/audience dimensions use `web.url` or `web.route` (or the browser tracker). The ingest key
 `origins` option is additive: existing keys have `origins: null` and accept any origin; `interactions` defaults false for existing keys.
+
+## Experiments
+
+Define the experiment and its goals in OpenCounter first (see the
+[experiments docs](https://opencounter.app/docs#experiments)), start it, then assign variants in code. The variant
+list must match the definition; the first variant is the control and `{ key, weight }` sets a relative weight.
+
+On a server, pass the user. The variant is a hash of the experiment key and `distinctId`, so it is the same on every
+call, process and device with nothing stored. The first call per user, experiment and UTC day sends the `$exp` exposure
+event (`expose: false` skips it). Put the assignment on the events that may convert:
+
+```ts
+const variant = counter.experiment("pricing", ["control", "green"], { distinctId: user.id });
+// …render the variant…
+counter.track("signup_completed", { distinctId: user.id, exp: { pricing: variant } });
+```
+
+In a browser, `tracker.experiment(key, variants)` (or `window.opencounter.experiment(...)` once the script has
+loaded) picks a random variant, keeps it in localStorage so the visitor sees the same one on later pages, and sends
+`$exp` at most once a day. After that call, every page view and event the page sends carries the browser's
+assignments (up to five, most recently used first). Call it on each page whose events should count as conversions,
+for example the signup confirmation page; pages that never call it read and send nothing extra. While the tracker is
+disabled (before consent) it stores and sends nothing. Anonymous visitors count as a new unit each UTC day; send a
+`distinctId` from your server for per-user results.
 
 ## Timings
 

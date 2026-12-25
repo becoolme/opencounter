@@ -14,6 +14,9 @@
  * In a Worker, set `flushIntervalMs: 0` and call `ctx.waitUntil(counter.flush())` per request.
  */
 
+import { experimentBucket, experimentVariants, pickVariant, type ExperimentVariantInput } from "./experiment";
+
+export type { ExperimentVariantInput } from "./experiment";
 export type PropValue = string | number | boolean | null;
 
 /**
@@ -60,6 +63,11 @@ export interface TrackOptions {
   props?: Record<string, PropValue>;
   /** When it happened. Defaults to now. */
   ts?: number | string | Date;
+  /**
+   * Experiments this event belongs to, experiment key to variant key (at most 5), as returned by
+   * `experiment()`. A conversion counts toward an experiment's goals only when it carries this.
+   */
+  exp?: Record<string, string>;
   /**
    * Opaque key (1-200 characters) that collapses identical retries for 24 hours. When left out,
    * the client generates one per event unless `autoIdempotencyKey` is false.
@@ -142,6 +150,7 @@ interface WireEvent {
   ip?: string;
   web?: WebContext;
   props?: Record<string, PropValue>;
+  exp?: Record<string, string>;
   expectedIntervalMs?: number;
   graceMs?: number;
   idempotencyKey?: string;
@@ -229,6 +238,16 @@ function retryAfterMs(res: Response, now = Date.now()): number | null {
   return Math.min(Math.max(0, at - now), MAX_RETRY_AFTER_MS);
 }
 
+export interface ExperimentOptions {
+  /** The user to assign. The same user always gets the same variant of an experiment. */
+  distinctId: string;
+  /** Send the `$exp` exposure event (at most once per user, experiment and UTC day per client). Default true. */
+  expose?: boolean;
+}
+
+/** Remembered exposures per UTC day, so a busy server sends each one once a day. */
+const MAX_EXPOSURES_REMEMBERED = 10_000;
+
 export function createClient(options: ClientOptions): OpenCounter {
   return new OpenCounter(options);
 }
@@ -248,6 +267,8 @@ export class OpenCounter {
   private readonly keyPrefix = randomHex(12);
   private keySeq = 0;
   private readonly storage: QueueStorage | undefined;
+  private exposures = new Set<string>();
+  private exposureDay = -1;
   /** Whether storage may still hold events, so an empty queue is saved once, not after every send. */
   private stored = false;
   /** Automatic sends refused or failed in a row, for backoff. */
@@ -303,6 +324,33 @@ export class OpenCounter {
 
     if (this.queue.length >= this.flushAt && Date.now() >= this.notBefore) void this.enqueueDrain(true);
     else this.schedule();
+  }
+
+  /**
+   * Assigns `distinctId` to one of `variants` (the first is the control; `{ key, weight }` sets a
+   * relative weight) and returns its key. The choice is a hash of the experiment key and the
+   * user, so it is stable across calls, processes and devices without any stored state. Unless
+   * `expose` is false it also sends a `$exp` exposure event. Pass the result as
+   * `exp: { [key]: variant }` on the events that may convert. Variants must match the
+   * experiment defined in OpenCounter; throws a TypeError on invalid keys or weights.
+   */
+  experiment(key: string, variants: readonly ExperimentVariantInput[], options: ExperimentOptions): string {
+    const list = experimentVariants(key, variants);
+    if (typeof options?.distinctId !== "string" || !options.distinctId) throw new TypeError("[opencounter] experiment() needs a distinctId on the server");
+    const variant = pickVariant(list, experimentBucket(key, options.distinctId));
+    if (options.expose !== false && !this.options.disabled) {
+      const day = Math.floor(Date.now() / 86_400_000);
+      if (day !== this.exposureDay || this.exposures.size >= MAX_EXPOSURES_REMEMBERED) {
+        this.exposures = new Set();
+        this.exposureDay = day;
+      }
+      const seen = `${key}\n${variant}\n${options.distinctId}`;
+      if (!this.exposures.has(seen)) {
+        this.exposures.add(seen);
+        this.push({ name: "$exp", distinctId: options.distinctId, exp: { [key]: variant } });
+      }
+    }
+    return variant;
   }
 
   success(name: string, options: Omit<TrackOptions, "ok"> = {}): void {
