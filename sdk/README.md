@@ -170,7 +170,9 @@ loaded) picks a random variant, keeps it in localStorage so the visitor sees the
 `$exp` at most once a day. After that call, every page view and event the page sends carries the browser's
 assignments (up to five, most recently used first). Call it on each page whose events should count as conversions,
 for example the signup confirmation page; pages that never call it read and send nothing extra. While the tracker is
-disabled (before consent) it stores and sends nothing. Anonymous visitors count as a new unit each UTC day; send a
+disabled (before consent) it returns a variant but stores and sends nothing until `enable()`, which then stores it
+and sends the exposure. A page that is hidden or prerendering sends the exposure only once it is shown, and bots
+count no unit. Anonymous visitors count as a new unit each UTC day; send a
 `distinctId` from your server for per-user results.
 
 ## Timings

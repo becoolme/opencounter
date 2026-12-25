@@ -1483,6 +1483,7 @@ export class Store {
   /** Call after the storage was wiped. */
   forget(): void {
     this.ready = false;
+    this.experimentUnitCounts = null;
   }
 
   /** Creates the tables and stores the first ingest key. False when the bucket already exists. */
@@ -2637,7 +2638,18 @@ export class Store {
     return this.getGoal(id)!;
   }
 
-  updateGoal(id: string, patch: Partial<ConversionGoalInput>, now: number): ConversionGoal | "exists" | null {
+  /** The names of running or stopped experiments that measure a goal; a draft can still drop it. */
+  experimentsUsingGoal(id: string): string[] {
+    return this.listExperiments()
+      .filter((x) => x.status !== "draft" && x.goalIds.includes(id))
+      .map((x) => x.name);
+  }
+
+  /**
+   * "in_use" when the patch changes what the goal matches while a running or stopped experiment
+   * measures it: its counts so far would mix two definitions. Renaming is always allowed.
+   */
+  updateGoal(id: string, patch: Partial<ConversionGoalInput>, now: number): ConversionGoal | "exists" | "in_use" | null {
     const current = this.getGoal(id);
     if (!current) return null;
     const next: ConversionGoalInput = {
@@ -2647,6 +2659,9 @@ export class Store {
       route: patch.route !== undefined ? patch.route : current.route,
       props: patch.props ?? current.props,
     };
+    const redefined =
+      next.kind !== current.kind || next.eventName !== current.eventName || next.route !== current.route || JSON.stringify(next.props) !== JSON.stringify(current.props);
+    if (redefined && this.experimentsUsingGoal(id).length) return "in_use";
     if (this.goalNameTaken(next.name, id)) return "exists";
     this.sql.exec(
       `UPDATE conversion_goals SET name = ?, kind = ?, event_name = ?, route = ?, props = ?, updated_at = ? WHERE id = ?`,
@@ -2661,10 +2676,13 @@ export class Store {
     return this.getGoal(id);
   }
 
-  deleteGoal(id: string): boolean {
+  /** "in_use" while a running or stopped experiment measures the goal. */
+  deleteGoal(id: string): boolean | "in_use" {
     const found = this.sql.exec(`SELECT 1 AS x FROM conversion_goals WHERE id = ?`, id).toArray().length > 0;
-    if (found) this.sql.exec(`DELETE FROM conversion_goals WHERE id = ?`, id);
-    return found;
+    if (!found) return false;
+    if (this.experimentsUsingGoal(id).length) return "in_use";
+    this.sql.exec(`DELETE FROM conversion_goals WHERE id = ?`, id);
+    return true;
   }
 
   listExperiments(): Experiment[] {
@@ -2745,6 +2763,7 @@ export class Store {
     this.sql.exec(`DELETE FROM experiment_conversions WHERE experiment_id = ?`, id);
     this.sql.exec(`DELETE FROM experiment_units WHERE experiment_id = ?`, id);
     this.sql.exec(`DELETE FROM experiments WHERE id = ?`, id);
+    this.experimentUnitCounts = null;
     return true;
   }
 
@@ -2757,13 +2776,19 @@ export class Store {
     if (!observations.length) return;
     this.transaction(() => {
       for (const o of observations) {
-        this.sql.exec(
-          `INSERT INTO experiment_units (experiment_id, unit, variant, day) VALUES (?, ?, ?, ?) ON CONFLICT (experiment_id, unit) DO NOTHING`,
-          o.experimentId,
-          o.unit,
-          o.variant,
-          o.day,
-        );
+        const perExperiment = this.experimentUnitCount(o.experimentId);
+        if (perExperiment < EXPERIMENT_LIMITS.maxUnitsPerExperiment && this.experimentUnitTotal() < EXPERIMENT_LIMITS.maxUnitsPerBucket) {
+          const inserted = this.sql
+            .exec(
+              `INSERT INTO experiment_units (experiment_id, unit, variant, day) VALUES (?, ?, ?, ?) ON CONFLICT (experiment_id, unit) DO NOTHING RETURNING 1 AS x`,
+              o.experimentId,
+              o.unit,
+              o.variant,
+              o.day,
+            )
+            .toArray().length;
+          if (inserted > 0) this.noteExperimentUnits(o.experimentId, 1);
+        }
         if (!o.goalIds.length) continue;
         const assigned = this.sql
           .exec<{ variant: string }>(`SELECT variant FROM experiment_units WHERE experiment_id = ? AND unit = ?`, o.experimentId, o.unit)
@@ -2785,10 +2810,47 @@ export class Store {
     });
   }
 
+  /** Units per experiment and in all, counted once per object lifetime and kept current as units are added. */
+  private experimentUnitCounts: Map<string, number> | null = null;
+  private experimentUnitSum = 0;
+
+  private loadExperimentUnitCounts(): Map<string, number> {
+    if (this.experimentUnitCounts) return this.experimentUnitCounts;
+    const counts = new Map<string, number>();
+    let sum = 0;
+    for (const row of this.sql.exec<{ experiment_id: string; n: number }>(`SELECT experiment_id, COUNT(*) AS n FROM experiment_units GROUP BY experiment_id`)) {
+      counts.set(row.experiment_id, Number(row.n));
+      sum += Number(row.n);
+    }
+    this.experimentUnitCounts = counts;
+    this.experimentUnitSum = sum;
+    return counts;
+  }
+
+  private experimentUnitCount(id: string): number {
+    return this.loadExperimentUnitCounts().get(id) ?? 0;
+  }
+
+  private experimentUnitTotal(): number {
+    this.loadExperimentUnitCounts();
+    return this.experimentUnitSum;
+  }
+
+  private noteExperimentUnits(id: string, delta: number): void {
+    const counts = this.loadExperimentUnitCounts();
+    counts.set(id, (counts.get(id) ?? 0) + delta);
+    this.experimentUnitSum += delta;
+  }
+
   experimentCounts(id: string): ExperimentCounts {
     const units: Record<string, number> = {};
-    for (const row of this.sql.exec<{ variant: string; n: number }>(`SELECT variant, COUNT(*) AS n FROM experiment_units WHERE experiment_id = ? GROUP BY variant`, id)) {
+    let anonymousUnits = 0;
+    for (const row of this.sql.exec<{ variant: string; n: number; anon: number }>(
+      `SELECT variant, COUNT(*) AS n, TOTAL(unit LIKE 'v:%') AS anon FROM experiment_units WHERE experiment_id = ? GROUP BY variant`,
+      id,
+    )) {
       units[row.variant] = Number(row.n);
+      anonymousUnits += Number(row.anon);
     }
     const conversions: Record<string, Record<string, number>> = {};
     const values: Record<string, Record<string, { sum: number; sumSquares: number }>> = {};
@@ -2800,7 +2862,7 @@ export class Store {
       (conversions[row.goal_id] ??= {})[row.variant] = Number(row.n);
       (values[row.goal_id] ??= {})[row.variant] = { sum: Number(row.total), sumSquares: Number(row.squares) };
     }
-    return { units, conversions, values };
+    return { units, conversions, values, anonymousUnits };
   }
 
   createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {

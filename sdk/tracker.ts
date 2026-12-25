@@ -1529,6 +1529,41 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
     interactions = createInteractions();
   }
 
+  // Experiments this page asked for whose exposure is not sent yet: before consent, or while the
+  // page is prerendered or hidden, so a page nobody saw never counts as a unit.
+  const pendingExposures = new Set<string>();
+  let exposureListening = false;
+  const onExposureVisibility = () => flushExposures();
+  const listenForExposures = (on: boolean) => {
+    if (on === exposureListening) return;
+    exposureListening = on;
+    try {
+      for (const type of ["visibilitychange", "prerenderingchange"]) {
+        if (on) doc?.addEventListener?.(type, onExposureVisibility);
+        else doc?.removeEventListener?.(type, onExposureVisibility);
+      }
+    } catch {
+      // ignore
+    }
+  };
+  const flushExposures = () => {
+    if (!enabled || !assignments) return;
+    if (isVisible() && pendingExposures.size) {
+      const day = Math.floor(Date.now() / 86_400_000);
+      for (const key of pendingExposures) {
+        const a = assignments[key];
+        if (a && a.d !== day && send({ name: "$exp", exp: { [key]: a.v } })) a.d = day;
+      }
+      pendingExposures.clear();
+    }
+    try {
+      storage()?.setItem(EXPERIMENT_STORAGE_KEY, JSON.stringify(assignments));
+    } catch {
+      // storage may be full or blocked; the variant still holds for this page
+    }
+    listenForExposures(pendingExposures.size > 0);
+  };
+
   const maybeTrackCurrent = (fromLocation = true) => {
     if (!enabled) return;
     try {
@@ -1781,22 +1816,17 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       const now = Date.now();
       const kept = all[key];
       const variant = kept && list.some((v) => v.key === kept.v) ? kept.v : pickVariant(list, Math.random());
-      const day = Math.floor(now / 86_400_000);
       const exposed = kept?.v === variant ? kept.d : 0;
-      // Before consent nothing is stored or sent; the choice lasts for this page only.
+      // Before consent nothing is stored or sent; enable() stores the choice and sends the exposure.
       all[key] = { v: variant, d: exposed, t: now };
-      if (!enabled) return variant;
-      if (exposed !== day && send({ name: "$exp", exp: { [key]: variant } })) all[key]!.d = day;
-      try {
-        storage()?.setItem(EXPERIMENT_STORAGE_KEY, JSON.stringify(all));
-      } catch {
-        // storage may be full or blocked; the variant still holds for this page
-      }
+      pendingExposures.add(key);
+      flushExposures();
       return variant;
     },
     enable() {
       if (!keyValid || !endpointValid) return;
       enabled = true;
+      flushExposures();
       interactions?.attach();
       if (config.manual) return;
       if (!started) startAuto();
@@ -1821,6 +1851,8 @@ function createTrackerFromConfig(config: NormalizedConfig, env: TrackerEnvironme
       enabled = false;
       cancelEngagement();
       detach();
+      pendingExposures.clear();
+      listenForExposures(false);
     },
   };
   if (enabled) interactions?.attach();

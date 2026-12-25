@@ -14,6 +14,7 @@ import {
 import { generateIngestKey, keyPrefix, parseIngestKey, randomHex, sha256Hex } from "./keys";
 import { MAX_MONITOR_DURATION_MS, type MonitorStatus } from "./monitor";
 import { parseOrigins } from "./origins";
+import { isBotUserAgent } from "./web";
 import { MAX_PROJECT_BUCKETS, parsePublicRanges, type BucketRecord, type Project, type PublicRange } from "./projects";
 import { parseRetention, type Retention, type RetentionOverride } from "./retention";
 import {
@@ -894,6 +895,8 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
         await eventFingerprints(batch.events),
         context.origin ?? null,
         ip,
+        // Crawlers and headless browsers that run the page's script would otherwise count as units.
+        { experiments: !(isBrowser && isBotUserAgent(context.userAgent)) },
       );
       if (result === "unauthorized" || result === "forbidden" || result === "rate_limited" || result === "deleting") return { kind: result };
       if ("errors" in result) return { kind: "type_conflict", errors: result.errors };

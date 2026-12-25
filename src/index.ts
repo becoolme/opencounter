@@ -1662,14 +1662,18 @@ async function bucketAction(
       const goal = await stub.getGoal(id);
       return goal ? json(200, { bucket, goal: goalJson(goal) }) : error(404, "goal_not_found", "No such conversion goal");
     }
+    const inUse = () => error(409, "goal_in_use", "A running or stopped experiment measures this goal; delete the experiment first");
     if (goalMatch[1] === "DELETE") {
-      return (await stub.deleteGoal(id)) ? json(200, { deleted: id }) : error(404, "goal_not_found", "No such conversion goal");
+      const deleted = await stub.deleteGoal(id);
+      if (deleted === "in_use") return inUse();
+      return deleted ? json(200, { deleted: id }) : error(404, "goal_not_found", "No such conversion goal");
     }
     const parsedPatch = parseGoalPatch(await readJson(req));
     if (typeof parsedPatch === "string") throw new HttpError(400, "invalid_goal", parsedPatch);
     const updated = await stub.updateGoal(id, parsedPatch);
     if (updated === null) return error(404, "goal_not_found", "No such conversion goal");
     if (updated === "exists") return error(409, "goal_exists", "A conversion goal with this name already exists");
+    if (updated === "in_use") return inUse();
     return json(200, { bucket, goal: goalJson(updated) });
   }
 

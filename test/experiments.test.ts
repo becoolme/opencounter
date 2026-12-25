@@ -12,6 +12,8 @@ import {
   sampleRatioMismatch,
   studentTTwoSided,
   tCritical975,
+  wilsonInterval,
+  EXPERIMENT_LIMITS,
   type Experiment,
 } from "../src/experiments";
 import { DAY, HOUR } from "../src/store";
@@ -57,7 +59,20 @@ describe("experiment statistics", () => {
     expect(chiSquareSurvival(5.991464547107979, 2)).toBeCloseTo(0.05, 6);
   });
 
-  it("compares two proportions with a pooled z-test and an unpooled interval", () => {
+  it("keeps the difference interval honest at 0% and 100% and with few units", () => {
+    // Newcombe's hybrid score interval; a Wald interval gives [0, 0] and [1, 1] here.
+    const none = compareProportions(1000, 0, 1000, 0)!;
+    expect(none.differenceInterval[0]).toBeLessThan(-0.003);
+    expect(none.differenceInterval[1]).toBeGreaterThan(0.003);
+    const tiny = compareProportions(5, 0, 5, 5)!;
+    expect(tiny.differenceInterval[0]).toBeCloseTo(0.3855, 3);
+    expect(tiny.differenceInterval[1]).toBe(1);
+    // Wilson 95% for 0/10 is [0, 0.2775]; for 5/10 [0.2366, 0.7634].
+    expect(wilsonInterval(0, 10)[1]).toBeCloseTo(0.2775, 4);
+    expect(wilsonInterval(5, 10)[0]).toBeCloseTo(0.2366, 4);
+  });
+
+  it("compares two proportions with a pooled z-test and a Newcombe interval", () => {
     const result = compareProportions(1000, 100, 1000, 130)!;
     expect(result.difference).toBeCloseTo(0.03, 10);
     expect(result.lift).toBeCloseTo(0.3, 10);
@@ -107,6 +122,20 @@ describe("experiment statistics", () => {
     expect(bayesProportions(0, 0, 10, 1)).toBeNull();
   });
 
+  it("computes the Bayesian numbers from the exact Beta posteriors", () => {
+    // Checked by numeric integration of the two posteriors.
+    const rare = bayesProportions(1000, 1, 1000, 6)!;
+    expect(rare.chanceToBeat).toBeCloseTo(0.9651, 3);
+    expect(rare.expectedLoss).toBeCloseTo(4.24e-5, 6);
+    const small = bayesProportions(30, 1, 30, 0)!;
+    expect(small.chanceToBeat).toBeCloseTo(0.2459, 3);
+    expect(small.expectedLoss).toBeCloseTo(0.03869, 4);
+    // Large counts take the normal approximation and stay sensible.
+    const large = bayesProportions(200_000, 30_000, 200_000, 30_500)!;
+    expect(large.chanceToBeat).toBeGreaterThan(0.98);
+    expect(large.chanceToBeat).toBeLessThan(0.99);
+  });
+
   it("estimates the units each variant needs", () => {
     // 10% baseline, detect 10% relative lift (to 11%) at alpha 0.05 and power 0.8: about 14,750 per variant.
     const n = requiredUnitsPerVariant(0.1, 0.1)!;
@@ -144,7 +173,45 @@ describe("experiment storage", () => {
     store.recordExperimentObservations([obs("u1", "control", ["gl_signup"]), obs("u1", "control", ["gl_signup"]), obs("u2", "control", ["gl_signup"])]);
     expect(store.experimentCounts("ex_one")).toMatchObject({ units: { control: 1, green: 2 }, conversions: { gl_signup: { control: 1, green: 1 } } });
     store.deleteExperiment("ex_one");
-    expect(store.experimentCounts("ex_one")).toEqual({ units: {}, conversions: {}, values: {} });
+    expect(store.experimentCounts("ex_one")).toEqual({ units: {}, conversions: {}, values: {}, anonymousUnits: 0 });
+  });
+
+  it("stops adding new units at the per-experiment limit and still counts known units' conversions", () => {
+    const store = memoryStore();
+    store.initialize("hash", T0 - HOUR);
+    store.createExperiment("ex_one", input, T0);
+    const limit = EXPERIMENT_LIMITS.maxUnitsPerExperiment;
+    const obs = (unit: string, variant: string, goalIds: string[] = []) => ({ experimentId: "ex_one", unit, variant, day: T0, goalIds });
+    const batch = Array.from({ length: limit }, (_, i) => obs(`d:${i}`, i % 2 ? "green" : "control"));
+    store.recordExperimentObservations(batch);
+    store.recordExperimentObservations([obs("d:new", "green", ["gl_signup"]), obs("d:1", "green", ["gl_signup"])]);
+    const counts = store.experimentCounts("ex_one");
+    expect(counts.units.control! + counts.units.green!).toBe(limit);
+    expect(counts.conversions).toEqual({ gl_signup: { green: 1 } });
+  }, 120_000);
+
+  it("reports how many units are anonymous", () => {
+    const store = memoryStore();
+    store.initialize("hash", T0 - HOUR);
+    store.createExperiment("ex_one", input, T0);
+    const obs = (unit: string, variant: string) => ({ experimentId: "ex_one", unit, variant, day: T0, goalIds: [] });
+    store.recordExperimentObservations([obs("d:a", "control"), obs("v:b:control", "control"), obs("v:b:green", "green")]);
+    expect(store.experimentCounts("ex_one")).toMatchObject({ units: { control: 2, green: 1 }, anonymousUnits: 2 });
+  });
+
+  it("refuses to delete or redefine a goal a started experiment measures, but allows renaming", () => {
+    const store = memoryStore();
+    store.initialize("hash", T0 - HOUR);
+    store.createGoal("gl_signup", { name: "Signup", kind: "event", eventName: "signup", route: null, props: {} }, T0);
+    store.createExperiment("ex_one", input, T0);
+    // A draft does not hold the goal yet.
+    expect(store.updateGoal("gl_signup", { eventName: "signup_done" }, T0)).toMatchObject({ eventName: "signup_done" });
+    store.updateExperiment("ex_one", { status: "running" }, T0 + 1000);
+    expect(store.deleteGoal("gl_signup")).toBe("in_use");
+    expect(store.updateGoal("gl_signup", { eventName: "other" }, T0 + 2000)).toBe("in_use");
+    expect(store.updateGoal("gl_signup", { name: "Sign-up" }, T0 + 2000)).toMatchObject({ name: "Sign-up", eventName: "signup_done" });
+    store.deleteExperiment("ex_one");
+    expect(store.deleteGoal("gl_signup")).toBe(true);
   });
 
   it("sums goal values per unit under its variant and keeps the squares of those sums", () => {

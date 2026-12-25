@@ -1495,9 +1495,29 @@ describe("browser tracker", () => {
       const storage = memoryStorage();
       f.win.localStorage = storage;
       const t = tracker(f, { disabled: true });
-      t.experiment("pricing", ["a", "b"]);
+      const variant = t.experiment("pricing", ["a", "b"]);
       expect(storage.setItem).not.toHaveBeenCalled();
       expect(f.outgoing).toHaveLength(0);
+      // Consent stores the choice made on this page and sends its exposure.
+      t.enable();
+      expect(bodies(f).filter((b) => b.name === "$exp")).toEqual([{ name: "$exp", exp: { pricing: variant } }]);
+      expect(JSON.parse(storage.data.get("oc_exp")!)).toMatchObject({ pricing: { v: variant } });
+    });
+
+    it("waits to expose until the page is shown", () => {
+      const f = browserFixture({ visibilityState: "hidden" });
+      f.win.localStorage = memoryStorage();
+      const t = tracker(f);
+      const variant = t.experiment("pricing", ["a", "b"]);
+      expect(bodies(f).filter((b) => b.name === "$exp")).toEqual([]);
+      f.document.visibilityState = "visible";
+      f.dispatch("document", "visibilitychange");
+      expect(bodies(f).filter((b) => b.name === "$exp")).toEqual([{ name: "$exp", exp: { pricing: variant } }]);
+      f.document.visibilityState = "hidden";
+      f.dispatch("document", "visibilitychange");
+      f.document.visibilityState = "visible";
+      f.dispatch("document", "visibilitychange");
+      expect(bodies(f).filter((b) => b.name === "$exp")).toHaveLength(1);
     });
   });
 });

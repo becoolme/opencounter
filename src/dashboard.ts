@@ -842,6 +842,12 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .xtable.xextra{border-top:1px solid var(--line2);margin-top:6px}
 .xtable.xextra .wrow{grid-template-columns:var(--xcols)}
 .ci{position:relative;display:block;height:10px}
+.cib{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cib small{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wrow .k .xsub{display:none;font-size:11.5px;color:var(--muted);white-space:normal}
+.wrow .k .xsub .astate{margin-right:4px}
+.wrow .c.up{color:var(--green-ink)}
+.wrow .c.down{color:var(--fail-ink)}
 .ci b{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--line)}
 .ci i{position:absolute;top:3px;height:4px;border-radius:2px;background:var(--muted)}
 .ci i.up{background:var(--green)}
@@ -853,7 +859,7 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .xg{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
 .xgoals{display:flex;flex-wrap:wrap;gap:4px 14px}
 .dnote{margin:0;color:var(--muted);font-size:12px}
-@media (max-width:860px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 60px 56px 60px 56px 48px;}.xtable .wrow>:nth-child(6),.xtable .wrow>:nth-child(8){display:none}.xtable.xextra.xval .wrow{grid-template-columns:minmax(0,1fr) 72px 64px 72px 56px 48px}.xtable.xextra .wrow.h{font-size:11.5px}}
+@media (max-width:860px){.wrow .k .xsub{display:block}.xtable .wrow{grid-template-columns:minmax(0,1fr) 60px 56px 60px 56px 48px;}.xtable .wrow>:nth-child(6),.xtable .wrow>:nth-child(8){display:none}.xtable.xextra.xval .wrow{grid-template-columns:minmax(0,1fr) 72px 64px 72px 56px 48px}.xtable.xextra .wrow.h{font-size:11.5px}}
 @media (max-width:560px){.xtable .wrow{grid-template-columns:minmax(0,1fr) 64px 60px 52px}.xtable .wrow>:nth-child(2),.xtable .wrow>:nth-child(3){display:none}.xtable.xextra .wrow,.xtable.xextra.xval .wrow{grid-template-columns:minmax(0,1fr) 72px 60px}.xtable.xextra .wrow>:nth-child(n+4){display:none}.xtable.xextra .wrow>:nth-child(2),.xtable.xextra .wrow>:nth-child(3){display:block}.xtable.xextra.xval .wrow>:nth-child(3){display:none}.xtable.xextra.xval .wrow>:nth-child(4){display:block}}
 .wempty{padding:18px;margin:0;color:var(--muted);font-size:12.5px}
 .werror{padding:18px;margin:0;color:var(--fail-ink);font-size:12.5px}
@@ -4973,11 +4979,15 @@ function experimentsPage(v, main) {
 
   /** How to assign this experiment's variants, for the SDK and the browser tracker. */
   const snippet = (x) => {
+    const primary = state.goals.find((g) => g.id === x.goals[0]);
+    const conversion = primary && primary.type === "route"
+      ? "// " + JSON.stringify(primary.name) + " counts page views of " + primary.route + "; page views from tracker.js carry the assignment\\n"
+      : "counter.track(" + JSON.stringify(primary && primary.event ? primary.event : "signup_completed") + ", { distinctId: user.id, exp: { " + JSON.stringify(x.key) + ": variant } });\\n";
     const variants = JSON.stringify(x.variants.map((variant) => variant.weight === x.variants[0].weight && x.variants.every((y) => y.weight === x.variants[0].weight) ? variant.key : { key: variant.key, weight: variant.weight }));
     return el("pre", { class: "apreview xcode", text:
       "// Server (opencounter SDK): the same user always gets the same variant\\n" +
       "const variant = counter.experiment(" + JSON.stringify(x.key) + ", " + variants + ", { distinctId: user.id });\\n" +
-      "counter.track(\\"signup_completed\\", { distinctId: user.id, exp: { " + JSON.stringify(x.key) + ": variant } });\\n\\n" +
+      conversion + "\\n" +
       "// Browser (tracker.js): call it on every page whose events should count\\n" +
       "const variant = window.opencounter.experiment(" + JSON.stringify(x.key) + ", " + variants + ");" });
   };
@@ -4989,9 +4999,11 @@ function experimentsPage(v, main) {
     const lo = at(pair[0]);
     const hi = at(pair[1]);
     const tone = pair[0] > 0 ? " up" : pair[1] < 0 ? " down" : "";
-    return el("span", { class: "ci", title: "95% interval of the lift: " + interval(pair) },
-      el("b", {}),
-      el("i", { class: tone.trim() || null, style: "left:" + lo.toFixed(2) + "%;width:" + Math.max(0.8, hi - lo).toFixed(2) + "%" }));
+    return el("span", { class: "cib", title: "95% interval of the lift: " + interval(pair) },
+      el("span", { class: "ci" },
+        el("b", {}),
+        el("i", { class: tone.trim() || null, style: "left:" + lo.toFixed(2) + "%;width:" + Math.max(0.8, hi - lo).toFixed(2) + "%" })),
+      el("small", { text: signed(pair[0]) + " to " + signed(pair[1]) }));
   };
 
   const verdict = (variant, enough) => {
@@ -5022,7 +5034,8 @@ function experimentsPage(v, main) {
         goal.variants.map((variant) => {
           const v2 = variant.control ? null : verdict(variant, enough);
           return el("div", { class: "wrow" },
-            el("span", { class: "k" }, el("span", { text: variant.key + (variant.control && variant.key !== "control" ? " (control)" : "") })),
+            el("span", { class: "k" }, el("span", { text: variant.key + (variant.control && variant.key !== "control" ? " (control)" : "") }),
+              v2 ? el("span", { class: "xsub" }, el("span", { class: "astate " + v2.cls, text: v2.text }), variant.liftInterval ? " " + signed(variant.liftInterval[0]) + " to " + signed(variant.liftInterval[1]) : "") : null),
             el("span", { class: "c", text: variant.units.toLocaleString() }),
             el("span", { class: "c", text: variant.conversions.toLocaleString() }),
             el("span", { class: "c", text: pct(variant.rate, 2) }),
@@ -5042,7 +5055,7 @@ function experimentsPage(v, main) {
     const head = [el("span", { text: goal.hasValue ? "Variant · value per unit" : "Variant" }),
       el("span", { class: "c", text: "Chance to beat", title: "Bayesian chance that this variant's rate is higher than the control's" }),
       el("span", { class: "c", text: "Risk", title: "Expected loss: the rate given up on average by choosing this variant if it is in fact worse" })];
-    if (goal.hasValue) head.push(el("span", { class: "c", text: "Value/unit" }), el("span", { class: "c", text: "Lift" }), el("span", { text: "95% interval" }), el("span", { class: "c", text: "p" }));
+    if (goal.hasValue) head.push(el("span", { class: "c", text: "Per unit", title: "Value per unit: units that never converted count as 0" }), el("span", { class: "c", text: "Lift" }), el("span", { text: "95% interval" }), el("span", { class: "c", text: "p" }));
     const valueScale = Math.max(0.05, ...goal.variants.flatMap((variant) => variant.valueComparison && variant.valueComparison.liftInterval ? variant.valueComparison.liftInterval.map(Math.abs) : []));
     return el("div", { class: "wrows xtable xextra" + (goal.hasValue ? " xval" : ""), style: "--xcols:" + columns },
       el("div", { class: "wrow h" }, head),
@@ -5053,7 +5066,7 @@ function experimentsPage(v, main) {
         if (goal.hasValue) {
           const vc = variant.valueComparison;
           cells.push(el("span", { class: "c", text: money(variant.value ? variant.value.perUnit : null), title: variant.value ? "Total " + money(variant.value.total) : null }),
-            el("span", { class: "c", text: variant.control || !vc ? "" : signed(vc.lift) }),
+            el("span", { class: "c" + (vc && !variant.control && vc.pValue !== null && vc.pValue < 0.05 ? (vc.difference > 0 ? " up" : " down") : ""), text: variant.control || !vc ? "" : signed(vc.lift), title: vc && !variant.control && vc.pValue !== null && vc.pValue < 0.05 ? (vc.difference > 0 ? "Higher value per unit (p < 0.05)" : "Lower value per unit (p < 0.05)") : null }),
             variant.control || !vc ? el("span", { class: "ci" }) : liftBar(vc.liftInterval, valueScale),
             el("span", { class: "c m", text: variant.control || !vc ? "" : pText(vc.pValue) }));
         }
@@ -5104,9 +5117,15 @@ function experimentsPage(v, main) {
         el("span", { class: "l", text: unit.key }),
         el("span", { class: "v", text: unit.units.toLocaleString() }),
         el("span", { class: "s", text: (total ? pct(unit.units / total) : "—") + " of units · planned " + Math.round((unit.weight / weightSum) * 100) + "%" })))));
+      if (total && r.anonymousUnits && r.anonymousUnits / total >= 0.5) {
+        pieces.push(el("p", { class: "webnote", text: pct(r.anonymousUnits / total) + " of units are anonymous visitors, counted once per UTC day and variant, so one person can be several units. Send a distinctId (signed-in users) for per-user results." }));
+      }
+      if (r.unitLimit && total >= r.unitLimit) {
+        pieces.push(el("p", { class: "webnote partial", text: "This experiment reached its limit of " + r.unitLimit.toLocaleString() + " units: new units are no longer counted, while conversions of units already counted still are." }));
+      }
       if (!total) pieces.push(el("p", { class: "webnote", text: "No units yet. Units appear once events carrying this experiment's assignment arrive (the $exp exposure or any event with exp)." }));
       for (const goal of r.goals) pieces.push(goalBlock(goal));
-      pieces.push(el("p", { class: "wfoot", text: "Each variant is compared with the control by a two-sided two-proportion z-test. Lift is relative to the control's rate; the bar is its 95% interval against zero. Chance to beat is the Bayesian probability that the variant's rate is higher, and risk is the rate you would lose on average by picking it if it is worse. When a goal's events carry a value, value per unit (units that never converted count as 0) is compared by Welch's t-test. Decide the sample before you start and read the result once it is reached: stopping as soon as p dips under 0.05 overstates wins. Anonymous visitors count as a new unit each UTC day; send a distinctId for per-user results." }));
+      pieces.push(el("p", { class: "wfoot", text: "Each variant is compared with the control by a two-sided two-proportion z-test. Lift is relative to the control's rate; the bar and the numbers under it are its 95% interval (Newcombe's score interval for the difference, divided by the control's rate) against zero. Chance to beat is the Bayesian probability that the variant's rate is higher, and risk is the rate you would lose on average by picking it if it is worse. When a goal's events carry a value, value per unit (units that never converted count as 0) is compared by Welch's t-test. Decide the sample before you start and read the result once it is reached: stopping as soon as p dips under 0.05 overstates wins. With several variants or goals, one of them crossing 0.05 by chance becomes likely, so treat the primary goal as the decision. Anonymous visitors count as a new unit each UTC day; send a distinctId for per-user results." }));
     }
     pieces.push(el("details", { class: "xhow" }, el("summary", { text: "How to assign variants in code" }), snippet(x)));
     detail.replaceChildren(...pieces);

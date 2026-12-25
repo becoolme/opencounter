@@ -2281,8 +2281,8 @@ describe("Experiments page", () => {
     expect(text).toContain("<0.01%");
     expect(text).toContain("55.4%");
     expect(text).toContain("0.12%");
-    expect(text).toContain("Value/unit");
-    expect(text.match(/Value\/unit/g)).toHaveLength(1);
+    expect(text).toContain("Per unit");
+    expect(text.match(/Per unit/g)).toHaveLength(1);
     expect(text).toContain("0.60");
     expect(text).toContain("0.310");
     expect(text).not.toContain("Sample ratio mismatch");
