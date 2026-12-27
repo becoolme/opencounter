@@ -413,6 +413,8 @@ export function renderDashboard(nonce: string, pub: PublicView | null = null, se
 :root{--bg:#FAFAF8;--panel:#fff;--line:#E3E6E4;--line2:#EEF0EF;--field:#D5DAD7;--ink:#111614;--ink2:#3B4541;--muted:#6E7873;--faint:#9AA39F;--faint2:#B4BBB7;--green:#12A36E;--green-ink:#0E7A53;--green-soft:#B8DCCB;--fail:#E5533D;--fail-soft:#F0A091;--fail-ink:#B23A28;--gauge:#5B7BE0;--uv:#7C5CE0;--mark:#C98E1C;--none:#DCE2DF;--sel:#F1F7F4;--track:#F0F2F1;--chip:#EEF6F2;--warn-bg:#FDF3F1;--warn-line:#F3C9C1}
 @media (prefers-color-scheme:dark){:root{--bg:#0F1211;--panel:#161A19;--line:#262C2A;--line2:#1F2423;--field:#343B38;--ink:#E6EAE8;--ink2:#C3CAC7;--muted:#8E9894;--faint:#6C7672;--faint2:#56605C;--green:#2FBF86;--green-ink:#4FD39E;--green-soft:#2A5544;--fail:#F06A55;--fail-soft:#8A4337;--fail-ink:#F28B7A;--gauge:#7D97EC;--uv:#9D86F0;--mark:#E0A93E;--none:#39413E;--sel:#17231E;--track:#232A27;--chip:#183128;--warn-bg:#2A1916;--warn-line:#5A2E26}}
 *{box-sizing:border-box}
+/* Live redraws replace the elements the browser anchors the scroll position to, and its correction then moves the page. */
+html{overflow-anchor:none}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
 a{color:var(--green-ink)}
 button,select,input,textarea{font:inherit;color:inherit}
