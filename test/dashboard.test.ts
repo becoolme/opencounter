@@ -2367,6 +2367,10 @@ describe("Experiments page", () => {
   });
 });
 
+it("turns off scroll anchoring, which moves the page when a live redraw replaces what is on screen", () => {
+  expect(renderDashboard("n")).toContain("html{overflow-anchor:none}");
+});
+
 describe("holding the events list under the mouse", () => {
   type Handler = (e: Record<string, unknown>) => void;
   function makeHold() {
