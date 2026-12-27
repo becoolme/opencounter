@@ -1047,6 +1047,38 @@ for (const type of ["pointerup", "pointercancel"]) document.addEventListener(typ
   setTimeout(() => { const fns = afterRelease; afterRelease = []; for (const fn of fns) fn(); });
 }, true);
 
+// The events list sorts itself by count, so a live redraw can move a row just as someone reaches for
+// it. While a mouse is over the list, or a right-click menu is open, redraws leave the list alone and
+// the last one runs after. Touch does not hover: a finger's last position must not hold the list.
+let overList = false;
+let afterList = null;
+let listTimer = 0;
+/** The events list on screen: the view it was drawn for, and the page around it. */
+let listShown = null;
+const listHeld = () => overList || !!ctxClose;
+const whenListFree = (fn) => { afterList = fn; };
+/** Runs the waiting redraw soon; the pause lets a pointer that a closed menu uncovers report itself. */
+function settleList() {
+  clearTimeout(listTimer);
+  listTimer = setTimeout(() => {
+    if (listHeld() || !afterList) return;
+    const fn = afterList;
+    afterList = null;
+    fn();
+  }, 150);
+}
+function trackList(over) {
+  if (over === overList) return;
+  overList = over;
+  if (!over) settleList();
+}
+for (const type of ["pointerover", "pointermove"]) document.addEventListener(type, (e) => {
+  trackList(e.pointerType !== "touch" && !!e.target.closest && !!e.target.closest(".evlist"));
+}, { capture: true, passive: true });
+// Out of the window altogether.
+document.addEventListener("pointerout", (e) => { if (!e.relatedTarget) trackList(false); }, true);
+document.addEventListener("visibilitychange", () => { if (document.hidden) trackList(false); });
+
 // A hidden tab fetches nothing. A fetch that comes due meanwhile is skipped and the view is marked
 // stale; after HIDDEN_CLOSE_MS the live sockets close too. Back on screen, a stale view loads once.
 let staleSeq = -1;
@@ -1244,7 +1276,7 @@ function onCtx(node, heading, items) {
     if (ctxClose) ctxClose(false);
     const opts = [];
     const close = (focus) => {
-      menu.remove(); ctxClose = null;
+      menu.remove(); ctxClose = null; settleList();
       document.removeEventListener("pointerdown", outside, true);
       removeEventListener("scroll", gone, true); removeEventListener("blur", gone); removeEventListener("resize", gone);
       if (focus && node.isConnected) node.focus();
@@ -1394,6 +1426,8 @@ function drillPanel(root, event, origTools) {
       ]);
     } catch (x) { if (my === seq && !quiet) box.replaceChildren(el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
+    // The mouse reached the list while this was on its way: try again once it has left.
+    if (quiet && listHeld()) { box.refresh(); return; }
     const used = new Set(drill.path.map((p) => p.key));
     const known = new Map(keys.keys.map((k) => [k.key, k]));
     for (const p of settings?.events?.[0]?.properties ?? []) if (!known.has(p.key)) known.set(p.key, { key: p.key, total: 0 });
@@ -1414,6 +1448,7 @@ function drillPanel(root, event, origTools) {
     let br;
     try { br = await api(root + "/breakdown?" + new URLSearchParams(Object.assign({ by: "prop:" + drill.key, limit: "20" }, base))); } catch (x) { if (my === seq && !quiet) box.replaceChildren(head, el("p", { class: "dnote err", text: x.message })); soft(x); return; }
     if (my !== seq) return;
+    if (quiet && listHeld()) { box.refresh(); return; }
     const total = br.rows.reduce((a, r) => a + r.total, 0);
     const rollupSince = br.rollupFrom ? Date.parse(br.rollupFrom) : null;
     const dataNote = br.source === "rollup"
@@ -1452,14 +1487,14 @@ function drillPanel(root, event, origTools) {
   };
   go();
   // New events of this name: fetch the breakdown again, at most every 3 s, and not while its
-  // property menu is open or a pointer is pressed on it.
+  // property menu is open, a mouse is over the list or a pointer is pressed on it.
   let last = 0, timer = 0;
   box.refresh = () => {
     if (timer) return;
     timer = setTimeout(function again() {
       if (!box.isConnected) { timer = 0; return; }
       if (holdWhileHidden()) { timer = 0; return; }
-      if (box.querySelector('[aria-expanded="true"]')) { timer = setTimeout(again, 1000); return; }
+      if (listHeld() || box.querySelector('[aria-expanded="true"]')) { timer = setTimeout(again, 1000); return; }
       timer = 0;
       last = Date.now();
       whenReleased(() => go(true));
@@ -4157,7 +4192,8 @@ async function load(main, quiet, keepLive, preserveForms) {
         const monitor = await api(root + "/monitoring" + q, "PUT", { type: n.type === "timing" ? undefined : n.type, expectedIntervalMs: expected, graceMs: grace.value() });
         Object.assign(n, monitor);
       }
-      render();
+      // A quiet reload while the dialog was open leaves this view behind: read the change back.
+      if (seq === loadSeq) render(true); else load(main, true, true);
     } catch (x) {
       if (!fail(x)) notice(x.message);
     }
@@ -4257,7 +4293,8 @@ async function load(main, quiet, keepLive, preserveForms) {
 
   const marksPanel = marksSection(v, root, d.marks, buckets, () => load(main, true, true));
 
-  const render = () => {
+  // force: something the viewer did, which shows at once even with the mouse over the events list.
+  const render = (force) => {
     const sum = d.series.summary;
     const p = d.prev ? d.prev.summary : null;
     const vs = "vs previous " + prefs.range;
@@ -4342,56 +4379,65 @@ async function load(main, quiet, keepLive, preserveForms) {
       : el("section", { class: "panel kpis" + five, "aria-label": "Summary" }, tiles, livePanel);
 
     // Events table.
-    const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
-    rowEls.clear();
-    const rows = d.names.map((n) => {
-      const g = n.type === "gauge";
-      const tm = n.type === "timing";
-      const rated = n.ok + n.fail > 0;
-      const s = sparkOf.get(n.name);
-      const meterFill = el("i", {});
-      meterFill.style.width = rated ? (n.successRate * 100).toFixed(1) + "%" : "0";
-      const drillable = canDrill(n);
-      const open = drillable && !!openDrill && openDrill.name === n.name;
-      const charted = n.name === v.event;
-      const row = el("button", { type: "button", class: "ev", "aria-pressed": drillable ? null : String(charted), "aria-expanded": drillable ? String(open) : null,
-        title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
-        onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
-        el("span", { class: "name" }, el("span", { class: "nm", text: n.name }),
-          n.mixed ? el("span", { class: "mixed", title: "Mixed kinds: this name receives both explicit counter increments and untyped measurements. Use the counter type for amounts or omit type for measurements, consistently.", text: "mixed" }) : null,
-          limits && limits.reasons && n.reasonCount >= limits.reasons.limit * LIMIT_WARN_RATIO
-            ? el("span", { class: "mixed", title: "Failure reasons: " + n.reasonCount + " of " + limits.reasons.limit + " distinct reasons used. New reasons are counted as other.", text: "reasons" }) : null,
-          drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
-        el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),
-        el("span", { class: "r", title: g ? "Latest value" : tm && n.timing ? "Samples · P50 " + fmt(n.timing.p50, "valueAvg") + " · P95 " + fmt(n.timing.p95, "valueAvg") + " · P99 " + fmt(n.timing.p99, "valueAvg") + " ms" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
-        uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
-        g || !rated ? el("span", { class: "dash", text: "—" })
-          : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
-              el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
-        s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
-        (() => {
-          const freshness = monitorStateOf(n);
-          const seen = n.lastSeenAt || n.lastSeen;
-          const t = seen ? Date.parse(seen) : NaN;
-          return el("span", { class: "seen" + (freshness === "stale" ? " stale" : ""), "data-t": Number.isNaN(t) ? null : String(t),
-            title: freshness === "stale" && n.staleAt ? "Overdue (stale) since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
-            text: freshness === "never_seen" ? "never seen" : Number.isNaN(t) ? "—" : ago(t) });
-        })());
-      onCtx(row, n.name, () => {
-        const items = pinStat && !g ? [{ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) }] : [];
-        if (!PUB && single) items.push({ text: n.expectedIntervalMs ? "Edit freshness monitor" : "Monitor freshness", onClick: () => editMonitor(n) });
-        if (!PUB) items.push({ text: "Delete event data…", onClick: () => removeEventData(n.name) });
-        return items.length ? items : null;
+    const drawList = () => {
+      const sparkOf = new Map(d.perEvent.map((e) => [e.name, e.series]));
+      rowEls.clear();
+      const rows = d.names.map((n) => {
+        const g = n.type === "gauge";
+        const tm = n.type === "timing";
+        const rated = n.ok + n.fail > 0;
+        const s = sparkOf.get(n.name);
+        const meterFill = el("i", {});
+        meterFill.style.width = rated ? (n.successRate * 100).toFixed(1) + "%" : "0";
+        const drillable = canDrill(n);
+        const open = drillable && !!openDrill && openDrill.name === n.name;
+        const charted = n.name === v.event;
+        const row = el("button", { type: "button", class: "ev", "aria-pressed": drillable ? null : String(charted), "aria-expanded": drillable ? String(open) : null,
+          title: drillable ? (open ? "Hide the breakdown" : "Break " + n.name + " down by property") : charted ? "Show all events" : "Show only " + n.name,
+          onclick: () => drillable ? toggleDrill(n.name) : focus(n.name) },
+          el("span", { class: "name" }, el("span", { class: "nm", text: n.name }),
+            n.mixed ? el("span", { class: "mixed", title: "Mixed kinds: this name receives both explicit counter increments and untyped measurements. Use the counter type for amounts or omit type for measurements, consistently.", text: "mixed" }) : null,
+            limits && limits.reasons && n.reasonCount >= limits.reasons.limit * LIMIT_WARN_RATIO
+              ? el("span", { class: "mixed", title: "Failure reasons: " + n.reasonCount + " of " + limits.reasons.limit + " distinct reasons used. New reasons are counted as other.", text: "reasons" }) : null,
+            drillable && charted ? el("span", { class: "fx", text: "shown" }) : null),
+          el("span", { class: "type" + (g ? " g" : tm ? " t" : ""), text: g ? "gauge" : tm ? "timing" : "counter" }),
+          el("span", { class: "r", title: g ? "Latest value" : tm && n.timing ? "Samples · P50 " + fmt(n.timing.p50, "valueAvg") + " · P95 " + fmt(n.timing.p95, "valueAvg") + " · P99 " + fmt(n.timing.p99, "valueAvg") + " ms" : null }, g ? num("r:" + n.name + ":last", n.lastValue, "lastValue") : num("r:" + n.name + ":total", n.total, "total")),
+          uvColumn ? el("span", { class: "r uv" }, g || !uvNames.has(n.name) || uvNames.get(n.name) === null ? el("span", { class: "dash", text: "—" }) : num("r:" + n.name + ":uv", uvNames.get(n.name), "total")) : null,
+          g || !rated ? el("span", { class: "dash", text: "—" })
+            : el("span", { class: "meter" }, el("span", { class: "bar" + (n.fail ? " f" : "") }, meterFill),
+                el("span", { class: "p" + (n.successRate < 0.95 ? " bad" : "") }, num("r:" + n.name + ":rate", n.successRate, "successRate"))),
+          s ? spark(s.points, g ? "lastValue" : "total", g ? "var(--gauge)" : n.fail && n.successRate < 0.95 ? "var(--fail)" : "var(--green)") : el("span", { class: "spark" }),
+          (() => {
+            const freshness = monitorStateOf(n);
+            const seen = n.lastSeenAt || n.lastSeen;
+            const t = seen ? Date.parse(seen) : NaN;
+            return el("span", { class: "seen" + (freshness === "stale" ? " stale" : ""), "data-t": Number.isNaN(t) ? null : String(t),
+              title: freshness === "stale" && n.staleAt ? "Overdue (stale) since " + stamp(Date.parse(n.staleAt)) : freshness === "never_seen" ? "No sample has arrived yet" : null,
+              text: freshness === "never_seen" ? "never seen" : Number.isNaN(t) ? "—" : ago(t) });
+          })());
+        onCtx(row, n.name, () => {
+          const items = pinStat && !g ? [{ text: "Add to stats", onClick: () => pinStat({ name: n.name, where: [] }) }] : [];
+          if (!PUB && single) items.push({ text: n.expectedIntervalMs ? "Edit freshness monitor" : "Monitor freshness", onClick: () => editMonitor(n) });
+          if (!PUB) items.push({ text: "Delete event data…", onClick: () => removeEventData(n.name) });
+          return items.length ? items : null;
+        });
+        rowEls.set(n.name, row);
+        return row;
       });
-      rowEls.set(n.name, row);
-      return row;
-    });
-    const table = el("section", { class: "panel" + (uvColumn ? " uvt" : ""), "aria-label": "Events" },
-      el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
-        uvColumn ? el("span", { class: "h-uv", style: "text-align:right", title: "Unique visitors, " + (exact ? (RANGE_NAMES[prefs.range] || "in the range") : uvDays === 1 ? "today (UTC)" : "summed over the last " + uvDays + " UTC days"), text: "Visitors" }) : null,
-        el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
-      rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
-    placeDrill();
+      return el("section", { class: "panel evlist" + (uvColumn ? " uvt" : ""), "aria-label": "Events" },
+        el("div", { class: "ev head" }, el("span", { text: "Event" }), el("span", { class: "h-type", text: "Type" }), el("span", { style: "text-align:right", text: "Total" }),
+          uvColumn ? el("span", { class: "h-uv", style: "text-align:right", title: "Unique visitors, " + (exact ? (RANGE_NAMES[prefs.range] || "in the range") : uvDays === 1 ? "today (UTC)" : "summed over the last " + uvDays + " UTC days"), text: "Visitors" }) : null,
+          el("span", { text: "Success" }), el("span", { class: "h-trend", text: "Trend" }), el("span", { class: "h-seen", style: "text-align:right", text: "Last seen" })),
+        rows.length ? rows : el("p", { class: "empty", text: "No events in this range." }));
+    };
+    const keepList = !force && listHeld() && !!listShown && listShown.key === sectionKey && listShown.el.isConnected;
+    if (keepList) whenListFree(() => whenReleased(() => { if (seq === loadSeq) render(); }));
+    else {
+      afterList = null;
+      listShown = { key: sectionKey, el: drawList(), box, side: null, statsUi, chartsUi };
+      placeDrill();
+    }
+    const table = listShown.el;
 
     const right = POLLS ? [reasonsPanel, marksPanel] : [reasonsPanel, inspectorUi ? inspectorUi.panel : recentPanel, marksPanel];
     if (d.series.byBucket && d.series.byBucket.length > 1) {
@@ -4406,7 +4452,14 @@ async function load(main, quiet, keepLive, preserveForms) {
     if (statsUi) statsUi.draw();
     const keep = keptFocus([statsUi, chartsUi]);
     const putBack = inspectorUi ? inspectorUi.hold() : null;
-    box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), el("div", { class: "stack" }, right)));
+    if (keepList && box.contains(table)) {
+      // Even moving the held list would drop its hover and tooltip, so redraw around it.
+      box.firstElementChild.replaceWith(kpis);
+      listShown.side.replaceChildren(...right.filter(Boolean));
+    } else {
+      const sideStack = listShown.side = el("div", { class: "stack" }, right);
+      box.replaceChildren(kpis, el("div", { class: "cols" }, el("div", { class: "stack" }, chartsUi ? chartsUi.panel : null, statsUi ? statsUi.panel : null, table), sideStack));
+    }
     if (putBack) putBack();
     keepSheetsModal(box);
     keep();
@@ -4420,9 +4473,16 @@ async function load(main, quiet, keepLive, preserveForms) {
   try {
     if (focusBefore && typeof focusBefore.selectionStart === "number" && typeof focusBefore.selectionEnd === "number") selection = [focusBefore.selectionStart, focusBefore.selectionEnd];
   } catch {}
-  const box = el("div", { class: "stack" });
-  render();
-  main.replaceChildren(...head, box);
+  // An automatic reload keeps the page around a held list too: a new page could scroll, and slide the
+  // list out from under the mouse.
+  const samePage = preserveForms && listHeld() && listShown && listShown.key === sectionKey && listShown.box.parentNode === main
+    && listShown.statsUi === statsUi && listShown.chartsUi === chartsUi;
+  const box = samePage ? listShown.box : el("div", { class: "stack" });
+  render(!preserveForms);
+  if (samePage) {
+    for (const old of [...main.children]) if (old !== box) old.remove();
+    box.before(...head);
+  } else main.replaceChildren(...head, box);
   keepSheetsModal(box);
   flushNums();
   drawPulse();
