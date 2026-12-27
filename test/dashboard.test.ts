@@ -1399,7 +1399,13 @@ describe("dashboard", () => {
   it("puts the scroll position and the filter's focus back after the page redraws around it", async () => {
     const script = renderDashboard("n");
     // The redraw that detaches the panel must be wrapped by the hold.
-    expect(script).toMatch(/inspectorUi\.hold\(\) : null;\s+box\.replaceChildren\(.*\s+if \(putBack\) putBack\(\);/);
+    const from = script.indexOf("inspectorUi.hold() : null;");
+    const to = script.indexOf("if (putBack) putBack();", from);
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const redraw = script.slice(from, to);
+    expect(redraw).toContain("box.replaceChildren(");
+    expect(redraw).toContain("listShown.side.replaceChildren(");
 
     const ui = makeInspector(async () => inspectionResponse());
     await flushPromises();
@@ -2358,5 +2364,73 @@ describe("Experiments page", () => {
     await flushPromises();
     await button(main, "New experiment")!.onclick();
     expect(main.text()).toContain("This bucket has no conversion goals yet");
+  });
+});
+
+describe("holding the events list under the mouse", () => {
+  type Handler = (e: Record<string, unknown>) => void;
+  function makeHold() {
+    const script = dashboardInlineScript();
+    const start = script.indexOf("let overList = false;");
+    const end = script.indexOf("// A hidden tab fetches nothing.", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const handlers = new Map<string, Handler>();
+    const document = { hidden: false, addEventListener: (type: string, fn: Handler) => handlers.set(type, fn) };
+    const hold = new Function(
+      "document",
+      `let ctxClose = null; ${script.slice(start, end)}; return { listHeld, whenListFree, settleList, menu: (open) => { ctxClose = open ? () => {} : null; if (!open) settleList(); } };`,
+    )(document) as { listHeld: () => boolean; whenListFree: (fn: () => void) => void; menu: (open: boolean) => void };
+    const move = (inside: boolean, pointerType = "mouse") => handlers.get("pointermove")!({ pointerType, target: { closest: (s: string) => (inside && s === ".evlist" ? {} : null) } });
+    return { ...hold, move, handlers, document };
+  }
+
+  it("runs only the last waiting redraw, after the mouse leaves", () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeHold();
+      const first = vi.fn(), last = vi.fn();
+      h.move(true);
+      expect(h.listHeld()).toBe(true);
+      h.whenListFree(first);
+      h.whenListFree(last);
+      vi.advanceTimersByTime(60_000);
+      expect(last).not.toHaveBeenCalled();
+      h.move(false);
+      vi.advanceTimersByTime(200);
+      expect(first).not.toHaveBeenCalled();
+      expect(last).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("stays held while the right-click menu is open, and when closing it uncovers the list", () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeHold();
+      const redraw = vi.fn();
+      h.move(true);
+      h.whenListFree(redraw);
+      h.menu(true);
+      h.move(false);
+      vi.advanceTimersByTime(5000);
+      expect(redraw).not.toHaveBeenCalled();
+      h.menu(false);
+      h.move(true);
+      vi.advanceTimersByTime(5000);
+      expect(redraw).not.toHaveBeenCalled();
+      h.handlers.get("pointerout")!({ relatedTarget: null });
+      vi.advanceTimersByTime(200);
+      expect(redraw).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not hold for touch or in a hidden tab", () => {
+    const h = makeHold();
+    h.move(true, "touch");
+    expect(h.listHeld()).toBe(false);
+    h.move(true);
+    h.document.hidden = true;
+    h.handlers.get("visibilitychange")!({});
+    expect(h.listHeld()).toBe(false);
   });
 });
