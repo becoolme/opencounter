@@ -2633,6 +2633,12 @@ it("turns off scroll anchoring, which moves the page when a live redraw replaces
   expect(renderDashboard("n")).toContain("html{overflow-anchor:none}");
 });
 
+it("lets the top bar and the retention page shrink to a phone's width instead of widening the page", () => {
+  const html = renderDashboard("n");
+  expect(html).toMatch(/@media \(max-width:900px\)\{[^\n]*#bar\{flex-basis:100%;min-width:0;/);
+  expect(html).toContain("@media (max-width:900px){.rt{grid-template-columns:minmax(0,1fr)}");
+});
+
 describe("holding the events list under the mouse", () => {
   type Handler = (e: Record<string, unknown>) => void;
   function makeHold() {
