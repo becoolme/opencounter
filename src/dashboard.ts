@@ -887,6 +887,7 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .acc{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
 .acc.m{color:var(--ink);border-color:var(--ink2)}
 .krow.ik{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 96px 96px 56px}
+.kpick{display:flex;gap:8px;align-items:center;min-width:0}.kpick select{min-width:0}.kpick .btn{flex:none}
 .knote{padding:12px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line2)}
 .arow{display:grid;grid-template-columns:minmax(0,1.5fr) 108px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
 .arow:first-child{border-top:0}
@@ -906,7 +907,7 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .fresh{display:grid;gap:8px;padding:14px 18px;border-top:1px solid var(--line);background:var(--sel)}
 .fresh[hidden]{display:none}
 .fresh code{font-family:"IBM Plex Mono",monospace;font-size:12.5px;word-break:break-all;color:var(--ink)}
-@media (max-width:760px){.krow{grid-template-columns:minmax(0,1fr) 64px 48px}.krow .px,.krow .d{display:none}}
+@media (max-width:760px){.krow{grid-template-columns:minmax(0,1fr) 64px 48px}.krow.ik{grid-template-columns:minmax(0,1fr) 48px}.krow.h,.krow .px,.krow .d{display:none}}
 .share a{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink)}
 /* Retention */
 .rt{display:grid;grid-template-columns:300px minmax(0,1fr);gap:28px;align-items:start}
@@ -970,7 +971,7 @@ pre.policy .c{color:var(--faint)}
 .warn b{font-weight:500;color:var(--fail-ink)}
 .rt .msg{margin:0}
 @media (max-width:1180px){.kpis:not(.webkpis){grid-template-columns:repeat(2,minmax(0,1fr))}.kpis:not(.webkpis) .kpi:nth-child(odd){border-left:0}.kpis.five:not(.webkpis) .kpi:nth-child(5){grid-column:1/-1}.kpis:not(.webkpis) .kpi:nth-child(n+3){border-top:1px solid var(--line)}.kpi.live{grid-column:1/-1;border-left:0}.cols{grid-template-columns:1fr}}
-@media (max-width:900px){.rt{grid-template-columns:1fr}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
+@media (max-width:900px){.rt{grid-template-columns:minmax(0,1fr)}.rt aside{position:static}.two-up{grid-template-columns:1fr}.tier{grid-template-columns:110px minmax(0,1fr);row-gap:10px}.tier.head{display:none}.tier .keep{grid-column:1/-1}.field{flex:0 0 96px}}
 .acts{display:flex;align-items:center;gap:20px}
 body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 .sfoot{border-top:1px solid var(--line)}
@@ -978,8 +979,8 @@ body{min-height:100vh;display:flex;flex-direction:column}#app{flex:1 0 auto}
 .sfoot .in>span:last-child{display:flex;gap:24px}
 .sfoot a{color:var(--muted);text-decoration:none}.sfoot a:hover{color:var(--ink)}
 @media (max-width:760px){.sfoot .in{padding:20px 16px}}
-@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.dd-o{min-height:40px}.tabs{order:2;flex:0 1 auto;min-width:0;min-height:36px;max-width:100%;overflow-x:auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
-@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.tabs a{padding:0 7px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:1fr}.ev,.uvt .ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .uv,.ev .h-type,.ev .h-trend,.ev .h-seen,.ev .h-uv{display:none}.kpi .v{font-size:26px}}
+@media (max-width:900px){.top .in{position:relative;padding-top:0;padding-bottom:10px;gap:0}.top .brand{height:52px}#bar{flex-basis:100%;min-width:0;gap:10px 12px;align-self:auto}#bar:empty{display:none}.slash,#bar>.sp{display:none}.scope{order:1;flex:1 1 100%;max-width:none}.scope .dd-btn{height:36px}.scope .dd-menu{max-width:100%}.scope .dd-o{white-space:normal;overflow-wrap:anywhere}.dd-o{min-height:40px}.tabs{order:2;flex:0 1 auto;min-width:0;min-height:36px;max-width:100%;overflow-x:auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tabs a:focus-visible{outline-offset:-2px}.seg{order:3;flex:1 1 180px;margin-left:auto}.seg button{flex:1 1 0;min-width:0;height:34px}.acts{position:absolute;top:0;right:32px;height:52px;gap:16px}.acts .btn{padding:0 10px}}
+@media (max-width:760px){.top .in,main{padding-left:16px;padding-right:16px}.tabs a{padding:0 7px}.acts{right:16px}main{padding-top:16px;gap:16px}.kpi{padding:14px 16px}.phead{padding:12px 16px}.plotbox{padding:12px 10px 6px}.rt h1{font-size:22px}.tier{padding:14px 16px}.mform .two{grid-template-columns:minmax(0,1fr)}.ev,.uvt .ev{grid-template-columns:minmax(0,1fr) 80px 110px}.ev .type,.ev .spark,.ev .seen,.ev .uv,.ev .h-type,.ev .h-trend,.ev .h-seen,.ev .h-uv{display:none}.kpi .v{font-size:26px}}
 </style>
 </head>
 <body>
@@ -1878,6 +1879,12 @@ function renderBar() {
   if (v && v.kind === "project" && (tab === "overview" || tab === "web")) kids.push(rangeSeg());
   kids.push(el("span", { class: "acts" }, accountMenu()));
   bar.replaceChildren(...kids);
+  // On a phone the tabs scroll sideways: bring the current one into view.
+  const on = tabs.querySelector("[aria-current]");
+  if (on && tabs.scrollWidth > tabs.clientWidth) {
+    const t = tabs.getBoundingClientRect(), a = on.getBoundingClientRect();
+    tabs.scrollLeft += a.left - t.left - (t.width - a.width) / 2;
+  }
 }
 
 /** The signed-in person's picture; without one, their initial, or an outline when there is no email. */
@@ -2408,7 +2415,7 @@ function ingestPanel() {
     reload();
   });
   reload();
-  return panel(head(el("div", { class: "acts2", style: "display:flex;gap:8px;align-items:center" }, pick, toggle)), fresh, list, form, note);
+  return panel(head(el("div", { class: "acts2 kpick" }, pick, toggle)), fresh, list, form, note);
 }
 
 /* ---------------- Retention ---------------- */
