@@ -137,6 +137,8 @@ function makeWebAnalyticsPage(options: {
   goals?: (path: string) => unknown;
   conversionReport?: (path: string) => unknown;
   active?: unknown;
+  drawSavedChart?: (host: FakeElement) => void;
+  observers?: Array<{ target: FakeElement; resize: () => void }>;
 } = {}): WebPageHarness {
   const script = dashboardInlineScript();
   const start = script.indexOf("const WEB_FILTER_MAX");
@@ -229,7 +231,12 @@ function makeWebAnalyticsPage(options: {
       const change = before ? (now - before) / before : 0;
       return Math.abs(change) >= 10 ? "was " + String(before) + " " + vs.replace("vs ", "in ") : (change > 0 ? "+" : change < 0 ? "-" : "±") + Math.abs(change * 100).toFixed(1) + "% " + vs;
     },
-    drawSavedChart: (host: FakeElement) => host.append(fakeEl("svg")),
+    drawSavedChart: options.drawSavedChart ?? ((host: FakeElement) => host.append(fakeEl("svg"))),
+    ResizeObserver: class {
+      constructor(readonly resize: () => void) {}
+      observe(target: FakeElement) { options.observers?.push({ target, resize: this.resize }); }
+      disconnect() {}
+    },
     dropdown: () => fakeEl("span", { class: "wcat-menu" }),
     notice: () => undefined,
     fail: () => false,
@@ -1008,6 +1015,72 @@ describe("dashboard", () => {
     });
     expect(highest).toBe(3);
     expect(done.sort()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("labels count axes with whole numbers and keeps every point inside the plot", () => {
+    const script = dashboardInlineScript();
+    const start = script.indexOf("function chartPointStep(");
+    const end = script.indexOf("\nfunction chartsSection(", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const node = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => Object.assign(fakeEl(tag, attrs, ...children), { style: {} });
+    const { drawSavedChart, wholeStep } = new Function(
+      "el", "svg", "fmt", "two", "chartColor", "tip", "stamp",
+      `${script.slice(start, end)}; return { drawSavedChart, wholeStep };`,
+    )(node, node, String, String, () => "#000", () => undefined, String) as {
+      drawSavedChart: (host: FakeElement, chart: unknown, hidden: Set<string>, marks: unknown[]) => void;
+      wholeStep: (value: number) => number;
+    };
+    const ticks = (unit: string, values: number[]) => {
+      const host = fakeEl("div");
+      const points = values.map((value, i) => ({ start: new Date(i * 900_000).toISOString(), value }));
+      drawSavedChart(host, { kind: "line", title: "t", data: { from: points[0]!.start, to: points.at(-1)!.start, interval: "15m", series: [{ key: "a", label: "a", metric: "total", unit, axis: "left", points }] } }, new Set(), []);
+      return descendants(host).filter((n) => n.tagName === "text" && n.attrs["text-anchor"] === "end" && n.attrs.x === "45").map((n) => Number(n.text()));
+    };
+    for (const unit of ["count", "events"]) {
+      for (const max of [0, 1, 2, 3, 7, 40, 41, 99, 1961, 123_456]) {
+        const axis = ticks(unit, [0, max]);
+        expect(axis).toHaveLength(4);
+        expect(axis.every(Number.isInteger)).toBe(true);
+        expect(axis[0]).toBe(0);
+        expect(axis[3]).toBeGreaterThanOrEqual(max);
+      }
+    }
+    expect(ticks("count", [0, 3])).toEqual([0, 1, 2, 3]);
+    expect(ticks("ms", [0, 1]).some((tick) => !Number.isInteger(tick))).toBe(true);
+    expect([0.4, 1, 7, 9, 10, 14.2, 1000].map(wholeStep)).toEqual([1, 1, 8, 10, 10, 20, 1000]);
+  });
+
+  it("draws the traffic chart inside its panel and again when the panel's width changes", async () => {
+    const observers: Array<{ target: FakeElement; resize: () => void }> = [];
+    const attached: boolean[] = [];
+    makeWebAnalyticsPage({
+      observers,
+      drawSavedChart: (host) => {
+        attached.push(observers.some(({ target }) => target.children.includes(host)));
+        host.append(fakeEl("svg"));
+      },
+    });
+    await flushPromises();
+    const drawn = attached.length;
+    expect(drawn).toBeGreaterThan(0);
+    // A host outside the panel has no width, so the plot would fall back to a fixed size.
+    expect(attached.every(Boolean)).toBe(true);
+
+    const { target, resize } = observers.find((entry) => entry.target.attrs["aria-label"] === "Web traffic over time")!;
+    const panel = target as FakeElement & { clientWidth: number };
+    panel.clientWidth = 1200;
+    resize();
+    expect(attached).toHaveLength(drawn + 1);
+    resize();
+    expect(attached).toHaveLength(drawn + 1);
+    panel.clientWidth = 800;
+    resize();
+    expect(attached).toHaveLength(drawn + 2);
+    panel.clientWidth = 0;
+    resize();
+    expect(attached).toHaveLength(drawn + 2);
+    expect(attached.every(Boolean)).toBe(true);
   });
 
   it("queries only aggregate web endpoints and turns ranked rows and chips into hash filters", async () => {

@@ -3205,16 +3205,19 @@ function webAnalyticsPage(v) {
   };
 
   const chartPanel = el("section", { class: "panel", "aria-label": "Web traffic over time" });
+  let chartWidth = 0;
   const drawChart = () => {
+    chartWidth = chartPanel.clientWidth;
     const summary = state.report && state.report.summary ? state.report.summary : null;
     const chartHost = el("div", { class: "webchart chwrap" });
     let chartNote = null;
+    let plot = null;
     if (!state.report) chartHost.append(el("p", { class: "wempty", text: "Loading traffic…" }));
     else if (!summary || !summary.pageviews) {
       chartHost.append(el("p", { class: "wempty", text: entries.length ? "No page views match these filters in this range." : "No page views in this range. Add the browser tracker or send $pv events to use this view." }));
       chartNote = el("p", { class: "wfoot", text: "The event dashboard remains available on the Overview tab for non-web events." });
     } else {
-      drawSavedChart(chartHost, {
+      plot = {
         kind: "line",
         title: "Page views and visitors",
         data: {
@@ -3226,7 +3229,7 @@ function webAnalyticsPage(v) {
             { key: "visitors", label: "Visitors", metric: "total", unit: "count", axis: "left", color: "7C5CE0", points: state.report.series.map((point) => ({ start: point.start, value: point.visitors || 0 })) },
           ],
         },
-      }, new Set(), []);
+      };
     }
     chartPanel.replaceChildren(...[
       el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Traffic" }), el("span", { class: "s", text: state.report ? state.report.interval + " points · filtered aggregate" : interval + " points" }))),
@@ -3235,7 +3238,13 @@ function webAnalyticsPage(v) {
         el("span", { class: "i" }, el("i", { class: "sw", style: "background:#12A36E" }), el("span", { text: "Page views" })),
         el("span", { class: "i" }, el("i", { class: "sw", style: "background:#7C5CE0" }), el("span", { text: "Visitors" }))) : null,
       chartNote].filter(Boolean));
+    // Drawn last: the plot takes its width from the host, so the host must already be in the panel.
+    if (plot) drawSavedChart(chartHost, plot, new Set(), []);
   };
+  // The first draw can come before the panel is on the page, when it has no width yet.
+  new ResizeObserver(() => {
+    if (chartPanel.clientWidth && chartPanel.clientWidth !== chartWidth) drawChart();
+  }).observe(chartPanel);
 
   /**
    * Bucket-scoped conversion goals inside the project-level traffic view. The traffic reports stay
@@ -5830,6 +5839,12 @@ function chartSeriesQuery(spec) {
   return parts.join(" · ");
 }
 
+/** The smallest round whole number that is at least v: 1-6 or 8 times a power of ten. */
+function wholeStep(v) {
+  const base = Math.pow(10, Math.max(0, Math.floor(Math.log10(Math.max(1, v)))));
+  return ([1, 2, 3, 4, 5, 6, 8].find((m) => m * base >= v) || 10) * base;
+}
+
 function drawSavedChart(host, ch, hidden, marks) {
   const data = ch.data;
   const all = data.series || [];
@@ -5895,10 +5910,15 @@ function drawSavedChart(host, ch, hidden, marks) {
     let hi = Math.max(0, ...axisValues[axis]);
     if (units[axis].length === 1 && units[axis][0] === "rate") { lo = 0; hi = 1; }
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = 0; hi = 1; }
-    if (lo === hi) { lo -= 1; hi += 1; }
-    const pad = (hi - lo) * 0.06;
-    hi += pad;
-    if (lo < 0) lo -= pad;
+    // A count can only be whole, so its axis goes up from zero in three whole steps.
+    const counts = units[axis].length === 1 && (units[axis][0] === "count" || units[axis][0] === "events") && lo === 0;
+    if (lo === hi) { if (!counts) lo -= 1; hi += 1; }
+    if (counts) hi = 3 * wholeStep(hi / 3);
+    else {
+      const pad = (hi - lo) * 0.06;
+      hi += pad;
+      if (lo < 0) lo -= pad;
+    }
     domains[axis] = [lo, hi];
   }
   const y = (v, axis) => {
