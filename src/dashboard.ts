@@ -808,7 +808,9 @@ button.ev:hover{background:var(--sel)}
 .weblegend{display:flex;flex-wrap:wrap;gap:6px 16px;padding:6px 18px 12px;color:var(--ink2);font-size:12.5px}
 .weblegend .i{display:inline-flex;align-items:center;gap:7px}
 .weblegend .sw{width:10px;height:10px;flex:none}
-.webgroups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;align-items:start}
+.webgroups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.webcol{display:flex;flex-direction:column;gap:20px;min-width:0}
+.webcol>:last-child{flex:1 0 auto}
 .wcat .phead{padding-top:10px;padding-bottom:10px}
 .wcat .dd-btn{height:28px;min-width:132px;font-size:12.5px}
 .wrows{padding:4px 0 6px}
@@ -1205,10 +1207,11 @@ function el(tag, attrs, ...kids) {
 /**
  * Our own dropdown, in place of the system select. groups: [{ label?, items: [{ value, text }] }].
  * Keyboard: arrows move, Enter or Space picks, Escape closes, typing a letter jumps.
+ * The returned node's setValue shows another pick without calling onChange.
  */
 function dropdown({ cls, label, value, groups, onChange, disabled, title, align }) {
   const items = groups.flatMap((g) => g.items);
-  const cur = items.find((it) => it.value === value) || items[0];
+  let cur = items.find((it) => it.value === value) || items[0];
   const chev = svg("svg", { width: 10, height: 10, viewBox: "0 0 10 10", "aria-hidden": "true" });
   chev.append(svg("path", { d: "M2 3.5l3 3 3-3", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round", "stroke-linejoin": "round" }));
   const btn = el("button", { type: "button", class: "dd-btn", "aria-haspopup": "listbox", "aria-expanded": "false", "aria-label": label, title, disabled: !!disabled },
@@ -1261,6 +1264,12 @@ function dropdown({ cls, label, value, groups, onChange, disabled, title, align 
       if (m >= 0) mark(m);
     }
   });
+  box.setValue = (next) => {
+    close(false);
+    value = next;
+    cur = items.find((it) => it.value === value) || items[0];
+    btn.firstChild.textContent = cur ? cur.text : "";
+  };
   return box;
 }
 /**
@@ -2021,6 +2030,12 @@ function route() {
   if (target && target.moved) {
     delete target.moved;
     history.replaceState(null, "", hashOf(target.kind, target.name, target.tab, target.sel, target.tab === "web" ? webHashState(target, {}) : undefined));
+  }
+  // Only a card's breakdown changed: the web page on screen updates that card and keeps the rest.
+  if (webShowDims && webPageKey(view) === webPageKey(target) && webShowDims(target.wd)) {
+    const tab = bar.querySelector('.tabs a[aria-current="page"]');
+    if (tab) tab.setAttribute("href", hashOf("project", view.name, "web", view.sel, webHashState(view, {})));
+    return;
   }
   // A new pick of buckets in the same project keeps the event being charted.
   const event = view && target && view.kind === target.kind && view.name === target.name ? view.event : "";
@@ -2910,6 +2925,11 @@ function webStateKey(v) {
   if (!v || v.tab !== "web") return "";
   return JSON.stringify([v.wr || "", orderedWebFilters(v.wf), normalizeWebDims(v.wd)]);
 }
+/** What the whole web page depends on. The breakdowns are left out: each belongs to one card. */
+function webPageKey(v) {
+  if (!v || v.kind !== "project" || v.tab !== "web") return "";
+  return JSON.stringify([v.name, v.sel, v.wr || "", orderedWebFilters(v.wf)]);
+}
 function webHashState(v, changes) {
   const current = {
     wr: v.wr && RANGES[v.wr] ? v.wr : prefs.range,
@@ -3046,8 +3066,11 @@ async function runLimited(items, concurrency, worker) {
 let webReportSeq = 0;
 let webAbort = null;
 let webActiveTimer = 0;
+/** Shows other breakdowns on the web page on screen; null without one, false when the page must be rebuilt. */
+let webShowDims = null;
 function cancelWebAnalytics() {
   webReportSeq++;
+  webShowDims = null;
   if (webAbort) webAbort.abort();
   webAbort = null;
   if (webActiveTimer) clearInterval(webActiveTimer);
@@ -3077,7 +3100,8 @@ function webAnalyticsPage(v) {
   const to = Date.now();
   const from = to - span;
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const groups = WEB_GROUPS.map((group) => Object.assign({}, group, { dimension: dims[group.id], report: null, error: null }));
+  const groups = WEB_GROUPS.map((group) => Object.assign({}, group, { dimension: dims[group.id], report: null, error: null, request: null }));
+  controller.signal.addEventListener("abort", () => { for (const group of groups) if (group.request) group.request.abort(); });
   const state = {
     report: null,
     reportError: null,
@@ -3150,7 +3174,7 @@ function webAnalyticsPage(v) {
     el("div", { class: "webmeta" }, filterNodes),
     partialNote);
   const drawHead = () => {
-    const ready = state.done >= state.total && !!state.report;
+    const ready = state.done >= state.total && !!state.report && groups.every((group) => group.report || group.error);
     const failed = !!state.reportError;
     exportButton.disabled = !ready;
     exportButton.title = ready ? "Download the filtered aggregate report as CSV" : failed ? "The report did not finish, so there is no CSV to export" : "Wait for every report to finish";
@@ -3492,11 +3516,15 @@ function webAnalyticsPage(v) {
     const picker = dropdown({ cls: "wdim", label: group.title + " dimension", value: group.dimension,
       groups: [{ items: group.dimensions.map((dimension) => ({ value: dimension.name, text: dimension.label })) }],
       onChange: (dimension) => changeDimension(group.id, dimension) });
-    const label = (WEB_DIMENSIONS.get(group.dimension) || { label: group.dimension }).label;
     const content = el("div", {});
     const section = el("section", { class: "panel wcat", "aria-label": group.title },
       el("div", { class: "phead" }, el("span", { class: "t", text: group.title }), picker), content);
     const drawGroup = () => {
+      const label = (WEB_DIMENSIONS.get(group.dimension) || { label: group.dimension }).label;
+      const loading = !group.error && !group.report;
+      // While another breakdown loads the card keeps its height, so the page under it does not jump.
+      content.style.minHeight = loading && content.offsetHeight ? content.offsetHeight + "px" : "";
+      section.setAttribute("aria-busy", String(loading));
       let body;
       if (group.error) body = el("p", { class: "werror", text: group.error.message });
       else if (!group.report) body = el("p", { class: "wempty", text: "Loading…" });
@@ -3537,7 +3565,7 @@ function webAnalyticsPage(v) {
       }
       content.replaceChildren(...[body, foot].filter(Boolean));
     };
-    return { node: section, draw: drawGroup };
+    return { node: section, draw: drawGroup, picker };
   };
 
   const panels = groups.map(groupPanel);
@@ -3583,6 +3611,24 @@ function webAnalyticsPage(v) {
       finishJob();
     }
   };
+  /** Reads one card's breakdown. A newer pick aborts this read, and a late answer to it is dropped. */
+  const readGroup = async (i) => {
+    const group = groups[i];
+    if (group.request) group.request.abort();
+    const request = group.request = new AbortController();
+    const current = () => alive() && group.request === request;
+    try {
+      const report = await api(reportPath(group.dimension, from, to), undefined, undefined, { signal: request.signal });
+      if (!current()) return;
+      group.report = report;
+    } catch (x) {
+      if (!current()) return;
+      if (x instanceof Unauthorized) fail(x);
+      group.error = x;
+    }
+    panels[i].draw();
+    drawHead();
+  };
   let activeBusy = false;
   const readActive = async (countsTowardLoad) => {
     if (activeBusy) return;
@@ -3613,9 +3659,35 @@ function webAnalyticsPage(v) {
     reportJob(null, from, to, (report, error) => { state.report = report; state.reportError = error; },
       () => { if (state.reportError) drawError(); else { drawTotals(); drawChart(); } }),
     reportJob(null, from - span, from, (report, error) => { state.previous = report; state.previousError = error; }, drawTotals),
-    ...groups.map((group, i) => reportJob(group.dimension, from, to, (report, error) => { group.report = report; group.error = error; }, panels[i].draw)),
+    // A card whose breakdown was changed before its turn has already been asked for.
+    ...groups.map((group, i) => async () => { if (!group.request) await readGroup(i); finishJob(); }),
   ];
   state.total = jobs.length;
+  webShowDims = (wanted) => {
+    if (state.reportError) return false;
+    const next = normalizeWebDims(wanted);
+    v.wd = next;
+    groups.forEach((group, i) => {
+      if (group.dimension === next[group.id]) return;
+      group.dimension = dims[group.id] = next[group.id];
+      group.report = null;
+      group.error = null;
+      panels[i].picker.setValue(group.dimension);
+      panels[i].draw();
+      readGroup(i);
+    });
+    drawHead();
+    return true;
+  };
+  // Two independent columns, so a short card is followed by the next one instead of a gap, and the
+  // last card of each column reaches down to a common edge. The document order follows the columns;
+  // one narrow column goes back to the order of the groups.
+  const groupsBox = el("div", { class: "webgroups" });
+  const oneColumn = matchMedia("(max-width:900px)");
+  const placeGroups = () => groupsBox.replaceChildren(...(oneColumn.matches ? panels.map((panel) => panel.node)
+    : [0, 1].map((column) => el("div", { class: "webcol" }, panels.filter((panel, i) => i % 2 === column).map((panel) => panel.node)))));
+  oneColumn.addEventListener("change", placeGroups, { signal: controller.signal });
+  placeGroups();
   drawHead();
   drawActive();
   drawTotals();
@@ -3626,7 +3698,7 @@ function webAnalyticsPage(v) {
     el("section", { class: "panel kpis webkpis", "aria-label": "Web analytics summary" }, activeTile.node, visitorsTile.node, pageviewsTile.node),
     chartPanel,
     ...(buckets.length ? [conversionSection.node] : []),
-    el("div", { class: "webgroups" }, panels.map((panel) => panel.node)));
+    groupsBox);
   runLimited(jobs, 3, (job) => job());
   if (buckets.length) conversionSection.readGoals();
   return box;
