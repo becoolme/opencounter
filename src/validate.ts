@@ -5,9 +5,9 @@ import { normalizeWeb, type WebContext, type WebNormalizeOptions } from "./web";
 export type { WebContext } from "./web";
 
 /** `$pv` dimensions that a browser request derives from the request itself rather than from the event body. */
-export type ServerWebField = "browser" | "os" | "device" | "bot" | "country" | "region";
+export type ServerWebField = "browser" | "os" | "device" | "bot" | "country" | "region" | "city" | "browserVersion" | "osVersion";
 
-const SERVER_WEB_FIELDS: readonly ServerWebField[] = ["browser", "os", "device", "bot", "country", "region"];
+const SERVER_WEB_FIELDS: readonly ServerWebField[] = ["browser", "os", "device", "bot", "country", "region", "city", "browserVersion", "osVersion"];
 
 export const LIMITS = {
   maxBatch: 500,
@@ -450,6 +450,13 @@ function fingerprint(event: NormalizedEvent, includeServerWeb: boolean): string 
   if (!includeServerWeb && web && event.serverWebFields?.length) {
     web = { ...web };
     for (const field of event.serverWebFields) delete web[field];
+  }
+  if (web) {
+    // Left out so that a retry still matches a copy accepted before these fields existed.
+    web = { ...web };
+    delete web.browserVersion;
+    delete web.osVersion;
+    if (web.city === null || event.serverWebFields?.length) delete web.city;
   }
   return JSON.stringify([
     event.name,

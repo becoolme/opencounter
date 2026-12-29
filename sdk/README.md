@@ -77,9 +77,9 @@ still wins. `result(name, ok, options)` reuses the ordinary event path and forwa
 
 `$pv` is the built-in page view event, and `counter.pageview(options)` is its helper. It accepts the same options as
 `track` (without `ok` and `value`). `web` accepts `url`, `referrer`, `language`, `viewportWidth`, `route`,
-`userAgent`, `country` and `region`. Ordinary interaction events may carry the same context too, so conversion
+`userAgent`, `country`, `region` and `city`. Ordinary interaction events may carry the same context too, so conversion
 reports can attribute them to the page and visit in which they happened. Browser pages send their own location, referrer, language and viewport; a server
-sends the original visitor's context in `userAgent`, `country` and `region` (for example from the visitor's incoming
+sends the original visitor's context in `userAgent`, `country`, `region` and `city` (for example from the visitor's incoming
 request), never its own. Only normalized, bounded dimensions are stored: credentials, raw queries, fragments, click
 IDs, raw IP addresses and raw user agents are discarded. See [Page views](https://opencounter.app/docs#pageviews) for
 the attribution rules and field dictionary.

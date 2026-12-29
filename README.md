@@ -172,7 +172,8 @@ bucket and its current generation, and its acceptance is remembered for 24 hours
   do not matter, while a server-assigned `ts` (an event sent without `ts`) is ignored so retries at different times
   still match. Browser `$pv` audience dimensions derived from the request User-Agent (`browser`, `os`, `device` and
   `bot`) and edge geography (`country` and `region`) are server-assigned in the same way and stay out of the
-  comparison; a server event's explicit `web.userAgent`, `web.country` and `web.region` remain sender content.
+  comparison; a server event's explicit `web.userAgent`, `web.country`, `web.region` and `web.city` remain sender
+  content.
 - After the 24-hour window the key may be used again as a new event. Deleting a bucket removes its accepted keys and
   recreating the name starts a new generation and window.
 
@@ -605,8 +606,8 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
 - `by` is empty or up to two comma-separated dimensions for a bounded secondary breakdown, such as `source,pathname`.
   Dimensions are `hostname` (alias `host`), `pathname` (alias `path`), `route`, `entry_path`, `exit_path`, `source`,
   `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign` (alias `campaign`), `utm_content`, `utm_term`,
-  `country`, `region`, `browser`, `os`, `device`, `language`, `viewport` and validated custom properties as
-  `prop:<key>`. `GET /v1/buckets/:b/web/dimensions` returns the same catalog. Built-in dimension values are strings;
+  `country`, `region`, `city`, `browser`, `browser_version`, `os`, `os_version`, `device`, `language`, `viewport` and
+  validated custom properties as `prop:<key>`. `GET /v1/buckets/:b/web/dimensions` returns the same catalog. Built-in dimension values are strings;
   custom properties keep their stored scalar type, so `true`, `"true"`, `1` and `"1"` are distinct report values.
   `pathname` remains per page view; `entry_path` and `exit_path` are properties of the finalized visit. In a finalized
   visit, `source`, `channel`, `referrer` and the UTM dimensions are acquisition dimensions preserved from its first
@@ -753,7 +754,8 @@ visits. Acquisition dimensions (`source`, `channel`, referrer and UTM fields) pl
 from the visit; device, geography and audience fields use first-page context. A field the first page lacks is
 `Unknown` for the visit and its conversions alike; only a conversion without a visit in the report window uses its own
 event context. `by` accepts up to two conversion-report dimensions: acquisition (`source`, `channel`, referrer and UTM
-fields), `entry_path`, `exit_path`, `hostname`, geography, `device`, `browser`, `os`, `language` and `viewport`.
+fields), `entry_path`, `exit_path`, `hostname`, geography, `device`, `browser`, `browser_version`, `os`,
+`os_version`, `language` and `viewport`.
 Page-path and custom-property dimensions are deliberately absent because a denominator visit has no single conversion
 page or conversion-event property. `filters` exact-matches those dimensions, so filters such as `device=mobile` apply
 to the denominator too.
@@ -1016,10 +1018,10 @@ kept out of `referrerHost` and treated as direct), then **direct** (`direct` / `
 `Unknown` / `Unknown`. A malformed URL is discarded rather than stored, and no URL, referrer, query, fragment or
 credential survives.
 
-**Audience.** For browser requests (with an `Origin` and the request's own address), `browser`, `os`, `device` and
-`bot` are derived from the request's User-Agent, while `country` and `region` come from Cloudflare's edge context when
+**Audience.** For browser requests (with an `Origin` and the request's own address), `browser`, `os`, their versions,
+`device` and `bot` are derived from the request's User-Agent, while `country`, `region` and `city` come from Cloudflare's edge context when
 present. A server request never attributes the server's own User-Agent or geography: pass the original visitor's
-`web.userAgent`, `web.country` and `web.region` from the server SDK, and the user agent is reduced to the same bounded
+`web.userAgent`, `web.country`, `web.region` and `web.city` from the server SDK, and the user agent is reduced to the same bounded
 dimensions before storage. `viewportWidth` is bucketed into `sm` (<640), `md` (640–1023), `lg` (1024–1439) and `xl`
 (≥1440). `web` is accepted on `$pv` and ordinary counted custom events, and is stored separately from user `props`, so a
 property named `host` or `web` never collides with a built-in dimension.
@@ -1041,15 +1043,20 @@ are bounded; attribution `source` and `channel` are non-null strings and all oth
 | `language` | `web.language` | yes | First normalized language tag (e.g. `en-CA`) |
 | `viewport` | `web.viewportWidth` | yes | `sm`, `md`, `lg` or `xl` bucket |
 | `browser` | request UA or `web.userAgent` | yes | Bounded browser family (Chrome, Safari, Firefox, Edge, Opera, IE) |
+| `browserVersion` | request UA or `web.userAgent` | yes | Browser family and major version, such as `Chrome 126` |
 | `os` | request UA or `web.userAgent` | yes | Windows, macOS, iOS, Android, Linux, ChromeOS |
+| `osVersion` | request UA or `web.userAgent` | yes | Operating system and version, such as `iOS 17.5`. Browsers report Windows 10 and 11 alike (`Windows 10/11`) and usually hide the macOS and Android version, which leaves just the family |
 | `device` | request UA or `web.userAgent` | yes | `desktop`, `mobile`, `tablet` or `bot` |
 | `bot` | request UA or `web.userAgent` | yes | `true` for crawler/automation agents, `false` otherwise, null without a UA |
 | `country` | edge context or `web.country` | yes | ISO 3166-1 alpha-2 code |
 | `region` | edge context or `web.region` | yes | Bounded region name or code |
+| `city` | edge context or `web.city` | yes | City name, up to 100 characters. Break down by `country,city` to tell cities of the same name apart |
 
 The dimensions are stored with the raw event: they last as long as raw events (90 days by default), and are written
 to the [R2 archive](#archive-to-r2) before removal when it is configured. Count tiers do not keep per-page dimensions.
-Migration is additive: opening a bucket adds the `web` column and leaves existing events with `web: null`. Raw IP
+Migration is additive: opening a bucket adds the `web` column and leaves existing events with `web: null`. Events
+stored before `city`, `browserVersion` and `osVersion` were recorded lack them and group as `Unknown` in those
+breakdowns. Raw IP
 addresses and user agents are still only hashed or reduced and never stored, and no persistent visitor ID is added.
 
 When a bucket has `$pv` events, the dashboard shows one card with page views (the event count) and visitors (its
@@ -2213,7 +2220,7 @@ cap the body size before parsing it. The `recordBatch` result is:
 - `{ kind: "type_conflict" | "idempotency_conflict", errors }` — nothing in that batch was stored;
 - `{ kind: "unauthorized" | "forbidden" | "rate_limited" | "deleting" }`.
 
-`context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`) for a host that already has an inbound
+`context` is plain data (`origin`, `clientIp`, `userAgent`, `country`, `region`, `city`) for a host that already has an inbound
 request; it is optional and is not an HTTP type. Browser-origin behavior is preserved when `origin` and `clientIp` are
 present. Event `ip` values are used only for visitor hashes and are never stored.
 

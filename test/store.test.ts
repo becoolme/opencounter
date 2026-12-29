@@ -2805,6 +2805,9 @@ describe("Store web dimensions", () => {
       bot: null,
       country: null,
       region: null,
+      city: null,
+      browserVersion: null,
+      osVersion: null,
     });
     expect(recent[0]!.props).toEqual({ host: "user-value", source: "user-value" });
     expect(JSON.stringify(recent)).not.toMatch(/secret|frag|click=drop|Shop\.Example|News\.Example/);

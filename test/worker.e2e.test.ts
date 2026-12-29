@@ -1556,9 +1556,10 @@ describe("worker", () => {
               userAgent: "Googlebot/2.1",
               country: "US",
               region: "TX",
+              city: "Dallas",
             },
           },
-          { origin: "https://shop.example", "user-agent": iphone, "cf-ipcountry": "CA", "cf-region-code": "CA-ON" },
+          { origin: "https://shop.example", "user-agent": iphone, "cf-ipcountry": "CA", "cf-region-code": "CA-ON", "cf-ipcity": "Toronto" },
         )
       ).status,
     ).toBe(202);
@@ -1644,7 +1645,11 @@ describe("worker", () => {
       bot: false,
       country: "CA",
       region: "CA-ON",
+      city: expect.any(String),
+      browserVersion: expect.stringMatching(/^Safari \d+$/),
+      osVersion: expect.stringMatching(/^iOS \d+\.\d+$/),
     });
+    expect(body.events[2]!.web.city).not.toBe("Dallas");
     const text = JSON.stringify(body);
     for (const forbidden of ["secret", "click123", "gclid", "token", iphone, chrome, "Googlebot", "198.51.100.1", "203.0.113.7"]) {
       expect(text).not.toContain(forbidden);
@@ -4413,7 +4418,7 @@ describe("worker", () => {
     expect(onlyVisitors.summary.pageviews).toBeUndefined();
 
     const dimensions = (await (await admin("/v1/buckets/webreport/web/dimensions")).json()) as any;
-    expect(dimensions.dimensions.map((d: any) => d.name)).toEqual(expect.arrayContaining(["hostname", "pathname", "entry_path", "exit_path", "source", "channel", "referrer", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "country", "region", "browser", "os", "device", "language", "viewport"]));
+    expect(dimensions.dimensions.map((d: any) => d.name)).toEqual(expect.arrayContaining(["hostname", "pathname", "entry_path", "exit_path", "source", "channel", "referrer", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "country", "region", "city", "browser", "browser_version", "os", "os_version", "device", "language", "viewport"]));
     expect(dimensions.props.name).toBe("prop:<key>");
     expect((await admin(reportUrl("&by=not-a-dimension"))).status).toBe(400);
     expect((await admin("/v1/buckets/nope/web/report?range=1h")).status).toBe(404);

@@ -2945,6 +2945,7 @@ async function ingest(req: Request, env: Env, url: URL): Promise<Response> {
     userAgent: req.headers.get("user-agent"),
     country: edgeCountry(req),
     region: edgeRegion(req),
+    city: edgeCity(req),
   });
   if (result.kind === "deleting") return error(409, "bucket_deleting", "This bucket is being deleted", {}, INGEST_CORS);
   if (result.kind === "unauthorized") return error(401, "unauthorized", "Unknown ingest key", {}, INGEST_CORS);
@@ -3026,6 +3027,12 @@ function edgeRegion(req: Request): string | null {
   const region = req.headers.get("cf-region");
   if (region) return region;
   return typeof cf?.region === "string" ? cf.region : null;
+}
+
+/** The visitor city Cloudflare supplies. The header is only there with a zone's location transform on. */
+function edgeCity(req: Request): string | null {
+  const cf = (req as Request & { cf?: Record<string, unknown> }).cf;
+  return typeof cf?.city === "string" && cf.city ? cf.city : req.headers.get("cf-ipcity");
 }
 
 /** The dashboard: the admin view, or with `pub` a public project's read-only view (404 when it is not public). */

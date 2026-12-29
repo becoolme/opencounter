@@ -22,7 +22,7 @@ export type PropValue = string | number | boolean | null;
 /**
  * Normalized page-view context for `$pv`. Send the browser's own location/referrer and viewport
  * from a browser; from a server, pass the original visitor's user agent and geography in
- * `userAgent`, `country` and `region` so the server's own never gets attributed to visitors.
+ * `userAgent`, `country`, `region` and `city` so the server's own never gets attributed to visitors.
  */
 export interface WebContext {
   /** Page URL; credentials, query, fragment and click IDs are discarded, keeping UTMs and page. */
@@ -41,6 +41,8 @@ export interface WebContext {
   country?: string | null;
   /** Original visitor's region name or code from a server. */
   region?: string | null;
+  /** Original visitor's city name from a server. */
+  city?: string | null;
   /** Ephemeral random token correlating this view with opt-in engagement measurement. */
   engagementToken?: string | null;
 }

@@ -2886,11 +2886,14 @@ const WEB_GROUPS = [
   { id: "locations", title: "Locations", dimensions: [
     { name: "country", label: "Countries" },
     { name: "region", label: "Regions" },
+    { name: "city", label: "Cities" },
   ] },
   { id: "devices", title: "Devices", dimensions: [
     { name: "device", label: "Devices" },
     { name: "browser", label: "Browsers" },
+    { name: "browser_version", label: "Browser versions" },
     { name: "os", label: "Operating systems" },
+    { name: "os_version", label: "OS versions" },
     { name: "language", label: "Languages" },
     { name: "viewport", label: "Viewports" },
   ] },
@@ -3286,7 +3289,7 @@ function webAnalyticsPage(v) {
    * subset of traffic filters that conversion reports support.
    */
   const conversionSection = (() => {
-    const supportedFilters = new Set(["hostname", "host", "source", "channel", "referrer", "referrer_host", "referrerHost", "utm_source", "utmSource", "utm_medium", "utmMedium", "utm_campaign", "utmCampaign", "campaign", "utm_content", "utmContent", "utm_term", "utmTerm", "country", "region", "browser", "os", "device", "language", "viewport", "viewport_band", "entry_path", "entryPath", "entry_page", "landing_path", "entry", "exit_path", "exitPath", "exit_page", "exit"]);
+    const supportedFilters = new Set(["hostname", "host", "source", "channel", "referrer", "referrer_host", "referrerHost", "utm_source", "utmSource", "utm_medium", "utmMedium", "utm_campaign", "utmCampaign", "campaign", "utm_content", "utmContent", "utm_term", "utmTerm", "country", "region", "city", "browser", "browser_version", "browserVersion", "os", "os_version", "osVersion", "device", "language", "viewport", "viewport_band", "entry_path", "entryPath", "entry_page", "landing_path", "entry", "exit_path", "exitPath", "exit_page", "exit"]);
     const state = { bucket: buckets[0], goals: null, goalsError: null, goal: null, report: null, reportError: null, dimension: "source", editing: null };
     let seq = 0;
     let formOpen = false;

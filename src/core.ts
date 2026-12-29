@@ -224,6 +224,7 @@ export interface CoreEventInput {
     userAgent?: string | null;
     country?: string | null;
     region?: string | null;
+    city?: string | null;
     engagementToken?: string | null;
   } | null;
   idempotencyKey?: string | null;
@@ -238,6 +239,7 @@ export interface CoreIngestContext {
   userAgent?: string | null;
   country?: string | null;
   region?: string | null;
+  city?: string | null;
 }
 
 export type CoreIngestResult =
@@ -879,6 +881,7 @@ export function createCheckedCore(bindings: CoreBindings, checked: CheckedOwner 
         userAgent: isBrowser ? context.userAgent : null,
         country: isBrowser ? context.country : null,
         region: isBrowser ? context.region : null,
+        city: isBrowser ? context.city : null,
       });
       if (!batch.ok) {
         const entries = batch.errors.map((e) => ({ index: e.index, code: validationErrorCode(e.message) }));
