@@ -126,6 +126,15 @@ interface WebPageHarness {
   location: { hash: string };
   cancel: () => void;
   intervals: Array<() => void>;
+  /** Picks a breakdown in one card's menu, then follows the hash the way the browser does. */
+  pick: (group: string, dimension: string) => void;
+  /** Runs the dashboard's real router on the current hash; back and forward are a hash and a call. */
+  route: () => void;
+  menuValue: (group: string) => string;
+  /** The Web link in the top bar. */
+  webTab: FakeElement;
+  /** Page rebuilds the router asked for. */
+  rebuilds: () => number;
   /** Replaces what the next active-visitor read answers. */
   activeResponse: (body: unknown) => void;
 }
@@ -138,6 +147,8 @@ function makeWebAnalyticsPage(options: {
   conversionReport?: (path: string) => unknown;
   active?: unknown;
   drawSavedChart?: (host: FakeElement) => void;
+  downloads?: string[];
+  oneColumn?: boolean;
   observers?: Array<{ target: FakeElement; resize: () => void }>;
 } = {}): WebPageHarness {
   const script = dashboardInlineScript();
@@ -149,6 +160,9 @@ function makeWebAnalyticsPage(options: {
   const signals: AbortSignal[] = [];
   const intervals: Array<() => void> = [];
   const location = { hash: "" };
+  const menus = new Map<string, { value: string; onChange: (value: string) => void }>();
+  const webTab = fakeEl("a");
+  let rebuilds = 0;
   const el = (tag: string, attrs: Record<string, unknown> = {}, ...children: FakeChild[]) => {
     const node = fakeEl(tag, attrs, ...children) as FakeElement & { style: Record<string, string> };
     node.style = {};
@@ -199,7 +213,7 @@ function makeWebAnalyticsPage(options: {
       if (options.goals) return options.goals(path);
       return { goals: [{ id: "gl_signup", name: "Signup", type: "event", event: "signup_completed", route: null, props: {} }] };
     }
-    const body = reportBody(path);
+    const body = await reportBody(path);
     if (body instanceof Error) throw body;
     return body;
   };
@@ -237,24 +251,54 @@ function makeWebAnalyticsPage(options: {
       observe(target: FakeElement) { options.observers?.push({ target, resize: this.resize }); }
       disconnect() {}
     },
-    dropdown: () => fakeEl("span", { class: "wcat-menu" }),
+    dropdown: (menu: { label: string; value: string; onChange: (value: string) => void }) => {
+      const node = Object.assign(fakeEl("span", { class: "wcat-menu" }), { setValue: (value: string) => { menu.value = value; } });
+      menus.set(menu.label, menu);
+      return node;
+    },
+    matchMedia: () => ({ matches: !!options.oneColumn, addEventListener: () => undefined }),
+    Blob: class { constructor(parts: string[]) { options.downloads?.push(parts.join("")); } },
+    URL: Object.assign(class extends URL {}, { createObjectURL: () => "blob:csv", revokeObjectURL: () => undefined }),
+    setTimeout: () => 0,
+    token: "t",
+    PUB: null,
+    history: { replaceState: () => undefined },
+    bar: { querySelector: () => webTab },
+    app: { replaceChildren: () => { rebuilds++; } },
+    renderBar: () => undefined,
+    bucketChips: () => null,
+    stopLive: () => undefined,
     notice: () => undefined,
     fail: () => false,
     Unauthorized,
     mergeActive: (list: unknown[]) => list[0],
     ACTIVE_POLL_MS: 20000,
-    document: { hidden: false },
+    document: { hidden: false, createElement: () => Object.assign(fakeEl("a"), { href: "", download: "" }), body: { append: () => undefined } },
     setInterval: (callback: () => void) => intervals.push(callback),
     clearInterval: (id: number) => { intervals[id - 1] = () => undefined; },
   };
+  const routeStart = script.indexOf("function route() {");
+  const routeEnd = script.indexOf("\n/* ---------------- Create", routeStart);
+  expect(routeStart).toBeGreaterThanOrEqual(0);
+  expect(routeEnd).toBeGreaterThan(routeStart);
   const factory = new Function(
     ...Object.keys(env),
-    `${script.slice(start, end)}; return { webAnalyticsPage, cancelWebAnalytics };`,
-  ) as (...args: unknown[]) => { webAnalyticsPage: (view: Record<string, unknown>) => FakeElement; cancelWebAnalytics: () => void };
+    `let view = null, narrow, overviewSections, mainEl, activeTimer, loadSeq = 0;
+    const parseHash = () => {
+      const params = new URLSearchParams(location.hash.split("?")[1]);
+      return { kind: "project", name: "shop", tab: "web", sel: [], wr: params.get("wr"), wf: parseWebFilterParam(params.get("wf")), wd: parseWebDimParam(params.get("wd")) };
+    };
+    ${script.slice(start, end)}; ${script.slice(routeStart, routeEnd)};
+    return { open: (v) => { view = v; return webAnalyticsPage(v); }, route, cancelWebAnalytics };`,
+  ) as (...args: unknown[]) => { open: (view: Record<string, unknown>) => FakeElement; route: () => void; cancelWebAnalytics: () => void };
   const page = factory(...Object.values(env));
   const view = { kind: "project", name: "shop", tab: "web", sel: [], wr: "24h", wf: {}, wd: null, ...(options.view || {}) };
-  const panel = page.webAnalyticsPage(view);
-  return { panel, paths, signals, location, cancel: page.cancelWebAnalytics, intervals, activeResponse: (body) => { options.active = body; } };
+  const panel = page.open(view);
+  const pick = (group: string, dimension: string) => {
+    menus.get(group + " dimension")!.onChange(dimension);
+    page.route();
+  };
+  return { panel, paths, signals, location, pick, route: page.route, menuValue: (group) => menus.get(group + " dimension")!.value, rebuilds: () => rebuilds, webTab, cancel: page.cancelWebAnalytics, intervals, activeResponse: (body) => { options.active = body; } };
 }
 
 interface SeriesAggregateHarness {
@@ -1157,6 +1201,151 @@ describe("dashboard", () => {
     expect(after).toHaveLength(before.length);
     expect(after.every((node, i) => node === before[i])).toBe(true);
     expect(active.text()).toContain("9 pageviews");
+  });
+
+  const card = (ui: WebPageHarness, title: string) => descendants(ui.panel).find((node) => node.className === "panel wcat" && node.attrs["aria-label"] === title)!;
+  const dimensionReport = (path: string, rows: Record<string, string[]>) => {
+    const by = new URL(path, "https://dashboard.test").searchParams.get("by") || "";
+    return {
+      from: "2026-12-18T00:00:00.000Z", to: "2026-12-19T00:00:00.000Z", interval: "15m", summary: { pageviews: 4, visitors: 3 }, series: [],
+      rows: (rows[by] || []).map((value) => ({ dimensions: { [by]: value }, pageviews: 1, visitors: 1 })), coverage: { complete: true }, truncated: { rows: false },
+    };
+  };
+
+  it("requests and redraws only the card whose breakdown changed", async () => {
+    const downloads: string[] = [];
+    const ui = makeWebAnalyticsPage({ downloads, report: (path) => dimensionReport(path, { country: ["US"], region: ["Ontario"], source: ["newsletter"] }) });
+    await flushPromises();
+    const locations = card(ui, "Locations");
+    const outside = () => descendants(ui.panel).filter((node) => !descendants(locations).includes(node));
+    const before = outside();
+    const menu = descendants(locations).find((node) => node.className === "wcat-menu");
+    const asked = ui.paths.length;
+
+    ui.pick("Locations", "region");
+    expect(locations.attrs["aria-busy"]).toBe("true");
+    expect(locations.text()).toContain("Loading…");
+    expect(card(ui, "Sources").text()).toContain("newsletter");
+    // No CSV can be taken while a card is between two breakdowns.
+    expect(descendants(ui.panel).some((node) => node.tagName === "button" && node.text() === "Preparing…")).toBe(true);
+    await flushPromises();
+
+    const requests = ui.paths.slice(asked);
+    expect(requests).toHaveLength(1);
+    expect(new URL(requests[0]!, "https://dashboard.test").searchParams.get("by")).toBe("region");
+    expect(ui.rebuilds()).toBe(0);
+    const after = outside();
+    expect(after).toHaveLength(before.length);
+    expect(after.every((node, i) => node === before[i])).toBe(true);
+    expect(card(ui, "Locations")).toBe(locations);
+    expect(descendants(locations)).toContain(menu);
+    expect(locations.attrs["aria-busy"]).toBe("false");
+    expect(locations.text()).toContain("Ontario");
+    expect(locations.text()).not.toContain("US");
+
+    ui.intervals[0]!();
+    await flushPromises();
+    expect(locations.text()).toContain("Ontario");
+    clickButton(ui.panel, "Export CSV");
+    expect(downloads[0]).toContain('"Locations","region","1","Ontario"');
+    expect(downloads[0]).toContain('""locations"":""region""');
+    expect(downloads[0]).not.toContain('"country"');
+  });
+
+  it("keeps the picked breakdowns in the URL and follows back and forward in place", async () => {
+    const ui = makeWebAnalyticsPage({ report: (path) => dimensionReport(path, { country: ["US"], region: ["Ontario"] }) });
+    await flushPromises();
+    ui.pick("Locations", "region");
+    ui.pick("Devices", "browser");
+    const picked = ui.location.hash;
+    const dims = (hash: string) => JSON.parse(new URLSearchParams(hash.split("?")[1]).get("wd")!);
+    expect(dims(picked)).toMatchObject({ pages: "route", locations: "region", devices: "browser" });
+    // The Web link in the bar opens the same view, although the bar was not redrawn.
+    expect(ui.webTab.attrs.href).toBe(picked);
+    await flushPromises();
+
+    const asked = ui.paths.length;
+    ui.location.hash = "#p/shop/web?wr=24h";
+    ui.route();
+    await flushPromises();
+    expect(ui.paths.slice(asked).map((path) => new URL(path, "https://dashboard.test").searchParams.get("by"))).toEqual(["country", "device"]);
+    expect(ui.menuValue("Locations")).toBe("country");
+    expect(card(ui, "Locations").text()).toContain("US");
+    ui.location.hash = picked;
+    ui.route();
+    await flushPromises();
+    expect(ui.menuValue("Locations")).toBe("region");
+    expect(card(ui, "Locations").text()).toContain("Ontario");
+    expect(ui.rebuilds()).toBe(0);
+
+    // A filter concerns every report, so it still rebuilds the page, with the picks kept.
+    descendants(ui.panel).find((node) => node.tagName === "button" && node.className === "wrow" && node.text().includes("Ontario"))!.click();
+    expect(dims(ui.location.hash)).toMatchObject({ locations: "region", devices: "browser" });
+    ui.route();
+    expect(ui.rebuilds()).toBe(1);
+
+    const shared = makeWebAnalyticsPage({ view: { wd: dims(picked) } });
+    await flushPromises();
+    expect(shared.paths.some((path) => path.includes("by=region"))).toBe(true);
+    expect(shared.paths.some((path) => path.includes("by=country"))).toBe(false);
+  });
+
+  it("drops the late answer of a breakdown that was switched away from", async () => {
+    const waiting = new Map<string, (value: unknown) => void>();
+    const ui = makeWebAnalyticsPage({ report: (path) => {
+      const by = new URL(path, "https://dashboard.test").searchParams.get("by") || "";
+      return by === "browser" || by === "os" ? new Promise((resolve) => waiting.set(by, () => resolve(dimensionReport(path, { browser: ["Firefox"], os: ["Linux"] })))) : dimensionReport(path, {});
+    } });
+    await flushPromises();
+    ui.pick("Devices", "browser");
+    const old = ui.signals.at(-1)!;
+    ui.pick("Devices", "os");
+    expect(old.aborted).toBe(true);
+    waiting.get("os")!(null);
+    await flushPromises();
+    waiting.get("browser")!(null);
+    await flushPromises();
+    expect(card(ui, "Devices").text()).toContain("Linux");
+    expect(card(ui, "Devices").text()).not.toContain("Firefox");
+    expect(descendants(ui.panel).some((node) => node.tagName === "button" && node.text() === "Export CSV")).toBe(true);
+  });
+
+  it("asks once for a breakdown picked before the first load reached its card", async () => {
+    const release: Array<() => void> = [];
+    const ui = makeWebAnalyticsPage({ report: (path) => new Promise((resolve) => release.push(() => resolve(dimensionReport(path, { os: ["Linux"] })))) });
+    ui.pick("Devices", "os");
+    for (let i = 0; i < 10; i++) {
+      await flushPromises();
+      release.splice(0).forEach((done) => done());
+    }
+    const asked = ui.paths.map((path) => new URL(path, "https://dashboard.test").searchParams.get("by"));
+    expect(asked.filter((by) => by === "os")).toHaveLength(1);
+    expect(asked).not.toContain("device");
+    expect(card(ui, "Devices").text()).toContain("Linux");
+    expect(descendants(ui.panel).some((node) => node.tagName === "button" && node.text() === "Export CSV")).toBe(true);
+    expect(ui.intervals).toHaveLength(1);
+  });
+
+  it("shows a failed breakdown in its own card only", async () => {
+    const ui = makeWebAnalyticsPage({ report: (path) => (path.includes("by=region") ? new Error("Regions are unavailable") : dimensionReport(path, { country: ["US"], source: ["newsletter"] })) });
+    await flushPromises();
+    ui.pick("Locations", "region");
+    await flushPromises();
+    expect(card(ui, "Locations").text()).toContain("Regions are unavailable");
+    expect(card(ui, "Sources").text()).toContain("newsletter");
+    ui.pick("Locations", "country");
+    await flushPromises();
+    expect(card(ui, "Locations").text()).toContain("US");
+    expect(card(ui, "Locations").text()).not.toContain("unavailable");
+  });
+
+  it("orders the cards by column when there are two, and by group when there is one", () => {
+    const order = (ui: WebPageHarness) => descendants(ui.panel).filter((node) => node.className === "panel wcat").map((node) => node.attrs["aria-label"]);
+    const wide = makeWebAnalyticsPage();
+    const columns = descendants(wide.panel).filter((node) => node.className === "webcol");
+    expect(columns.map((column) => column.children.length)).toEqual([3, 2]);
+    expect(order(wide)).toEqual(["Pages", "Campaigns", "Devices", "Sources", "Locations"]);
+    expect(order(makeWebAnalyticsPage({ oneColumn: true }))).toEqual(["Pages", "Sources", "Campaigns", "Locations", "Devices"]);
   });
 
   it("keeps finished sections and menus in place while other reports load", async () => {

@@ -2003,7 +2003,7 @@ The signed-in **Web** tab is the web analytics view for the selected project or 
 visitors, visitors and page views for the chosen range, a comparison with the previous equal-length window and a time
 chart, with compact ranked tables grouped into Pages, Sources, Campaigns, Locations and Devices. Each group can drill
 into its related dimensions (hostnames, paths, referrers, UTM fields, browsers, operating systems, languages and
-viewport bands). Clicking a row filters every applicable report; filters appear as removable chips, are limited to five,
+viewport bands); changing one reloads only its own table. Clicking a row filters every applicable report; filters appear as removable chips, are limited to five,
 and are preserved in the URL hash with the range and drilldown choices so a view can be shared and browser back/forward
 works. The active card is explicitly a separate rolling five-minute scope that does not apply the view's dimension filters, and it refreshes while the tab is visible. Public projects and share links
 do not show the tab, and read-only report access follows the raw-retention rules of the web report API.
