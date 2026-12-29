@@ -843,6 +843,13 @@ describe("dashboard", () => {
     expect(saved.pop()).toEqual(["ad_live"]);
   });
 
+  it("declares each palette's color scheme, so native controls match the text color they inherit", () => {
+    const html = renderDashboard("n");
+    expect(html).toMatch(/\n:root\{[^}]*;color-scheme:light\}/);
+    expect(html).toMatch(/@media \(prefers-color-scheme:dark\)\{:root\{[^}]*;color-scheme:dark\}\}/);
+    expect(html).toContain("@media (prefers-color-scheme:dark){select{color:var(--ink)}}");
+  });
+
   it("ships an inline script that parses", () => {
     const html = renderDashboard("n");
     const scripts = [...html.matchAll(/<script nonce="n">([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
