@@ -73,6 +73,22 @@ function fixture(): WebReportEventRow[] {
 }
 
 describe("web report aggregation", () => {
+  it("breaks down by city, browser version and OS version, with older events under Unknown", () => {
+    const rows = [
+      pv(1, T0 + HOUR, "visitor-a", { city: "Berlin", browserVersion: "Chrome 126", osVersion: "Windows 10/11" }),
+      pv(2, T0 + HOUR, "visitor-b", { city: "Berlin", browserVersion: "Chrome 125", osVersion: "iOS 17.5" }),
+      pv(3, T0 + HOUR, "visitor-c"),
+    ];
+    const by = (dimension: string, filters?: object) => {
+      const report = aggregateWebReportEvents(rows, query({ range: "24h", by: dimension, ...(filters ? { filters: JSON.stringify(filters) } : {}) }, T0 + 2 * HOUR));
+      return Object.fromEntries(report.rows.map((r) => [Object.values(r.dimensions).join(), r.pageviews]));
+    };
+    expect(by("city")).toEqual({ Berlin: 2, Unknown: 1 });
+    expect(by("browser_version")).toEqual({ "Chrome 126": 1, "Chrome 125": 1, Unknown: 1 });
+    expect(by("os_version")).toEqual({ "Windows 10/11": 1, "iOS 17.5": 1, Unknown: 1 });
+    expect(by("city", { browserVersion: "Chrome 126" })).toEqual({ Berlin: 1 });
+  });
+
   it("counts the acceptance fixture independently as views and visitors", () => {
     const q = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * HOUR).toISOString(), interval: "1h", metrics: "pageviews,visitors", by: "source" });
     const part = aggregateWebReportEvents(fixture(), q);

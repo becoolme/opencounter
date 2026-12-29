@@ -14,6 +14,7 @@ export const WEB_LIMITS = {
   maxLanguageLength: 35,
   maxUserAgentLength: 1024,
   maxRegionLength: 64,
+  maxCityLength: 100,
   maxViewportWidth: 100_000,
 } as const;
 
@@ -49,6 +50,12 @@ export interface WebContext {
   /** ISO 3166-1 alpha-2 country code from trusted edge context or a server-supplied visitor. */
   country: string | null;
   region: string | null;
+  /** City name; absent on events stored before it was recorded, like the two versions below. */
+  city?: string | null;
+  /** Browser family with its major version, such as `Chrome 126`; the bare family when the version is unknown. */
+  browserVersion?: string | null;
+  /** Operating system with its version, such as `iOS 17.5`; the bare family when browsers hide the version. */
+  osVersion?: string | null;
   /**
    * Random ephemeral correlation token for opt-in engagement measurement. It is present only
    * when the browser tracker samples this view, never identifies a visitor, and is omitted for
@@ -67,9 +74,11 @@ export interface WebNormalizeOptions {
   country?: string | null;
   /** Edge region for a browser request. */
   region?: string | null;
+  /** Edge city for a browser request. */
+  city?: string | null;
 }
 
-const WEB_KEYS = new Set(["url", "referrer", "language", "viewportWidth", "route", "userAgent", "country", "region", "engagementToken"]);
+const WEB_KEYS = new Set(["url", "referrer", "language", "viewportWidth", "route", "userAgent", "country", "region", "city", "engagementToken"]);
 
 /** Ephemeral page-view tokens are URL-safe random strings, never visitor or session identifiers. */
 export const ENGAGEMENT_TOKEN_RE = /^[A-Za-z0-9_-]{16,100}$/;
@@ -117,11 +126,19 @@ export function parseCountryCode(raw: unknown): string | null {
   return code;
 }
 
-export function cleanRegion(raw: unknown): string | null {
+function cleanPlace(raw: unknown, max: number): string | null {
   if (typeof raw !== "string") return null;
-  const region = cleanText(raw);
-  if (!region || region.length > WEB_LIMITS.maxRegionLength || /[\u0000-\u001f\u007f<>]/.test(region)) return null;
-  return region;
+  const place = cleanText(raw);
+  if (!place || place.length > max || /[\u0000-\u001f\u007f<>]/.test(place)) return null;
+  return place;
+}
+
+export function cleanRegion(raw: unknown): string | null {
+  return cleanPlace(raw, WEB_LIMITS.maxRegionLength);
+}
+
+export function cleanCity(raw: unknown): string | null {
+  return cleanPlace(raw, WEB_LIMITS.maxCityLength);
 }
 
 function normalizeLanguage(raw: string): { value: string | null } | { error: string } {
@@ -157,15 +174,56 @@ export function isBotUserAgent(raw: string | null | undefined): boolean {
 interface UaInfo {
   browser: string | null;
   os: string | null;
+  browserVersion: string | null;
+  osVersion: string | null;
   device: DeviceClass | null;
   bot: boolean | null;
 }
 
+const BROWSER_VERSION: Record<string, RegExp> = {
+  Edge: /Edg(?:e|A|iOS)?\/(\d{1,4})/i,
+  Opera: /OPR\/(\d{1,4})/i,
+  Firefox: /(?:Firefox|FxiOS)\/(\d{1,4})/i,
+  Chrome: /(?:Chrome|CriOS|Chromium)\/(\d{1,4})/i,
+  Safari: /Version\/(\d{1,4})/i,
+  IE: /(?:MSIE |Trident\/.*rv:)(\d{1,4})/i,
+};
+
+/** Windows 11 reports the same NT version as Windows 10, so the two cannot be told apart. */
+const WINDOWS_VERSIONS: Record<string, string> = {
+  "5.1": "XP", "5.2": "XP", "6.0": "Vista", "6.1": "7", "6.2": "8", "6.3": "8.1", "10.0": "10/11",
+};
+
+/**
+ * The operating system version a user agent states, or null when it states none or a placeholder:
+ * browsers freeze macOS at 10.15.7 (10.15 in Firefox), and Chrome on Android sends "Android 10; K"
+ * on every device.
+ */
+function parseOsVersion(ua: string, os: string, browser: string | null): string | null {
+  if (os === "Windows") return WINDOWS_VERSIONS[/Windows NT (\d+\.\d+)/i.exec(ua)?.[1] ?? ""] ?? null;
+  if (os === "iOS") {
+    // Safari 26 and later freeze the system version at 18.x; there, Safari's own version is the system's.
+    const safari = browser === "Safari" ? /Version\/(\d{1,3})(?:\.(\d{1,3}))?/i.exec(ua) : null;
+    const m = safari && Number(safari[1]) >= 26 ? safari : /OS (\d{1,3})(?:_(\d{1,3}))?/i.exec(ua);
+    return m ? `${m[1]}.${m[2] ?? "0"}` : null;
+  }
+  if (os === "Android") {
+    if (/Android 10; K\)/i.test(ua)) return null;
+    return /Android (\d{1,3})/i.exec(ua)?.[1] ?? null;
+  }
+  if (os === "macOS") {
+    const m = /Mac OS X (\d{1,3})[._](\d{1,3})/i.exec(ua);
+    if (!m || (m[1] === "10" && Number(m[2]) >= 15)) return null;
+    return m[1] === "10" ? `10.${m[2]}` : m[1]!;
+  }
+  return null;
+}
+
 function parseUserAgent(raw: string | null | undefined): UaInfo {
   const ua = typeof raw === "string" ? raw.slice(0, WEB_LIMITS.maxUserAgentLength).trim() : "";
-  if (!ua) return { browser: null, os: null, device: null, bot: null };
+  if (!ua) return { browser: null, os: null, browserVersion: null, osVersion: null, device: null, bot: null };
   const isBot = BOT_RE.test(ua);
-  if (isBot) return { browser: null, os: null, device: "bot", bot: true };
+  if (isBot) return { browser: null, os: null, browserVersion: null, osVersion: null, device: "bot", bot: true };
 
   let os: string | null = null;
   if (/Windows NT/i.test(ua)) os = "Windows";
@@ -188,7 +246,16 @@ function parseUserAgent(raw: string | null | undefined): UaInfo {
   else if (/Mobi|iPhone|iPod|Windows Phone/i.test(ua)) device = "mobile";
   else if (browser !== null || os !== null) device = "desktop";
 
-  return { browser, os, device, bot: false };
+  // The family is part of the value, so a version reads on its own in a breakdown or a filter.
+  const withVersion = (family: string, version: string | null) => (version === null ? family : `${family} ${version}`);
+  return {
+    browser,
+    os,
+    browserVersion: browser === null ? null : withVersion(browser, BROWSER_VERSION[browser]?.exec(ua)?.[1] ?? null),
+    osVersion: os === null ? null : withVersion(os, parseOsVersion(ua, os, browser)),
+    device,
+    bot: false,
+  };
 }
 
 function readString(input: Record<string, unknown>, key: string, max: number): { value: string | null } | { error: string } {
@@ -227,6 +294,8 @@ export function normalizeWeb(raw: unknown, options: WebNormalizeOptions = {}): W
   if ("error" in countryRaw) return countryRaw.error;
   const regionRaw = readString(input, "region", WEB_LIMITS.maxRegionLength);
   if ("error" in regionRaw) return regionRaw.error;
+  const cityRaw = readString(input, "city", WEB_LIMITS.maxCityLength);
+  if ("error" in cityRaw) return cityRaw.error;
   const tokenRaw = readString(input, "engagementToken", 100);
   if ("error" in tokenRaw) return tokenRaw.error;
   let engagementToken: string | null = null;
@@ -281,6 +350,13 @@ export function normalizeWeb(raw: unknown, options: WebNormalizeOptions = {}): W
     region = cleaned;
   }
 
+  let city: string | null = null;
+  if (cityRaw.value !== null && cityRaw.value.trim()) {
+    const cleaned = cleanCity(cityRaw.value);
+    if (cleaned === null) return `web.city must be 1-${WEB_LIMITS.maxCityLength} printable characters`;
+    city = cleaned;
+  }
+
   let page: ParsedUrl | null = null;
   if (urlRaw.value !== null && urlRaw.value.trim()) {
     page = parseHttpUrl(urlRaw.value.trim());
@@ -322,14 +398,17 @@ export function normalizeWeb(raw: unknown, options: WebNormalizeOptions = {}): W
   let uaSource: string | null;
   let finalCountry: string | null;
   let finalRegion: string | null;
+  let finalCity: string | null;
   if (options.browser) {
     uaSource = typeof options.userAgent === "string" ? options.userAgent : null;
     finalCountry = parseCountryCode(options.country);
     finalRegion = cleanRegion(options.region);
+    finalCity = cleanCity(options.city);
   } else {
     uaSource = userAgentRaw.value;
     finalCountry = country;
     finalRegion = region;
+    finalCity = city;
   }
   const ua = parseUserAgent(uaSource);
 
@@ -373,6 +452,9 @@ export function normalizeWeb(raw: unknown, options: WebNormalizeOptions = {}): W
     bot: ua.bot,
     country: finalCountry,
     region: finalRegion,
+    city: finalCity,
+    browserVersion: ua.browserVersion,
+    osVersion: ua.osVersion,
     ...(engagementToken !== null ? { engagementToken } : {}),
   };
 }

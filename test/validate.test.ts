@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { eventFingerprint, LIMITS, parseBatch, parseIp, validationErrorCode } from "../src/validate";
+import { eventFingerprint, eventFingerprintSet, LIMITS, parseBatch, parseIp, validationErrorCode } from "../src/validate";
 import { WEB_LIMITS } from "../src/web";
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
@@ -406,6 +406,9 @@ describe("parseBatch", () => {
       bot: null,
       country: null,
       region: null,
+      city: null,
+      browserVersion: null,
+      osVersion: null,
     });
     // Built-in dimensions stay out of user props, and user props can use the same names.
     expect(r.events[0]!.props).toEqual({ variant: "B", page: "pricing", web: "user", host: "evil", source: "evil" });
@@ -545,6 +548,54 @@ describe("parseBatch", () => {
     });
   });
 
+  it("reads browser and operating system versions, and never a placeholder version", () => {
+    const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit";
+    const cases: [string, string | null, string | null][] = [
+      ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", "Chrome 126", "Windows 10/11"],
+      ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/125.0.0.0", "Edge 125", "Windows 10/11"],
+      ["Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko", "IE 11", "Windows 7"],
+      ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 OPR/112.0.0.0", "Opera 112", "Windows 10/11"],
+      [`${mac}/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15`, "Safari 17", "macOS"],
+      ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:127.0) Gecko/20100101 Firefox/127.0", "Firefox 127", "macOS"],
+      ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1 Safari/605.1.15", "Safari 13", "macOS 10.13"],
+      ["Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", "Safari 17", "iOS 17.5"],
+      ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1", "Safari 26", "iOS 26.1"],
+      ["Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/126.0.6478.35 Mobile/15E148 Safari/604.1", "Chrome 126", "iOS 17.4"],
+      ["Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", "Chrome 126", "Android"],
+      ["Mozilla/5.0 (Android 14; Mobile; rv:127.0) Gecko/127.0 Firefox/127.0", "Firefox 127", "Android 14"],
+      ["Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0", "Firefox 127", "Linux"],
+      ["Googlebot/2.1", null, null],
+      ["something else", null, null],
+    ];
+    for (const [userAgent, browserVersion, osVersion] of cases) {
+      expect(webOf({ userAgent }), userAgent).toMatchObject({ browserVersion, osVersion });
+    }
+  });
+
+  it("takes the city from the edge for browsers and from web.city for servers", () => {
+    expect(webOf({ city: "  São Paulo " }).city).toBe("São Paulo");
+    expect(webOf({}, { city: "Berlin" }).city).toBeNull();
+    expect(webOf({ city: "Paris" }, { browser: true, city: "Berlin" }).city).toBe("Berlin");
+    expect(webOf({}, { browser: true, city: "x".repeat(WEB_LIMITS.maxCityLength + 1) }).city).toBeNull();
+  });
+
+  it("keeps retry fingerprints of events accepted before city and versions existed", () => {
+    const parse = (web: unknown, options: Parameters<typeof parseBatch>[3] = {}) => {
+      const r = parseBatch({ name: "$pv", ts: NOW, idempotencyKey: "k", ...(options.browser ? {} : { ip: "203.0.113.7" }), web }, NOW, "live", options);
+      if (!r.ok) throw new Error(r.errors.map((e) => e.message).join("; "));
+      return r.events[0]!;
+    };
+    const userAgent = "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    const added = /city|browserVersion|osVersion/;
+    expect(eventFingerprint(parse({ url: "https://shop.example/", userAgent }))).not.toMatch(added);
+    const browser = eventFingerprintSet(parse({ url: "https://shop.example/" }, { browser: true, userAgent, country: "DE", city: "Berlin" }));
+    expect(browser.current).not.toMatch(added);
+    expect(browser.legacy).toContain('"country":"DE"');
+    expect(browser.legacy).not.toMatch(added);
+    // A city a server names is its own content.
+    expect(eventFingerprint(parse({ city: "Berlin" }))).not.toBe(eventFingerprint(parse({ city: "Paris" })));
+  });
+
   it("buckets viewport widths and validates web fields", () => {
     expect([479, 640, 1023, 1024, 1440, 2000].map((w) => webOf({ viewportWidth: w }).viewport)).toEqual([
       "sm",
@@ -589,6 +640,8 @@ describe("parseBatch", () => {
       [{ viewportWidth: 0 }, "web.viewportWidth must be an integer from 1 to 100000"],
       [{ viewportWidth: 1.5 }, "web.viewportWidth must be an integer from 1 to 100000"],
       [{ country: "USA" }, "web.country must be a 2-letter country code"],
+      [{ city: "x".repeat(WEB_LIMITS.maxCityLength + 1) }, `web.city is longer than ${WEB_LIMITS.maxCityLength} characters`],
+      [{ city: "a<b" }, `web.city must be 1-${WEB_LIMITS.maxCityLength} printable characters`],
       [{ region: "x".repeat(WEB_LIMITS.maxRegionLength + 1) }, `web.region is longer than ${WEB_LIMITS.maxRegionLength} characters`],
     ];
     for (const [web, message] of bad) {
