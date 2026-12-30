@@ -2007,13 +2007,17 @@ tag when the event failed, arrived late or was rejected. Opening a row shows its
 contribution it made (distinct from the current aggregate) and a sanitized payload. Rejection diagnostics are bounded.
 
 The signed-in **Web** tab is the web analytics view for the selected project or buckets. It combines rolling active
-visitors, visitors and page views for the chosen range, a comparison with the previous equal-length window and a time
+visitors, visitors and page views for the chosen range, a comparison with the same stretch one range earlier and a time
 chart, with compact ranked tables grouped into Pages, Sources, Campaigns, Locations and Devices. Each group can drill
 into its related dimensions (hostnames, paths, referrers, UTM fields, browsers, operating systems, languages and
 viewport bands); changing one reloads only its own table. Clicking a row filters every applicable report; filters appear as removable chips, are limited to five,
 and are preserved in the URL hash with the range and drilldown choices so a view can be shared and browser back/forward
 works. The active card is explicitly a separate rolling five-minute scope that does not apply the view's dimension filters, and it refreshes while the tab is visible. Public projects and share links
 do not show the tab, and read-only report access follows the raw-retention rules of the web report API.
+
+The time chart has a fixed number of points: 12 of five minutes for `1h`, 24 hours for `24h`, and 7, 30 or 90 days for
+`7d`, `30d` and `90d`. Points start on the viewer's clock and the last one is still filling, so the whole tab counts from
+the start of the first point: `7d` is today and the six days before it.
 
 **Export CSV** downloads the same filtered aggregate data after the reports finish: metadata, timezone and offset,
 coverage (including raw-retention gaps and archive use), current/previous totals, the time series and the ranked
