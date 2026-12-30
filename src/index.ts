@@ -39,7 +39,7 @@ import {
   safeEqual,
   sha256Hex,
 } from "./keys";
-import { ArchiveTooLarge, archiveBreakdown, archiveCoverageStart, archiveReadCost, archivedNdjson, archivedReportEvents, listArchive } from "./archive";
+import { ArchiveTooLarge, archiveBreakdown, archiveCoverageStart, archiveReadCost, archivedNdjson, archivedReportEvents, listArchive, type ArchiveObject } from "./archive";
 import { ACTIVE_EVENT, ACTIVE_WINDOW_MS, mergeActiveSummaries, parseActiveWindow } from "./active";
 import { mergeBreakdown, mergeNames, mergePropKeys, mergeSeries, rangeVisitors } from "./merge";
 import { OVERVIEW_EVENT_CHARTS, OVERVIEW_MARKS, chartNames, OVERVIEW_NAMES, OVERVIEW_REASONS, OVERVIEW_RECENT, failingName, type OverviewAsk, type SeriesAsk } from "./overview";
@@ -103,6 +103,9 @@ import {
   mergeWebReportParts,
   parseWebReportQuery,
   reportMetrics,
+  reportCountsVisitorsDaily,
+  reportPieceMiddle,
+  reportPieces,
   reportPointStarts,
   sortWebReportRows,
   webReportFields,
@@ -925,18 +928,42 @@ interface WebReportBucketScan extends Omit<WebReportRowsScan, "events" | "sessio
   part: WebReportPart;
 }
 
-function reportCostError(): ReportError {
+function reportCostError(web = false): ReportError {
+  const total = web ? REPORT_LIMITS.maxWebReportEvents : REPORT_LIMITS.maxScanEvents;
+  const scope = web ? "in one bucket, or in one UTC day of it over a range of more than 24 hours" : "in one bucket";
   return new ReportError(
     "report_cost_exceeded",
-    `The report scans more than ${REPORT_LIMITS.maxScanEvents} rows (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields and derived visits in one bucket), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
+    `The report scans more than ${total} rows (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields and derived visits ${scope}), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
   );
 }
 
 /** What is left of a report's cost budget after the buckets read so far. */
 interface WebReportBudget {
+  /** Whether this is a web report, which has its own total. */
+  web?: true;
   events: number;
   archiveEvents: number;
   archiveBytes: number;
+}
+
+/** The start of the UTC day an archive object holds. */
+function archiveDay(object: ArchiveObject): number {
+  return Date.parse(`${object.day}T00:00:00.000Z`);
+}
+
+/** From where a bucket's raw and archived events cover the range; `archiveStart` is null when no archive was read. */
+function webReportCoverage(
+  query: Pick<WebReportQuery, "from" | "to" | "source">,
+  raw: { rawFrom: number; lostBefore: number },
+  archiveStart: number | null,
+): { coverageStart: number; complete: boolean } {
+  // Where events reached neither raw nor the archive, objects from before do not make up for them.
+  const evidence =
+    query.source === "raw"
+      ? raw.rawFrom
+      : Math.max(raw.lostBefore, query.source === "archive" ? (archiveStart ?? Infinity) : Math.min(raw.rawFrom, archiveStart ?? Infinity));
+  const complete = evidence <= query.from;
+  return { complete, coverageStart: complete ? query.from : Math.min(evidence, query.to) };
 }
 
 /**
@@ -954,6 +981,8 @@ async function scanWebReportRows(
   scanCap: { events: number; bytes: number },
   name: string = PAGE_VIEW,
   visits?: { asOf: number },
+  /** Archive objects of a longer range, already listed; null when the bucket has none to list. */
+  listed?: { objects: ArchiveObject[] | null },
 ): Promise<WebReportRowsScan | null> {
   const scanRaw = query.source !== "archive";
   const rawLimit = Math.min(scanCap.events, budget.events);
@@ -973,7 +1002,7 @@ async function scanWebReportRows(
   const rawBytes = raw.bytes + raw.visits.bytes;
   // Visits and their evidence rows are bounded by the visit limit and the byte cap, not charged as event rows.
   const rawRows = raw.events.length;
-  if (raw.truncated || raw.visits.truncated || rawRows > scanCap.events || rawRows > budget.events || rawBytes > scanCap.bytes) throw reportCostError();
+  if (raw.truncated || raw.visits.truncated || rawRows > scanCap.events || rawRows > budget.events || rawBytes > scanCap.bytes) throw reportCostError(budget.web);
   budget.events -= rawRows;
 
   let archiveUsed = false;
@@ -985,7 +1014,9 @@ async function scanWebReportRows(
   const archiveTo = query.source === "archive" ? query.to : Math.min(query.to, raw.rawFrom);
   const useArchive = archiveTo > query.from && (query.source === "archive" || (query.source === "auto" && r2 !== undefined));
   if (useArchive && r2) {
-    const objects = await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo, true);
+    const objects = listed
+      ? (listed.objects?.filter((object) => archiveDay(object) < archiveTo && archiveDay(object) + DAY > query.from) ?? null)
+      : await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo, true);
     if (objects !== null) archiveUsed = true;
     if (objects !== null && objects.length) {
       archiveStart = archiveCoverageStart(objects, query.from);
@@ -1002,7 +1033,7 @@ async function scanWebReportRows(
           objectBytes: budget.archiveBytes,
         },
       );
-      if (rows.truncated || rows.events.length > archiveLimit || rows.bytes > scanCap.bytes - rawBytes) throw reportCostError();
+      if (rows.truncated || rows.events.length > archiveLimit || rows.bytes > scanCap.bytes - rawBytes) throw reportCostError(budget.web);
       archived = rows.events;
       archivedBytes = rows.bytes;
       archiveCount = objects.length;
@@ -1021,14 +1052,6 @@ async function scanWebReportRows(
     events.push(event);
   }
 
-  const archiveEvidence = useArchive ? archiveStart : null;
-  // Where events reached neither raw nor the archive, objects from before do not make up for them.
-  const evidence =
-    query.source === "raw"
-      ? raw.rawFrom
-      : Math.max(raw.lostBefore, query.source === "archive" ? (archiveEvidence ?? Infinity) : Math.min(raw.rawFrom, archiveEvidence ?? Infinity));
-  const complete = evidence <= query.from;
-  const coverageStart = complete ? query.from : Math.min(evidence, query.to);
   return {
     bucket: target.bucket,
     events,
@@ -1039,8 +1062,7 @@ async function scanWebReportRows(
     archiveUsed,
     archiveObjects: archiveCount,
     archiveStart,
-    coverageStart,
-    complete,
+    ...webReportCoverage(query, raw, archiveStart),
     visitsUsed: visits !== undefined,
     visitSince: raw.visits.since,
     visitAvailableFrom: raw.visits.availableFrom,
@@ -1050,7 +1072,8 @@ async function scanWebReportRows(
 
 /**
  * Reads one bucket's `$pv` rows within the report cost budget and aggregates them, so a project
- * report never holds the rows of more than one bucket.
+ * report never holds the rows of more than one bucket. Over more than a day it holds only a piece of
+ * whole UTC days at a time: visitors and visits never span two of them, so the pieces simply add up.
  */
 async function scanWebReportBucket(
   r2: R2Bucket | undefined,
@@ -1059,27 +1082,88 @@ async function scanWebReportBucket(
   query: WebReportQuery,
   budget: WebReportBudget,
 ): Promise<WebReportBucketScan | null> {
-  const scan = await scanWebReportRows(
-    r2,
-    registry,
-    target,
-    query,
-    webReportFields(query),
-    budget,
-    { events: REPORT_LIMITS.maxScanEventsPerBucket, bytes: REPORT_LIMITS.maxScanBytesPerBucket },
-    PAGE_VIEW,
-    webReportUsesVisits(query) ? { asOf: query.asOf } : undefined,
-  );
-  if (!scan) return null;
-  const { events, sessions, scanned: _scanned, bytes: _bytes, ...rest } = scan;
-  return { ...rest, part: aggregateWebReportEvents(events, query, sessions) };
+  const read = async (piece: { from: number; to: number }, listed?: { objects: ArchiveObject[] | null }): Promise<WebReportBucketScan | null> => {
+    const scan = await scanWebReportRows(
+      r2,
+      registry,
+      target,
+      { ...piece, source: query.source },
+      webReportFields(query),
+      budget,
+      { events: REPORT_LIMITS.maxScanEventsPerBucket, bytes: REPORT_LIMITS.maxScanBytesPerBucket },
+      PAGE_VIEW,
+      webReportUsesVisits(query) ? { asOf: query.asOf } : undefined,
+      listed,
+    );
+    if (!scan) return null;
+    const { events, sessions, scanned: _scanned, bytes: _bytes, ...rest } = scan;
+    return { ...rest, part: aggregateWebReportEvents(events, query, sessions) };
+  };
+  if (!reportCountsVisitorsDaily(query)) return read({ from: query.from, to: query.to });
+
+  const plan = await target.stub.webReportDays({ from: query.from, to: query.to, scan: query.source !== "archive" });
+  if (!plan) return null;
+  const perDay = new Map(plan.days.map(({ day, events }) => [day, events]));
+  if (plan.days.reduce((n, { events }) => n + events, 0) > budget.events) throw reportCostError(true);
+
+  if (query.source === "archive") needArchive(r2);
+  const archiveTo = query.source === "archive" ? query.to : Math.min(query.to, plan.rawFrom);
+  const useArchive = r2 !== undefined && query.source !== "raw" && archiveTo > query.from;
+  const objects = useArchive ? await archiveObjects(r2, target.stub, registry, target.bucket, query.from, archiveTo, true) : null;
+  if (objects) {
+    const cost = archiveReadCost(objects);
+    if (cost.events > budget.archiveEvents || cost.bytes > budget.archiveBytes) throw reportCostError(true);
+    // Objects hold events of every name, so this overestimates and only makes smaller pieces.
+    for (const object of objects) perDay.set(archiveDay(object), (perDay.get(archiveDay(object)) ?? 0) + (object.events ?? 0));
+  }
+
+  let part: WebReportPart | null = null;
+  let last: WebReportBucketScan | null = null;
+  let visitsIncomplete = false;
+  // Half the row limit leaves the byte limit room for the visits read beside the page views.
+  const pieces = reportPieces(query.from, query.to, perDay, REPORT_LIMITS.maxScanEventsPerBucket / 2);
+  while (pieces.length) {
+    const piece = pieces.shift()!;
+    const before = { ...budget };
+    let scan: WebReportBucketScan | null;
+    try {
+      scan = await read(piece, { objects });
+    } catch (err) {
+      // Counts say nothing of field sizes: days too large together may still fit apart.
+      const middle = err instanceof ReportError && err.code === "report_cost_exceeded" ? reportPieceMiddle(piece.from, piece.to) : null;
+      if (middle === null) throw err;
+      Object.assign(budget, before);
+      pieces.unshift({ from: piece.from, to: middle }, { from: middle, to: piece.to });
+      continue;
+    }
+    if (!scan) return null;
+    part = part ? mergeWebReportParts([part, scan.part]) : scan.part;
+    visitsIncomplete ||= scan.visitsIncomplete;
+    last = scan;
+  }
+  const archiveStart = objects ? archiveCoverageStart(objects, query.from) : null;
+  return {
+    ...last!,
+    part: part!,
+    rawFrom: plan.rawFrom,
+    archiveUsed: objects !== null,
+    archiveObjects: objects?.length ?? 0,
+    archiveStart,
+    ...webReportCoverage(query, plan, archiveStart),
+    visitsIncomplete,
+  };
 }
 
-function webReportVisitorModel() {
+function webReportVisitorModel(scope: "range" | "daily" | "either" = "range") {
   return {
     anonymous: "daily-salted",
     detail:
-      "Within one bucket, anonymous visitors use a bucket-scoped salted hash that changes every UTC day, so one anonymous person counts once per UTC day in the report scope; a distinctId counts once over the whole report scope.",
+      "Within one bucket, anonymous visitors use a bucket-scoped salted hash that changes every UTC day, so one anonymous person counts once per UTC day in the report scope; " +
+      {
+        range: "a distinctId counts once over the whole report scope.",
+        daily: "over more than 24 hours a distinctId also counts once per UTC day, and the days are added.",
+        either: "a distinctId counts once over the whole report scope up to 24 hours, and once per UTC day, added over the days, beyond that.",
+      }[scope],
     crossBucket: "additive: visitor counts are summed over buckets; anonymous salts are bucket-scoped, and the same additive rule applies to distinctId counts",
   };
 }
@@ -1108,7 +1192,7 @@ async function webReportRead(
 
   const scans: Omit<WebReportBucketScan, "part">[] = [];
   let merged: WebReportPart | null = null;
-  const budget = { events: REPORT_LIMITS.maxScanEvents, archiveEvents: REPORT_LIMITS.maxArchiveEvents, archiveBytes: REPORT_LIMITS.maxArchiveBytes };
+  const budget: WebReportBudget = { web: true, events: REPORT_LIMITS.maxWebReportEvents, archiveEvents: REPORT_LIMITS.maxArchiveEvents, archiveBytes: REPORT_LIMITS.maxArchiveBytes };
   for (const target of targets) {
     const scan = await scanWebReportBucket(archive, registry, target, query, budget);
     if (!scan) continue;
@@ -1186,7 +1270,7 @@ async function webReportRead(
       ...(includeBuckets ? { perBucket } : {}),
     },
     truncated: { rows: nextCursor !== null },
-    visitorModel: webReportVisitorModel(),
+    visitorModel: webReportVisitorModel(reportCountsVisitorsDaily(query) ? "daily" : "range"),
     visitModel: {
       timeoutSeconds: VISIT_TIMEOUT_MS / 1000,
       boundary: "a gap of exactly 30 minutes starts a new visit",
@@ -1512,7 +1596,7 @@ function webReportDimensionsResponse() {
       description: "A validated exact user-property dimension, such as prop:variant; stored scalar types are kept and missing values group as Unknown",
     },
     maxBreakdownDimensions: 2,
-    visitorModel: webReportVisitorModel(),
+    visitorModel: webReportVisitorModel("either"),
   });
 }
 

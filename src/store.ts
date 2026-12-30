@@ -56,8 +56,6 @@ export function parseInterval(raw: string): Interval | null {
 
 /** The most bound parameters Durable Object SQLite accepts in one query. */
 export const MAX_BOUND_PARAMS = 100;
-/** Visits whose evidence one statement reads: two parameters for each, two for the window and one row cap. */
-const VISIT_LINK_PAIRS = Math.floor((MAX_BOUND_PARAMS - 3) / 2);
 
 type SqlCursor<T> = Iterable<T> & { toArray(): T[]; close?(): void };
 
@@ -5458,6 +5456,19 @@ export class Store {
     });
   }
 
+  /** Raw rows of one event name in [from, to) by UTC day start, from the `(name, ts)` index alone. */
+  webReportDays(q: { from: number; to: number; name?: string }): { day: number; events: number }[] {
+    return this.sql
+      .exec<{ day: number; n: number }>(
+        `SELECT ts / ${DAY} AS day, COUNT(*) AS n FROM events INDEXED BY events_name_ts WHERE name = ? AND ts >= ? AND ts < ? GROUP BY 1`,
+        q.name ?? PAGE_VIEW,
+        q.from,
+        q.to,
+      )
+      .toArray()
+      .map((r) => ({ day: Number(r.day) * DAY, events: Number(r.n) }));
+  }
+
   /**
    * Finalized derived visits starting in [from, to), for report aggregation. `since` is when this
    * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
@@ -5549,27 +5560,24 @@ export class Store {
       });
     }
 
-    // Read evidence in small key chunks rather than one statement per session. The caller bounds the
-    // number of sessions; the byte cap stops the scan before too much evidence is materialized.
-    const pairs = kept.map((row) => [row.visitor_key, Number(row.id)] as const);
-    let evidenceTruncated = false;
-    for (let at = 0; at < pairs.length && !evidenceTruncated; at += VISIT_LINK_PAIRS) {
-      const chunk = pairs.slice(at, at + VISIT_LINK_PAIRS);
-      const where = chunk.map(() => `(visitor_key = ? AND session_id = ?)`).join(" OR ");
-      const bindings = chunk.flatMap(([visitorKey, id]) => [visitorKey, id]);
+    // Read the evidence of every session in one pass: the range's sessions first, then their links by
+    // primary key. A truncated answer is refused by the caller, so it needs no evidence.
+    if (!truncated) {
       withCursor(
         this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
-          `SELECT visitor_key, session_id, event_id FROM visit_links
-           WHERE kind = 'pv' AND ts >= ? AND ts < ? AND (${where})`,
+          `SELECT l.visitor_key, l.session_id, l.event_id
+           FROM visit_sessions s INDEXED BY visit_sessions_start
+           CROSS JOIN visit_links l ON l.visitor_key = s.visitor_key AND l.session_id = s.id AND l.kind = 'pv'
+           WHERE s.start_ts >= ? AND s.start_ts < ? AND l.ts >= ? AND l.ts < ?`,
           q.from,
           q.to,
-          ...bindings,
+          q.from,
+          q.to,
         ),
         (links) => {
           for (const link of links) {
             if (bytes + 16 > q.maxBytes) {
               truncated = true;
-              evidenceTruncated = true;
               break;
             }
             bytes += 16;

@@ -4915,6 +4915,42 @@ describe("worker", () => {
     expect(((await res.json()) as any).summary).toMatchObject({ pageviews: total, visits: 130 });
   }, 60_000);
 
+  it("reads a range of several days a day at a time, past the scan limit of one bucket", async () => {
+    expect((await admin("/v1/buckets/longrange", { method: "PUT" })).status).toBe(201);
+    const today = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+    const send = async (day: number, first: number, count: number) => {
+      const events = Array.from({ length: count }, (_, i) => ({
+        name: "$pv",
+        ts: day + (first + i) * 1_000,
+        distinctId: `user-${i % 100}`,
+        ip: "203.0.113.60",
+        web: { url: `https://shop.example/${i % 2 ? "a" : "b"}` },
+      }));
+      for (let at = 0; at < count; at += 500) {
+        const res = await admin("/v1/buckets/longrange/import", { method: "POST", body: JSON.stringify(events.slice(at, at + 500)) });
+        expect(res.status).toBe(200);
+      }
+    };
+    const [one, two] = [today - 3 * 86_400_000, today - 2 * 86_400_000];
+    await send(one, 0, 13_000);
+    await send(two, 0, 13_000);
+    const url = `/v1/buckets/longrange/web/report?from=${one}&to=${today}&interval=1d&metrics=pageviews,visitors,visits&by=pathname`;
+
+    // No single scan may read this many rows; each day counts its 100 visitors, and the days add up.
+    const body = (await (await admin(url)).json()) as any;
+    expect(body.summary).toMatchObject({ pageviews: 26_000, visitors: 200, visits: 200 });
+    expect(body.series.map((point: any) => [point.pageviews, point.visitors])).toEqual([[13_000, 100], [13_000, 100], [0, 0]]);
+    expect(body.rows.map((row: any) => [row.dimensions.pathname, row.pageviews, row.visitors])).toEqual([["/a", 13_000, 100], ["/b", 13_000, 100]]);
+    expect(body.coverage).toMatchObject({ complete: true, start: new Date(one).toISOString(), rawGap: null });
+    expect(body.visitorModel.detail).toContain("also counts once per UTC day");
+
+    // One day alone is still bounded.
+    await send(one, 13_000, 12_001);
+    const over = await admin(url);
+    expect(over.status).toBe(400);
+    expect(((await over.json()) as any).error.code).toBe("report_cost_exceeded");
+  }, 60_000);
+
   it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
     const a = (await (await admin("/v1/buckets/engage-a", { method: "PUT" })).json()) as { ingestKey: string };
     const b = (await (await admin("/v1/buckets/engage-b", { method: "PUT" })).json()) as { ingestKey: string };
@@ -5157,6 +5193,11 @@ describe("worker", () => {
 
     const archived = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=archive&metrics=pageviews,visitors,visits,bounce_rate")).json()) as any;
     expect(archived.summary).toMatchObject({ pageviews: 1, visitors: 1, visits: 1, bounce_rate: 1 });
+    // A longer range reads the same archive in pieces of whole days, with coverage of the whole range.
+    const long = (await (await admin("/v1/buckets/webarch/web/report?range=7d&interval=1d&metrics=pageviews,visitors,visits")).json()) as any;
+    expect(long.summary).toMatchObject({ pageviews: 1, visitors: 1, visits: 1 });
+    expect(long.coverage).toMatchObject({ complete: false, start: `${new Date(viewed).toISOString().slice(0, 10)}T00:00:00.000Z`, archive: { used: true } });
+    expect(long.coverage.archive.objects).toBeGreaterThan(0);
     const raw = (await (await admin("/v1/buckets/webarch/web/report?range=1h&source=raw")).json()) as any;
     expect(raw.summary).toEqual({ pageviews: 0, visitors: 0 });
     expect(raw.coverage.complete).toBe(false);

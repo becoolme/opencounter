@@ -905,6 +905,17 @@ export class Bucket extends DurableObject<Env> {
     return { ...scanned, visits, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
 
+  /** What a web report over [from, to) will read here by UTC day, with the coverage fields of `webReportEvents`. */
+  async webReportDays(q: { from: number; to: number; scan: boolean }) {
+    if (!this.store.isReady()) return null;
+    const gap = this.store.rawGap();
+    return {
+      days: q.scan ? this.store.webReportDays(q) : [],
+      rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)),
+      lostBefore: gap.lost,
+    };
+  }
+
   /** Conversion-candidate event links inside the bucket; null when the bucket does not exist. */
   async conversionLinks(q: { eventIds: number[]; maxBytes: number }) {
     return this.store.isReady() ? this.store.conversionLinks(q.eventIds, q.maxBytes) : null;
