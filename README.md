@@ -624,11 +624,13 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   report query; the cursor pins the first page's absolute time window and visit-finalization read time so a relative range does not drift.
 - `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
   indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 500,000 candidate `$pv`
-  rows overall, or 25,000 rows or 24 MiB of the fields it reads in one bucket, or group more than 5,000 dimension
+  rows overall, or 100,000 rows or 16 MiB of derived visits in one bucket, or group more than 5,000 dimension
   combinations, fails with a 400 cost or cardinality error instead of returning partial aggregates. So does one whose
   archive objects hold more than 200,000 events of any name or 32 MiB compressed; this is checked from each bucket's
   object listing before its objects are fetched. Over more than 24 hours a bucket is read in pieces of whole UTC days,
-  and the 25,000 rows and 24 MiB apply to each day instead of the whole range.
+  and the 100,000 rows and 16 MiB apply to each day instead of the whole range. Raw rows are read in pages; where a
+  report needs archived events, one bucket (or one UTC day of it) may have at most 25,000 rows and 24 MiB of the fields
+  the report reads.
 
 The response carries `summary`, `series` (aligned points with empty intervals as zeros), `rows`, `paging`,
 `resolution` (`raw` because reports aggregate event rows rather than materialized cross-products), `timezone`,
@@ -739,7 +741,8 @@ experiment first, or measure the new definition with a new goal.
 row-limit, cursor, coverage and cost semantics as a web report, with these metrics:
 
 - `conversions`: matching conversion events at their own event time;
-- `converted_visitors`: distinct visitors with at least one conversion;
+- `converted_visitors`: distinct visitors with at least one conversion; over more than 24 hours a `distinctId` counts
+  once per UTC day and the days are added, as in a web report;
 - `converted_visits`: finalized visits with at least one conversion;
 - `visit_conversion_rate`: converted finalized visits divided by all finalized visits in scope, with explicit
   `visit_conversion_rate_numerator` and `visit_conversion_rate_denominator`;

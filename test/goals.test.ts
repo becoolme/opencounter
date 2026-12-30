@@ -3,6 +3,8 @@ import {
   aggregateGoalReport,
   goalEventMatches,
   goalPropsMatch,
+  goalReportAggregator,
+  mergeGoalReportParts,
   parseGoalCreate,
   parseGoalPatch,
   parseGoalReportQuery,
@@ -198,6 +200,37 @@ describe("conversion report aggregation", () => {
     expect(part.rows).toHaveLength(2);
     expect(part.rows.find((row) => row.dimensions.device === "desktop")).toMatchObject({ conversions: 2, converted_visits: 1, visits: 1, visit_conversion_rate: 1 });
     expect(part.rows.find((row) => row.dimensions.device === "mobile")).toMatchObject({ conversions: 0, converted_visits: 0, visits: 1, visit_conversion_rate: 0 });
+  });
+
+  it("gives the same report from pages of rows as from all of them", () => {
+    const fixture = acceptance();
+    const q = query({ by: "device" });
+    const paged = goalReportAggregator(goal(), fixture.sessions, q);
+    for (const page of [...fixture.firstPages].reverse()) paged.addFirstPages([page]);
+    for (const event of fixture.events) paged.addConversions([event], fixture.links);
+    expect(paged.finish()).toEqual(aggregateGoalReport(goal(), fixture.events, fixture.firstPages, fixture.sessions, fixture.links, q));
+  });
+
+  it("adds the days of a longer range, counting a distinctId once in each", () => {
+    const DAY = 24 * HOUR;
+    const q = query({ from: new Date(T0).toISOString(), to: new Date(T0 + 2 * DAY).toISOString(), interval: "1d", by: "source" }, T0 + 3 * DAY);
+    const visits = [session("visitor-a", 1, T0, [1]), session("visitor-a", 1, T0 + DAY, [3]), session("visitor-b", 1, T0 + DAY, [5], { source: "Google" })];
+    visits[1]!.visitorKey = "visitor-a2";
+    const events = [
+      row(2, T0 + MIN, "visitor-a", { distinctId: "user-1" }),
+      row(4, T0 + DAY + MIN, "visitor-a2", { distinctId: "user-1" }),
+      row(6, T0 + DAY + 2 * MIN, "visitor-a2", { distinctId: "user-1" }),
+    ];
+    const links = new Map([[2, visits[0]!], [4, visits[1]!], [6, visits[1]!]]);
+    const whole = aggregateGoalReport(goal(), events, [], visits, links, q);
+    expect(whole.summary).toMatchObject({ conversions: 3, converted_visitors: 2, converted_visits: 2, visits: 3 });
+
+    const merged = mergeGoalReportParts([
+      aggregateGoalReport(goal(), events.slice(0, 1), [], visits.slice(0, 1), links, q),
+      aggregateGoalReport(goal(), events.slice(1), [], visits.slice(1), links, q),
+    ]);
+    expect(merged).toEqual(whole);
+    expect(merged.rows.map((r) => [r.dimensions.source, r.conversions, r.visits, r.visit_conversion_rate])).toEqual([["newsletter", 3, 2, 1], ["Google", 0, 1, 0]]);
   });
 
   it("puts a converted visit in the group and filter its denominator visit uses", () => {

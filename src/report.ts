@@ -9,17 +9,21 @@ export const UNKNOWN_DIMENSION = "Unknown";
 
 /** Bounded report reads: enough for interactive analysis, never an unbounded raw scan or grouping. */
 export const REPORT_LIMITS = {
-  /** Raw or archived `$pv` rows read in total for one web report, a bounded piece at a time. */
+  /** Rows read in total for one web or conversion report, a bounded piece at a time. */
   maxWebReportEvents: 500_000,
   /** Rows read in total for one engagement report. */
   maxScanEvents: 50_000,
   /**
-   * Rows held at once from one bucket. A web report over more than a day reads a bucket in pieces of
-   * whole UTC days, so there this bounds one day; elsewhere it bounds the bucket.
+   * Raw rows a web or conversion report reads from one bucket for one piece it aggregates: one UTC
+   * day over more than 24 hours, the whole range otherwise. They are read a page at a time.
    */
+  maxDayScanEvents: 100_000,
+  /** Rows held at once from one bucket: one page of a web or conversion report, all of an engagement report. */
   maxScanEventsPerBucket: 25_000,
   /** Estimated size of the fields held at once from one bucket, kept under the 32 MiB one RPC result may have. */
   maxScanBytesPerBucket: 24 * 1024 * 1024,
+  /** The part of those bytes the derived visits may take when rows are read in pages beside them. */
+  maxVisitBytes: 16 * 1024 * 1024,
   /** Archived events of any name one report may unpack, going by the counts stored with the objects. */
   maxArchiveEvents: 200_000,
   /** Compressed bytes of archive objects one report may fetch. */
@@ -556,7 +560,7 @@ export function reportCountsVisitorsDaily(query: Pick<WebReportQuery, "from" | "
   return query.to - query.from > DAY;
 }
 
-function visitorOf(event: WebReportEventRow, daily: boolean): string | null {
+export function visitorOf(event: WebReportEventRow, daily: boolean): string | null {
   if (event.distinctId === null) return event.visitor;
   return daily ? `d:${Math.floor(event.ts / DAY)}:${event.distinctId}` : `d:${event.distinctId}`;
 }
@@ -667,6 +671,18 @@ export function reportPointIndex(starts: number[], ts: number): number {
  * `endTs <= query.asOf`; its page views and visitors always remain ordinary event metrics.
  */
 export function aggregateWebReportEvents(events: WebReportEventRow[], query: WebReportQuery, sessions: StoredVisitSession[] = []): WebReportPart {
+  const aggregator = webReportAggregator(query, sessions);
+  aggregator.add(events);
+  return aggregator.finish();
+}
+
+export interface WebReportAggregator {
+  add(events: WebReportEventRow[]): void;
+  finish(): WebReportPart;
+}
+
+/** `aggregateWebReportEvents` for rows that arrive in pages; `sessions` are the visits of all of them. */
+export function webReportAggregator(query: WebReportQuery, sessions: StoredVisitSession[] = []): WebReportAggregator {
   const size = INTERVALS[query.interval];
   const offset = query.offsetMinutes * 60_000;
   const starts = reportPointStarts(query);
@@ -688,50 +704,52 @@ export function aggregateWebReportEvents(events: WebReportEventRow[], query: Web
       ? reportPointIndex(starts, ts)
       : Math.floor((floorTo(ts + offset, size) - offset - first) / size);
 
-  for (const event of events) {
-    if (event.ts < query.from || event.ts >= query.to) continue;
-    const session = byEvent.get(event.id);
-    if (!matches(event, query.filters, session)) continue;
-    const visitor = visitorOf(event, daily);
-    summary.pageviews += 1;
-    if (countVisitors && visitor) summary.visitors.add(visitor);
-    const countSession = countable(session);
-    if (countSession) addSession(summary, countSession);
-    const index = pointIndexFor(event.ts);
-    const point = points[index];
-    if (point) {
-      point.pageviews += 1;
-      if (countVisitors && visitor) point.visitors.add(visitor);
-    }
-    if (countSession) {
-      const sessionPoint = points[pointIndexFor(countSession.startTs)];
-      if (sessionPoint) addSession(sessionPoint, countSession);
-    }
-
-    if (!query.dimensions.length) continue;
-    const values = query.dimensions.map((dimension) => reportDimensionValue(event, dimension, session));
-    const key = JSON.stringify(values);
-    let group = groups.get(key);
-    if (!group) {
-      if (groups.size >= REPORT_LIMITS.maxGroups) {
-        throw new ReportError(
-          "report_cardinality_exceeded",
-          `The breakdown has more than ${REPORT_LIMITS.maxGroups} dimension combinations; narrow the range or filters`,
-        );
+  const add = (events: WebReportEventRow[]) => {
+    for (const event of events) {
+      if (event.ts < query.from || event.ts >= query.to) continue;
+      const session = byEvent.get(event.id);
+      if (!matches(event, query.filters, session)) continue;
+      const visitor = visitorOf(event, daily);
+      summary.pageviews += 1;
+      if (countVisitors && visitor) summary.visitors.add(visitor);
+      const countSession = countable(session);
+      if (countSession) addSession(summary, countSession);
+      const index = pointIndexFor(event.ts);
+      const point = points[index];
+      if (point) {
+        point.pageviews += 1;
+        if (countVisitors && visitor) point.visitors.add(visitor);
       }
-      group = {
-        ...newCount(),
-        values,
-        dimensions: Object.fromEntries(query.dimensions.map((dimension, i) => [dimension.name, values[i]!])),
-      };
-      groups.set(key, group);
-    }
-    group.pageviews += 1;
-    if (countVisitors && visitor) group.visitors.add(visitor);
-    if (countSession) addSession(group, countSession);
-  }
+      if (countSession) {
+        const sessionPoint = points[pointIndexFor(countSession.startTs)];
+        if (sessionPoint) addSession(sessionPoint, countSession);
+      }
 
-  return {
+      if (!query.dimensions.length) continue;
+      const values = query.dimensions.map((dimension) => reportDimensionValue(event, dimension, session));
+      const key = JSON.stringify(values);
+      let group = groups.get(key);
+      if (!group) {
+        if (groups.size >= REPORT_LIMITS.maxGroups) {
+          throw new ReportError(
+            "report_cardinality_exceeded",
+            `The breakdown has more than ${REPORT_LIMITS.maxGroups} dimension combinations; narrow the range or filters`,
+          );
+        }
+        group = {
+          ...newCount(),
+          values,
+          dimensions: Object.fromEntries(query.dimensions.map((dimension, i) => [dimension.name, values[i]!])),
+        };
+        groups.set(key, group);
+      }
+      group.pageviews += 1;
+      if (countVisitors && visitor) group.visitors.add(visitor);
+      if (countSession) addSession(group, countSession);
+    }
+  };
+
+  const finish = (): WebReportPart => ({
     summary: finishCount(summary),
     points: points.map(finishCount),
     rows: [...groups.entries()].map(([key, group]) => ({
@@ -740,7 +758,8 @@ export function aggregateWebReportEvents(events: WebReportEventRow[], query: Web
       dimensions: group.dimensions,
       ...finishCount(group),
     })),
-  };
+  });
+  return { add, finish };
 }
 
 /**
