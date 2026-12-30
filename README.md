@@ -625,12 +625,14 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   Pass the response's `paging.nextCursor` as `cursor` for the next page of the same
   report query; the cursor pins the first page's absolute time window and visit-finalization read time so a relative range does not drift.
 - `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
-  indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 500,000 candidate `$pv`
-  rows overall, or 100,000 rows or 16 MiB of derived visits in one bucket, or group more than 5,000 dimension
+  indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 2,000,000 candidate `$pv`
+  rows overall, or 1,000,000 rows or derived visits in one bucket, or group more than 5,000 dimension
   combinations, fails with a 400 cost or cardinality error instead of returning partial aggregates. So does one whose
   archive objects hold more than 200,000 events of any name or 32 MiB compressed; this is checked from each bucket's
   object listing before its objects are fetched. Over more than 24 hours a bucket is read in pieces of whole UTC days,
-  and the 100,000 rows and 16 MiB apply to each day instead of the whole range. Raw rows are read in pages; where a
+  and the 1,000,000 apply to each day instead of the whole range. Rows and visits are read in pages, and what a report
+  keeps of them, the visitors and visits it has counted, may take 64 MiB: a million rows with a few page views per visit
+  fit, and about 650,000 when every row is a new visitor. A day of a million rows takes around half a minute to read. Where a
   report needs archived events, one bucket (or one UTC day of it) may have at most 25,000 rows and 24 MiB of the fields
   the report reads.
 
@@ -770,6 +772,9 @@ to the denominator too.
 curl "https://<worker>/v1/buckets/myapp/web/goals/report?id=gl_…&range=7d&interval=1d&by=source,utm_campaign&limit=20" \
   -H "authorization: Bearer $KEY"
 ```
+
+A conversion report has the same row, visit and memory limits as a [web report](#web-reports), counting the conversion
+events and, where a dimension or filter needs the visits' first pages, the `$pv` rows.
 
 The report is intentionally raw-event only: archived objects do not carry the derived visit links needed for this
 attribution, so `coverage` makes raw-retention and visit-evidence gaps explicit instead of silently mixing partial

@@ -39,6 +39,15 @@ export interface VisitReportSession extends VisitAcquisition {
   exitPath: string | null;
 }
 
+/** A visit's place in the order visits are read in, page by page. */
+export interface VisitCursor {
+  /** Whether the pages go by visitor key instead of by start time. */
+  byKey: boolean;
+  startTs: number;
+  visitorKey: string;
+  id: number;
+}
+
 /** A stored session with the bucket-local key and evidence needed inside report aggregation. */
 export interface StoredVisitSession extends VisitReportSession {
   /** Ephemeral bucket-scoped visitor key. Internal only; it is never serialized in an API report. */

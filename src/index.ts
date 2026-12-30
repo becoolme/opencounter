@@ -90,7 +90,7 @@ import { DAY, INTERVALS, SERIES_INCLUDES, parseInterval, rawScanErrorInfo, usage
 import { buildDaily, buildProjects, type UsageDailySource } from "./usage-daily";
 import { BUCKET_RE, ENGAGEMENT_EVENT, LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, eventFingerprints, parseBatch, validationErrorCode } from "./validate";
 import { durationField } from "./monitor";
-import { VISIT_TIMEOUT_MS, type StoredVisitSession } from "./sessions";
+import { VISIT_TIMEOUT_MS, type StoredVisitSession, type VisitCursor } from "./sessions";
 import {
   REPORT_DIMENSIONS,
   REPORT_LIMITS,
@@ -950,7 +950,7 @@ function reportCostError(web = false): ReportError {
   return new ReportError(
     "report_cost_exceeded",
     web
-      ? `The report scans more than ${REPORT_LIMITS.maxWebReportEvents} rows, more than ${REPORT_LIMITS.maxDayScanEvents} rows or ${mib(REPORT_LIMITS.maxVisitBytes)} of derived visits in one bucket (in one UTC day of it over a range of more than 24 hours), more than ${held} there when it needs archived events, or ${archive}; narrow the range or read fewer buckets`
+      ? `The report scans more than ${REPORT_LIMITS.maxWebReportEvents} rows, more than ${REPORT_LIMITS.maxDayScanEvents} rows or derived visits or ${mib(REPORT_LIMITS.maxHeldBytes)} of counted visitors and visits in one bucket (in one UTC day of it over a range of more than 24 hours), more than ${held} there when it needs archived events, or ${archive}; narrow the range or read fewer buckets`
       : `The report scans more than ${REPORT_LIMITS.maxScanEvents} rows (at most ${held} and derived visits in one bucket), or ${archive}; narrow the range or read fewer buckets`,
   );
 }
@@ -1089,20 +1089,34 @@ async function scanWebReportRows(
 }
 
 /**
- * Reads the derived visits of [from, to) without any rows, to hold beside the pages of
- * `readRawPages`. Null when there is no bucket.
+ * Hands the derived visits of [from, to) to `each`, holding only a page of them at a time. Returns
+ * what is known of the bucket's rows and visits; null when there is no bucket.
  */
-async function readVisits(stub: BucketStub, q: { from: number; to: number; asOf: number; visits: boolean }) {
-  const scan = await stub.webReportEvents({
-    ...q,
-    limit: 1,
-    maxBytes: REPORT_LIMITS.maxVisitBytes,
-    fields: { web: [], props: [], visitors: false },
-    scan: false,
-    visitLimit: REPORT_LIMITS.maxDayScanEvents,
-  });
-  if (scan?.visits.truncated) throw reportCostError(true);
-  return scan;
+async function readVisitPages(stub: BucketStub, q: { from: number; to: number; asOf: number; visits: boolean }, each: (sessions: StoredVisitSession[]) => void) {
+  let left: number = REPORT_LIMITS.maxDayScanEvents;
+  for (let after: VisitCursor | null = null; ; ) {
+    const scan = await stub.webReportEvents({
+      ...q,
+      limit: 1,
+      maxBytes: REPORT_LIMITS.maxVisitBytes,
+      fields: { web: [], props: [], visitors: false },
+      scan: false,
+      visitLimit: REPORT_LIMITS.maxScanEventsPerBucket,
+      visitsAfter: after,
+    });
+    if (!scan) return null;
+    const { sessions, next, truncated, since, availableFrom, incomplete } = scan.visits;
+    left -= sessions.length;
+    if (truncated || left < 0) throw reportCostError(true);
+    each(sessions);
+    if (!next) return { rawFrom: scan.rawFrom, lostBefore: scan.lostBefore, since, availableFrom, incomplete };
+    after = next;
+  }
+}
+
+/** Refuses a report whose counting tables outgrow what a Worker can hold beside a page of rows. */
+function checkHeld(aggregator: { readonly bytes: number }): void {
+  if (aggregator.bytes > REPORT_LIMITS.maxHeldBytes) throw reportCostError(true);
 }
 
 /**
@@ -1174,14 +1188,20 @@ async function scanWebReportBucket(
   const readPaged = async (piece: { from: number; to: number }): Promise<WebReportBucketScan | null> => {
     if (query.source === "archive") return null;
     const visitsUsed = webReportUsesVisits(query);
-    const scan = await readVisits(target.stub, { ...piece, asOf: query.asOf, visits: visitsUsed });
+    const aggregator = webReportAggregator(query);
+    const scan = await readVisitPages(target.stub, { ...piece, asOf: query.asOf, visits: visitsUsed }, (sessions) => {
+      aggregator.addVisits(sessions);
+      checkHeld(aggregator);
+    });
     if (!scan || (query.source === "auto" && r2 !== undefined && scan.rawFrom > piece.from)) return null;
-    const aggregator = webReportAggregator(query, scan.visits.sessions);
     const found = await readRawPages(
       target.stub,
-      { ...piece, name: PAGE_VIEW, fields: webReportFields(query), maxBytes: REPORT_LIMITS.maxScanBytesPerBucket - scan.visits.bytes },
+      { ...piece, name: PAGE_VIEW, fields: webReportFields(query), maxBytes: REPORT_LIMITS.maxScanBytesPerBucket },
       [budget, { events: REPORT_LIMITS.maxDayScanEvents }],
-      (rows) => aggregator.add(rows),
+      (rows) => {
+        aggregator.add(rows);
+        checkHeld(aggregator);
+      },
     );
     if (!found) return null;
     return {
@@ -1193,9 +1213,9 @@ async function scanWebReportBucket(
       archiveStart: null,
       ...webReportCoverage({ ...piece, source: query.source }, scan, null),
       visitsUsed,
-      visitSince: scan.visits.since,
-      visitAvailableFrom: scan.visits.availableFrom,
-      visitsIncomplete: scan.visits.incomplete,
+      visitSince: scan.since,
+      visitAvailableFrom: scan.availableFrom,
+      visitsIncomplete: scan.incomplete,
     };
   };
   if (!reportCountsVisitorsDaily(query)) {
@@ -1423,24 +1443,33 @@ async function scanGoalReport(stub: BucketStub, goal: ConversionGoal, query: Goa
   if (count(plan.days) + (needsPages ? count(pagePlan?.days ?? []) : 0) > budget.events) throw reportCostError(true);
 
   const readPiece = async (piece: { from: number; to: number }) => {
-    const scan = await readVisits(stub, { ...piece, asOf: query.asOf, visits: true });
-    if (!scan) return null;
-    const { sessions, bytes, ...visits } = scan.visits;
-    const aggregator = goalReportAggregator(goal, sessions, query);
-    // Rows and the visits they link to are held together, beside the visits of the piece.
-    const maxBytes = Math.floor((REPORT_LIMITS.maxScanBytesPerBucket - bytes) / 2);
+    const aggregator = goalReportAggregator(goal, query);
+    const visits = await readVisitPages(stub, { ...piece, asOf: query.asOf, visits: true }, (sessions) => {
+      aggregator.addVisits(sessions);
+      checkHeld(aggregator);
+    });
+    if (!visits) return null;
+    // Rows and the visits they link to are held together.
+    const maxBytes = REPORT_LIMITS.maxScanBytesPerBucket / 2;
     const day = { events: REPORT_LIMITS.maxDayScanEvents };
     if (needsPages) {
       // A route goal reads the same page views again below, where they are charged.
       const budgets = name === PAGE_VIEW ? [{ ...day }] : [budget, day];
       const pages = { ...piece, name: PAGE_VIEW, fields: { web: fields.firstPageWeb, props: [], visitors: false }, maxBytes };
-      if (!(await readRawPages(stub, pages, budgets, (rows) => aggregator.addFirstPages(rows)))) return null;
+      const addPages = (rows: WebReportEventRow[]) => {
+        aggregator.addFirstPages(rows);
+        checkHeld(aggregator);
+      };
+      if (!(await readRawPages(stub, pages, budgets, addPages))) return null;
     }
     const addConversions = async (rows: WebReportEventRow[]): Promise<void> => {
       if (!rows.length) return;
       const linked = await stub.conversionLinks({ eventIds: rows.map((event) => event.id), maxBytes });
       if (!linked) throw new HttpError(404, "bucket_not_found", "No such bucket");
-      if (!linked.truncated) return aggregator.addConversions(rows, new Map(linked.links.map((link) => [link.eventId, link.session])));
+      if (!linked.truncated) {
+        aggregator.addConversions(rows, new Map(linked.links.map((link) => [link.eventId, link.session])));
+        return checkHeld(aggregator);
+      }
       if (rows.length === 1) throw reportCostError(true);
       const half = rows.length >> 1;
       await addConversions(rows.slice(0, half));

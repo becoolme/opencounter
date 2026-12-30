@@ -27,6 +27,7 @@ import type { MetricComparisonRead, MetricQuery } from "./compare";
 import { LIVE_FLUSH_MS, LiveBuffer, MAX_LIVE_SOCKETS, MAX_SHARED_LIVE_SOCKETS, SHARED_SOCKET_MS } from "./live";
 import { ROLLUP_TIERS, TIERS, clampRetention, defaultRetention, type Retention } from "./retention";
 import { ARCHIVE_GENERATION_RE, archiveKeyForEvents, gzipLines, migrateLegacyArchive, newArchiveGeneration } from "./archive";
+import type { VisitCursor } from "./sessions";
 import { DAY, HOUR, RAW_EDGE_MS, Store, UNIQUE_DAYS, rawCutoff, rawScanBudget, rawScanErrorInfo, type RawScanBudget, type RawScanErrorInfo, type ArchivedEvent, type Access, type IngestKey, type Interval, type PropFilter, type DeletionSnapshot, type SeriesInclude, type SqlLike } from "./store";
 import type { WebReportFields } from "./report";
 import type { ConversionGoal, ConversionGoalInput } from "./goal-types";
@@ -894,13 +895,15 @@ export class Bucket extends DurableObject<Env> {
     asOf: number;
     visits: boolean;
     visitLimit: number;
+    /** Asks for a page of the visits, the one after this; null for the first. */
+    visitsAfter?: VisitCursor | null;
     name?: string;
   }) {
     if (!this.store.isReady()) return null;
     const scanned = q.scan ? this.store.webReportEvents(q) : { events: [], bytes: 0, truncated: false };
     const visits = q.visits
-      ? this.store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: q.visitLimit, maxBytes: Math.max(1, q.maxBytes - scanned.bytes) })
-      : { sessions: [], bytes: 0, truncated: false, since: 0, availableFrom: q.from, incomplete: false };
+      ? this.store.webReportVisits({ from: q.from, to: q.to, asOf: q.asOf, limit: q.visitLimit, maxBytes: Math.max(1, q.maxBytes - scanned.bytes), after: q.visitsAfter })
+      : { sessions: [], bytes: 0, truncated: false, next: null, since: 0, availableFrom: q.from, incomplete: false };
     const gap = this.store.rawGap();
     return { ...scanned, visits, rawFrom: Math.min(q.to, Math.max(this.rawCoverageFrom(q.from, q.to), gap.purged)), lostBefore: gap.lost };
   }
