@@ -108,6 +108,7 @@ import {
   reportPieces,
   reportPointStarts,
   sortWebReportRows,
+  webReportAggregator,
   webReportFields,
   webReportUsesVisits,
   type WebReportEventRow,
@@ -118,18 +119,21 @@ import {
 import { createCheckedCore, createCore, type CoreError, type CoreEventBatchInput } from "./core";
 import {
   GOAL_REPORT_MODEL,
-  aggregateGoalReport,
   decodeGoalReportCursor,
   encodeGoalReportCursor,
   goalEventMatches,
   goalJson,
+  goalReportAggregator,
   goalReportFields,
   goalReportMetrics,
+  mergeGoalReportParts,
   parseGoalCreate,
   parseGoalPatch,
   parseGoalReportQuery,
   sortGoalReportRows,
   type ConversionGoal,
+  type GoalReportPart,
+  type GoalReportQuery,
 } from "./goals";
 import { EXPERIMENT_LIMITS, experimentJson, parseExperimentCreate, parseExperimentPatch } from "./experiments";
 import {
@@ -928,12 +932,19 @@ interface WebReportBucketScan extends Omit<WebReportRowsScan, "events" | "sessio
   part: WebReportPart;
 }
 
+function isReportCostError(err: unknown): boolean {
+  return err instanceof ReportError && err.code === "report_cost_exceeded";
+}
+
 function reportCostError(web = false): ReportError {
-  const total = web ? REPORT_LIMITS.maxWebReportEvents : REPORT_LIMITS.maxScanEvents;
-  const scope = web ? "in one bucket, or in one UTC day of it over a range of more than 24 hours" : "in one bucket";
+  const mib = (bytes: number) => `${bytes / 1024 / 1024} MiB`;
+  const archive = `more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${mib(REPORT_LIMITS.maxArchiveBytes)} of archive objects`;
+  const held = `${REPORT_LIMITS.maxScanEventsPerBucket} rows or ${mib(REPORT_LIMITS.maxScanBytesPerBucket)} of their fields`;
   return new ReportError(
     "report_cost_exceeded",
-    `The report scans more than ${total} rows (at most ${REPORT_LIMITS.maxScanEventsPerBucket} or ${REPORT_LIMITS.maxScanBytesPerBucket / 1024 / 1024} MiB of their fields and derived visits ${scope}), or more than ${REPORT_LIMITS.maxArchiveEvents} archived events or ${REPORT_LIMITS.maxArchiveBytes / 1024 / 1024} MiB of archive objects; narrow the range or read fewer buckets`,
+    web
+      ? `The report scans more than ${REPORT_LIMITS.maxWebReportEvents} rows, more than ${REPORT_LIMITS.maxDayScanEvents} rows or ${mib(REPORT_LIMITS.maxVisitBytes)} of derived visits in one bucket (in one UTC day of it over a range of more than 24 hours), more than ${held} there when it needs archived events, or ${archive}; narrow the range or read fewer buckets`
+      : `The report scans more than ${REPORT_LIMITS.maxScanEvents} rows (at most ${held} and derived visits in one bucket), or ${archive}; narrow the range or read fewer buckets`,
   );
 }
 
@@ -1071,6 +1082,59 @@ async function scanWebReportRows(
 }
 
 /**
+ * Reads the derived visits of [from, to) without any rows, to hold beside the pages of
+ * `readRawPages`. Null when there is no bucket.
+ */
+async function readVisits(stub: BucketStub, q: { from: number; to: number; asOf: number; visits: boolean }) {
+  const scan = await stub.webReportEvents({
+    ...q,
+    limit: 1,
+    maxBytes: REPORT_LIMITS.maxVisitBytes,
+    fields: { web: [], props: [], visitors: false },
+    scan: false,
+    visitLimit: REPORT_LIMITS.maxDayScanEvents,
+  });
+  if (scan?.visits.truncated) throw reportCostError(true);
+  return scan;
+}
+
+/**
+ * Hands the raw rows of one event name in [from, to) to `each` in event-time order, holding only a
+ * page of them at a time, and charges them to every budget. False when there is no bucket.
+ */
+async function readRawPages(
+  stub: BucketStub,
+  q: { from: number; to: number; name: string; fields: WebReportFields; maxBytes: number },
+  budgets: { events: number }[],
+  each: (rows: WebReportEventRow[]) => void | Promise<void>,
+): Promise<boolean> {
+  for (let from = q.from; ; ) {
+    const left = Math.min(...budgets.map((budget) => budget.events));
+    const page = await stub.webReportEvents({
+      from,
+      to: q.to,
+      limit: Math.max(1, Math.min(REPORT_LIMITS.maxScanEventsPerBucket, left)),
+      maxBytes: q.maxBytes,
+      fields: q.fields,
+      scan: true,
+      name: q.name,
+      asOf: q.to,
+      visits: false,
+      visitLimit: 1,
+    });
+    if (!page) return false;
+    // More rows may share the last time of a cut page, so the next page starts with that time again.
+    const last = page.events.at(-1)?.ts;
+    const rows = page.truncated ? page.events.filter((event) => event.ts !== last) : page.events;
+    if (rows.length > left || (page.truncated && !rows.length)) throw reportCostError(true);
+    for (const budget of budgets) budget.events -= rows.length;
+    await each(rows);
+    if (!page.truncated) return true;
+    from = last!;
+  }
+}
+
+/**
  * Reads one bucket's `$pv` rows within the report cost budget and aggregates them, so a project
  * report never holds the rows of more than one bucket. Over more than a day it holds only a piece of
  * whole UTC days at a time: visitors and visits never span two of them, so the pieces simply add up.
@@ -1099,7 +1163,46 @@ async function scanWebReportBucket(
     const { events, sessions, scanned: _scanned, bytes: _bytes, ...rest } = scan;
     return { ...rest, part: aggregateWebReportEvents(events, query, sessions) };
   };
-  if (!reportCountsVisitorsDaily(query)) return read({ from: query.from, to: query.to });
+  /** A piece too large to hold at once, a page at a time; null when it needs archived rows, which are not read in pages. */
+  const readPaged = async (piece: { from: number; to: number }): Promise<WebReportBucketScan | null> => {
+    if (query.source === "archive") return null;
+    const visitsUsed = webReportUsesVisits(query);
+    const scan = await readVisits(target.stub, { ...piece, asOf: query.asOf, visits: visitsUsed });
+    if (!scan || (query.source === "auto" && r2 !== undefined && scan.rawFrom > piece.from)) return null;
+    const aggregator = webReportAggregator(query, scan.visits.sessions);
+    const found = await readRawPages(
+      target.stub,
+      { ...piece, name: PAGE_VIEW, fields: webReportFields(query), maxBytes: REPORT_LIMITS.maxScanBytesPerBucket - scan.visits.bytes },
+      [budget, { events: REPORT_LIMITS.maxDayScanEvents }],
+      (rows) => aggregator.add(rows),
+    );
+    if (!found) return null;
+    return {
+      bucket: target.bucket,
+      part: aggregator.finish(),
+      rawFrom: scan.rawFrom,
+      archiveUsed: false,
+      archiveObjects: 0,
+      archiveStart: null,
+      ...webReportCoverage({ ...piece, source: query.source }, scan, null),
+      visitsUsed,
+      visitSince: scan.visits.since,
+      visitAvailableFrom: scan.visits.availableFrom,
+      visitsIncomplete: scan.visits.incomplete,
+    };
+  };
+  if (!reportCountsVisitorsDaily(query)) {
+    const before = { ...budget };
+    try {
+      return await read({ from: query.from, to: query.to });
+    } catch (err) {
+      if (!isReportCostError(err)) throw err;
+      Object.assign(budget, before);
+      const paged = await readPaged({ from: query.from, to: query.to });
+      if (!paged) throw err;
+      return paged;
+    }
+  }
 
   const plan = await target.stub.webReportDays({ from: query.from, to: query.to, scan: query.source !== "archive" });
   if (!plan) return null;
@@ -1130,11 +1233,15 @@ async function scanWebReportBucket(
       scan = await read(piece, { objects });
     } catch (err) {
       // Counts say nothing of field sizes: days too large together may still fit apart.
-      const middle = err instanceof ReportError && err.code === "report_cost_exceeded" ? reportPieceMiddle(piece.from, piece.to) : null;
-      if (middle === null) throw err;
+      if (!isReportCostError(err)) throw err;
       Object.assign(budget, before);
-      pieces.unshift({ from: piece.from, to: middle }, { from: middle, to: piece.to });
-      continue;
+      const middle = reportPieceMiddle(piece.from, piece.to);
+      if (middle !== null) {
+        pieces.unshift({ from: piece.from, to: middle }, { from: middle, to: piece.to });
+        continue;
+      }
+      scan = await readPaged(piece);
+      if (!scan) throw err;
     }
     if (!scan) return null;
     part = part ? mergeWebReportParts([part, scan.part]) : scan.part;
@@ -1284,17 +1391,85 @@ async function webReportRead(
   });
 }
 
-/**
- * Reads one bucket's conversion candidates and derived visits within the same bounded scan model as
- * web reports. Conversion reports deliberately use retained raw rows only: archive objects do not
- * contain the derived visit links needed to tell visit conversions, boundary crossings and orphans apart.
- */
 /** Whether every id names one of the bucket's conversion goals. */
 async function goalsExist(stub: BucketStub, ids: string[]): Promise<boolean> {
   const goals = await stub.listGoals();
   if (!goals) return false;
   const known = new Set(goals.map((goal) => goal.id));
   return ids.every((id) => known.has(id));
+}
+
+/**
+ * Reads one bucket's conversion candidates and derived visits within the same bounded scan model as
+ * web reports. Conversion reports deliberately use retained raw rows only: archive objects do not
+ * contain the derived visit links needed to tell visit conversions, boundary crossings and orphans apart.
+ */
+async function scanGoalReport(stub: BucketStub, goal: ConversionGoal, query: GoalReportQuery) {
+  const fields = goalReportFields(goal, query);
+  const name = goal.kind === "route" ? PAGE_VIEW : goal.eventName!;
+  const needsPages = fields.firstPageWeb.length > 0;
+  const range = { from: query.from, to: query.to, scan: true };
+  const [plan, pagePlan] = await Promise.all([stub.webReportDays({ ...range, name }), name === PAGE_VIEW ? null : stub.webReportDays({ ...range, name: PAGE_VIEW })]);
+  if (!plan) return null;
+  const count = (days: { events: number }[]) => days.reduce((n, { events }) => n + events, 0);
+  const budget = { events: REPORT_LIMITS.maxWebReportEvents };
+  if (count(plan.days) + (needsPages ? count(pagePlan?.days ?? []) : 0) > budget.events) throw reportCostError(true);
+
+  const readPiece = async (piece: { from: number; to: number }) => {
+    const scan = await readVisits(stub, { ...piece, asOf: query.asOf, visits: true });
+    if (!scan) return null;
+    const { sessions, bytes, ...visits } = scan.visits;
+    const aggregator = goalReportAggregator(goal, sessions, query);
+    // Rows and the visits they link to are held together, beside the visits of the piece.
+    const maxBytes = Math.floor((REPORT_LIMITS.maxScanBytesPerBucket - bytes) / 2);
+    const day = { events: REPORT_LIMITS.maxDayScanEvents };
+    if (needsPages) {
+      // A route goal reads the same page views again below, where they are charged.
+      const budgets = name === PAGE_VIEW ? [{ ...day }] : [budget, day];
+      const pages = { ...piece, name: PAGE_VIEW, fields: { web: fields.firstPageWeb, props: [], visitors: false }, maxBytes };
+      if (!(await readRawPages(stub, pages, budgets, (rows) => aggregator.addFirstPages(rows)))) return null;
+    }
+    const addConversions = async (rows: WebReportEventRow[]): Promise<void> => {
+      if (!rows.length) return;
+      const linked = await stub.conversionLinks({ eventIds: rows.map((event) => event.id), maxBytes });
+      if (!linked) throw new HttpError(404, "bucket_not_found", "No such bucket");
+      if (!linked.truncated) return aggregator.addConversions(rows, new Map(linked.links.map((link) => [link.eventId, link.session])));
+      if (rows.length === 1) throw reportCostError(true);
+      const half = rows.length >> 1;
+      await addConversions(rows.slice(0, half));
+      await addConversions(rows.slice(half));
+    };
+    const conversions = { ...piece, name, fields: { web: fields.conversionWeb, props: fields.props, visitors: true, eventMeta: true }, maxBytes };
+    if (!(await readRawPages(stub, conversions, [budget, day], (rows) => addConversions(rows.filter((event) => goalEventMatches(goal, event)))))) return null;
+    return { part: aggregator.finish(), visits };
+  };
+
+  const perDay = new Map<number, number>();
+  for (const { day, events } of [...plan.days, ...(pagePlan?.days ?? [])]) perDay.set(day, (perDay.get(day) ?? 0) + events);
+  // Visits never span UTC midnight, so a conversion and the visit it belongs to are in the same piece.
+  const pieces = reportCountsVisitorsDaily(query)
+    ? reportPieces(query.from, query.to, perDay, REPORT_LIMITS.maxScanEventsPerBucket / 2)
+    : [{ from: query.from, to: query.to }];
+  let part: GoalReportPart | null = null;
+  let visits = { since: 0, availableFrom: query.from, incomplete: false };
+  while (pieces.length) {
+    const piece = pieces.shift()!;
+    const before = budget.events;
+    let scan: Awaited<ReturnType<typeof readPiece>>;
+    try {
+      scan = await readPiece(piece);
+    } catch (err) {
+      const middle = isReportCostError(err) && reportCountsVisitorsDaily(query) ? reportPieceMiddle(piece.from, piece.to) : null;
+      if (middle === null) throw err;
+      budget.events = before;
+      pieces.unshift({ from: piece.from, to: middle }, { from: middle, to: piece.to });
+      continue;
+    }
+    if (!scan) return null;
+    part = part ? mergeGoalReportParts([part, scan.part]) : scan.part;
+    visits = { ...scan.visits, incomplete: visits.incomplete || scan.visits.incomplete };
+  }
+  return { part: part!, visits, rawFrom: plan.rawFrom };
 }
 
 async function goalReportRead(stub: BucketStub, bucket: string, goal: ConversionGoal, inputQuery: ReturnType<typeof parseGoalReportQuery> & object): Promise<Response | null> {
@@ -1305,74 +1480,9 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
   if (query.timeZoneName) query.offsetMinutes = namedTimeZoneOffsetMinutes(query.timeZoneName, query.from);
   if (reportPointStarts(query).length > REPORT_LIMITS.maxPoints) throw bad(`At most ${REPORT_LIMITS.maxPoints} points; narrow the range or use a larger interval`);
 
-  const fields = goalReportFields(goal, query);
-  const routeGoal = goal.kind === "route";
-  const conversionFields: WebReportFields = {
-    web: [...new Set([...fields.conversionWeb, ...(routeGoal ? fields.firstPageWeb : [])])],
-    props: fields.props,
-    visitors: true,
-    eventMeta: true,
-  };
-  let scannedEvents = 0;
-  let spentBytes = 0;
-  const read = async (args: { fields: WebReportFields; scan: boolean; name: string; visits: boolean }) => {
-    const remainingEvents = REPORT_LIMITS.maxScanEventsPerBucket - scannedEvents;
-    const remainingBytes = REPORT_LIMITS.maxScanBytesPerBucket - spentBytes;
-    if (remainingEvents < 1 || remainingBytes < 1) throw reportCostError();
-    const result = await stub.webReportEvents({
-      from: query.from,
-      to: query.to,
-      limit: remainingEvents,
-      maxBytes: remainingBytes,
-      fields: args.fields,
-      scan: args.scan,
-      name: args.name,
-      asOf: query.asOf,
-      visits: args.visits,
-      visitLimit: remainingEvents,
-    });
-    if (!result) return null;
-    const bytes = result.bytes + result.visits.bytes;
-    const rows = result.events.length;
-    if (result.truncated || result.visits.truncated || rows > remainingEvents || bytes > remainingBytes) throw reportCostError();
-    scannedEvents += rows;
-    spentBytes += bytes;
-    return result;
-  };
-
-  const conversion = await read({
-    fields: conversionFields,
-    scan: true,
-    name: routeGoal ? PAGE_VIEW : goal.eventName!,
-    visits: routeGoal,
-  });
-  if (!conversion) return null;
-  let visitScan = conversion;
-  let firstPages = conversion.events;
-  if (!routeGoal) {
-    const contextFields: WebReportFields = { web: fields.firstPageWeb, props: [], visitors: false };
-    const context = await read({
-      fields: contextFields,
-      scan: fields.firstPageWeb.length > 0,
-      name: PAGE_VIEW,
-      visits: true,
-    });
-    if (!context) return null;
-    visitScan = context;
-    firstPages = context.events;
-  }
-
-  const candidates = conversion.events.filter((event) => goalEventMatches(goal, event));
-  const eventIds = candidates.map((event) => event.id);
-  const remainingLinkBytes = REPORT_LIMITS.maxScanBytesPerBucket - spentBytes;
-  const linkedRows = eventIds.length ? await stub.conversionLinks({ eventIds, maxBytes: Math.max(1, remainingLinkBytes) }) : { links: [], bytes: 0, truncated: false };
-  if (!linkedRows) return null;
-  if (
-    linkedRows.truncated ||
-    spentBytes + linkedRows.bytes > REPORT_LIMITS.maxScanBytesPerBucket
-  ) throw reportCostError();
-  const links = new Map(linkedRows.links.map((link) => [link.eventId, link.session]));
-  const part = aggregateGoalReport(goal, conversion.events, firstPages, visitScan.visits.sessions, links, query);
+  const scan = await scanGoalReport(stub, goal, query);
+  if (!scan) return null;
+  const { part, visits, rawFrom } = scan;
   const sorted = sortGoalReportRows(part.rows, query);
   const offset = cursor.offset;
   const pageRows = sorted.slice(offset, offset + query.limit);
@@ -1380,10 +1490,9 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
   const nextCursor = nextOffset < sorted.length ? encodeGoalReportCursor(nextOffset, goal, query, bucket) : null;
   const starts = reportPointStarts(query);
 
-  const rawFrom = Math.max(conversion.rawFrom, visitScan.rawFrom);
   const coverageStart = rawFrom <= query.from ? query.from : Math.min(rawFrom, query.to);
   const rawGap = rawFrom > query.from ? { from: iso(query.from), to: iso(Math.min(rawFrom, query.to)), reason: "raw_retention" } : null;
-  const visitsComplete = !visitScan.visits.incomplete && visitScan.visits.availableFrom <= query.from;
+  const visitsComplete = !visits.incomplete && visits.availableFrom <= query.from;
 
   return json(200, {
     bucket,
@@ -1424,8 +1533,8 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
       },
       visits: {
         used: true,
-        since: visitScan.visits.since ? iso(visitScan.visits.since) : null,
-        availableFrom: visitScan.visits.availableFrom ? iso(visitScan.visits.availableFrom) : null,
+        since: visits.since ? iso(visits.since) : null,
+        availableFrom: visits.availableFrom ? iso(visits.availableFrom) : null,
         complete: visitsComplete,
         finalizedAt: iso(query.asOf),
         current: "reported_as_unfinalized_not_counted",
@@ -1433,7 +1542,7 @@ async function goalReportRead(stub: BucketStub, bucket: string, goal: Conversion
       },
     },
     truncated: { rows: nextCursor !== null },
-    visitorModel: webReportVisitorModel(),
+    visitorModel: webReportVisitorModel(reportCountsVisitorsDaily(query) ? "daily" : "range"),
     conversionModel: GOAL_REPORT_MODEL,
   });
 }

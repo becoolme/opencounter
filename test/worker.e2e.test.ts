@@ -4944,11 +4944,41 @@ describe("worker", () => {
     expect(body.coverage).toMatchObject({ complete: true, start: new Date(one).toISOString(), rawGap: null });
     expect(body.visitorModel.detail).toContain("also counts once per UTC day");
 
-    // One day alone is still bounded.
-    await send(one, 13_000, 12_001);
-    const over = await admin(url);
-    expect(over.status).toBe(400);
-    expect(((await over.json()) as any).error.code).toBe("report_cost_exceeded");
+    // A day of more rows than one read may hold is read in pages, in a longer range and on its own.
+    await send(one, 13_000, 13_000);
+    const day = `from=${one}&to=${two}`;
+    const longer = (await (await admin(url)).json()) as any;
+    expect(longer.summary).toMatchObject({ pageviews: 39_000, visitors: 200, visits: 200 });
+    expect(longer.rows.map((row: any) => [row.dimensions.pathname, row.pageviews, row.visitors])).toEqual([["/a", 19_500, 100], ["/b", 19_500, 100]]);
+    const alone = (await (await admin(`/v1/buckets/longrange/web/report?${day}&interval=1h&metrics=pageviews,visitors,visits`)).json()) as any;
+    expect(alone.summary).toMatchObject({ pageviews: 26_000, visitors: 100, visits: 100 });
+    expect(alone.series.reduce((n: number, point: any) => n + point.pageviews, 0)).toBe(26_000);
+
+    // Conversion reports read the same way, for the conversions and for the visits' first pages.
+    const signups = [one, two].flatMap((at) => Array.from({ length: 10 }, (_, i) => ({ name: "signup", ts: at + (i + 200) * 1_000 + 1, distinctId: `user-${i}`, ip: "203.0.113.60" })));
+    expect((await admin("/v1/buckets/longrange/import", { method: "POST", body: JSON.stringify(signups) })).status).toBe(200);
+    const goalReport = async (goal: Record<string, unknown>, range: string) => {
+      const created = await admin("/v1/buckets/longrange/web/goals", { method: "POST", body: JSON.stringify(goal) });
+      expect(created.status).toBe(201);
+      const id = ((await created.json()) as any).goal.id;
+      const read = async (q: string) => {
+        const res = await admin(`/v1/buckets/longrange/web/goals/report?id=${id}&by=hostname&${q}`);
+        expect(res.status).toBe(200);
+        return (await res.json()) as any;
+      };
+      return [await read(`${range}&interval=1d`), await read(`${day}&interval=1h`)];
+    };
+    const [route, routeDay] = await goalReport({ name: "Page A", route: "/a" }, `from=${one}&to=${today}`);
+    expect(route.summary).toMatchObject({ conversions: 19_500, converted_visitors: 100, converted_visits: 100, visits: 200, visit_conversion_rate: 0.5 });
+    expect(route.series.map((point: any) => [point.conversions, point.converted_visits, point.visits])).toEqual([[13_000, 50, 100], [6_500, 50, 100], [0, 0, 0]]);
+    expect(route.rows).toHaveLength(1);
+    expect(route.rows[0]).toMatchObject({ dimensions: { hostname: "shop.example" }, conversions: 19_500, converted_visits: 100, visits: 200 });
+    expect(route.visitorModel.detail).toContain("also counts once per UTC day");
+    expect(routeDay.summary).toMatchObject({ conversions: 13_000, converted_visitors: 50, converted_visits: 50, visits: 100 });
+    const [event, eventDay] = await goalReport({ name: "Signup", event: "signup" }, `from=${one}&to=${today}`);
+    expect(event.summary).toMatchObject({ conversions: 20, converted_visitors: 20, converted_visits: 20, visits: 200, orphaned_conversions: 0 });
+    expect(event.rows[0]).toMatchObject({ dimensions: { hostname: "shop.example" }, conversions: 20, visits: 200 });
+    expect(eventDay.summary).toMatchObject({ conversions: 10, converted_visitors: 10, converted_visits: 10, visits: 100 });
   }, 60_000);
 
   it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
