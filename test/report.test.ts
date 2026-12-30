@@ -9,6 +9,8 @@ import {
   mergeWebReportParts,
   parseWebReportQuery,
   reportMetrics,
+  reportPieceMiddle,
+  reportPieces,
   reportPointStarts,
   sortWebReportRows,
   webReportFields,
@@ -457,6 +459,48 @@ describe("raw web-report scan", () => {
     expect(scan(bytes).truncated).toBe(false);
     expect(scan(bytes - 1)).toMatchObject({ truncated: true });
     expect(scan(bytes - 1).events).toHaveLength(2);
+  });
+});
+
+describe("web reports over several days", () => {
+  const DAY = 24 * HOUR;
+  const read = (from: number, to: number) => query({ from: String(from), to: String(to), interval: "1d", metrics: "pageviews,visitors", by: "pathname", timezone: "America/New_York" });
+
+  it("counts an identified visitor once up to 24 hours and once per UTC day beyond", () => {
+    const events = [0, 1, 23, 25].map((hour, i) => pv(i + 1, T0 + 12 * HOUR + hour * HOUR, null, {}, null, "user-a"));
+    expect(aggregateWebReportEvents(events, read(T0 + 12 * HOUR, T0 + 36 * HOUR)).summary.visitors).toBe(1);
+    expect(aggregateWebReportEvents(events, read(T0, T0 + 2 * DAY)).summary).toMatchObject({ pageviews: 4, visitors: 2 });
+  });
+
+  it("gives the same report from pieces cut at UTC midnights as from one scan", () => {
+    const events = Array.from({ length: 400 }, (_, i) => {
+      const ts = T0 + i * 0.6 * HOUR;
+      const day = Math.floor(ts / DAY);
+      return i % 3 ? pv(i, ts, `${day}-v${i % 7}`, { path: `/p${i % 4}` }) : pv(i, ts, null, { path: `/p${i % 4}` }, null, `user-${i % 5}`);
+    });
+    const q = read(T0 + 5 * HOUR, T0 + 10 * DAY);
+    const perDay = new Map<number, number>();
+    for (const event of events) perDay.set(Math.floor(event.ts / DAY) * DAY, (perDay.get(Math.floor(event.ts / DAY) * DAY) ?? 0) + 1);
+    const pieces = reportPieces(q.from, q.to, perDay, 100);
+    expect(pieces.length).toBeGreaterThan(3);
+    const merged = mergeWebReportParts(pieces.map((piece) => aggregateWebReportEvents(events.filter((event) => event.ts >= piece.from && event.ts < piece.to), q)));
+    const whole = aggregateWebReportEvents(events, q);
+    expect({ ...merged, rows: sortWebReportRows(merged.rows, q) }).toEqual({ ...whole, rows: sortWebReportRows(whole.rows, q) });
+  });
+
+  it("packs whole days up to the limit and splits only at UTC midnights", () => {
+    const perDay = new Map([[T0, 40], [T0 + DAY, 50], [T0 + 2 * DAY, 500], [T0 + 4 * DAY, 100]]);
+    const [from, to] = [T0 + HOUR, T0 + 5 * DAY - HOUR];
+    expect(reportPieces(from, to, perDay, 100)).toEqual([
+      { from, to: T0 + 2 * DAY },
+      { from: T0 + 2 * DAY, to: T0 + 3 * DAY },
+      { from: T0 + 3 * DAY, to },
+    ]);
+    expect(reportPieces(from, to, new Map(), 100)).toEqual([{ from, to }]);
+    expect(reportPieceMiddle(from, to)).toBe(T0 + 2 * DAY);
+    expect(reportPieceMiddle(T0 + HOUR, T0 + 2 * DAY)).toBe(T0 + DAY);
+    expect(reportPieceMiddle(T0, T0 + DAY)).toBeNull();
+    expect(reportPieceMiddle(T0 + HOUR, T0 + 2 * HOUR)).toBeNull();
   });
 });
 

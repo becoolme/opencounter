@@ -623,11 +623,12 @@ curl "https://<worker>/v1/buckets/myapp/web/report?range=24h&interval=1h&metrics
   Pass the response's `paging.nextCursor` as `cursor` for the next page of the same
   report query; the cursor pins the first page's absolute time window and visit-finalization read time so a relative range does not drift.
 - `source` is `auto` (raw events plus the R2 archive when configured for data older than raw retention), `raw` or `archive`. The raw scan is bounded and
-  indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 50,000 candidate `$pv`
+  indexed by `(name, ts)`; archive reads are bounded too. A report that would scan more than 500,000 candidate `$pv`
   rows overall, or 25,000 rows or 24 MiB of the fields it reads in one bucket, or group more than 5,000 dimension
   combinations, fails with a 400 cost or cardinality error instead of returning partial aggregates. So does one whose
   archive objects hold more than 200,000 events of any name or 32 MiB compressed; this is checked from each bucket's
-  object listing before its objects are fetched.
+  object listing before its objects are fetched. Over more than 24 hours a bucket is read in pieces of whole UTC days,
+  and the 25,000 rows and 24 MiB apply to each day instead of the whole range.
 
 The response carries `summary`, `series` (aligned points with empty intervals as zeros), `rows`, `paging`,
 `resolution` (`raw` because reports aggregate event rows rather than materialized cross-products), `timezone`,
@@ -675,8 +676,8 @@ bucket removes the state with it. `coverage.visits` in the report says whether t
 
 Anonymous web-report visitors use the existing daily-salted semantics: an anonymous visitor is hashed with a
 bucket-scoped salt that changes every UTC day, so that person counts once per UTC day represented in the report scope,
-not once over an arbitrary multi-day range. Within one bucket, an event with a `distinctId` counts once over the
-whole report scope. In a project report, bucket visitor counts are added: anonymous salts are bucket-scoped, and the
+not once over an arbitrary multi-day range. Within one bucket, a `distinctId` counts once over a report of
+up to 24 hours; over a longer one it also counts once per UTC day, and `visitors` is the sum of the days. In a project report, bucket visitor counts are added: anonymous salts are bucket-scoped, and the
 same additive rule applies to identified visitors, so one person seen in two buckets counts once in each bucket.
 `visitorModel` states this in the response.
 

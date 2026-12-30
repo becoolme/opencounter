@@ -9,11 +9,16 @@ export const UNKNOWN_DIMENSION = "Unknown";
 
 /** Bounded report reads: enough for interactive analysis, never an unbounded raw scan or grouping. */
 export const REPORT_LIMITS = {
-  /** Raw or archived `$pv` rows read in total for one report. */
+  /** Raw or archived `$pv` rows read in total for one web report, a bounded piece at a time. */
+  maxWebReportEvents: 500_000,
+  /** Rows read in total for one engagement report. */
   maxScanEvents: 50_000,
-  /** Rows read in any one bucket, also bounding a single-bucket report. */
+  /**
+   * Rows held at once from one bucket. A web report over more than a day reads a bucket in pieces of
+   * whole UTC days, so there this bounds one day; elsewhere it bounds the bucket.
+   */
   maxScanEventsPerBucket: 25_000,
-  /** Estimated size of the fields read in one bucket, kept under the 32 MiB one RPC result may have. */
+  /** Estimated size of the fields held at once from one bucket, kept under the 32 MiB one RPC result may have. */
   maxScanBytesPerBucket: 24 * 1024 * 1024,
   /** Archived events of any name one report may unpack, going by the counts stored with the objects. */
   maxArchiveEvents: 200_000,
@@ -542,8 +547,18 @@ function addSession(acc: CountAccumulator, session: StoredVisitSession): void {
   if (!acc.sessions.has(key)) acc.sessions.set(key, session);
 }
 
-function visitorOf(event: WebReportEventRow): string | null {
-  return event.distinctId !== null ? `d:${event.distinctId}` : event.visitor;
+/**
+ * Whether visitors count once per UTC day and add up over days, rather than once over the range.
+ * Anonymous hashes change daily anyway; over more than a day identified visitors follow them, so
+ * every UTC day can be aggregated alone and the days added.
+ */
+export function reportCountsVisitorsDaily(query: Pick<WebReportQuery, "from" | "to">): boolean {
+  return query.to - query.from > DAY;
+}
+
+function visitorOf(event: WebReportEventRow, daily: boolean): string | null {
+  if (event.distinctId === null) return event.visitor;
+  return daily ? `d:${Math.floor(event.ts / DAY)}:${event.distinctId}` : `d:${event.distinctId}`;
 }
 
 /** The acquisition value a finalized visit preserves; null for a field that is not acquisition. */
@@ -660,6 +675,7 @@ export function aggregateWebReportEvents(events: WebReportEventRow[], query: Web
   const summary = newCount();
   const groups = new Map<string, CountAccumulator & { values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>();
   const countVisitors = query.metrics.includes("visitors");
+  const daily = reportCountsVisitorsDaily(query);
 
   const byEvent = new Map<number, StoredVisitSession>();
   for (const session of sessions) {
@@ -676,7 +692,7 @@ export function aggregateWebReportEvents(events: WebReportEventRow[], query: Web
     if (event.ts < query.from || event.ts >= query.to) continue;
     const session = byEvent.get(event.id);
     if (!matches(event, query.filters, session)) continue;
-    const visitor = visitorOf(event);
+    const visitor = visitorOf(event, daily);
     summary.pageviews += 1;
     if (countVisitors && visitor) summary.visitors.add(visitor);
     const countSession = countable(session);
@@ -728,8 +744,36 @@ export function aggregateWebReportEvents(events: WebReportEventRow[], query: Web
 }
 
 /**
- * Adds already-aggregated buckets together. Visitor and visit counts deliberately add across buckets
- * because their daily salts are bucket-scoped; one person seen in two buckets counts once in each.
+ * Packs [from, to) into consecutive pieces cut at UTC midnights, each of at most `limit` rows going
+ * by `perDay` (rows by UTC day start). A single day over the limit is a piece of its own.
+ */
+export function reportPieces(from: number, to: number, perDay: ReadonlyMap<number, number>, limit: number): { from: number; to: number }[] {
+  const pieces: { from: number; to: number }[] = [];
+  let start = from;
+  let rows = 0;
+  for (let day = Math.floor(from / DAY) * DAY; day < to; day += DAY) {
+    const n = perDay.get(day) ?? 0;
+    if (rows + n > limit && day > start) {
+      pieces.push({ from: start, to: day });
+      start = day;
+      rows = 0;
+    }
+    rows += n;
+  }
+  pieces.push({ from: start, to });
+  return pieces;
+}
+
+/** The UTC midnight nearest the middle of [from, to), or null when it lies within one UTC day. */
+export function reportPieceMiddle(from: number, to: number): number | null {
+  const first = Math.floor(from / DAY) + 1;
+  const last = Math.ceil(to / DAY) - 1;
+  return first > last ? null : Math.floor((first + last) / 2) * DAY;
+}
+
+/**
+ * Adds already-aggregated buckets, or UTC-day pieces of one bucket, together. Visitor and visit
+ * counts deliberately add across buckets because their daily salts are bucket-scoped; one person seen in two buckets counts once in each.
  * Rate numerators and denominators are merged first, so rates are never row-wise averages.
  */
 export function mergeWebReportParts(parts: WebReportPart[]): WebReportPart {
