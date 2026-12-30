@@ -154,7 +154,7 @@ export interface CoreIngestKeyInput {
 
 export interface CoreCreatedIngestKey extends IngestKey {
   bucket: string;
-  /** The key itself, shown only here: the bucket keeps a hash. */
+  /** The key itself. The bucket keeps only a hash of it, except for browser keys, which `listIngestKeys` shows again. */
   ingestKey: string;
 }
 
@@ -471,6 +471,8 @@ async function newIngestKey(bucket: string, input: CoreIngestKeyInput) {
       label: label?.trim() || null,
       origins: parsed.origins,
       interactions,
+      // A key with origins is public in the page source, so it can be shown again; any other stays hashed.
+      browserKey: parsed.origins ? key : null,
     },
   };
 }

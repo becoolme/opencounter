@@ -147,6 +147,8 @@ function makeWebAnalyticsPage(options: {
   goals?: (path: string) => unknown;
   conversionReport?: (path: string) => unknown;
   active?: unknown;
+  ingestKeys?: (method: string | undefined, data: unknown) => unknown;
+  copied?: string[];
   drawSavedChart?: (host: FakeElement) => void;
   downloads?: string[];
   oneColumn?: boolean;
@@ -160,7 +162,7 @@ function makeWebAnalyticsPage(options: {
   const paths: string[] = [];
   const signals: AbortSignal[] = [];
   const intervals: Array<() => void> = [];
-  const location = { hash: "" };
+  const location = { hash: "", origin: "https://counter.test" };
   const menus = new Map<string, { value: string; onChange: (value: string) => void }>();
   const webTab = fakeEl("a");
   let rebuilds = 0;
@@ -197,9 +199,14 @@ function makeWebAnalyticsPage(options: {
       visitorModel: { anonymous: "daily-salted", crossBucket: "additive" },
     };
   };
-  const api = async (path: string, _method?: string, _data?: unknown, init?: { signal?: AbortSignal }) => {
+  const api = async (path: string, method?: string, data?: unknown, init?: { signal?: AbortSignal }) => {
     paths.push(path);
     if (init?.signal) signals.push(init.signal);
+    if (path.endsWith("/ingest-keys")) {
+      const keys = await options.ingestKeys?.(method, data);
+      if (keys instanceof Error) throw keys;
+      return keys;
+    }
     if (path.includes("/active?")) return options.active ?? { asOf: "2026-12-19T00:00:00.000Z", windowSeconds: 300, activeVisitors: 1, pageviews: 2, coverage: { from: "2026-12-18T23:55:00.000Z", to: "2026-12-19T00:00:00.000Z", complete: true } };
     if (path.includes("/web/goals/report?")) {
       if (options.conversionReport) return options.conversionReport(path);
@@ -263,6 +270,7 @@ function makeWebAnalyticsPage(options: {
     setTimeout: () => 0,
     token: "t",
     PUB: null,
+    navigator: { clipboard: { writeText: async (text: string) => { options.copied?.push(text); } } },
     history: { replaceState: () => undefined },
     bar: { querySelector: () => webTab },
     app: { replaceChildren: () => { rebuilds++; } },
@@ -1044,6 +1052,7 @@ describe("dashboard", () => {
     expect(csv).toContain('"previous_coverage_complete","false"');
     expect(csv).toContain('"previous_coverage_start","2026-12-17T02:00:00.000Z"');
     expect(csv).toContain('"pageviews","3","2","50.00",""');
+    expect(csv).toContain('"visits","","","","unavailable"');
     expect(csv).toContain('"active_as_of","2026-12-19T00:00:00.000Z"');
     expect(csv).toContain('"active_window_seconds","300"');
     expect(csv).toContain('"active_coverage_complete","false"');
@@ -1188,7 +1197,12 @@ describe("dashboard", () => {
     await flushPromises();
     expect(ui.paths.filter((path) => path.includes("/active?")).length).toBe(activeBefore + 1);
     const first = new URL(reports[0]!, "https://dashboard.test");
-    expect(first.searchParams.get("metrics")).toBe("pageviews,visitors");
+    // Only the two summaries read visits; the ranked tables stay on the cheaper metrics.
+    const metrics = reports.map((path) => new URL(path, "https://dashboard.test").searchParams.get("metrics"));
+    const withVisits = "pageviews,visitors,visits,views_per_visit,visit_duration,bounce_rate";
+    expect(metrics.filter((value) => value === withVisits)).toHaveLength(2);
+    expect(metrics.filter((value) => value === "pageviews,visitors")).toHaveLength(5);
+    expect(first.searchParams.get("metrics")).toBe(withVisits);
     expect(first.searchParams.get("interval")).toBe("1h");
     expect(first.searchParams.get("limit")).toBe("100");
     expect(ui.panel.text()).toContain("newsletter");
@@ -1231,6 +1245,103 @@ describe("dashboard", () => {
     expect(text).toContain("2 / 4 finalized visits");
     expect(text).toContain("Boundary detail: 1 without visit evidence");
     expect(text).toContain("newsletter");
+  });
+
+  describe("visit metrics", () => {
+    const totals = (summary: Record<string, unknown>, visits: Record<string, unknown> = { complete: true }) => ({
+      from: "2026-12-18T00:00:00.000Z", to: "2026-12-19T00:00:00.000Z", interval: "15m", summary, series: [], rows: [],
+      coverage: { complete: true, visits }, truncated: { rows: false },
+    });
+    const now = { pageviews: 40, visitors: 12, visits: 20, views_per_visit: 2, visit_duration: 185, bounce_rate: 0.25 };
+    const past = { pageviews: 20, visitors: 10, visits: 10, views_per_visit: 2, visit_duration: 370, bounce_rate: 0.2 };
+    const summaryOf = (path: string) => {
+      const query = new URL(path, "https://dashboard.test").searchParams;
+      return { totals: !query.get("by"), visits: query.get("metrics")!.includes("visits") };
+    };
+    const tile = (ui: WebPageHarness, label: string) => descendants(ui.panel).find((node) => node.className === "kpi" && node.text().startsWith(label))!.text();
+    /** The first summary read is the current range, the second the one before it. */
+    const inOrder = (first: unknown, second: unknown) => {
+      let read = 0;
+      return (path: string) => (summaryOf(path).totals ? (read++ === 0 ? first : second) : totals({}));
+    };
+
+    it("shows visits, views per visit, duration and bounce rate against the previous range", async () => {
+      const ui = makeWebAnalyticsPage({ report: inOrder(totals(now), totals(past)) });
+      await flushPromises();
+      expect(tile(ui, "Visits")).toContain("+100.0% vs previous 24h");
+      expect(tile(ui, "Views per visit")).toContain("2");
+      expect(tile(ui, "Visit duration")).toContain("3m 05s");
+      expect(tile(ui, "Bounce rate")).toContain("+5.0 pp vs previous 24h");
+      // A higher bounce rate is worse.
+      const bounce = descendants(ui.panel).find((node) => node.className === "kpi" && node.text().startsWith("Bounce rate"))!;
+      expect(descendants(bounce).some((node) => /\bbad\b/.test(node.className))).toBe(true);
+    });
+
+    it("keeps page views and visitors when reading visits costs too much", async () => {
+      const ui = makeWebAnalyticsPage({
+        report: (path) => summaryOf(path).visits ? Object.assign(new Error("too much"), { code: "report_cost_exceeded" }) : totals({ pageviews: 40, visitors: 12 }),
+      });
+      await flushPromises();
+      expect(tile(ui, "Pageviews")).toContain("40");
+      expect(tile(ui, "Visits")).toContain("—");
+      expect(tile(ui, "Bounce rate")).toContain("too many visits to read in this range");
+    });
+
+    it("does not show missing visits as zero or compare a partial history", async () => {
+      const none = makeWebAnalyticsPage({ report: inOrder(totals({ pageviews: 1, visitors: 1, visits: 0, views_per_visit: null, visit_duration: null, bounce_rate: null }), totals(past)) });
+      await flushPromises();
+      expect(tile(none, "Bounce rate")).toContain("—");
+      expect(tile(none, "Bounce rate")).toContain("no finished visits");
+      const partial = makeWebAnalyticsPage({ report: inOrder(totals(now, { complete: false }), totals(past)) });
+      await flushPromises();
+      expect(tile(partial, "Visits")).toContain("partial visit history");
+      expect(tile(partial, "Visits")).not.toContain("vs previous");
+    });
+  });
+
+  describe("install script", () => {
+    const button = (ui: WebPageHarness, text: string) => descendants(ui.panel).find((node) => node.tagName === "button" && node.text() === text);
+    const site = { id: "ing_site", label: "site", origins: ["https://shop.example"], interactions: true, ingestKey: "oc_shop-web_visible" };
+
+    it("reads keys only when opened and gives a script tag to copy", async () => {
+      const copied: string[] = [];
+      const ui = makeWebAnalyticsPage({ copied, ingestKeys: () => ({ keys: [{ id: "ing_server", label: "server", origins: null, prefix: "oc_shop-web_abc" }, site] }) });
+      await flushPromises();
+      expect(ui.paths.some((path) => path.endsWith("/ingest-keys"))).toBe(false);
+      button(ui, "Install script")!.click();
+      await flushPromises();
+      const tag = '<script defer src="https://counter.test/web.js" data-key="oc_shop-web_visible" data-origins="https://shop.example"></' + "script>";
+      expect(ui.panel.text()).toContain(tag);
+      button(ui, "Copy script")!.click();
+      await flushPromises();
+      expect(copied).toEqual([tag]);
+    });
+
+    it("turns interactions off for a key that takes only page views", async () => {
+      const ui = makeWebAnalyticsPage({ ingestKeys: () => ({ keys: [{ ...site, interactions: false }] }) });
+      await flushPromises();
+      button(ui, "Install script")!.click();
+      await flushPromises();
+      expect(ui.panel.text()).toContain('data-autocapture="false"');
+    });
+
+    it("offers a new key when earlier ones cannot be shown", async () => {
+      const ui = makeWebAnalyticsPage({ ingestKeys: () => ({ keys: [{ ...site, ingestKey: undefined }] }) });
+      await flushPromises();
+      button(ui, "Install script")!.click();
+      await flushPromises();
+      expect(ui.panel.text()).toContain("1 earlier browser key was stored only as a hash");
+      expect(button(ui, "Create key and script")).toBeDefined();
+      expect(button(ui, "Copy script")).toBeUndefined();
+    });
+
+    it("explains a read-only refusal", async () => {
+      const ui = makeWebAnalyticsPage({ ingestKeys: () => Object.assign(new Error("forbidden"), { status: 403 }) });
+      await flushPromises();
+      button(ui, "Install script")!.click();
+      await flushPromises();
+      expect(ui.panel.text()).toContain("cannot read the ingest keys of shop-web");
+    });
   });
 
   it("polls the active count without rebuilding the rest of the page", async () => {

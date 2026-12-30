@@ -796,9 +796,14 @@ button.ev:hover{background:var(--sel)}
 .brow .r{text-align:right}
 .brow>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Web analytics */
-.kpis.webkpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
-.kpis.webkpis .kpi{border-left:1px solid var(--line)}
-.kpis.webkpis .kpi:first-child{border-left:0}
+/* Three tiles, then the four about visits, on one grid so both rows fill the panel. */
+.kpis.webkpis{grid-template-columns:repeat(12,minmax(0,1fr))}
+.kpis.webkpis .kpi{grid-column:span 3;border-left:1px solid var(--line);border-top:1px solid var(--line)}
+.kpis.webkpis .kpi:first-child{border-left:0;border-top:0}
+@media (min-width:901px){.kpis.webkpis .kpi:nth-child(-n+3){grid-column:span 4;border-top:0}.kpis.webkpis .kpi:nth-child(4){border-left:0}}
+.webchart .wstart{margin:0 18px 14px}
+.webmeta.winstall{padding-top:14px}
+.winstall select{max-width:min(420px,100%)}
 .webhead .phead{border-bottom:0;padding-bottom:8px}
 .webmeta{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 18px 14px;color:var(--muted);font-size:12.5px}
 .webmeta .chip{height:26px;font-size:12px}
@@ -870,7 +875,7 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .wempty{padding:18px;margin:0;color:var(--muted);font-size:12.5px}
 .werror{padding:18px;margin:0;color:var(--fail-ink);font-size:12.5px}
 .wactions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-@media (max-width:900px){.webgroups{grid-template-columns:1fr}.kpis.webkpis{grid-template-columns:1fr}.kpis.webkpis .kpi{border-left:0;border-top:1px solid var(--line)}.kpis.webkpis .kpi:first-child{border-top:0}}
+@media (max-width:900px){.webgroups{grid-template-columns:1fr}.kpis.webkpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpis.webkpis .kpi{grid-column:auto}.kpis.webkpis .kpi:first-child{grid-column:1/-1}.kpis.webkpis .kpi:nth-child(even){border-left:0}}
 @media (max-width:760px){.wrow{grid-template-columns:minmax(0,1fr) 56px 56px 40px;gap:8px;padding-left:10px;padding-right:10px}.wrow.h{padding-left:10px;padding-right:10px}}
 @media (min-width:1181px){.kpis.nolive{grid-template-columns:repeat(4,minmax(0,1fr))}.kpis.five{grid-template-columns:repeat(5,minmax(0,1fr)) 300px}.kpis.five.nolive{grid-template-columns:repeat(5,minmax(0,1fr))}}
 .pubname{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--ink)}
@@ -889,6 +894,8 @@ button.wrow[aria-pressed=true]{background:var(--sel);box-shadow:inset 2px 0 0 va
 .acc{justify-self:start;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
 .acc.m{color:var(--ink);border-color:var(--ink2)}
 .krow.ik{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 96px 96px 56px}
+.krow .full{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.krow .full code{flex:1 1 280px;min-width:0;font-family:"IBM Plex Mono",monospace;font-size:12px;word-break:break-all;color:var(--ink2)}
 .kpick{display:flex;gap:8px;align-items:center;min-width:0}.kpick select{min-width:0}.kpick .btn{flex:none}
 .knote{padding:12px 18px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line2)}
 .arow{display:grid;grid-template-columns:minmax(0,1.5fr) 108px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 18px;border-top:1px solid var(--line2)}
@@ -2315,8 +2322,9 @@ function keysPage(main) {
 }
 
 /**
- * A bucket's ingest keys: up to 20, each named, shown once when made and stored hashed. Apps and
- * scripts each get their own key, so one can be revoked without stopping the others.
+ * A bucket's ingest keys: up to 20, each named. Server keys are shown once when made and stored
+ * hashed; browser keys are public in the page source, so they stay readable here. Apps and scripts
+ * each get their own key, so one can be revoked without stopping the others.
  */
 function ingestPanel() {
   const seq = loadSeq;
@@ -2325,7 +2333,7 @@ function ingestPanel() {
   const panel = (...kids) => el("section", { class: "panel", "aria-label": "Ingest keys" }, ...kids);
   const head = (...right) => el("div", { class: "phead" }, el("span", { class: "ctitle" }, el("span", { class: "t", text: "Ingest keys" }), count), ...right);
   const count = el("span", { class: "s", text: "" });
-  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. A key is shown once when it is made and stored hashed; revoking it takes effect at once. Adding origins creates a public browser key; it is pageview-only unless ordinary interaction events are allowed." });
+  const note = el("p", { class: "knote", text: "Apps send events and add marks with an ingest key (oc_…). Give each app or script its own key, so a lost or leaked one can be revoked without stopping the others. Revoking a key takes effect at once. Adding origins makes a browser key: it is public in the page source, so it stays visible here, and it takes page views only unless interaction events are allowed. Any other key is shown once when it is made and stored hashed. The Web tab of a project makes the script tag for a site." });
   if (!names.length) return panel(head(), el("p", { class: "empty", style: "padding:12px 18px", text: "No buckets yet." }), note);
 
   const pick = el("select", { "aria-label": "Bucket" }, names.map((n) => el("option", { value: n, text: projectOf.has(n) ? projectOf.get(n) + " / " + n : n })));
@@ -2360,7 +2368,7 @@ function ingestPanel() {
         try { await navigator.clipboard.writeText(made.ingestKey); copy.textContent = "Copied"; } catch (x) { copy.textContent = "Select and copy"; }
       } });
       fresh.replaceChildren(
-        el("span", { class: "msg", text: "New ingest key for " + made.bucket + (made.label ? " “" + made.label + "”" : "") + ". The bucket's other keys keep working. Copy it now; it is not shown again." }),
+        el("span", { class: "msg", text: "New ingest key for " + made.bucket + (made.label ? " “" + made.label + "”" : "") + ". The bucket's other keys keep working. " + (made.origins ? "It stays visible in the list below." : "Copy it now; it is not shown again.") }),
         el("code", { text: made.ingestKey }),
         el("div", { class: "row", style: "display:flex;gap:10px" }, copy, el("button", { class: "btn small", type: "button", text: "Done", onclick: () => { fresh.hidden = true; fresh.replaceChildren(); } })));
       fresh.hidden = false;
@@ -2398,7 +2406,9 @@ function ingestPanel() {
           el("span", { class: "px", text: k.prefix + "…" }),
           el("span", { class: "d", text: day(k.createdAt) }),
           el("span", { class: "d", text: day(k.lastUsedAt) }),
-          del);
+          del,
+          k.ingestKey ? el("div", { class: "full" }, el("code", { text: k.ingestKey }), copyButton("Copy key", k.ingestKey), copyButton("Copy script", webSnippet(k)))
+            : k.origins ? el("div", { class: "full" }, el("span", { class: "msg", text: "Made before browser keys were kept readable, so only its start is known." })) : null);
       }));
   };
   const reload = async () => {
@@ -3025,6 +3035,15 @@ function webReportCsv(input) {
   const previous = input.previous && input.previous.summary ? input.previous.summary : {};
   metricRow("pageviews", summary.pageviews || 0, previous.pageviews, input.previous ? "" : "previous comparison unavailable");
   metricRow("visitors", summary.visitors || 0, previous.visitors, input.previous ? "" : "previous comparison unavailable");
+  const partialVisits = (side) => !!(side && side.coverage && side.coverage.visits && side.coverage.visits.complete === false);
+  const visitNote = !("visits" in summary) ? "unavailable" : [
+    "finalized visits",
+    partialVisits(report) ? "partial visit history" : "",
+    !("visits" in previous) ? "previous comparison unavailable" : partialVisits(input.previous) ? "partial previous visit history" : "",
+  ].filter(Boolean).join("; ");
+  for (const metric of ["visits", "views_per_visit", "visit_duration", "bounce_rate"]) {
+    metricRow(metric === "visit_duration" ? "visit_duration_seconds" : metric, summary[metric], previous[metric], visitNote);
+  }
   const activeNote = active ? "separate rolling five-minute scope; report filters not applied" + (activeCoverage.complete === false ? "; partial coverage" : "") : "unavailable";
   metricRow("active_visitors_rolling_5m", active ? active.activeVisitors : null, null, activeNote);
   metricRow("active_pageviews_rolling_5m", active ? active.pageviews : null, null, activeNote);
@@ -3049,6 +3068,124 @@ function webReportCsv(input) {
     });
   }
   return String.fromCharCode(65279) + lines.join("\\r\\n") + "\\r\\n";
+}
+
+/** A visit length as people read it: 42s, 3m 05s, 1h 02m. */
+function visitTime(seconds) {
+  const s = Math.round(seconds);
+  const two = (n) => String(n).padStart(2, "0");
+  return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m " + two(s % 60) + "s" : Math.floor(s / 3600) + "h " + two(Math.floor(s % 3600 / 60)) + "m";
+}
+
+/** The script tag for a browser key. A key that takes only page views must not be sent interactions. */
+function webSnippet(key) {
+  return "<" + 'script defer src="' + location.origin + '/web.js" data-key="' + key.ingestKey + '" data-origins="' + key.origins.join(",") + '"' +
+    (key.interactions ? "" : ' data-autocapture="false"') + "></" + "script>";
+}
+
+function copyButton(label, text) {
+  const button = el("button", { class: "btn small", type: "button", text: label, onclick: async () => {
+    try { await navigator.clipboard.writeText(text); button.textContent = "Copied"; } catch (x) { button.textContent = "Select and copy"; }
+  } });
+  return button;
+}
+
+/**
+ * Makes the script tag that starts web analytics on a site: pick the bucket and one of its browser
+ * keys, or make a key for the site. Keys are read only once the panel is opened.
+ */
+function webInstallPanel(buckets, alive) {
+  let bucket = buckets[0];
+  let keys = null;
+  let error = null;
+  let chosen = "";
+  let adding = false;
+  let seq = 0;
+  const url = () => "/v1/buckets/" + encodeURIComponent(bucket) + "/ingest-keys";
+  const body = el("div", {});
+  const pick = el("select", { "aria-label": "Bucket for the script", onchange: () => { bucket = pick.value; chosen = ""; adding = false; read(); } },
+    buckets.map((name) => el("option", { value: name, text: name })));
+  pick.value = bucket;
+  const origins = el("textarea", { required: true, placeholder: "https://example.com, one per line" });
+  const msg = el("span", { class: "msg" });
+  const make = el("button", { class: "btn primary small", type: "submit", text: "Create key and script" });
+  const cancel = el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => { adding = false; draw(); } });
+  const form = el("form", { class: "mform", onsubmit: async (event) => {
+    event.preventDefault();
+    const list = origins.value.split(/[\\s,]+/).filter(Boolean);
+    if (!list.length) { msg.className = "msg bad"; msg.textContent = "Enter the site's address, such as https://example.com."; return; }
+    const target = bucket;
+    make.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "Creating…";
+    try {
+      const made = await api(url(), "POST", { label: "web analytics", origins: list, interactions: true });
+      if (!alive()) return;
+      msg.textContent = "";
+      origins.value = "";
+      if (target === bucket) { chosen = made.id; adding = false; await read(); }
+    } catch (x) {
+      if (!alive() || fail(x)) return;
+      msg.className = "msg bad";
+      msg.textContent = x.message;
+    } finally {
+      make.disabled = false;
+    }
+  } },
+    el("label", {}, "Site addresses", origins),
+    el("p", { class: "msg", text: "Makes a browser key that only these sites can use. It can send page views and interactions, and cannot read anything." }),
+    el("div", { class: "row" }, make, cancel, msg));
+  const node = el("section", { class: "panel", hidden: true, "aria-label": "Install script" },
+    el("div", { class: "phead" },
+      el("span", { class: "ctitle" }, el("span", { class: "t", text: "Install script" }), el("span", { class: "s", text: "page views, route changes and interactions, sent automatically" })),
+      buckets.length > 1 ? el("label", { class: "s" }, "Bucket ", pick) : null),
+    body);
+
+  function draw() {
+    if (error) {
+      const restricted = error.status === 401 || error.status === 403;
+      body.replaceChildren(el("p", { class: restricted ? "wempty" : "werror", text: restricted ? "This access level cannot read the ingest keys of " + bucket + ". Ask someone who manages the bucket for the script." : error.message }));
+      return;
+    }
+    if (!keys) { body.replaceChildren(el("p", { class: "wempty", text: "Loading browser keys…" })); return; }
+    const ready = keys.filter((key) => key.origins && key.ingestKey);
+    const hidden = keys.filter((key) => key.origins && !key.ingestKey).length;
+    const key = ready.find((one) => one.id === chosen) || ready.find((one) => one.interactions) || ready[0];
+    const pieces = [];
+    if (key) {
+      const select = el("select", { "aria-label": "Browser key", onchange: () => { chosen = select.value; draw(); } },
+        ready.map((one) => el("option", { value: one.id, text: (one.label || "no label") + " · " + one.origins.join(", ") })));
+      select.value = key.id;
+      const text = webSnippet(key);
+      pieces.push(
+        el("div", { class: "webmeta winstall" }, el("label", {}, "Browser key ", select),
+          el("button", { class: "btn small", type: "button", text: "New key", onclick: () => { adding = true; draw(); origins.focus(); } })),
+        el("div", { class: "fresh" }, el("code", { text }), el("div", { class: "row" }, copyButton("Copy script", text))),
+        el("p", { class: "webnote", text: "Paste it into the head of every page. " + (key.interactions
+          ? "It counts page views, single-page route changes, outbound links, downloads, form submissions and elements with data-oc-event."
+          : "This key takes page views only, so interactions are off. Make a new key to count them too.") + " Browsers keep the script for 12 hours." }));
+    }
+    if (hidden) pieces.push(el("p", { class: "webnote", text: hidden + (hidden === 1 ? " earlier browser key was" : " earlier browser keys were") + " stored only as a hash and cannot be shown. Sites that use " + (hidden === 1 ? "it" : "them") + " keep working; make a new key to get a script here." }));
+    if (adding || !key) { cancel.hidden = !key; pieces.push(form); }
+    body.replaceChildren(...pieces);
+  }
+  const read = async () => {
+    const my = ++seq;
+    keys = null;
+    error = null;
+    draw();
+    try {
+      const data = await api(url());
+      if (!alive() || my !== seq) return;
+      keys = data.keys;
+    } catch (x) {
+      if (!alive() || my !== seq) return;
+      if (fail(x)) return;
+      error = x;
+    }
+    draw();
+  };
+  return { node, open: () => { node.hidden = false; if (!keys) read(); }, close: () => { node.hidden = true; } };
 }
 
 function downloadWebCsv(filename, text) {
@@ -3173,12 +3310,12 @@ function webAnalyticsPage(v) {
     go({ wd: Object.assign({}, dims, { [group]: dimension }) });
   };
 
-  const reportPath = (dimension, reportFrom, reportTo) => {
+  const reportPath = (dimension, reportFrom, reportTo, metrics = "pageviews,visitors") => {
     const q = new URLSearchParams({
       from: String(reportFrom),
       to: String(reportTo),
       interval,
-      metrics: "pageviews,visitors",
+      metrics,
       tz: zone,
       limit: String(WEB_TABLE_LIMIT),
     });
@@ -3195,6 +3332,12 @@ function webAnalyticsPage(v) {
     const csv = webReportCsv({ project: v.name, buckets, range, timezone: zone, filters, dimensions: dims, report: state.report, previous: state.previous, active: state.active, groups });
     downloadWebCsv("opencounter-web-" + v.name + "-" + range + ".csv", csv);
   } });
+  const install = webInstallPanel(buckets, alive);
+  const installButton = el("button", { type: "button", class: "btn small", "aria-expanded": "false", text: "Install script", onclick: () => showInstall(install.node.hidden) });
+  const showInstall = (open) => {
+    if (open) install.open(); else install.close();
+    installButton.setAttribute("aria-expanded", String(open));
+  };
   const clearButton = entries.length ? el("button", { type: "button", class: "chip danger", title: "Remove every web analytics filter", onclick: () => go({ wf: {} }) },
     el("span", { text: "clear all" }), el("span", { class: "x", "aria-hidden": "true", text: "×" })) : null;
   const filterNodes = entries.length ? entries.map(([dimension, value]) => el("button", { type: "button", class: "chip", "aria-pressed": "true",
@@ -3206,7 +3349,7 @@ function webAnalyticsPage(v) {
   const head = el("section", { class: "panel webhead", "aria-label": "Web analytics" },
     el("div", { class: "phead" },
       el("span", { class: "ctitle" }, el("span", { class: "t", text: "Web analytics" }), el("span", { class: "s", text: RANGE_NAMES[range] + " · " + zone })),
-      el("span", { class: "wactions" }, clearButton, exportButton)),
+      el("span", { class: "wactions" }, clearButton, installButton, exportButton)),
     el("div", { class: "webmeta" }, filterNodes),
     partialNote);
   const drawHead = () => {
@@ -3230,15 +3373,25 @@ function webAnalyticsPage(v) {
     }
   };
 
-  const kpi = (label) => {
+  const kpi = (label, title) => {
     const value = el("span", { class: "v", text: "…" });
     const detail = el("span", { class: "d" });
     const set = (text, note, tone) => { value.textContent = text; detail.textContent = note; detail.className = "d" + (tone ? " " + tone : ""); };
-    return { node: el("div", { class: "kpi" }, el("span", { class: "l", text: label }), value, detail), set };
+    return { node: el("div", { class: "kpi", title }, el("span", { class: "l", text: label }), value, detail), set };
   };
   const activeTile = kpi("Active visitors · rolling 5 minutes");
   const visitorsTile = kpi("Visitors · " + RANGE_NAMES[range]);
   const pageviewsTile = kpi("Pageviews · " + RANGE_NAMES[range]);
+  const sessionTiles = [
+    { metric: "visits", text: (v) => fmt(v, "total"),
+      tile: kpi("Visits", "Finalized visits in this range. A visit starts on a page view, ends after 30 minutes idle, and is attributed to its start time.") },
+    { metric: "views_per_visit", text: (v) => fmt(v, "formula"),
+      tile: kpi("Views per visit", "Page views of finalized visits divided by those visits.") },
+    { metric: "visit_duration", text: visitTime,
+      tile: kpi("Visit duration", "Mean time from a visit's first page view to its last page view or interaction. A visit with one page view and no interaction counts as 0 seconds.") },
+    { metric: "bounce_rate", text: (v) => fmt(v, "successRate"),
+      tile: kpi("Bounce rate", "Share of finalized visits with one page view and no interaction.") },
+  ];
   const drawActive = () => {
     const scope = "rolling 5-minute scope · report filters not applied · ";
     const detail = state.active
@@ -3262,6 +3415,30 @@ function webAnalyticsPage(v) {
       const change = summary ? delta(metric) : { text: "loading…", tone: "" };
       tile.set(summary ? fmt(summary[metric], "total") : "…", change.text, change.tone);
     }
+    const partial = (report) => !!(report.coverage && (report.coverage.complete === false || (report.coverage.visits && report.coverage.visits.complete === false)));
+    const visitDelta = (metric, now) => {
+      if (partial(state.report)) return { text: "partial visit history", tone: "" };
+      if (state.previousError) return { text: "comparison unavailable", tone: "" };
+      if (!state.previous) return { text: "comparing…", tone: "" };
+      const past = state.previous.summary || {};
+      if (!("visits" in past)) return { text: "comparison unavailable", tone: "" };
+      if (partial(state.previous)) return { text: "comparison partial · incomplete previous history", tone: "" };
+      const before = past[metric];
+      if (!past.visits || before === null || before === undefined) return { text: "new · none in previous " + range, tone: "" };
+      // More bounces is the worse direction, and a rate moves in percentage points.
+      const better = metric === "bounce_rate" ? before - now : now - before;
+      const vs = "vs previous " + range;
+      const text = metric === "bounce_rate" ? signed((now - before) * 100, 1, " pp ") + vs : before ? pct(now, before, vs) : now ? "was 0 in previous " + range : "unchanged " + vs;
+      return { text, tone: better > 0 ? "good" : better < 0 ? "bad" : "" };
+    };
+    for (const { tile, metric, text } of sessionTiles) {
+      if (!summary) { tile.set("…", "loading…", ""); continue; }
+      if (!("visits" in summary)) { tile.set("—", "too many visits to read in this range", ""); continue; }
+      const value = summary[metric];
+      if (!summary.visits || value === null || value === undefined) { tile.set(metric === "visits" ? "0" : "—", "no finished visits", ""); continue; }
+      const change = visitDelta(metric, value);
+      tile.set(text(value), change.text, change.tone);
+    }
   };
 
   const chartPanel = el("section", { class: "panel", "aria-label": "Web traffic over time" });
@@ -3274,7 +3451,8 @@ function webAnalyticsPage(v) {
     let plot = null;
     if (!state.report) chartHost.append(el("p", { class: "wempty", text: "Loading traffic…" }));
     else if (!summary || !summary.pageviews) {
-      chartHost.append(el("p", { class: "wempty", text: entries.length ? "No page views match these filters in this range." : "No page views in this range. Add the browser tracker or send $pv events to use this view." }));
+      chartHost.append(el("p", { class: "wempty", text: entries.length ? "No page views match these filters in this range." : "No page views in this range. Add the script to your site, or send $pv events, to use this view." }));
+      if (!entries.length) chartHost.append(el("button", { type: "button", class: "btn small wstart", text: "Get the script", onclick: () => { showInstall(true); install.node.scrollIntoView({ block: "nearest" }); } }));
       chartNote = el("p", { class: "wfoot", text: "The event dashboard remains available on the Overview tab for non-web events." });
     } else {
       plot = {
@@ -3632,9 +3810,19 @@ function webAnalyticsPage(v) {
     drawHead();
     if (state.done >= state.total) startActiveTimer();
   };
-  const reportJob = (dimension, reportFrom, reportTo, assign, redraw) => async () => {
+  /** Page views and visitors with the visit metrics, or without them where reading the visits too would pass the report's cost limit. */
+  const readTotals = async (reportFrom, reportTo) => {
+    const read = (metrics) => api(reportPath(null, reportFrom, reportTo, metrics), undefined, undefined, { signal: controller.signal });
     try {
-      const report = await api(reportPath(dimension, reportFrom, reportTo), undefined, undefined, { signal: controller.signal });
+      return await read("pageviews,visitors,visits,views_per_visit,visit_duration,bounce_rate");
+    } catch (x) {
+      if (x.code !== "report_cost_exceeded") throw x;
+      return read("pageviews,visitors");
+    }
+  };
+  const totalsJob = (reportFrom, reportTo, assign, redraw) => async () => {
+    try {
+      const report = await readTotals(reportFrom, reportTo);
       if (!alive()) return;
       assign(report, null);
       redraw();
@@ -3692,9 +3880,9 @@ function webAnalyticsPage(v) {
   };
   const jobs = [
     () => readActive(true),
-    reportJob(null, from, to, (report, error) => { state.report = report; state.reportError = error; },
+    totalsJob(from, to, (report, error) => { state.report = report; state.reportError = error; },
       () => { if (state.reportError) drawError(); else { drawTotals(); drawChart(); } }),
-    reportJob(null, previousFrom, previousTo, (report, error) => { state.previous = report; state.previousError = error; }, drawTotals),
+    totalsJob(previousFrom, previousTo, (report, error) => { state.previous = report; state.previousError = error; }, drawTotals),
     // A card whose breakdown was changed before its turn has already been asked for.
     ...groups.map((group, i) => async () => { if (!group.request) await readGroup(i); finishJob(); }),
   ];
@@ -3731,7 +3919,8 @@ function webAnalyticsPage(v) {
   for (const panel of panels) panel.draw();
   box.replaceChildren(
     head,
-    el("section", { class: "panel kpis webkpis", "aria-label": "Web analytics summary" }, activeTile.node, visitorsTile.node, pageviewsTile.node),
+    install.node,
+    el("section", { class: "panel kpis webkpis", "aria-label": "Web analytics summary" }, activeTile.node, visitorsTile.node, pageviewsTile.node, sessionTiles.map(({ tile }) => tile.node)),
     chartPanel,
     ...(buckets.length ? [conversionSection.node] : []),
     groupsBox);

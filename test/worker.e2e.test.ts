@@ -5,7 +5,7 @@ import { unstable_startWorker } from "wrangler";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createClient } from "../sdk/index";
 import { createPageviewTracker } from "../sdk/tracker";
-import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION, TRACKER_WEB_JS, TRACKER_WEB_VERSION } from "../src/vendor/tracker";
 import { browserFixture } from "./fixtures/browser";
 import { LIMITS } from "../src/validate";
 
@@ -102,6 +102,13 @@ describe("worker", () => {
     expect(await interaction.text()).toBe(TRACKER_INTERACTIONS_JS);
     const interactionVersioned = await fetch(`${base}/tracker-interactions.js?v=${encodeURIComponent(TRACKER_INTERACTIONS_VERSION)}`);
     expect(interactionVersioned.headers.get("cache-control")).toContain("immutable");
+
+    const web = await fetch(`${base}/web.js`);
+    expect(web.status).toBe(200);
+    expect(web.headers.get("content-type")).toContain("text/javascript");
+    expect(web.headers.get("cache-control")).toBe("public, max-age=43200");
+    expect(await web.text()).toBe(TRACKER_WEB_JS);
+    expect((await fetch(`${base}/web.js?v=${encodeURIComponent(TRACKER_WEB_VERSION)}`)).headers.get("cache-control")).toContain("immutable");
 
     const head = await fetch(`${base}/tracker.js`, { method: "HEAD" });
     expect(head.status).toBe(200);
@@ -1410,10 +1417,12 @@ describe("worker", () => {
     const interactionKey = (await interactionMade.json()) as { origins: string[]; interactions: boolean; ingestKey: string };
     expect(interactionKey.interactions).toBe(true);
 
-    const listed = (await (await admin("/v1/buckets/tracked/ingest-keys")).json()) as { keys: { origins: string[] | null; interactions: boolean }[] };
+    const listed = (await (await admin("/v1/buckets/tracked/ingest-keys")).json()) as { keys: { origins: string[] | null; interactions: boolean; ingestKey?: string }[] };
     expect(listed.keys.map((k) => k.origins)).toEqual([null, ["https://shop.example", "https://*.shop.example"], ["https://shop.example"]]);
     expect(listed.keys.map((k) => k.interactions)).toEqual([false, false, true]);
-    expect(JSON.stringify(listed)).not.toContain(key.ingestKey);
+    // Browser keys are public, so the list shows them; the server key stays secret.
+    expect(listed.keys.map((k) => k.ingestKey)).toEqual([undefined, key.ingestKey, interactionKey.ingestKey]);
+    expect(JSON.stringify(listed)).not.toContain(firstKey);
 
     const fixture = browserFixture({
       url: "https://shop.example/pricing?utm_source=newsletter&utm_medium=email&token=query-secret#private-link-fragment",
