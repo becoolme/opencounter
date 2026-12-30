@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { STATS_COMPARE_SCRIPT, STATS_FORMULA_SCRIPT, STATS_ORDER_SCRIPT, renderDashboard } from "../src/dashboard";
+import { parseWebReportQuery, reportPointStarts } from "../src/report";
 
 type FakeChild = FakeElement | string | null | undefined | false;
 
@@ -1134,6 +1135,45 @@ describe("dashboard", () => {
     expect(attached.every(Boolean)).toBe(true);
   });
 
+  it("gives the web chart a fixed number of points in any time zone", () => {
+    const script = dashboardInlineScript();
+    const start = script.indexOf("const WEB_POINTS");
+    const end = script.indexOf("\n/**\n * The project Web Analytics tab", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    type Window = { interval: string; from: number; to: number; previousFrom: number; previousTo: number };
+    const webWindow = new Function(`${script.slice(start, end)}; return webWindow;`)() as (range: string, now: number) => Window;
+    const points = (window: Window, from: number, to: number, zone: string) => {
+      const query = parseWebReportQuery(new URLSearchParams({ from: String(from), to: String(to), interval: window.interval, tz: zone }), to);
+      if (typeof query === "string") throw new Error(query);
+      return reportPointStarts(query);
+    };
+    const expected = { "1h": 12, "24h": 24, "7d": 7, "30d": 30, "90d": 90 };
+    const saved = process.env.TZ;
+    try {
+      for (const zone of ["UTC", "Asia/Shanghai", "Asia/Kolkata", "America/New_York"]) {
+        process.env.TZ = zone;
+        // Mid-hour, exactly on an hour, exactly at midnight in UTC and Shanghai, and just after both clock changes.
+        for (const at of ["2026-12-29T09:37:12.345Z", "2026-12-29T09:00:00Z", "2026-12-29T00:00:00Z", "2026-12-28T16:00:00Z", "2026-03-10T15:20:00Z", "2026-11-03T15:20:00Z"]) {
+          const now = Date.parse(at);
+          for (const [range, count] of Object.entries(expected)) {
+            const window = webWindow(range, now);
+            const current = points(window, window.from, window.to, zone);
+            expect(current, `${range} ${zone} ${at}`).toHaveLength(count);
+            // The first point is whole, so the totals and the chart cover the same time.
+            expect(current[0]).toBe(window.from);
+            const previous = points(window, window.previousFrom, window.previousTo, zone);
+            expect(previous[0]).toBe(window.previousFrom);
+            expect(window.previousTo).toBeLessThanOrEqual(window.from);
+          }
+        }
+      }
+    } finally {
+      if (saved === undefined) delete process.env.TZ;
+      else process.env.TZ = saved;
+    }
+  });
+
   it("queries only aggregate web endpoints and turns ranked rows and chips into hash filters", async () => {
     const ui = makeWebAnalyticsPage();
     await flushPromises();
@@ -1149,7 +1189,7 @@ describe("dashboard", () => {
     expect(ui.paths.filter((path) => path.includes("/active?")).length).toBe(activeBefore + 1);
     const first = new URL(reports[0]!, "https://dashboard.test");
     expect(first.searchParams.get("metrics")).toBe("pageviews,visitors");
-    expect(first.searchParams.get("interval")).toBe("15m");
+    expect(first.searchParams.get("interval")).toBe("1h");
     expect(first.searchParams.get("limit")).toBe("100");
     expect(ui.panel.text()).toContain("newsletter");
     expect(ui.panel.text()).toContain("rolling 5-minute scope · report filters not applied");

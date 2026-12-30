@@ -3089,6 +3089,33 @@ function cancelWebAnalytics() {
   webActiveTimer = 0;
 }
 
+/** Points on the web traffic chart: twelve of 5 minutes, 24 hours, or one per day of the range. */
+const WEB_POINTS = { "1h": ["5m", 12], "24h": ["1h", 24], "7d": ["1d", 7], "30d": ["1d", 30], "90d": ["1d", 90] };
+/**
+ * The window a range covers on the web page. Points start on the viewer's clock, so the window
+ * starts at a point too: a rolling one would cut its first point short and show one point more.
+ * The previous window is the same stretch one range earlier, as far into its last point as this one.
+ */
+function webWindow(range, now) {
+  const [interval, count] = WEB_POINTS[range];
+  const start = new Date(now - 1);
+  const before = new Date(now);
+  if (interval === "1d") {
+    // Calendar days, not 24-hour steps: a clock change makes one day longer or shorter.
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - (count - 1));
+    before.setDate(before.getDate() - count);
+    const previousStart = new Date(start);
+    previousStart.setDate(previousStart.getDate() - count);
+    return { interval, from: start.getTime(), to: now, previousFrom: previousStart.getTime(), previousTo: before.getTime() };
+  }
+  const step = interval === "1h" ? 36e5 : 3e5;
+  // Some zones are 30 or 45 minutes off UTC, so hours start on the local clock.
+  const offset = start.getTimezoneOffset() * 6e4;
+  const from = Math.floor((now - 1 - offset) / step) * step + offset - (count - 1) * step;
+  return { interval, from, to: now, previousFrom: from - count * step, previousTo: now - count * step };
+}
+
 /**
  * The project Web Analytics tab. It reads only the aggregate web-report API, keeps its filters in
  * the hash for sharing and back/forward navigation, and abandons both queued and in-flight work
@@ -3107,10 +3134,7 @@ function webAnalyticsPage(v) {
   const filters = orderedWebFilters(v.wf);
   const dims = normalizeWebDims(v.wd);
   const range = v.wr && RANGES[v.wr] ? v.wr : prefs.range;
-  const interval = RANGES[range];
-  const span = Math.round(RANGE_DAYS[range] * 864e5);
-  const to = Date.now();
-  const from = to - span;
+  const { interval, from, to, previousFrom, previousTo } = webWindow(range, Date.now());
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const groups = WEB_GROUPS.map((group) => Object.assign({}, group, { dimension: dims[group.id], report: null, error: null, request: null }));
   controller.signal.addEventListener("abort", () => { for (const group of groups) if (group.request) group.request.abort(); });
@@ -3670,7 +3694,7 @@ function webAnalyticsPage(v) {
     () => readActive(true),
     reportJob(null, from, to, (report, error) => { state.report = report; state.reportError = error; },
       () => { if (state.reportError) drawError(); else { drawTotals(); drawChart(); } }),
-    reportJob(null, from - span, from, (report, error) => { state.previous = report; state.previousError = error; }, drawTotals),
+    reportJob(null, previousFrom, previousTo, (report, error) => { state.previous = report; state.previousError = error; }, drawTotals),
     // A card whose breakdown was changed before its turn has already been asked for.
     ...groups.map((group, i) => async () => { if (!group.request) await readGroup(i); finishJob(); }),
   ];
