@@ -275,6 +275,9 @@ const ROUTE_RE = /^\/[^\s?#\\\u0000-\u001f\u007f]*$/;
 // NPM builds leave it undefined and include the helper; tracker-interactions.js defines it true.
 declare const OC_TRACKER_INTERACTIONS: boolean | undefined;
 const TRACKER_INTERACTIONS = typeof OC_TRACKER_INTERACTIONS === "undefined" || OC_TRACKER_INTERACTIONS;
+// Only web.js defines this true: every autocapture category is then on unless it is turned off.
+declare const OC_TRACKER_AUTOCAPTURE: boolean | undefined;
+const AUTOCAPTURE_DEFAULT = typeof OC_TRACKER_AUTOCAPTURE !== "undefined" && OC_TRACKER_AUTOCAPTURE;
 
 function globalWindow(env?: TrackerEnvironment): TrackerWindow | undefined {
   if (env?.window) return env.window;
@@ -630,13 +633,13 @@ function normalizeEngagement(raw: TrackerOptions["engagement"]): NormalizedConfi
 }
 
 function normalizeAutocapture(raw: TrackerOptions["autocapture"]): NormalizedConfig["autocapture"] {
-  const all = raw === true;
   const options = raw && typeof raw === "object" ? raw : {};
+  const on = (value: boolean | undefined) => (typeof raw === "boolean" ? raw : AUTOCAPTURE_DEFAULT ? value !== false : value === true);
   return {
-    outboundLinks: all || options.outboundLinks === true,
-    downloads: all || options.downloads === true,
-    taggedElements: all || options.taggedElements === true,
-    formSubmissions: all || options.formSubmissions === true,
+    outboundLinks: on(options.outboundLinks),
+    downloads: on(options.downloads),
+    taggedElements: on(options.taggedElements),
+    formSubmissions: on(options.formSubmissions),
   };
 }
 
@@ -736,9 +739,10 @@ function configFromScript(script: TrackerScript | null, baseHref = DEFAULT_ENDPO
       const parsed = parseBoolean(capture, true);
       if (parsed !== undefined) out.autocapture = parsed;
     }
-    const captureOptions: AutocaptureOptions = out.autocapture === true
-      ? { outboundLinks: true, downloads: true, taggedElements: true, formSubmissions: true }
-      : { ...(typeof out.autocapture === "object" ? out.autocapture : {}) };
+    const all = out.autocapture;
+    const captureOptions: AutocaptureOptions = typeof all === "boolean"
+      ? { outboundLinks: all, downloads: all, taggedElements: all, formSubmissions: all }
+      : { ...all };
     let captureParts = false;
     for (const [attribute, key] of [
       ["data-autocapture-outbound-links", "outboundLinks"],

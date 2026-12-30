@@ -1,6 +1,6 @@
 import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
-import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_INTERACTIONS_BYTES, TRACKER_INTERACTIONS_GZIP_BYTES, TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "../src/vendor/tracker";
+import { TRACKER_BYTES, TRACKER_GZIP_BYTES, TRACKER_INTERACTIONS_BYTES, TRACKER_INTERACTIONS_GZIP_BYTES, TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION, TRACKER_WEB_BYTES, TRACKER_WEB_GZIP_BYTES, TRACKER_WEB_JS, TRACKER_WEB_VERSION } from "../src/vendor/tracker";
 import { parseBatch } from "../src/validate";
 import { createPageviewTracker, type TrackerOptions } from "../sdk/tracker";
 import { browserFixture } from "./fixtures/browser";
@@ -1423,6 +1423,40 @@ describe("browser tracker", () => {
     expect(JSON.stringify(f.outgoing[2]!.body)).not.toContain("secret");
   });
 
+  describe("web.js", () => {
+    const load = (attrs: Record<string, string> = {}) => {
+      const f = browserFixture({
+        url: "https://shop.example/start",
+        script: { src: "https://counter.example/web.js", attrs: { "data-key": KEY, "data-endpoint": ENDPOINT, ...attrs } },
+      });
+      vm.runInNewContext(TRACKER_WEB_JS, { window: f.win, URL, URLSearchParams, Blob, console: f.win.console });
+      return f;
+    };
+
+    it("captures page views, route changes and interactions with no extra attributes", () => {
+      const f = load();
+      f.win.history!.pushState({}, "", "/next");
+      f.dispatch("document", "click", { target: fakeElement("a", { href: "https://external.example/out" }) });
+      expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv", "$pv", "outbound_link_click"]);
+      expect(f.outgoing[1]!.body.web.route).toBe("/next");
+      expect(f.listenerCount("document", "submit")).toBe(1);
+    });
+
+    it("turns every interaction off with data-autocapture=false", () => {
+      const f = load({ "data-autocapture": "false" });
+      expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
+      expect(f.listenerCount("document", "click")).toBe(0);
+      expect(f.listenerCount("document", "submit")).toBe(0);
+    });
+
+    it("turns one category off and leaves the others on", () => {
+      const f = load({ "data-autocapture-outbound-links": "false" });
+      f.dispatch("document", "click", { target: fakeElement("a", { href: "https://external.example/out" }) });
+      expect(f.outgoing.map((r) => r.body.name)).toEqual(["$pv"]);
+      expect(f.listenerCount("document", "submit")).toBe(1);
+    });
+  });
+
   it("ships a small standalone script with version metadata", () => {
     expect(TRACKER_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
     expect(TRACKER_BYTES).toBe(Buffer.byteLength(TRACKER_JS));
@@ -1431,7 +1465,10 @@ describe("browser tracker", () => {
     expect(TRACKER_INTERACTIONS_VERSION).toMatch(/^[0-9.]+-[0-9a-f]+|^[0-9.]+\+[0-9a-f]+$/);
     expect(TRACKER_INTERACTIONS_BYTES).toBe(Buffer.byteLength(TRACKER_INTERACTIONS_JS));
     expect(TRACKER_INTERACTIONS_GZIP_BYTES).toBeLessThan(10_000);
-    for (const js of [TRACKER_JS, TRACKER_INTERACTIONS_JS]) {
+    expect(TRACKER_WEB_BYTES).toBe(Buffer.byteLength(TRACKER_WEB_JS));
+    expect(TRACKER_WEB_GZIP_BYTES).toBeLessThan(10_000);
+    expect(TRACKER_WEB_VERSION).not.toBe(TRACKER_INTERACTIONS_VERSION);
+    for (const js of [TRACKER_JS, TRACKER_INTERACTIONS_JS, TRACKER_WEB_JS]) {
       // The only storage use is experiment(); the tests above check page views never touch it.
       expect(js.split("localStorage")).toHaveLength(2);
       expect(js).not.toContain("document.cookie");

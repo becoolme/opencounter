@@ -45,7 +45,7 @@ curl -X PUT "https://<worker>/v1/buckets/myapp?project=myproduct" -H "authorizat
 Every bucket is in one [project](#projects); without `project` it gets a project of its own name. The dashboard can
 create both too.
 
-The ingest key is shown once. Bucket names: lowercase letters, digits and `-`, up to 63 characters.
+This first ingest key is shown once. Bucket names: lowercase letters, digits and `-`, up to 63 characters.
 
 ### Ingest keys
 
@@ -56,7 +56,7 @@ without stopping the others. The dashboard's Keys page manages them; over the AP
 curl -X POST https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN" \
   -d '{"label": "web", "origins": ["https://shop.example"]}'
 # {"bucket":"myapp","id":"ing_…","label":"web","origins":["https://shop.example"],"interactions":false,"prefix":"oc_myapp_1a2b3c","createdAt":…,"lastUsedAt":null,"ingestKey":"oc_myapp_…"}
-curl https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN"        # list: no secrets
+curl https://<worker>/v1/buckets/myapp/ingest-keys -H "authorization: Bearer $ADMIN_TOKEN"        # list
 curl -X DELETE https://<worker>/v1/buckets/myapp/ingest-keys/ing_… -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
@@ -73,7 +73,9 @@ the `SERVER_INGEST_RATE_LIMIT` variable to change that per-minute budget, or `0`
 more than the whole budget is always refused, so keep it at 501 or more for full 500-event batches. Browser-key limits
 stay fixed. The counters are in memory in each bucket and start again when the bucket restarts. The list shows each
 key's label, origins, interaction opt-in, the start of the key, when it was made and when it last sent events (updated
-at most once a minute). A revoked key gets `401` at once.
+at most once a minute). Browser keys (with `origins`) are public in the page source, so the list and the dashboard also
+show the key itself as `ingestKey`; other keys, and browser keys made before this was kept, are stored only as a hash.
+A revoked key gets `401` at once.
 A bucket with no keys left
 keeps its data but accepts no events until a key is made. `POST /v1/buckets/myapp/rotate-key` (optional `label`,
 `origins` and `interactions`) revokes **every** ingest key of the bucket and returns one new one, for when a key may have leaked and you
@@ -1075,6 +1077,20 @@ also shows finalized visits, pages per visit, mean visit duration and bounce rat
 query these normalized dimensions and visit metrics directly.
 
 ### Browser tracker
+
+For automatic web analytics, add one tag. A project's Web page in the dashboard makes it under **Install script**, with
+the key filled in:
+
+```html
+<script defer src="https://<worker>/web.js" data-key="oc_myapp_…" data-origins="https://shop.example"></script>
+```
+
+`/web.js` (about 10 KB gzip, kept by browsers for 12 hours) sends page views, single-page route changes, outbound links,
+downloads, form submissions and clicks on elements with `data-oc-event`. Its key needs `origins` and
+`"interactions": true`; with a key that takes page views only, add `data-autocapture="false"`. Turn off one kind with,
+for example, `data-autocapture-form-submissions="false"`. The options below work with it too.
+
+To choose what is collected yourself, use the smaller scripts instead.
 
 The Worker serves a small standalone tracker at `/tracker.js` (under 20 KB minified, about 7 KB gzip). Add the deferred
 snippet to your pages; it sends the built-in `$pv` with the normalized `web` context. Interaction collection is a

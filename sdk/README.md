@@ -112,7 +112,8 @@ tracker.track("signup_completed", { props: { plan: "free" } }); // ordinary conv
 tracker.track("server_side_event", { context: false }); // no browser page context
 ```
 
-Or load the same tracker with a deferred script tag; the snippet and options are in the
+Or load the same tracker with a deferred script tag. `/web.js` collects page views, route changes and interactions with
+no further setup, and is kept by browsers for 12 hours; the snippet and options are in the
 [Browser tracker docs](https://opencounter.app/docs#tracker). For a self-hosted endpoint set `data-endpoint` (or
 `endpoint`), and allow the script and `connect-src` in your CSP.
 
@@ -124,7 +125,7 @@ explicit scalar props, shares the tracker's consent state, exclusions, `beforeSe
 budget, and attaches the same sanitized current-page context unless `context: false`. It is meant for conversions
 and other person-initiated interactions, not gauges, timings or heartbeat streams; use the main client for those.
 
-Autocapture is off unless `autocapture` is set. It is category-based rather than a capture-everything recorder:
+In the npm tracker, autocapture is off unless `autocapture` is set. It is category-based rather than a capture-everything recorder:
 `outboundLinks`, `downloads`, `taggedElements` and `formSubmissions` can be enabled together or individually. It
 records only normalized destination host/path metadata and explicit `data-oc-event`/`data-oc-label` attributes — never
 link or element inner text, form field values, queries, fragments, credentials, cookies, localStorage or arbitrary DOM
@@ -132,7 +133,7 @@ data. Form capture fires only for uncanceled submissions that pass native valida
 tracking is disabled, a tagged click represents that click instead of also emitting generic outbound/download capture, and a tagged submit control does not duplicate its form's submission event.
 
 The standalone baseline served at `/tracker.js` intentionally remains pageview-only and small. Use
-`/tracker-interactions.js` for script-tag custom events or autocapture. In either delivery mode, a public
+`/tracker-interactions.js` for script-tag custom events or opt-in autocapture, or `/web.js` to have autocapture on. In any delivery mode, a public
 origin-restricted ingest key stays `$pv`-only unless it was created with `"interactions": true`; that opt-in accepts
 untyped ordinary interaction events, still never gauges, timings, typed counters or monitored streams.
 

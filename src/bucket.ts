@@ -316,12 +316,12 @@ export class Bucket extends DurableObject<Env> {
   }
 
   /** Revokes every ingest key and leaves only the one given. Null when the bucket does not exist. */
-  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean }) {
+  async rotateKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; browserKey?: string | null }) {
     return this.store.isReady() ? this.store.replaceIngestKeys({ ...k, now: Date.now() }) : null;
   }
 
   /** Null when the bucket does not exist or already has `max` ingest keys. */
-  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; max: number }) {
+  async createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; browserKey?: string | null; max: number }) {
     if (!this.store.isReady() || this.store.countIngestKeys() >= k.max) return null;
     return this.store.createIngestKey({ ...k, now: Date.now() });
   }

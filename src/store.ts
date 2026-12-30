@@ -488,6 +488,8 @@ export interface IngestKey {
   interactions: boolean;
   createdAt: string;
   lastUsedAt: string | null;
+  /** The key itself, in lists only: for browser keys (with `origins`), which are public in the page source. */
+  ingestKey?: string;
 }
 
 interface IngestKeyRow {
@@ -498,6 +500,7 @@ interface IngestKeyRow {
   interactions?: number | null;
   created_at: number;
   last_used_at: number | null;
+  browser_key?: string | null;
 }
 
 function parseStoredOrigins(raw: string | null | undefined): string[] | null {
@@ -521,6 +524,7 @@ function ingestKey(row: IngestKeyRow): IngestKey {
     interactions: Number(row.interactions ?? 0) === 1,
     createdAt: iso(Number(row.created_at)),
     lastUsedAt: row.last_used_at === null ? null : iso(Number(row.last_used_at)),
+    ...(row.origins && row.browser_key ? { ingestKey: row.browser_key } : {}),
   };
 }
 
@@ -1526,6 +1530,7 @@ export class Store {
     this.ensureSeriesColumns();
     this.ensureIngestKeyOrigins();
     this.ensureIngestKeyInteractions();
+    this.ensureBrowserKeyText();
     this.ensureIdempotencyFingerprintV2();
     this.ensureEventKinds();
     this.ensureEventReasons();
@@ -1666,6 +1671,15 @@ export class Store {
     if (!columns.length) return;
     if (!columns.some((c) => c.name === "interactions")) {
       this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN interactions INTEGER NOT NULL DEFAULT 0`);
+    }
+  }
+
+  /** Browser keys are public, so they are also kept readable; earlier ones and server keys have only a hash. */
+  private ensureBrowserKeyText(): void {
+    const columns = this.sql.exec<{ name: string }>(`PRAGMA table_info(ingest_keys)`).toArray();
+    if (!columns.length) return;
+    if (!columns.some((c) => c.name === "browser_key")) {
+      this.sql.exec(`ALTER TABLE ingest_keys ADD COLUMN browser_key TEXT`);
     }
   }
 
@@ -2865,23 +2879,24 @@ export class Store {
     return { units, conversions, values, anonymousUnits };
   }
 
-  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {
+  createIngestKey(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; browserKey?: string | null; now: number }): IngestKey {
     const origins = k.origins && k.origins.length ? k.origins : null;
     this.sql.exec(
-      `INSERT INTO ingest_keys (id, hash, prefix, label, origins, interactions, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO ingest_keys (id, hash, prefix, label, origins, interactions, browser_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       k.id,
       k.hash,
       k.prefix,
       k.label,
       origins ? JSON.stringify(origins) : null,
       k.interactions === true ? 1 : 0,
+      origins ? (k.browserKey ?? null) : null,
       k.now,
     );
     return { id: k.id, label: k.label, prefix: k.prefix, origins, interactions: k.interactions === true, createdAt: iso(k.now), lastUsedAt: null };
   }
 
   /** Revokes every ingest key and leaves only this one. */
-  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; now: number }): IngestKey {
+  replaceIngestKeys(k: { id: string; hash: string; prefix: string; label: string | null; origins?: string[] | null; interactions?: boolean; browserKey?: string | null; now: number }): IngestKey {
     return this.transaction(() => {
       this.sql.exec(`DELETE FROM ingest_keys`);
       return this.createIngestKey(k);
@@ -2894,7 +2909,7 @@ export class Store {
 
   listIngestKeys(): IngestKey[] {
     return this.sql
-      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, interactions, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
+      .exec<IngestKeyRow>(`SELECT id, prefix, label, origins, interactions, browser_key, created_at, last_used_at FROM ingest_keys ORDER BY created_at, id`)
       .toArray()
       .map(ingestKey);
   }

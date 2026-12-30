@@ -70,6 +70,21 @@ describe("Store", () => {
     expect(store.listIngestKeys().map((k) => [k.id, k.origins])).toEqual([["ing_new", ["https://*.shop.example"]]]);
   });
 
+  it("lists a browser key itself but never a server key, and adds the column to an older bucket", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = memorySql(db);
+    const transaction = <T>(fn: () => T): T => fn();
+    new Store(sql, transaction).initialize("first", T0, GEN_A);
+    db.exec(`ALTER TABLE ingest_keys DROP COLUMN browser_key`);
+    const store = new Store(sql, transaction);
+    expect(store.isReady()).toBe(true);
+    const key = { hash: "", prefix: "oc_", label: null, max: 20, now: T0 };
+    store.createIngestKey({ ...key, id: "ing_web", hash: "web", origins: ["https://a.example"], browserKey: "oc_web" });
+    store.createIngestKey({ ...key, id: "ing_server", hash: "server", origins: null, browserKey: "oc_secret" });
+    expect(store.listIngestKeys().map((k) => k.ingestKey).filter(Boolean)).toEqual(["oc_web"]);
+    expect(JSON.stringify(db.prepare(`SELECT * FROM ingest_keys`).all())).not.toContain("oc_secret");
+  });
+
   it("moves the single ingest key of an older bucket into the key list", () => {
     const db = new DatabaseSync(":memory:");
     const sql = memorySql(db);

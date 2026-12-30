@@ -21,7 +21,7 @@ import {
 } from "./authz";
 import { MCP_PARSE_ERROR, handleMcp, type McpCall, type McpScope } from "./mcp";
 import { NUMBER_FLOW_JS } from "./vendor/number-flow";
-import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION } from "./vendor/tracker";
+import { TRACKER_INTERACTIONS_JS, TRACKER_INTERACTIONS_VERSION, TRACKER_JS, TRACKER_VERSION, TRACKER_WEB_JS, TRACKER_WEB_VERSION } from "./vendor/tracker";
 import { parseOrigins } from "./origins";
 import { FAVICON_ICO_BASE64, FAVICON_SVG } from "./favicon";
 import { OG_PNG_BASE64 } from "./og";
@@ -151,6 +151,13 @@ import {
 export { Bucket, Registry };
 export { allKey, multiKey, ownerAdmin, ownerTenancy, systemAdmin, systemTenancy } from "./authz";
 export type { LegacyPrincipal, Principal, PrincipalInput, Tenancy } from "./authz";
+
+/** The scripts sites load. web.js is the all-automatic one: browsers keep it for 12 hours, so a new version reaches every site within a day. */
+const BROWSER_SCRIPTS = new Map([
+  ["/tracker.js", { js: TRACKER_JS, version: TRACKER_VERSION, maxAge: 300 }],
+  ["/tracker-interactions.js", { js: TRACKER_INTERACTIONS_JS, version: TRACKER_INTERACTIONS_VERSION, maxAge: 300 }],
+  ["/web.js", { js: TRACKER_WEB_JS, version: TRACKER_WEB_VERSION, maxAge: 12 * 3600 }],
+]);
 
 const INGEST_CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
@@ -327,16 +334,16 @@ async function route(req: Request, env: Env, as?: Principal, options: HandleOpti
     });
   }
 
-  // The browser page-view tracker: served deferred by the copyable snippet, with or without ?v=.
-  if ((path === "/tracker.js" || path === "/tracker-interactions.js") && (req.method === "GET" || req.method === "HEAD")) {
-    const interactions = path === "/tracker-interactions.js";
-    const versioned = url.searchParams.get("v") === (interactions ? TRACKER_INTERACTIONS_VERSION : TRACKER_VERSION);
-    return new Response(req.method === "HEAD" ? null : interactions ? TRACKER_INTERACTIONS_JS : TRACKER_JS, {
+  // The browser trackers: served deferred by the copyable snippets, with or without ?v=.
+  const script = BROWSER_SCRIPTS.get(path);
+  if (script && (req.method === "GET" || req.method === "HEAD")) {
+    const versioned = url.searchParams.get("v") === script.version;
+    return new Response(req.method === "HEAD" ? null : script.js, {
       headers: {
         "content-type": "text/javascript; charset=utf-8",
         "x-content-type-options": "nosniff",
         "cross-origin-resource-policy": "cross-origin",
-        "cache-control": versioned ? "public, max-age=31536000, immutable" : "public, max-age=300",
+        "cache-control": versioned ? "public, max-age=31536000, immutable" : `public, max-age=${script.maxAge}`,
       },
     });
   }
