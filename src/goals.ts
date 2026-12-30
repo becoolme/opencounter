@@ -1,4 +1,5 @@
-import { REPORT_LIMITS, ReportError, UNKNOWN_DIMENSION, parseReportTimeQuery, reportPointIndex, reportPointStarts, reportCountsVisitorsDaily, visitorOf, type ReportDimensionValue, type ReportTimeQuery, type WebReportEventRow } from "./report";
+import { REPORT_LIMITS, ReportError, UNKNOWN_DIMENSION, parseReportTimeQuery, reportPointIndex, reportPointStarts, reportCountsVisitorsDaily, sessionAcquisitionValue, visitorOf, VisitTable, type VisitAttribution, type ReportDimensionValue, type ReportTimeQuery, type WebReportEventRow } from "./report";
+import { Column, NEW_IN_GROUP, NEW_IN_POINT, NEW_IN_REPORT, StringTable, VisitorCounter } from "./report-table";
 import { VISIT_TIMEOUT_MS, qualifyingInteraction, type StoredVisitSession } from "./sessions";
 import { LIMITS, NAME_RE, PAGE_VIEW, PROP_KEY_RE, type PropValue } from "./validate";
 import type { WebContext } from "./web";
@@ -322,24 +323,6 @@ export function goalEventMatches(goal: ConversionGoal, event: WebReportEventRow)
   return route === goal.route;
 }
 
-function sessionKey(session: StoredVisitSession): string {
-  return `${session.visitorKey}\0${session.id}`;
-}
-
-function sessionAcquisitionValue(session: StoredVisitSession, field: keyof WebContext): string | null {
-  switch (field) {
-    case "source": return session.source;
-    case "channel": return session.channel;
-    case "referrerHost": return session.referrerHost;
-    case "utmSource": return session.utmSource;
-    case "utmMedium": return session.utmMedium;
-    case "utmCampaign": return session.utmCampaign;
-    case "utmContent": return session.utmContent;
-    case "utmTerm": return session.utmTerm;
-    default: return null;
-  }
-}
-
 function scalar(value: unknown): ReportDimensionValue {
   if (typeof value === "string" && value !== "") return value;
   if (typeof value === "number" || typeof value === "boolean") return value;
@@ -350,8 +333,8 @@ function scalar(value: unknown): ReportDimensionValue {
 export function goalDimensionValue(
   dimension: GoalDimensionRef,
   event: WebReportEventRow | null,
-  session: StoredVisitSession | undefined,
-  firstPage: WebReportEventRow | undefined,
+  session: VisitAttribution | undefined,
+  firstPage: Pick<WebReportEventRow, "web"> | undefined,
 ): ReportDimensionValue {
   if (dimension.visitField !== null) {
     return scalar(session?.[dimension.visitField]);
@@ -364,16 +347,6 @@ export function goalDimensionValue(
   if (first !== null && first !== undefined && first !== "") return first;
   const own = dimension.field ? event?.web?.[dimension.field] : null;
   return scalar(own);
-}
-
-interface GoalAccumulator {
-  conversions: number;
-  visitors: Set<string>;
-  convertedVisits: Map<string, StoredVisitSession>;
-  denominatorVisits: Map<string, StoredVisitSession>;
-  orphaned: number;
-  crossBoundary: number;
-  unfinalized: number;
 }
 
 export interface GoalReportCounts {
@@ -401,31 +374,24 @@ export interface GoalReportPart {
   rows: GoalReportRow[];
 }
 
-const newAccumulator = (): GoalAccumulator => ({
+const newCounts = (): GoalReportCounts => ({
   conversions: 0,
-  visitors: new Set(),
-  convertedVisits: new Map(),
-  denominatorVisits: new Map(),
-  orphaned: 0,
-  crossBoundary: 0,
-  unfinalized: 0,
+  converted_visitors: 0,
+  converted_visits: 0,
+  visits: 0,
+  visit_conversion_rate: null,
+  visit_conversion_rate_numerator: 0,
+  visit_conversion_rate_denominator: 0,
+  orphaned_conversions: 0,
+  cross_boundary_conversions: 0,
+  unfinalized_visit_conversions: 0,
 });
 
-function finish(acc: GoalAccumulator): GoalReportCounts {
-  const visits = acc.denominatorVisits.size;
-  const converted = acc.convertedVisits.size;
-  return {
-    conversions: acc.conversions,
-    converted_visitors: acc.visitors.size,
-    converted_visits: converted,
-    visits,
-    visit_conversion_rate: visits ? converted / visits : null,
-    visit_conversion_rate_numerator: converted,
-    visit_conversion_rate_denominator: visits,
-    orphaned_conversions: acc.orphaned,
-    cross_boundary_conversions: acc.crossBoundary,
-    unfinalized_visit_conversions: acc.unfinalized,
-  };
+function deriveRate(counts: GoalReportCounts): GoalReportCounts {
+  counts.visit_conversion_rate_numerator = counts.converted_visits;
+  counts.visit_conversion_rate_denominator = counts.visits;
+  counts.visit_conversion_rate = counts.visits ? counts.converted_visits / counts.visits : null;
+  return counts;
 }
 
 function goalCardinalityError(): ReportError {
@@ -435,40 +401,19 @@ function goalCardinalityError(): ReportError {
   );
 }
 
-function mergeAccumulatorDimensions(
-  groups: Map<string, GoalAccumulator & { values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>,
-  dimensions: GoalDimensionRef[],
-  values: ReportDimensionValue[],
-): GoalAccumulator {
-  const key = JSON.stringify(values);
-  let group = groups.get(key);
-  if (!group) {
-    if (groups.size >= REPORT_LIMITS.maxGroups) {
-      throw goalCardinalityError();
-    }
-    group = {
-      ...newAccumulator(),
-      values,
-      dimensions: Object.fromEntries(dimensions.map((dimension, i) => [dimension.name, values[i]!])),
-    };
-    groups.set(key, group);
-  }
-  return group;
-}
-
 function goalDimensionValues(
   dimensions: GoalDimensionRef[],
   event: WebReportEventRow | null,
-  session: StoredVisitSession | undefined,
-  firstPage: WebReportEventRow | undefined,
+  session: VisitAttribution | undefined,
+  firstPage: Pick<WebReportEventRow, "web"> | undefined,
 ): ReportDimensionValue[] {
   return dimensions.map((dimension) => goalDimensionValue(dimension, event, session, firstPage));
 }
 
 function filtersMatch(
   event: WebReportEventRow | null,
-  session: StoredVisitSession | undefined,
-  firstPage: WebReportEventRow | undefined,
+  session: VisitAttribution | undefined,
+  firstPage: Pick<WebReportEventRow, "web"> | undefined,
   filters: GoalReportFilter[],
 ): boolean {
   return filters.every((filter) => goalDimensionValue(filter.ref, event, session, firstPage) === filter.value);
@@ -487,118 +432,204 @@ export function aggregateGoalReport(
   links: ReadonlyMap<number, StoredVisitSession>,
   query: GoalReportQuery,
 ): GoalReportPart {
-  const aggregator = goalReportAggregator(goal, sessions, query);
+  const aggregator = goalReportAggregator(goal, query);
+  aggregator.addVisits(sessions);
   aggregator.addFirstPages(firstPages);
   aggregator.addConversions(events, links);
   return aggregator.finish();
 }
 
 export interface GoalReportAggregator {
+  /** The visits starting in the piece read, all of them before any row. */
+  addVisits(sessions: StoredVisitSession[]): void;
   /** Page views to take the visits' first pages from; all of them come before any conversion. */
   addFirstPages(events: WebReportEventRow[]): void;
   /** Conversion candidates with the visits they belong to, in event-time order across calls. */
   addConversions(events: WebReportEventRow[], links: ReadonlyMap<number, StoredVisitSession>): void;
   finish(): GoalReportPart;
+  /** Bytes held for what was added so far. */
+  readonly bytes: number;
 }
 
-/** `aggregateGoalReport` for rows that arrive in pages; `sessions` are the visits starting in the piece read. */
-export function goalReportAggregator(goal: ConversionGoal, sessions: StoredVisitSession[], query: GoalReportQuery): GoalReportAggregator {
+const VISIT_FINAL = 1;
+const VISIT_CONVERTED = 2;
+
+/** The first page view of each visit, with only the fields the report asks for. */
+class FirstPages {
+  private readonly times = new Column(true);
+  private readonly ids = new Column(true);
+  private readonly values = new StringTable();
+  private readonly columns: { field: keyof WebContext; column: Column }[];
+
+  constructor(fields: (keyof WebContext)[]) {
+    this.columns = fields.map((field) => ({ field, column: new Column() }));
+    // Number 0 stands for no value.
+    this.values.intern("");
+  }
+
+  offer(visit: number, page: WebReportEventRow): void {
+    const time = this.times.get(visit);
+    if (time !== 0 && (page.ts > time || (page.ts === time && page.id >= this.ids.get(visit)))) return;
+    this.times.set(visit, page.ts);
+    this.ids.set(visit, page.id);
+    for (const { field, column } of this.columns) {
+      const value = page.web?.[field];
+      column.set(visit, value === null || value === undefined || value === "" ? 0 : this.values.intern(JSON.stringify(value)));
+    }
+  }
+
+  get(visit: number): Pick<WebReportEventRow, "web"> | undefined {
+    if (!this.columns.length || this.times.get(visit) === 0) return undefined;
+    const web: Record<string, unknown> = {};
+    for (const { field, column } of this.columns) {
+      const value = column.get(visit);
+      web[field] = value === 0 ? null : JSON.parse(this.values.get(value));
+    }
+    return { web: web as Partial<WebContext> };
+  }
+
+  get bytes(): number {
+    return this.times.bytes + this.ids.bytes + this.values.bytes + this.columns.reduce((n, { column }) => n + column.bytes, 0);
+  }
+}
+
+/** `aggregateGoalReport` for visits and rows that arrive in pages. */
+export function goalReportAggregator(goal: ConversionGoal, query: GoalReportQuery): GoalReportAggregator {
   const daily = reportCountsVisitorsDaily(query);
   const starts = reportPointStarts(query);
-  const pointIndex = (ts: number) => reportPointIndex(starts, ts);
-  const summary = newAccumulator();
-  const points = starts.map(newAccumulator);
-  const groups = new Map<string, GoalAccumulator & { values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>();
-  const visitOfPage = new Map<number, string>();
-  for (const session of sessions) for (const id of session.eventIds) visitOfPage.set(id, sessionKey(session));
-  const firstPages = new Map<string, WebReportEventRow>();
+  const pointIndexOf = (ts: number) => reportPointIndex(starts, ts);
+  const summary = newCounts();
+  const points = starts.map(newCounts);
+  const groups = new Map<string, { index: number; counts: GoalReportCounts; values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>();
+  const groupOf = (values: ReportDimensionValue[]) => {
+    const key = JSON.stringify(values);
+    let group = groups.get(key);
+    if (!group) {
+      if (groups.size >= REPORT_LIMITS.maxGroups) throw goalCardinalityError();
+      group = {
+        index: groups.size,
+        counts: newCounts(),
+        values,
+        dimensions: Object.fromEntries(query.dimensions.map((dimension, i) => [dimension.name, values[i]!])),
+      };
+      groups.set(key, group);
+    }
+    return group;
+  };
+
+  const visits = new VisitTable([...query.dimensions, ...query.filters.map((filter) => filter.ref)]);
+  const visitKeys = new StringTable();
+  const visitPoint = new Column();
+  const visitFlags = new Column();
+  const firstPageWeb = goalReportFields(goal, query).firstPageWeb;
+  const firstPages = new FirstPages(firstPageWeb);
+  if (!firstPageWeb.length) visits.dropEvents();
+  const visitors = new VisitorCounter();
+  const visitKey = (session: StoredVisitSession) => `${session.visitorKey}\0${session.id}`;
+
+  /** Adds a visit unless a page before already had it. Visits and their keys are numbered alike. */
+  const addVisit = (session: StoredVisitSession): number => {
+    const known = visitKeys.find(visitKey(session));
+    if (known >= 0) return known;
+    const visit = visits.add(session);
+    visitKeys.intern(visitKey(session));
+    visitPoint.set(visit, pointIndexOf(session.startTs));
+    visitFlags.set(visit, session.endTs <= query.asOf ? VISIT_FINAL : 0);
+    return visit;
+  };
+  const addVisits = (sessions: StoredVisitSession[]) => {
+    for (const session of sessions) addVisit(session);
+  };
   const addFirstPages = (events: WebReportEventRow[]) => {
     for (const page of events) {
-      const visit = visitOfPage.get(page.id);
-      if (visit === undefined) continue;
-      const best = firstPages.get(visit);
-      if (!best || page.ts < best.ts || (page.ts === best.ts && page.id < best.id)) firstPages.set(visit, page);
+      const visit = visits.ofEvent(page.id);
+      if (visit >= 0) firstPages.offer(visit, page);
     }
   };
-  const firstPageFor = (session: StoredVisitSession) => firstPages.get(sessionKey(session));
-  const sessionByKey = new Map(sessions.map((session) => [sessionKey(session), session]));
 
-  const addDenominator = (session: StoredVisitSession, acc: GoalAccumulator) => {
-    acc.denominatorVisits.set(sessionKey(session), session);
-  };
   // Visits take their dimensions from their first pages, so they count once all of those are in.
   let visitsCounted = false;
   const countVisits = () => {
     if (visitsCounted) return;
     visitsCounted = true;
-    for (const session of sessions) {
-      if (session.endTs > query.asOf) continue;
-      const firstPage = firstPageFor(session);
-      const values = goalDimensionValues(query.dimensions, null, session, firstPage);
-      if (!filtersMatch(null, session, firstPage, query.filters)) continue;
-      addDenominator(session, summary);
-      const point = points[pointIndex(session.startTs)];
-      if (point) addDenominator(session, point);
-      if (query.dimensions.length) addDenominator(session, mergeAccumulatorDimensions(groups, query.dimensions, values));
+    visits.dropEvents();
+    for (let visit = 0; visit < visits.size; visit++) {
+      if (!(visitFlags.get(visit) & VISIT_FINAL)) continue;
+      const attribution = visits.attribution(visit);
+      const firstPage = firstPages.get(visit);
+      if (!filtersMatch(null, attribution, firstPage, query.filters)) continue;
+      summary.visits += 1;
+      const point = points[visitPoint.get(visit)];
+      if (point) point.visits += 1;
+      if (query.dimensions.length) groupOf(goalDimensionValues(query.dimensions, null, attribution, firstPage)).counts.visits += 1;
     }
   };
 
-  const countedVisitConversions = new Set<string>();
   const addConversions = (events: WebReportEventRow[], links: ReadonlyMap<number, StoredVisitSession>) => {
     countVisits();
     const candidates = [...events].sort((a, b) => a.ts - b.ts || a.id - b.id);
     for (const event of candidates) {
       if (event.ts < query.from || event.ts >= query.to || !goalEventMatches(goal, event)) continue;
-      const linked = links.get(event.id);
-      const canonical = linked ? sessionByKey.get(sessionKey(linked)) : undefined;
-      const session = canonical ?? linked;
-      const firstPage = session ? firstPageFor(session) : undefined;
+      const session = links.get(event.id);
       // A visit in the window has exactly one set of dimension values, the one its denominator uses.
       // Borrowing the event's own context would put the numerator in another group than its visit.
       const inWindow = session !== undefined && session.startTs >= query.from && session.startTs < query.to;
+      // A visit from before the window, or first written after the visits were read, is not among them.
+      const visit = session ? (inWindow ? addVisit(session) : visitKeys.find(visitKey(session))) : -1;
+      const attribution = visit >= 0 ? visits.attribution(visit) : session;
+      const firstPage = visit >= 0 ? firstPages.get(visit) : undefined;
       const context = inWindow ? null : event;
-      const values = goalDimensionValues(query.dimensions, context, session, firstPage);
-      if (!filtersMatch(context, session, firstPage, query.filters)) continue;
+      if (!filtersMatch(context, attribution, firstPage, query.filters)) continue;
+      const pointIndex = pointIndexOf(event.ts);
+      const point = points[pointIndex];
+      const group = query.dimensions.length ? groupOf(goalDimensionValues(query.dimensions, context, attribution, firstPage)) : null;
+      const targets = [summary, ...(point ? [point] : []), ...(group ? [group.counts] : [])];
+      for (const counts of targets) counts.conversions += 1;
       const visitor = visitorOf(event, daily);
-      const index = pointIndex(event.ts);
-      const point = points[index];
-      const group = query.dimensions.length ? mergeAccumulatorDimensions(groups, query.dimensions, values) : null;
-      for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) {
-        acc.conversions += 1;
-        if (visitor) acc.visitors.add(visitor);
+      if (visitor) {
+        const found = visitors.add(visitor, pointIndex, group ? group.index : null);
+        if (found & NEW_IN_REPORT) summary.converted_visitors += 1;
+        if (point && found & NEW_IN_POINT) point.converted_visitors += 1;
+        if (group && found & NEW_IN_GROUP) group.counts.converted_visitors += 1;
       }
       if (!session) {
-        for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) acc.orphaned += 1;
+        for (const counts of targets) counts.orphaned_conversions += 1;
         continue;
       }
       if (!inWindow) {
-        for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) acc.crossBoundary += 1;
+        for (const counts of targets) counts.cross_boundary_conversions += 1;
         continue;
       }
-      if (session.endTs > query.asOf) {
-        for (const acc of [summary, ...(point ? [point] : []), ...(group ? [group] : [])]) acc.unfinalized += 1;
+      const flags = visitFlags.get(visit);
+      if (!(flags & VISIT_FINAL)) {
+        for (const counts of targets) counts.unfinalized_visit_conversions += 1;
         continue;
       }
-      const key = sessionKey(session);
-      if (countedVisitConversions.has(key)) continue;
-      countedVisitConversions.add(key);
+      if (flags & VISIT_CONVERTED) continue;
+      visitFlags.set(visit, flags | VISIT_CONVERTED);
       // A converted visit belongs to the same time cohort as its denominator: the visit start.
       // Conversion events themselves remain in the later point at which they happened.
-      const visitPoint = points[pointIndex(session.startTs)];
-      for (const acc of [summary, ...(visitPoint ? [visitPoint] : []), ...(group ? [group] : [])]) acc.convertedVisits.set(key, session);
+      summary.converted_visits += 1;
+      const start = points[visitPoint.get(visit)];
+      if (start) start.converted_visits += 1;
+      if (group) group.counts.converted_visits += 1;
     }
   };
 
   return {
+    addVisits,
     addFirstPages,
     addConversions,
     finish: () => {
       countVisits();
       return {
-        summary: finish(summary),
-        points: points.map(finish),
-        rows: [...groups.entries()].map(([key, group]) => ({ key, values: group.values, dimensions: group.dimensions, ...finish(group) })),
+        summary: deriveRate(summary),
+        points: points.map(deriveRate),
+        rows: [...groups.entries()].map(([key, group]) => ({ key, values: group.values, dimensions: group.dimensions, ...deriveRate(group.counts) })),
       };
+    },
+    get bytes() {
+      return visits.bytes + visitKeys.bytes + visitPoint.bytes + visitFlags.bytes + firstPages.bytes + visitors.bytes;
     },
   };
 }
@@ -608,18 +639,16 @@ function addGoalCounts(into: GoalReportCounts, from: GoalReportCounts): void {
   into.converted_visitors += from.converted_visitors;
   into.converted_visits += from.converted_visits;
   into.visits += from.visits;
-  into.visit_conversion_rate_numerator = into.converted_visits;
-  into.visit_conversion_rate_denominator = into.visits;
-  into.visit_conversion_rate = into.visits ? into.converted_visits / into.visits : null;
   into.orphaned_conversions += from.orphaned_conversions;
   into.cross_boundary_conversions += from.cross_boundary_conversions;
   into.unfinalized_visit_conversions += from.unfinalized_visit_conversions;
+  deriveRate(into);
 }
 
 /** Adds the UTC-day pieces of one report. Neither a visit nor a daily visitor spans two of them. */
 export function mergeGoalReportParts(parts: GoalReportPart[]): GoalReportPart {
-  const summary = finish(newAccumulator());
-  const points = (parts[0]?.points ?? []).map(() => finish(newAccumulator()));
+  const summary = newCounts();
+  const points = (parts[0]?.points ?? []).map(() => newCounts());
   const rows = new Map<string, GoalReportRow>();
   for (const part of parts) {
     addGoalCounts(summary, part.summary);

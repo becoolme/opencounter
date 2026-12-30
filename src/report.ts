@@ -2,6 +2,7 @@ import { MAX_QUERY_TIME, parseRange } from "./embed";
 import { DAY, floorTo, INTERVALS, type Interval } from "./store";
 import { LIMITS, PROP_KEY_RE, type PropValue } from "./validate";
 import type { WebContext } from "./web";
+import { Column, GroupMembers, NEW_IN_GROUP, NEW_IN_POINT, NEW_IN_REPORT, NumberMap, StringTable, VisitorCounter } from "./report-table";
 import type { StoredVisitSession } from "./sessions";
 
 /** The group every report dimension uses when a page view has no value for it. */
@@ -10,20 +11,22 @@ export const UNKNOWN_DIMENSION = "Unknown";
 /** Bounded report reads: enough for interactive analysis, never an unbounded raw scan or grouping. */
 export const REPORT_LIMITS = {
   /** Rows read in total for one web or conversion report, a bounded piece at a time. */
-  maxWebReportEvents: 500_000,
+  maxWebReportEvents: 2_000_000,
   /** Rows read in total for one engagement report. */
   maxScanEvents: 50_000,
   /**
    * Raw rows a web or conversion report reads from one bucket for one piece it aggregates: one UTC
    * day over more than 24 hours, the whole range otherwise. They are read a page at a time.
    */
-  maxDayScanEvents: 100_000,
+  maxDayScanEvents: 1_000_000,
   /** Rows held at once from one bucket: one page of a web or conversion report, all of an engagement report. */
   maxScanEventsPerBucket: 25_000,
   /** Estimated size of the fields held at once from one bucket, kept under the 32 MiB one RPC result may have. */
   maxScanBytesPerBucket: 24 * 1024 * 1024,
-  /** The part of those bytes the derived visits may take when rows are read in pages beside them. */
+  /** Estimated size of one page of derived visits, read before the rows. */
   maxVisitBytes: 16 * 1024 * 1024,
+  /** What a report may hold of the visitors and visits it already counted, beside a page of rows. */
+  maxHeldBytes: 64 * 1024 * 1024,
   /** Archived events of any name one report may unpack, going by the counts stored with the objects. */
   maxArchiveEvents: 200_000,
   /** Compressed bytes of archive objects one report may fetch. */
@@ -459,13 +462,6 @@ export function parseWebReportQuery(q: URLSearchParams, now: number): WebReportQ
   return built;
 }
 
-interface CountAccumulator {
-  pageviews: number;
-  visitors: Set<string>;
-  /** Distinct finalized visits, kept so duration and page-count numerators are counted once. */
-  sessions: Map<string, StoredVisitSession>;
-}
-
 /** Aggregate counts behind a point, row or summary, including the numerators rates are derived from. */
 export interface WebReportCounts {
   pageviews: number;
@@ -496,8 +492,6 @@ export interface WebReportPart {
   rows: WebReportRowCounts[];
 }
 
-const newCount = (): CountAccumulator => ({ pageviews: 0, visitors: new Set(), sessions: new Map() });
-
 function emptyCounts(): WebReportCounts {
   return {
     pageviews: 0,
@@ -519,19 +513,6 @@ function deriveRates(counts: WebReportCounts): WebReportCounts {
   return counts;
 }
 
-function finishCount(acc: CountAccumulator): WebReportCounts {
-  const out = emptyCounts();
-  out.pageviews = acc.pageviews;
-  out.visitors = acc.visitors.size;
-  out.visits = acc.sessions.size;
-  for (const session of acc.sessions.values()) {
-    out.visitPageviews += session.pageviews;
-    out.visitDurationMs += Math.max(0, session.lastTs - session.startTs);
-    if (session.pageviews === 1 && session.interactions === 0) out.bouncedVisits += 1;
-  }
-  return deriveRates(out);
-}
-
 function addCountTotals(to: WebReportCounts, from: WebReportCounts): WebReportCounts {
   to.pageviews += from.pageviews;
   to.visitors += from.visitors;
@@ -540,15 +521,6 @@ function addCountTotals(to: WebReportCounts, from: WebReportCounts): WebReportCo
   to.visitDurationMs += from.visitDurationMs;
   to.bouncedVisits += from.bouncedVisits;
   return deriveRates(to);
-}
-
-function sessionKey(session: StoredVisitSession): string {
-  return `${session.visitorKey}\0${session.id}`;
-}
-
-function addSession(acc: CountAccumulator, session: StoredVisitSession): void {
-  const key = sessionKey(session);
-  if (!acc.sessions.has(key)) acc.sessions.set(key, session);
 }
 
 /**
@@ -565,8 +537,14 @@ export function visitorOf(event: WebReportEventRow, daily: boolean): string | nu
   return daily ? `d:${Math.floor(event.ts / DAY)}:${event.distinctId}` : `d:${event.distinctId}`;
 }
 
+type AttributionField = "source" | "channel" | "referrerHost" | "utmSource" | "utmMedium" | "utmCampaign" | "utmContent" | "utmTerm" | "entryPath" | "exitPath";
+/** What a visit lends its rows as dimension values. */
+export type VisitAttribution = Record<AttributionField, string | null>;
+
+const ATTRIBUTION_FIELDS: readonly string[] = ["source", "channel", "referrerHost", "utmSource", "utmMedium", "utmCampaign", "utmContent", "utmTerm", "entryPath", "exitPath"] satisfies AttributionField[];
+
 /** The acquisition value a finalized visit preserves; null for a field that is not acquisition. */
-function sessionAcquisitionValue(session: StoredVisitSession, field: keyof WebContext): string | null {
+export function sessionAcquisitionValue(session: VisitAttribution, field: keyof WebContext): string | null {
   switch (field) {
     case "source": return session.source;
     case "channel": return session.channel;
@@ -581,7 +559,7 @@ function sessionAcquisitionValue(session: StoredVisitSession, field: keyof WebCo
 }
 
 /** The value an event has for a report dimension, with visit attribution when one is finalized. */
-export function reportDimensionValue(event: WebReportEventRow, dimension: ReportDimensionRef, session?: StoredVisitSession): ReportDimensionValue {
+export function reportDimensionValue(event: WebReportEventRow, dimension: ReportDimensionRef, session?: VisitAttribution): ReportDimensionValue {
   if (dimension.propKey !== null) {
     const value = event.props && Object.hasOwn(event.props, dimension.propKey) ? event.props[dimension.propKey] : null;
     if (value === null || value === undefined) return UNKNOWN_DIMENSION;
@@ -600,7 +578,7 @@ export function reportDimensionValue(event: WebReportEventRow, dimension: Report
   return value;
 }
 
-function matches(event: WebReportEventRow, filters: ReportFilter[], session?: StoredVisitSession): boolean {
+function matches(event: WebReportEventRow, filters: ReportFilter[], session?: VisitAttribution): boolean {
   return filters.every((filter) => reportDimensionValue(event, filter.ref, session) === filter.value);
 }
 
@@ -666,100 +644,194 @@ export function reportPointIndex(starts: number[], ts: number): number {
 }
 
 /**
+ * The visits of a report by number: what they count for, and only the attribution its dimensions
+ * and filters ask for. Rows find their visit by event id.
+ */
+export class VisitTable {
+  private events: NumberMap | null = new NumberMap("map");
+  private readonly strings = new StringTable();
+  private readonly fields: { name: AttributionField; column: Column }[];
+  private readonly view: VisitAttribution = {
+    source: null, channel: null, referrerHost: null, utmSource: null, utmMedium: null, utmCampaign: null, utmContent: null, utmTerm: null, entryPath: null, exitPath: null,
+  };
+  size = 0;
+
+  constructor(refs: readonly { field: keyof WebContext | null; visitField: "entryPath" | "exitPath" | null; acquisition: boolean }[]) {
+    const names = new Set(refs.flatMap((ref) => (ref.visitField !== null ? [ref.visitField] : ref.acquisition && ref.field !== null ? [ref.field] : [])));
+    this.fields = [...names].filter((name): name is AttributionField => ATTRIBUTION_FIELDS.includes(name)).map((name) => ({ name, column: new Column() }));
+    // Number 0 stands for no value.
+    this.strings.intern("");
+  }
+
+  /** Adds a visit and returns its number. */
+  add(session: StoredVisitSession): number {
+    const visit = this.size++;
+    for (const { name, column } of this.fields) column.set(visit, this.strings.intern(session[name] ?? ""));
+    if (this.events) for (const id of session.eventIds) this.events.add(id, visit);
+    return visit;
+  }
+
+  /** The visit a page view belongs to, or -1. */
+  ofEvent(id: number): number {
+    return this.events ? this.events.get(id) : -1;
+  }
+
+  /** Lets go of which visit each event belongs to, for a report that will not ask again. */
+  dropEvents(): void {
+    this.events = null;
+  }
+
+  /** The attribution of a visit; the same object every time, valid until the next call. */
+  attribution(visit: number): VisitAttribution {
+    for (const { name, column } of this.fields) {
+      const value = column.get(visit);
+      this.view[name] = value === 0 ? null : this.strings.get(value);
+    }
+    return this.view;
+  }
+
+  get bytes(): number {
+    return (this.events?.bytes ?? 0) + this.strings.bytes + this.fields.reduce((n, { column }) => n + column.bytes, 0);
+  }
+}
+
+/**
  * Aggregates one bucket's filtered `$pv` rows and the visits they belong to. Visit attribution is
  * available while a visit is still open, but the visit enters session metrics only after
  * `endTs <= query.asOf`; its page views and visitors always remain ordinary event metrics.
  */
 export function aggregateWebReportEvents(events: WebReportEventRow[], query: WebReportQuery, sessions: StoredVisitSession[] = []): WebReportPart {
-  const aggregator = webReportAggregator(query, sessions);
-  aggregator.add(events);
+  const aggregator = webReportAggregator(query);
+  aggregator.addVisits(sessions);
+  // Archived rows come after the raw ones they precede.
+  const ordered = events.every((event, i) => i === 0 || events[i - 1]!.ts <= event.ts) ? events : [...events].sort((a, b) => a.ts - b.ts);
+  aggregator.add(ordered);
   return aggregator.finish();
 }
 
 export interface WebReportAggregator {
+  /** Visits of the rows, all of them before any row. */
+  addVisits(sessions: StoredVisitSession[]): void;
+  /** Rows in event-time order, within a call and across calls. */
   add(events: WebReportEventRow[]): void;
   finish(): WebReportPart;
+  /** Bytes held for what was added so far. */
+  readonly bytes: number;
 }
 
-/** `aggregateWebReportEvents` for rows that arrive in pages; `sessions` are the visits of all of them. */
-export function webReportAggregator(query: WebReportQuery, sessions: StoredVisitSession[] = []): WebReportAggregator {
+const VISIT_FINAL = 1;
+const VISIT_BOUNCED = 2;
+const VISIT_COUNTED = 4;
+
+/** `aggregateWebReportEvents` for visits and rows that arrive in pages. */
+export function webReportAggregator(query: WebReportQuery): WebReportAggregator {
   const size = INTERVALS[query.interval];
   const offset = query.offsetMinutes * 60_000;
   const starts = reportPointStarts(query);
   const first = starts[0] ?? floorTo(query.from + offset, size) - offset;
-  const points = starts.map(newCount);
-  const summary = newCount();
-  const groups = new Map<string, CountAccumulator & { values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>();
+  const points = starts.map(emptyCounts);
+  const summary = emptyCounts();
+  const groups = new Map<string, { index: number; counts: WebReportCounts; values: ReportDimensionValue[]; dimensions: Record<string, ReportDimensionValue> }>();
   const countVisitors = query.metrics.includes("visitors");
   const daily = reportCountsVisitorsDaily(query);
+  const visitors = new VisitorCounter();
 
-  const byEvent = new Map<number, StoredVisitSession>();
-  for (const session of sessions) {
-    if (session.startTs < query.from || session.startTs >= query.to) continue;
-    for (const id of session.eventIds) if (!byEvent.has(id)) byEvent.set(id, session);
-  }
-  const countable = (session: StoredVisitSession | undefined) => (session && session.endTs <= query.asOf ? session : undefined);
+  const visits = new VisitTable([...query.dimensions, ...query.filters.map((filter) => filter.ref)]);
+  const visitPoint = new Column();
+  const visitPageviews = new Column();
+  const visitDuration = new Column();
+  const visitFlags = new Column();
+  const visitGroups = new GroupMembers();
+
   const pointIndexFor = (ts: number) =>
     query.timeZoneName && query.interval === "1d"
       ? reportPointIndex(starts, ts)
       : Math.floor((floorTo(ts + offset, size) - offset - first) / size);
 
+  const addVisits = (sessions: StoredVisitSession[]) => {
+    for (const session of sessions) {
+      if (session.startTs < query.from || session.startTs >= query.to) continue;
+      const visit = visits.add(session);
+      visitPoint.set(visit, pointIndexFor(session.startTs));
+      visitPageviews.set(visit, session.pageviews);
+      visitDuration.set(visit, Math.max(0, session.lastTs - session.startTs));
+      visitFlags.set(visit, (session.endTs <= query.asOf ? VISIT_FINAL : 0) | (session.pageviews === 1 && session.interactions === 0 ? VISIT_BOUNCED : 0));
+    }
+  };
+  const countVisit = (visit: number, counts: WebReportCounts) => {
+    counts.visits += 1;
+    counts.visitPageviews += visitPageviews.get(visit);
+    counts.visitDurationMs += visitDuration.get(visit);
+    if (visitFlags.get(visit) & VISIT_BOUNCED) counts.bouncedVisits += 1;
+  };
+
+  const groupOf = (values: ReportDimensionValue[]) => {
+    const key = JSON.stringify(values);
+    let group = groups.get(key);
+    if (!group) {
+      if (groups.size >= REPORT_LIMITS.maxGroups) {
+        throw new ReportError(
+          "report_cardinality_exceeded",
+          `The breakdown has more than ${REPORT_LIMITS.maxGroups} dimension combinations; narrow the range or filters`,
+        );
+      }
+      group = {
+        index: groups.size,
+        counts: emptyCounts(),
+        values,
+        dimensions: Object.fromEntries(query.dimensions.map((dimension, i) => [dimension.name, values[i]!])),
+      };
+      groups.set(key, group);
+    }
+    return group;
+  };
+
   const add = (events: WebReportEventRow[]) => {
     for (const event of events) {
       if (event.ts < query.from || event.ts >= query.to) continue;
-      const session = byEvent.get(event.id);
-      if (!matches(event, query.filters, session)) continue;
-      const visitor = visitorOf(event, daily);
+      const visit = visits.ofEvent(event.id);
+      const attribution = visit >= 0 ? visits.attribution(visit) : undefined;
+      if (!matches(event, query.filters, attribution)) continue;
+      const pointIndex = pointIndexFor(event.ts);
+      const point = points[pointIndex];
+      const group = query.dimensions.length ? groupOf(query.dimensions.map((dimension) => reportDimensionValue(event, dimension, attribution))) : null;
       summary.pageviews += 1;
-      if (countVisitors && visitor) summary.visitors.add(visitor);
-      const countSession = countable(session);
-      if (countSession) addSession(summary, countSession);
-      const index = pointIndexFor(event.ts);
-      const point = points[index];
-      if (point) {
-        point.pageviews += 1;
-        if (countVisitors && visitor) point.visitors.add(visitor);
-      }
-      if (countSession) {
-        const sessionPoint = points[pointIndexFor(countSession.startTs)];
-        if (sessionPoint) addSession(sessionPoint, countSession);
+      if (point) point.pageviews += 1;
+      if (group) group.counts.pageviews += 1;
+      const visitor = countVisitors ? visitorOf(event, daily) : null;
+      if (visitor) {
+        const found = visitors.add(visitor, pointIndex, group ? group.index : null);
+        if (found & NEW_IN_REPORT) summary.visitors += 1;
+        if (point && found & NEW_IN_POINT) point.visitors += 1;
+        if (group && found & NEW_IN_GROUP) group.counts.visitors += 1;
       }
 
-      if (!query.dimensions.length) continue;
-      const values = query.dimensions.map((dimension) => reportDimensionValue(event, dimension, session));
-      const key = JSON.stringify(values);
-      let group = groups.get(key);
-      if (!group) {
-        if (groups.size >= REPORT_LIMITS.maxGroups) {
-          throw new ReportError(
-            "report_cardinality_exceeded",
-            `The breakdown has more than ${REPORT_LIMITS.maxGroups} dimension combinations; narrow the range or filters`,
-          );
-        }
-        group = {
-          ...newCount(),
-          values,
-          dimensions: Object.fromEntries(query.dimensions.map((dimension, i) => [dimension.name, values[i]!])),
-        };
-        groups.set(key, group);
+      if (visit < 0) continue;
+      const flags = visitFlags.get(visit);
+      if (!(flags & VISIT_FINAL)) continue;
+      if (!(flags & VISIT_COUNTED)) {
+        visitFlags.set(visit, flags | VISIT_COUNTED);
+        countVisit(visit, summary);
+        const start = points[visitPoint.get(visit)];
+        if (start) countVisit(visit, start);
       }
-      group.pageviews += 1;
-      if (countVisitors && visitor) group.visitors.add(visitor);
-      if (countSession) addSession(group, countSession);
+      if (group && visitGroups.add(visit, group.index)) countVisit(visit, group.counts);
     }
   };
 
   const finish = (): WebReportPart => ({
-    summary: finishCount(summary),
-    points: points.map(finishCount),
-    rows: [...groups.entries()].map(([key, group]) => ({
-      key,
-      values: group.values,
-      dimensions: group.dimensions,
-      ...finishCount(group),
-    })),
+    summary: deriveRates(summary),
+    points: points.map(deriveRates),
+    rows: [...groups.entries()].map(([key, group]) => ({ key, values: group.values, dimensions: group.dimensions, ...deriveRates(group.counts) })),
   });
-  return { add, finish };
+  return {
+    addVisits,
+    add,
+    finish,
+    get bytes() {
+      return visitors.bytes + visits.bytes + visitPoint.bytes + visitPageviews.bytes + visitDuration.bytes + visitFlags.bytes + visitGroups.bytes;
+    },
+  };
 }
 
 /**

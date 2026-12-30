@@ -29,7 +29,7 @@ import { CHARTS_SCHEMA, chartFilters, metricUnit, type ChartData, type ChartPoin
 import type { WebReportEventRow, WebReportFields } from "./report";
 import { GOAL_LIMITS, type ConversionGoal, type ConversionGoalInput } from "./goal-types";
 import { EXPERIMENT_LIMITS, type Experiment, type ExperimentCounts, type ExperimentInput, type ExperimentPatch, type ExperimentStatus, type ExperimentVariant } from "./experiments";
-import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitEventRow } from "./sessions";
+import { VISIT_REBUILD_MAX_EVENTS, qualifyingInteraction, reconstructVisits, type StoredVisitSession, type VisitCursor, type VisitEventRow } from "./sessions";
 import {
   MAX_PROPERTY_ROLLUP_VALUES,
   OTHER_PROPERTY_VALUE,
@@ -1044,6 +1044,8 @@ const VISIT_SCHEMA = [
     updated_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS visit_state_day ON visit_state (day)`,
+  // Nearly every visitor-day is complete, so whether a range has one that is not takes no reading of the rest.
+  `CREATE INDEX IF NOT EXISTS visit_state_incomplete ON visit_state (day) WHERE complete = 0`,
   `CREATE TABLE IF NOT EXISTS visit_sessions (
     visitor_key TEXT NOT NULL,
     id INTEGER NOT NULL,
@@ -5470,14 +5472,36 @@ export class Store {
   }
 
   /**
+   * Whether a tenth or more of the visits held started in [from, to). Visits are stored by visitor
+   * key, a hash, so finding them by start time reads one place of the disk per visit: past that share
+   * reading all of them in key order is quicker. The first keys are as good a sample as any.
+   */
+  private visitsAreDense(from: number, to: number): boolean {
+    const sample = this.sql
+      .exec<{ n: number; inside: number | null }>(
+        `SELECT COUNT(*) AS n, SUM(start_ts >= ? AND start_ts < ?) AS inside
+         FROM (SELECT start_ts FROM visit_sessions ORDER BY visitor_key, id LIMIT 1000)`,
+        from,
+        to,
+      )
+      .toArray()[0];
+    return Number(sample?.inside ?? 0) * 10 >= Number(sample?.n ?? 0);
+  }
+
+  /**
    * Finalized derived visits starting in [from, to), for report aggregation. `since` is when this
    * bucket began deriving visits; `incomplete` marks a visitor-day whose evidence exceeded the
    * bounded reconciliation scan. No key, raw IP or persistent identifier is part of the result.
+   *
+   * With `after` the result is a page: the visits that follow it, whole with their links, and in
+   * `next` where the page after starts. `null` asks for the first page.
    */
-  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number }): {
+  webReportVisits(q: { from: number; to: number; asOf: number; limit: number; maxBytes: number; after?: VisitCursor | null }): {
     sessions: StoredVisitSession[];
     bytes: number;
     truncated: boolean;
+    /** The last visit of a page that others follow. */
+    next: VisitCursor | null;
     since: number;
     /** From when finalized visits are expected still to be available at `asOf`. */
     availableFrom: number;
@@ -5509,21 +5533,32 @@ export class Store {
       }
       return 160 + 2 * chars;
     };
+    const paged = q.after !== undefined;
+    const byKey = q.after ? q.after.byKey : paged && this.visitsAreDense(q.from, q.to);
+    const from = q.after && !byKey ? Math.max(q.from, q.after.startTs) : q.from;
+    const order = byKey ? "s.visitor_key, s.id" : "s.start_ts, s.visitor_key, s.id";
+    const following = q.after ? `AND (${order}) > (${byKey ? "?, ?" : "?, ?, ?"})` : "";
+    // The plus keeps SQLite from finding the visits by start time and then sorting them.
+    const startTs = byKey ? "+s.start_ts" : "s.start_ts";
+    const placeOf = (cursor: VisitCursor) => (byKey ? [cursor.visitorKey, cursor.id] : [cursor.startTs, cursor.visitorKey, cursor.id]);
+    const position = q.after ? placeOf(q.after) : [];
     const kept: SessionRow[] = [];
     let bytes = 0;
     let truncated = false;
     withCursor(
       this.sql.exec<SessionRow>(
-        `SELECT * FROM visit_sessions
-         WHERE start_ts >= ? AND start_ts < ?
-         ORDER BY start_ts, visitor_key, id LIMIT ?`,
-        q.from,
+        `SELECT * FROM visit_sessions s
+         WHERE ${startTs} >= ? AND ${startTs} < ? ${following}
+         ORDER BY ${order} LIMIT ?`,
+        from,
         q.to,
+        ...position,
         q.limit + 1,
       ),
       (rows) => {
         for (const row of rows) {
-          const cost = rowBytes(row);
+          // A page has room for the links of its visits, which are read after them.
+          const cost = rowBytes(row) + (paged ? 16 * Number(row.pageviews) : 0);
           if (kept.length >= q.limit || bytes + cost > q.maxBytes) {
             truncated = true;
             break;
@@ -5562,25 +5597,46 @@ export class Store {
 
     // Read the evidence of every session in one pass: the range's sessions first, then their links by
     // primary key. A truncated answer is refused by the caller, so it needs no evidence.
-    if (!truncated) {
+    const last = kept.at(-1);
+    const next = paged && truncated && last ? { startTs: Number(last.start_ts), visitorKey: last.visitor_key, id: Number(last.id), byKey } : null;
+    if (next) truncated = false;
+    if (!truncated && last) {
+      type LinkRow = { visitor_key: string; session_id: number; event_id: number };
       withCursor(
-        this.sql.exec<{ visitor_key: string; session_id: number; event_id: number }>(
-          `SELECT l.visitor_key, l.session_id, l.event_id
-           FROM visit_sessions s INDEXED BY visit_sessions_start
-           CROSS JOIN visit_links l ON l.visitor_key = s.visitor_key AND l.session_id = s.id AND l.kind = 'pv'
-           WHERE s.start_ts >= ? AND s.start_ts < ? AND l.ts >= ? AND l.ts < ?`,
-          q.from,
-          q.to,
-          q.from,
-          q.to,
-        ),
+        byKey
+          ? this.sql.exec<LinkRow>(
+              `SELECT l.visitor_key, l.session_id, l.event_id
+               FROM visit_links l
+               WHERE ${q.after ? "(l.visitor_key, l.session_id) > (?, ?) AND" : ""} (l.visitor_key, l.session_id) <= (?, ?)
+                 AND l.kind = 'pv' AND l.ts >= ? AND l.ts < ?`,
+              ...position,
+              last.visitor_key,
+              Number(last.id),
+              q.from,
+              q.to,
+            )
+          : this.sql.exec<LinkRow>(
+              `SELECT l.visitor_key, l.session_id, l.event_id
+               FROM visit_sessions s INDEXED BY visit_sessions_start
+               CROSS JOIN visit_links l ON l.visitor_key = s.visitor_key AND l.session_id = s.id AND l.kind = 'pv'
+               WHERE s.start_ts >= ? AND s.start_ts <= ? ${following} ${next ? `AND (${order}) <= (?, ?, ?)` : ""}
+                 AND l.ts >= ? AND l.ts < ?`,
+              from,
+              Number(last.start_ts),
+              ...position,
+              ...(next ? placeOf(next) : []),
+              q.from,
+              q.to,
+            ),
         (links) => {
           for (const link of links) {
-            if (bytes + 16 > q.maxBytes) {
-              truncated = true;
-              break;
+            if (!paged) {
+              if (bytes + 16 > q.maxBytes) {
+                truncated = true;
+                break;
+              }
+              bytes += 16;
             }
-            bytes += 16;
             sessions.get(keyOf(link.visitor_key, Number(link.session_id)))?.eventIds.push(Number(link.event_id));
           }
         },
@@ -5590,14 +5646,14 @@ export class Store {
 
     const incomplete = Number(
       this.sql
-        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM visit_state WHERE complete = 0 AND day < ? AND day + ? > ?`, q.to, DAY, q.from)
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM visit_state INDEXED BY visit_state_incomplete WHERE complete = 0 AND day < ? AND day + ? > ?`, q.to, DAY, q.from)
         .toArray()[0]?.n ?? 0,
     ) > 0;
     const since = Number(this.getMeta("visits_since") ?? 0);
     // Where visit evidence actually survives: derivation start, or after the keys a purge removed.
     // Keys not yet purged are still there to answer, whatever the current retention would say.
     const purged = Number(this.getMeta("visits_purged") ?? 0);
-    return { sessions: [...sessions.values()], bytes, truncated, since, availableFrom: Math.max(since, purged), incomplete };
+    return { sessions: [...sessions.values()], bytes, truncated, next, since, availableFrom: Math.max(since, purged), incomplete };
   }
 
   /**

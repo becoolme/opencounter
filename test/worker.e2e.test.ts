@@ -4981,6 +4981,31 @@ describe("worker", () => {
     expect(eventDay.summary).toMatchObject({ conversions: 10, converted_visitors: 10, converted_visits: 10, visits: 100 });
   }, 60_000);
 
+  it("reads the visits of a day in pages when they are more than one read may hold", async () => {
+    expect((await admin("/v1/buckets/manyvisits", { method: "PUT" })).status).toBe(201);
+    const day = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 2 * 86_400_000;
+    const visitors = 25_500;
+    const events = Array.from({ length: visitors }, (_, i) => ({
+      name: "$pv",
+      ts: day + i * 1_000,
+      ip: `10.0.${i >> 8}.${i & 255}`,
+      web: { url: `https://shop.example/${i % 2 ? "a" : "b"}` },
+    }));
+    for (let at = 0; at < visitors; at += 2_000) {
+      const parts = [0, 500, 1_000, 1_500].map((n) => events.slice(at + n, at + n + 500)).filter((part) => part.length);
+      const sent = await Promise.all(parts.map((part) => admin("/v1/buckets/manyvisits/import", { method: "POST", body: JSON.stringify(part) })));
+      expect(sent.map((res) => res.status)).toEqual(parts.map(() => 200));
+    }
+    const range = `from=${day}&to=${day + 86_400_000}&interval=1h`;
+    const report = (await (await admin(`/v1/buckets/manyvisits/web/report?${range}&metrics=pageviews,visitors,visits,bounce_rate&by=pathname`)).json()) as any;
+    expect(report.summary).toMatchObject({ pageviews: visitors, visitors, visits: visitors, bounce_rate: 1 });
+    expect(report.rows.map((row: any) => [row.dimensions.pathname, row.visits])).toEqual([["/a", visitors / 2], ["/b", visitors / 2]]);
+    const created = await admin("/v1/buckets/manyvisits/web/goals", { method: "POST", body: JSON.stringify({ name: "Page A", route: "/a" }) });
+    const id = ((await created.json()) as any).goal.id;
+    const goal = (await (await admin(`/v1/buckets/manyvisits/web/goals/report?id=${id}&${range}&by=source`)).json()) as any;
+    expect(goal.summary).toMatchObject({ conversions: visitors / 2, converted_visits: visitors / 2, visits: visitors, orphaned_conversions: 0 });
+  }, 60_000);
+
   it("ingests engagement updates without inflating pageviews, active visitors or event counts", async () => {
     const a = (await (await admin("/v1/buckets/engage-a", { method: "PUT" })).json()) as { ingestKey: string };
     const b = (await (await admin("/v1/buckets/engage-b", { method: "PUT" })).json()) as { ingestKey: string };
