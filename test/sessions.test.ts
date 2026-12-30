@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { HOUR, Store, type SqlLike } from "../src/store";
 import { aggregateWebReportEvents, mergeWebReportParts, parseWebReportQuery, type WebReportEventRow, type WebReportQuery } from "../src/report";
-import { qualifyingInteraction, reconstructVisits, VISIT_REBUILD_MAX_EVENTS, VISIT_TIMEOUT_MS, type StoredVisitSession, type VisitEventRow } from "../src/sessions";
+import { qualifyingInteraction, reconstructVisits, VISIT_REBUILD_MAX_EVENTS, VISIT_TIMEOUT_MS, type StoredVisitSession, type VisitCursor, type VisitEventRow } from "../src/sessions";
 import type { NormalizedEvent } from "../src/validate";
 import type { WebContext } from "../src/web";
 import { memorySql, memoryStore, memoryTransaction } from "./memory-store";
@@ -205,6 +205,69 @@ describe("stored visit derivation and report metrics", () => {
     const tight = store.webReportVisits({ ...q, limit: 100, maxBytes: full.bytes - 1 });
     expect(tight.truncated).toBe(true);
     expect(tight.sessions.flatMap((session) => session.eventIds)).toHaveLength(2);
+  });
+
+  it("reads visits in pages, by start time or by visitor, as in one read", () => {
+    for (const byKey of [true, false]) {
+      const db = new DatabaseSync(":memory:");
+      const sql = memorySql(db);
+      const queries: { query: string; bindings: unknown[] }[] = [];
+      const store = new Store(
+        {
+          exec: (query: string, ...bindings: unknown[]) => {
+            if (query.includes("FROM visit_sessions s") || query.includes("FROM visit_links l")) queries.push({ query, bindings });
+            return sql.exec(query, ...bindings);
+          },
+        } as SqlLike,
+        memoryTransaction(db),
+      );
+      store.initialize("hash", T0 - 30 * 24 * HOUR);
+      // Visits outside the range decide the order: few of them, or more than nine in ten.
+      const others = byKey ? 5 : 400;
+      const visitors = Array.from({ length: others + 30 }, (_, i) => `v${(i * 7919) % 1000}`);
+      const events = visitors.flatMap((_, i) => {
+        // Three visitors share each start time, and every third has a second visit.
+        const start = i < others ? T0 - 20 * 24 * HOUR + i : T0 + Math.floor((i - others) / 3) * MIN;
+        return [start, start + MIN, ...(i % 3 ? [] : [start + 2 * HOUR])].map((ts) => ({ visitor: visitors[i]!, event: ev("$pv", ts, { web: web("/offer") }) }));
+      });
+      for (let i = 0; i < events.length; i += 100) {
+        const batch = events.slice(i, i + 100);
+        store.insert(batch.map(({ event }) => event), T0 + 3 * HOUR, true, batch.map(({ visitor }) => visitor));
+      }
+      const range = { from: T0, to: T0 + 5 * HOUR, asOf: T0 + 6 * HOUR, maxBytes: 1024 * 1024 };
+      const sorted = (visits: StoredVisitSession[]) =>
+        visits.map((visit) => ({ ...visit, eventIds: [...visit.eventIds].sort((a, b) => a - b) })).sort((a, b) => a.startTs - b.startTs || a.visitorKey.localeCompare(b.visitorKey));
+      const whole = store.webReportVisits({ ...range, limit: 1_000 });
+      expect(whole).toMatchObject({ truncated: false, next: null });
+      expect(whole.sessions).toHaveLength(40);
+      expect(whole.sessions.flatMap((visit) => visit.eventIds)).toHaveLength(70);
+
+      for (const limit of [1, 7, 40, 1_000]) {
+        queries.length = 0;
+        const read: StoredVisitSession[] = [];
+        let pages = 0;
+        for (let after: VisitCursor | null = null; ; pages++) {
+          const page = store.webReportVisits({ ...range, limit, after });
+          expect(page.truncated).toBe(false);
+          read.push(...page.sessions);
+          if (!page.next) break;
+          expect(page.next.byKey).toBe(byKey);
+          after = page.next;
+        }
+        expect(pages).toBe(Math.ceil(40 / limit) - 1);
+        expect(sorted(read)).toEqual(sorted(whole.sessions));
+
+        // Neither order may sort, or every page would read all the visits of the range.
+        for (const { query, bindings } of queries) {
+          const plan = (db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(bindings as (string | number)[])) as { detail: string }[]).map((row) => row.detail).join("\n");
+          expect(plan).not.toContain("TEMP B-TREE");
+          if (byKey) expect(plan).not.toContain("visit_sessions_start");
+          else expect(plan).toContain("visit_sessions_start");
+        }
+      }
+      // A page that has no room for even one visit is refused instead of never ending.
+      expect(store.webReportVisits({ ...range, limit: 10, maxBytes: 10, after: null })).toMatchObject({ sessions: [], next: null, truncated: true });
+    }
   });
 
   it("derives the acceptance fixture: visits, rates, entries, exits and acquisition", () => {

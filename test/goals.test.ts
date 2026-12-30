@@ -205,7 +205,8 @@ describe("conversion report aggregation", () => {
   it("gives the same report from pages of rows as from all of them", () => {
     const fixture = acceptance();
     const q = query({ by: "device" });
-    const paged = goalReportAggregator(goal(), fixture.sessions, q);
+    const paged = goalReportAggregator(goal(), q);
+    for (const visit of fixture.sessions) paged.addVisits([visit]);
     for (const page of [...fixture.firstPages].reverse()) paged.addFirstPages([page]);
     for (const event of fixture.events) paged.addConversions([event], fixture.links);
     expect(paged.finish()).toEqual(aggregateGoalReport(goal(), fixture.events, fixture.firstPages, fixture.sessions, fixture.links, q));
